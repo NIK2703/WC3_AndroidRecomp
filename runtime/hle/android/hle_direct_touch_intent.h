@@ -177,20 +177,35 @@ typedef enum {
 } Wc3DtTapIntent;
 
 /*
- * Context-tap decision.  validated_object is false for pick result 1 when
- * 0x6F21B730 no longer accepts the picked object; native treats that as a
- * terrain click.  A validated non-unit sprite is a no-op in phase 1.
+ * Field-tap decision, in two stages.
  *
- * The discriminator is whether the current selection can receive an order
- * from the local player, not merely whether it is non-empty.  Without a
- * controlled selection (empty, hostile/neutral units, decorations, or an
- * ally who has not shared control) a unit tap is the left-click analogue:
- * it selects that unit, whatever its owner.  With a controlled selection
- * (own units or an ally who shared control) a unit tap is the right-click
- * analogue (smart order, including a friendly unit) and a terrain tap is a
- * smart point order.  A non-empty but uncontrollable selection never turns
+ * A valid CUnit is decided by its own controllability, never by the current
+ * selection.  The guest service calls the native predicate 0x6F66EC60 on the
+ * left-picked CUnit: own units and allies who shared control are selected (a
+ * left click replaces the selection, even when other units are selected),
+ * while enemies, neutrals and destructible objects are smart-order targets
+ * when the live selection can issue an order.  With no controllable selection
+ * there is nobody to order, so the unit is selected as before.
+ *
+ * Non-unit objects and terrain keep the context rule below.  validated_object
+ * is false for pick result 1 when 0x6F21B730 no longer accepts the picked
+ * object; native treats that as a terrain click.  A validated non-unit sprite
+ * is a no-op in phase 1.  A non-empty but uncontrollable selection never turns
  * a terrain tap into a ground order; terrain clears it instead.
+ *
+ * The stages stay separate because they consume different guest calls: the
+ * unit stage needs a left-button pick and 0x6F1D73B0, while the context stage
+ * uses the pick result and the ghost validator.  wc3_dt_field_tap_intent()
+ * composes them, so the service and T0 test the same decision function.
  */
+static inline Wc3DtTapIntent wc3_dt_tap_unit_intent(int selection_controlled,
+                                                    int target_controllable)
+{
+    if (target_controllable) return WC3_DT_INTENT_SELECT_UNIT;
+    return selection_controlled ? WC3_DT_INTENT_ORDER_UNIT
+                                : WC3_DT_INTENT_SELECT_UNIT;
+}
+
 static inline Wc3DtTapIntent wc3_dt_tap_intent(int pick_result,
                                                int validated_object,
                                                int is_unit,
@@ -205,6 +220,30 @@ static inline Wc3DtTapIntent wc3_dt_tap_intent(int pick_result,
         return selection_controlled ? WC3_DT_INTENT_ORDER_GROUND
                                     : WC3_DT_INTENT_CLEAR_SELECTION;
     return WC3_DT_INTENT_NONE;
+}
+
+/*
+ * Full field-tap decision.  `validated_unit` is the 0x6F1D73B0 reference we
+ * hold; `target_controllable` is 0x6F66EC60 on that CUnit.  The service calls
+ * this once per tap, so a change to the two stage rules cannot silently leave
+ * the executor on an older rule.
+ */
+static inline Wc3DtTapIntent wc3_dt_field_tap_intent(int pick_result,
+                                                     int validated_unit,
+                                                     int target_controllable,
+                                                     int selection_controlled)
+{
+    if (pick_result == WC3_DT_PICK_OBJECT) {
+        if (validated_unit)
+            return wc3_dt_tap_unit_intent(selection_controlled,
+                                          target_controllable);
+        /* A non-CUnit object is a decoration/ghost.  The service re-picks it
+         * with the right-button context and issues a smart order at that
+         * target; native falls back to a ground order if the re-pick loses
+         * the object. */
+        if (selection_controlled) return WC3_DT_INTENT_ORDER_UNIT;
+    }
+    return wc3_dt_tap_intent(pick_result, 0, 0, selection_controlled);
 }
 
 /* Beacon button (MinimapSignal) release decision.  A release on the button

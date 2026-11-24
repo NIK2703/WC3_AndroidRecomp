@@ -486,29 +486,14 @@ static void test_coordinate_mapping(void)
 
 static void test_tap_intent_resolution(void)
 {
-    /* A miss has no action. */
+    /* Stage 1: the raw resolver is now only the context rule for terrain and
+     * for objects that are not valid CUnits.  A miss has no action; an object
+     * that failed 0x6F21B730 is a terrain click.  A non-empty but
+     * uncontrollable selection is not an order source. */
     assert(wc3_dt_tap_intent(WC3_DT_PICK_NONE, 0, 0, 0) ==
            WC3_DT_INTENT_NONE);
-
-    /* Without a controlled selection every unit tap is the left-click
-     * analogue and selects that unit, including a hostile or neutral unit
-     * and an ally whose owner has not shared control.  The resolver does not
-     * take an owner/friendliness argument any more. */
-    assert(wc3_dt_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 0) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-
-    /* A validated non-unit sprite remains a no-op in phase 1. */
     assert(wc3_dt_tap_intent(WC3_DT_PICK_OBJECT, 1, 0, 0) ==
            WC3_DT_INTENT_NONE);
-
-    /* A controlled selection makes every unit tap the right-click
-     * analogue, friendly or hostile. */
-    assert(wc3_dt_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 1) ==
-           WC3_DT_INTENT_ORDER_UNIT);
-
-    /* An object that failed 0x6F21B730 is a terrain click.  Terrain orders
-     * only when the selection can receive an order; otherwise it clears.
-     * A non-empty but uncontrollable selection is not an order source. */
     assert(wc3_dt_tap_intent(WC3_DT_PICK_OBJECT, 0, 0, 0) ==
            WC3_DT_INTENT_CLEAR_SELECTION);
     assert(wc3_dt_tap_intent(WC3_DT_PICK_OBJECT, 0, 0, 1) ==
@@ -517,6 +502,44 @@ static void test_tap_intent_resolution(void)
            WC3_DT_INTENT_CLEAR_SELECTION);
     assert(wc3_dt_tap_intent(WC3_DT_PICK_TERRAIN, 0, 0, 1) ==
            WC3_DT_INTENT_ORDER_GROUND);
+
+    /* Stage 2: for a valid CUnit the target's own controllability decides,
+     * not the current selection.  The raw resolver still returns ORDER_UNIT
+     * for a unit with a controlled selection; the service does not call it
+     * for valid CUnits. */
+    assert(wc3_dt_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 0) ==
+           WC3_DT_INTENT_SELECT_UNIT);
+    assert(wc3_dt_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 1) ==
+           WC3_DT_INTENT_ORDER_UNIT);
+
+    assert(wc3_dt_tap_unit_intent(1, 1) == WC3_DT_INTENT_SELECT_UNIT);
+    assert(wc3_dt_tap_unit_intent(0, 1) == WC3_DT_INTENT_SELECT_UNIT);
+    assert(wc3_dt_tap_unit_intent(1, 0) == WC3_DT_INTENT_ORDER_UNIT);
+    assert(wc3_dt_tap_unit_intent(0, 0) == WC3_DT_INTENT_SELECT_UNIT);
+
+    /* Full decision used by the service.  A controllable (own or
+     * shared-control) unit is selected even while other controlled units are
+     * selected.  An enemy, a neutral unit or a destructible decoration is a
+     * smart-order target only when the live selection can issue an order. */
+    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_NONE, 0, 0, 1) ==
+           WC3_DT_INTENT_NONE);
+    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 1) ==
+           WC3_DT_INTENT_SELECT_UNIT);
+    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 0) ==
+           WC3_DT_INTENT_SELECT_UNIT);
+    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 0, 1) ==
+           WC3_DT_INTENT_ORDER_UNIT);
+    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 0, 0) ==
+           WC3_DT_INTENT_SELECT_UNIT);
+    /* Non-CUnit object: a decoration under a controlled selection. */
+    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 0, 0, 1) ==
+           WC3_DT_INTENT_ORDER_UNIT);
+    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 0, 0, 0) ==
+           WC3_DT_INTENT_CLEAR_SELECTION);
+    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_TERRAIN, 0, 0, 1) ==
+           WC3_DT_INTENT_ORDER_GROUND);
+    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_TERRAIN, 0, 0, 0) ==
+           WC3_DT_INTENT_CLEAR_SELECTION);
 }
 
 static void test_route(void)

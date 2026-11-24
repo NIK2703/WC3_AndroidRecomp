@@ -9,7 +9,8 @@
  * for a real mouse message.
  *
  * The semantic surface is deliberately small:
- *   - tap: select a unit, or smart-order when the selection is controlled;
+ *   - tap: select a controllable unit, smart-order an enemy/neutral one when
+ *     the live selection can issue orders;
  *   - long press: native left-button press-and-hold from the deadline to the
  *     finger release; a stationary release clicks one unit, a drag selects a
  *     box;
@@ -1988,12 +1989,14 @@ static void dt_publish_service_route(Wc3DirectTouchRoute route,
 }
 
 /*
- * Mirror CWorldFrameWar3::OnSelect's pick-context initialisation.  A tap
- * selects with a left click when the live selection cannot receive an order,
- * and uses the right-click context when it can.  A long press is the
- * left-click analogue and always uses the left-button context.  The button
- * changes the pick filters and the 0x20/0x04 flags, and therefore the object
- * class returned at pick+0x0C.
+ * Mirror CWorldFrameWar3::OnSelect's pick-context initialisation.  A field tap
+ * always picks with the left-button context first: the object at pick+0x0C is
+ * then a CUnit, whose own controllability decides select vs. order.  Only the
+ * smart-order fallback in dt_smart_order_at() re-picks with the right-button
+ * context to obtain the CGhostImage the native dispatcher validates.  A long
+ * press is the left-click analogue and always uses the left-button context.
+ * The button changes the pick filters and the 0x20/0x04 flags, and therefore
+ * the object class returned at pick+0x0C.
  */
 static int dt_init_pick(CPU *c, const DtContext *ctx, uint32_t pick,
                         uint32_t button)
@@ -3207,6 +3210,46 @@ static uint32_t dt_order_unit(CPU *c, const DtContext *ctx, uint32_t scratch,
     return dt_call_thiscall(c, ctx->mode, DT_FN_CLICK_DISPATCH, 1, &event);
 }
 
+/* Issue a smart order at the same world point through the native right pick.
+ * Used when the current selection can receive an order but the object under
+ * the finger is not a controllable unit: an enemy, a neutral unit or a
+ * destructible decoration.  The right pick yields the CGhostImage the native
+ * smart-order dispatcher expects; the fallback replays a native right click
+ * when the pick or the validator rejects the object. */
+static void dt_smart_order_at(CPU *c, const DtContext *ctx,
+                              const Wc3DirectTouchEvent *ev,
+                              uint32_t point, uint32_t scratch)
+{
+    const uint32_t pick = scratch + DT_PICK_OFFSET;
+    const uint32_t unit_out = scratch + DT_UNIT_OFFSET;
+    uint32_t object = 0, wx = 0, wy = 0, wz = 0;
+    const int r = dt_pick(c, ctx, wc3_rd32g(point), wc3_rd32g(point + 4u),
+                          pick, 4u, &object, &wx, &wy, &wz);
+    dt_log("tap order re-pick r=%d object=%08X", r, object);
+    if (r == 1) {
+        const uint32_t ghost = dt_validate_object(c, object, unit_out);
+        dt_log("tap order ghost=%08X", ghost);
+        if (ghost) {
+            const uint32_t candidate = wc3_rd32g(pick + 8u);
+            const uint32_t order = dt_order_unit(c, ctx, scratch, object,
+                                                 candidate, wx, wy, wz);
+            dt_log("tap order-unit ret=%u", order);
+            if (!order) {
+                dt_native_right_click(ev->x, ev->y);
+                dt_trace("tap-order-unit-native", object, 0);
+            }
+            dt_release_object(c, ghost);
+            return;
+        }
+    }
+    /* A right pick that returns terrain or an object the ghost validator
+     * rejects must still reach the native smart-order path: the window
+     * procedure re-picks under the same gates and falls back to a ground
+     * order for a decoration or an invalid sprite. */
+    dt_native_right_click(ev->x, ev->y);
+    dt_trace("tap-order-repick-native", object, (uint32_t)r);
+}
+
 static void dt_tap(CPU *c, const DtContext *ctx, const Wc3DirectTouchEvent *ev,
                    uint32_t width, uint32_t height)
 {
@@ -3240,21 +3283,17 @@ static void dt_tap(CPU *c, const DtContext *ctx, const Wc3DirectTouchEvent *ev,
     dt_log("tap point=%08X,%08X", wc3_rd32g(point),
            wc3_rd32g(point + 4u));
 
-    /* The live selection decides select vs. order.  Compute it before the
-     * pick because the two actions need different native pick contexts: a
-     * smart order is a right-button pick and yields a CGhostImage at
-     * pick+0x0C, while a selection is a left-button pick and yields a
-     * CUnit.  0x6F21B730 only accepts the former; 0x6F1D73B0 validates the
-     * latter. */
+    /* Target ownership, not selection ownership, decides select vs. order.
+     * The left-button pick yields a CUnit; 0x6F66EC60 is the native
+     * controllability predicate for that unit.  The live selection only
+     * decides whether a smart order can be issued at all. */
     dt_trace_selection(c, ctx, "tap-pre");
     const int controlled = dt_selection_controlled(c, ctx);
     dt_trace_selection(c, ctx, "tap-post");
 
-    const uint32_t pick_button = controlled ? 4u : 1u;
     uint32_t object = 0, wx = 0, wy = 0, wz = 0;
     const int r = dt_pick(c, ctx, wc3_rd32g(point), wc3_rd32g(point + 4u),
-                          pick, pick_button, &object, &wx, &wy, &wz);
-    const uint32_t candidate = wc3_rd32g(pick + 8u);
+                          pick, 1u, &object, &wx, &wy, &wz);
     dt_log("tap pickctx +00=%08X +04=%08X +08=%08X +0C=%08X +10=%08X "
            "+14=%08X +18=%08X +1C=%08X +20=%08X +24=%08X +28=%08X "
            "+2C=%08X",
@@ -3270,139 +3309,90 @@ static void dt_tap(CPU *c, const DtContext *ctx, const Wc3DirectTouchEvent *ev,
      * probe calling 0x6F1A2640 on an arbitrary pointer. */
     dt_probe_object(c, "tap-picked", object, scratch + DT_PROBE_OFFSET);
 #endif
-    dt_log("tap pick r=%d object=%08X world=%08X,%08X,%08X controlled=%d "
-           "button=%u", r, object, wx, wy, wz, controlled, pick_button);
 
-    if (r == 1 && controlled) {
-        /* Native right-button OnSelect path: validate the raw CGhostImage,
-         * then let 0x6F392FA0 issue the smart order over the whole
-         * selection.  A rejected unit hit must not become a ground order;
-         * replay the native right click, which resolves the same point
-         * through the window procedure. */
-        const uint32_t ghost = dt_validate_object(c, object, unit_out);
-        dt_log("tap ghost object=%08X validated=%08X", object, ghost);
-        if (ghost) {
-            const uint32_t order = dt_order_unit(c, ctx, scratch, object,
-                                                 candidate, wx, wy, wz);
-            dt_log("tap order-unit ret=%u", order);
-            dt_trace("tap-order-unit", ghost, object);
-            if (!order) {
-                dt_log("tap order-unit fallback native pending=%d down=%d",
-                       g_native_release.right, hle_android_mouse_is_down(2));
-                dt_native_right_click(ev->x, ev->y);
-                dt_trace("tap-order-unit-native", ghost, object);
-            }
-            dt_release_object(c, ghost);
-            dt_scratch_free(scratch);
-            return;
-        }
-        dt_log("tap invalid-ghost object=%08X", object);
-        dt_native_right_click(ev->x, ev->y);
-        dt_trace("tap-order-native", object, 0);
-        dt_scratch_free(scratch);
-        return;
+    uint32_t unit = 0;
+    int target_controllable = 0;
+    if (r == 1) {
+        unit = dt_validate_unit(c, object, unit_out);
+        target_controllable = unit && dt_guest_readable(unit, 0x60u) &&
+            dt_call_thiscall(c, unit, DT_FN_UNIT_CONTROLLABLE, 0, NULL) != 0;
     }
+    dt_log("tap pick r=%d object=%08X unit=%08X world=%08X,%08X,%08X "
+           "controlled=%d target_controllable=%d",
+           r, object, unit, wx, wy, wz, controlled, target_controllable);
+#if WC3_DEBUG && WC3_DEBUG_INPUT
+    if (g_map_contacts > 0 && g_map_contacts <= DT_MAP_AUDIT_CONTACTS) {
+        dt_log("map-tap#%u pick object=%08X unit=%08X controlled=%d "
+               "target_controllable=%d", g_map_contacts, object, unit,
+               controlled, target_controllable);
+    }
+#endif
 
-    if (r == 1 && !controlled) {
-        /* Left-button pick: the object is a CUnit, not a CGhostImage. */
-        const uint32_t unit = dt_validate_unit(c, object, unit_out);
+    /* One decision for the whole tap.  The pure helper owns the select/order
+     * rule; the switch only performs the guest calls for that intent. */
+    const int target_is_unit = unit != 0;
+    const int intent = wc3_dt_field_tap_intent(r, target_is_unit,
+                                              target_controllable, controlled);
+    dt_log("tap r=%d controlled=%d target_controllable=%d intent=%d "
+           "world=%08X,%08X",
+           r, controlled, target_controllable, intent, wx, wy);
+
+    switch (intent) {
+    case WC3_DT_INTENT_SELECT_UNIT:
+        dt_native_left_click(ev->x, ev->y);
+        dt_trace("tap-select-unit-native", unit, 0);
 #if WC3_DEBUG && WC3_DEBUG_INPUT
-        /* The class word is only consumed by the debug log/trace below. */
-        const int readable = unit && dt_guest_readable(unit, 0x10u);
-        const uint32_t unit_class =
-            readable ? wc3_rd32g(unit + 0x0Cu) : 0;
+        dt_map_audit_arm(unit);
 #endif
-        /* 0x6F1D73B0 already checked the CUnit class; do not repeat the
-         * check through the CGhostImage-only class tag. */
-        const int is_unit = unit != 0;
-        const int intent = wc3_dt_tap_intent(r, 1, is_unit, controlled);
-        dt_log("tap unit object=%08X unit=%08X readable=%d class=%08X "
-               "is_unit=%d intent=%d",
-               object, unit, readable, unit_class, is_unit, intent);
-#if WC3_DEBUG && WC3_DEBUG_INPUT
-        if (g_map_contacts > 0 && g_map_contacts <= DT_MAP_AUDIT_CONTACTS) {
-            dt_log("map-tap#%u pick object=%08X unit=%08X intent=%d "
-                   "controlled=%d", g_map_contacts, object, unit, intent,
-                   controlled);
-        }
-#endif
+        break;
+    case WC3_DT_INTENT_ORDER_UNIT:
+        /* The handler validates the raw pick object itself, so our CUnit
+         * reference is no longer needed once the decision is made. */
         if (unit) {
-            switch (intent) {
-            case WC3_DT_INTENT_SELECT_UNIT:
-                /* With no controlled selection the game's own left click
-                 * is the exact select route.  The synthetic 0x6F395410
-                 * call left a live uncontrollable selection in place; the
-                 * native click goes through the same pick and CSelectMode
-                 * path as a real field tap. */
-                dt_native_left_click(ev->x, ev->y);
-                dt_trace("tap-select-unit-native", unit, 0);
-#if WC3_DEBUG && WC3_DEBUG_INPUT
-                dt_map_audit_arm(unit);
-#endif
-                break;
-            case WC3_DT_INTENT_CLEAR_SELECTION:
-                dt_clear_selection(c, ctx);
-                dt_trace("tap-clear-unit", unit, 0);
-                break;
-            case WC3_DT_INTENT_NONE:
-                dt_trace("tap-non-unit", object, unit_class);
-                break;
-            default:
-                break;
-            }
             dt_release_object(c, unit);
-            dt_scratch_free(scratch);
-            return;
+            unit = 0;
         }
-        /* An object that no longer validates is the native "invalid sprite"
-         * case: with select mode active and a left button, OnSelect
-         * substitutes a terrain click.  Fall through to the world point. */
-        dt_log("tap invalid-unit object=%08X", object);
+        dt_smart_order_at(c, ctx, ev, point, scratch);
+        dt_trace(target_is_unit ? "tap-order-unit" : "tap-order-native",
+                 object, 0);
+        break;
+    case WC3_DT_INTENT_ORDER_GROUND: {
+        /* 0x6F394680 already walks the whole selection; the group case
+         * does not need a native replay.  Keep the replay only when the
+         * native path returned 0 (paused, no primary, uncontrollable). */
+        const uint32_t order = dt_order_ground(c, ctx, wx, wy);
+        dt_log("tap order-ground ret=%u", order);
+        dt_trace("tap-order-ground", wx, wy);
+        if (!order) {
+            dt_log("tap order-ground fallback native pending=%d down=%d",
+                   g_native_release.right,
+                   hle_android_mouse_is_down(2));
+            dt_native_right_click(ev->x, ev->y);
+            dt_trace("tap-order-ground-native", wx, wy);
+        }
+        break;
     }
-
-    if (r == 1 || r == 2) {
-        const int intent = wc3_dt_tap_intent(r, 0, 0, controlled);
-        dt_log("tap terrain r=%d controlled=%d intent=%d world=%08X,%08X",
-               r, controlled, intent, wx, wy);
-        switch (intent) {
-        case WC3_DT_INTENT_ORDER_GROUND: {
-            /* 0x6F394680 already walks the whole selection; the group case
-             * does not need a native replay.  Keep the replay only when the
-             * native path returned 0 (paused, no primary, uncontrollable). */
-            const uint32_t order = dt_order_ground(c, ctx, wx, wy);
-            dt_log("tap order-ground ret=%u", order);
-            dt_trace("tap-order-ground", wx, wy);
-            if (!order) {
-                dt_log("tap order-ground fallback native pending=%d down=%d",
-                       g_native_release.right,
-                       hle_android_mouse_is_down(2));
-                dt_native_right_click(ev->x, ev->y);
-                dt_trace("tap-order-ground-native", wx, wy);
-            }
-            break;
-        }
-        case WC3_DT_INTENT_CLEAR_SELECTION:
-            dt_clear_selection(c, ctx);
-            dt_trace("tap-clear", 0, 0);
-            break;
-        default:
-            break;
-        }
-    } else {
+    case WC3_DT_INTENT_CLEAR_SELECTION:
+        dt_clear_selection(c, ctx);
+        dt_trace("tap-clear", 0, 0);
+        break;
+    default:
+        /* 0x6F3840E0 can reject before its raycast (world/viewport/pick
+         * bound gates), leaving no semantic target.  Replay the same
+         * gesture as a native right click: the window procedure owns
+         * those gates and still resolves the smart order for the live
+         * selection. */
         dt_log("tap no-hit r=%d controlled=%d", r, controlled);
         if (controlled) {
-            /* 0x6F3840E0 can reject before its raycast (world/viewport/pick
-             * bound gates), leaving no semantic target.  Replay the same
-             * gesture as a native right click: the window procedure owns
-             * those gates and still resolves the smart order for the live
-             * selection. */
             dt_log("tap order-native fallback pending=%d down=%d",
                    g_native_release.right, hle_android_mouse_is_down(2));
             dt_native_right_click(ev->x, ev->y);
             dt_trace("tap-order-native", 0, 0);
         }
+        break;
     }
 
+    if (unit) dt_release_object(c, unit);
     dt_log("tap done");
     dt_scratch_free(scratch);
 }
