@@ -382,6 +382,19 @@
 #define DT_SMART_ORDER_PATROL   0xD0016u
 #define DT_SMART_DESC_SIZE      0x18u
 
+/* Concrete low-list orders.  Move 0xD0012 stays on the branch answer; the
+ * game validates each of these against the same selection and descriptor. */
+enum {
+    DT_LOW_ORDER_RALLY = 0,
+    DT_LOW_ORDER_PATROL,
+    DT_LOW_ORDER_COUNT
+};
+
+static const uint32_t kDtConcreteLowOrders[DT_LOW_ORDER_COUNT] = {
+    DT_SMART_ORDER_RALLY,
+    DT_SMART_ORDER_PATROL,
+};
+
 /* Non-group overlay bindings keep the original key-signal path. */
 #define DT_FN_KEY_SIGNAL     0x6F358940u
 #define DT_FN_SET_KEY_STATE  0x6F35A9F0u
@@ -516,6 +529,15 @@ typedef struct {
 } DtBeaconGesture;
 
 static DtBeaconGesture g_beacon;
+/* Decision taken for a deferred long tap at the long-press deadline.  ORDER
+ * lets END skip the second full smart query while the selection is unchanged.
+ * UNKNOWN (failed pick, terrain, non-unit) re-resolves on release. */
+typedef enum {
+    DT_LONG_DECISION_UNKNOWN = 0,
+    DT_LONG_DECISION_SELECT,
+    DT_LONG_DECISION_ORDER
+} DtLongDecision;
+
 /* Field selection and target gestures.  The camera drag has its own state
  * (Wc3CameraPan) and owns no mouse button.  Main guest thread only. */
 typedef struct {
@@ -534,11 +556,30 @@ typedef struct {
      * turn an entangled gold mine into a ground order. */
     float select_deferred_x;
     float select_deferred_y;
+    /* Cached BEGIN decision and the selection it was taken against. */
+    uint8_t deferred_decision;
+    uint32_t deferred_selection;
     uint8_t target_active;
     uint8_t target_pointer;
 } DtFieldGesture;
 
 static DtFieldGesture g_field_drag;
+
+static void dt_field_deferred_clear(void)
+{
+    g_field_drag.select_deferred = 0;
+    g_field_drag.select_deferred_pointer = 0;
+    g_field_drag.select_deferred_x = 0.0f;
+    g_field_drag.select_deferred_y = 0.0f;
+    g_field_drag.deferred_decision = DT_LONG_DECISION_UNKNOWN;
+    g_field_drag.deferred_selection = 0;
+}
+
+static void dt_field_select_clear(void)
+{
+    g_field_drag.select_active = 0;
+    g_field_drag.select_pointer = 0;
+}
 
 /*
  * Cursor-free camera pan.  It owns no virtual mouse button: the native drag
@@ -4149,20 +4190,37 @@ static void dt_trace_selection_impl(CPU *c, const DtContext *ctx,
 #endif
 
 /*
- * True when the live selection can receive an order from the local player.
- * Both native order paths resolve the primary through 0x6F290240
- * (CSelectionWar3+0x20C, the active subgroup's first unit), so the gate
- * evaluates that same unit.  +0x1E0 (0x6F28FFE0) is the refcounted primary
- * selected CUnit, but neither 0x6F394680 nor 0x6F393018 reads it; accepting a
- * selection on +0x1E0 would let the tap issue an order that the native path
- * then rejects.  0x6F66EC60 is a CUnit predicate (owner at +0x58, flags at
- * +0x5C, CUnit vtable +0xEC), not a CSelectionWar3 predicate.
- *
- * 0x6F66EC60 is necessary but not sufficient.  Device log 2026-11-27 showed
- * a selected neutral Goblin Ammo Dump (ngad, owner 15) returning can_order=1;
- * tapping egol then issued an order even though the selection was not under
- * local control.  The owner gate keeps neutral slots select-only.
+ * Authority of one CUnit.  The native 0x6F66EC60 predicate is necessary but
+ * not sufficient: on 2026-11-27 a neutral Goblin Ammo Dump (ngad, owner 15)
+ * returned can_order=1.  Only playable slots 0..11 can be an order source.
+ * The selection gate and the target gate share this one helper.
  */
+typedef struct {
+    uint32_t owner;
+    int native_controllable;
+    int can_order;
+} DtUnitAuthority;
+
+static int dt_unit_authority(CPU *c, uint32_t unit, DtUnitAuthority *out)
+{
+    if (out) memset(out, 0, sizeof *out);
+    if (!c || !unit || !dt_guest_readable(unit, 0x60u)) return 0;
+
+    const uint32_t owner = wc3_rd16g(unit + 0x58u);
+    const int native_controllable =
+        dt_call_thiscall(c, unit, DT_FN_UNIT_CONTROLLABLE, 0, NULL) != 0;
+    if (out) {
+        out->owner = owner;
+        out->native_controllable = native_controllable;
+        out->can_order =
+            wc3_dt_selection_can_order(owner, native_controllable);
+    }
+    return 1;
+}
+
+/* Both native order paths resolve the primary through 0x6F290240 (the
+ * active subgroup's first unit), so the selection gate evaluates that same
+ * unit.  +0x1E0 is the refcounted primary but neither order path reads it. */
 static int dt_selection_controlled(CPU *c, const DtContext *ctx)
 {
     const uint32_t selection = dt_selection(c, ctx);
@@ -4175,44 +4233,25 @@ static int dt_selection_controlled(CPU *c, const DtContext *ctx)
     const uint32_t primary = dt_call_thiscall(c, selection,
                                               DT_FN_SELECTION_PRIMARY_UNIT, 0,
                                               NULL);
-    /* The selection list stores CUnit objects; 0x2B61676C is the class id
-     * of the handle-holder resolved by 0x6F054530, not of the CUnit at
-     * +0xC (that field is the unit type).  The native controllable
-     * predicate is necessary, but owner 12..15 (neutral) is select-only. */
-    if (!primary || !dt_guest_readable(primary, 0x60u)) {
+    DtUnitAuthority authority;
+    if (!dt_unit_authority(c, primary, &authority)) {
         dt_log("controlled selection=%08X primary=%08X readable=0",
                selection, primary);
         return 0;
     }
-    const uint32_t owner = wc3_rd16g(primary + 0x58u);
-    const int native_controllable =
-        dt_call_thiscall(c, primary, DT_FN_UNIT_CONTROLLABLE, 0, NULL) != 0;
-    const int can_order =
-        wc3_dt_selection_can_order(owner, native_controllable);
     dt_log("controlled selection=%08X primary=%08X owner=%u "
            "native_controllable=%d can_order=%d",
-           selection, primary, owner, native_controllable, can_order);
-    return can_order;
+           selection, primary, authority.owner, authority.native_controllable,
+           authority.can_order);
+    return authority.can_order;
 }
 
-/*
- * True when a single CUnit target is under local control.  0x6F66EC60 is the
- * same authority dt_selection_controlled() uses for the primary unit; it
- * accounts for shared control.  It is necessary but not sufficient: a
- * neutral target (owner 12..15) can still return 1, just like the selected
- * neutral ngad in the 2026-11-27 device log.  Apply the same playable-owner
- * gate as the selection so a neutral/hostile target stays on the
- * uncontrollable tap-order/long-select pair.  A left pick is the only pick
- * context that returns a CUnit, so this check is possible only after a left
- * pick.  A null or unreadable unit is not controllable.
- */
+/* A left pick is the only pick context that returns a CUnit, so the target
+ * gate is possible only after a left pick. */
 static int dt_unit_controlled(CPU *c, uint32_t unit)
 {
-    if (!unit || !dt_guest_readable(unit, 0x60u)) return 0;
-    const uint32_t owner = wc3_rd16g(unit + 0x58u);
-    const int native_controllable =
-        dt_call_thiscall(c, unit, DT_FN_UNIT_CONTROLLABLE, 0, NULL) != 0;
-    return wc3_dt_selection_can_order(owner, native_controllable);
+    DtUnitAuthority authority;
+    return dt_unit_authority(c, unit, &authority) && authority.can_order;
 }
 
 /*
@@ -4275,11 +4314,10 @@ static int dt_smart_probe_begin(CPU *c, uint32_t target_unit,
 
     probe->desc = dt_scratch_alloc();
     if (!probe->desc) return 0;
-    /* L_6F393058 runs 0x6F0731A0 before the descriptor builder and clears
-     * the branch flag before the query.  Match that order. */
+    /* L_6F393058 runs 0x6F0731A0 before the descriptor builder.  The branch
+     * flag is cleared by dt_smart_query_run() immediately before the query,
+     * so this probe leaves the game's flag untouched on every failure path. */
     const uint32_t prep = dt_call_thiscall(c, 0u, DT_FN_SMART_PREP, 0, NULL);
-    if (dt_guest_readable(DT_SMART_FLAG_GLOBAL, 4u))
-        wc3_wr32g(DT_SMART_FLAG_GLOBAL, 0u);
 
     (void)dt_call_thiscall(c, probe->desc, DT_FN_SMART_DESC_BUILD_UNIT, 1,
                            &target_unit);
@@ -4309,6 +4347,45 @@ static void dt_smart_probe_end(DtSmartProbe *probe)
 }
 
 /*
+ * One native query answer.  `result` and `flag` are kept for the trace; `low`
+ * is the combined answer after the branch predicate and concrete low orders.
+ */
+typedef struct {
+    uint32_t result;
+    uint32_t flag;
+    int low;
+} DtSmartAnswer;
+
+/*
+ * Run one selection-wide query with the native lock/flag pair.  The flag is
+ * cleared before the query and restored afterwards, so a read-only probe does
+ * not leave game state behind on success or failure.  The branch query reads
+ * the captured flag; concrete low-order queries ignore it.
+ */
+static int dt_smart_query_run(CPU *c, uint32_t selection, uint32_t query_fn,
+                              const uint32_t args[4],
+                              uint32_t *result_out, uint32_t *flag_out)
+{
+    if (result_out) *result_out = 0;
+    if (flag_out) *flag_out = 0;
+    if (!c || !selection || !args) return 0;
+    if (!dt_guest_readable(selection + DT_SELECTION_HEAD, 4u)) return 0;
+    if (!dt_guest_readable(DT_SMART_FLAG_GLOBAL, 4u)) return 0;
+
+    const uint32_t old_flag = wc3_rd32g(DT_SMART_FLAG_GLOBAL);
+    wc3_wr32g(DT_SMART_FLAG_GLOBAL, 0u);
+    (void)dt_call_thiscall(c, selection, DT_FN_SMART_LOCK, 0, NULL);
+    const uint32_t result = dt_call_thiscall(c, selection, query_fn, 4, args);
+    (void)dt_call_thiscall(c, selection, DT_FN_SMART_UNLOCK, 0, NULL);
+    const uint32_t flag = wc3_rd32g(DT_SMART_FLAG_GLOBAL);
+    wc3_wr32g(DT_SMART_FLAG_GLOBAL, old_flag);
+
+    if (result_out) *result_out = result;
+    if (flag_out) *flag_out = flag;
+    return 1;
+}
+
+/*
  * Ask the game to validate one concrete low-list order against this
  * selection.  The smart query result alone cannot separate a low order from
  * attack/repair: every accepted unit-target ability returns 0.  Re-asking
@@ -4325,76 +4402,29 @@ static int dt_native_low_order_query(CPU *c, uint32_t selection,
 {
     if (result_out) *result_out = 0;
     if (!c || !selection || !probe || !probe->desc) return 0;
-    if (!dt_guest_readable(selection + DT_SELECTION_HEAD, 4u)) return 0;
-    if (!dt_guest_readable(DT_SMART_FLAG_GLOBAL, 4u)) return 0;
-    const uint32_t old_flag = wc3_rd32g(DT_SMART_FLAG_GLOBAL);
-    wc3_wr32g(DT_SMART_FLAG_GLOBAL, 0u);
-    (void)dt_call_thiscall(c, selection, DT_FN_SMART_LOCK, 0, NULL);
-    const uint32_t args[4] = { order, probe->player_id,
-                               0u, probe->desc };
-    const uint32_t result = dt_call_thiscall(c, selection,
-                                             DT_FN_SMART_QUERY_DESC, 4, args);
-    (void)dt_call_thiscall(c, selection, DT_FN_SMART_UNLOCK, 0, NULL);
-    wc3_wr32g(DT_SMART_FLAG_GLOBAL, old_flag);
+
+    const uint32_t args[4] = { order, probe->player_id, 0u, probe->desc };
+    uint32_t result = 0;
+    if (!dt_smart_query_run(c, selection, DT_FN_SMART_QUERY_DESC, args,
+                            &result, NULL))
+        return 0;
     dt_log("low-order native branch order=%08X query=%08X arg=%08X "
            "result=%08X", order, DT_FN_SMART_QUERY_DESC, probe->desc, result);
     if (result_out) *result_out = result;
     return 1;
 }
 
-static int dt_native_smart_is_low(CPU *c, uint32_t selection,
-                                  const DtSmartProbe *probe,
-                                  uint32_t *result_out, uint32_t *flag_out,
-                                  int *low_out);
-
-/* Ask the game to resolve the smart order against one candidate CUnit.
- * The game owns the ability walk and returns the code; this helper only
- * assembles the input descriptor and reads the branch flag back. */
-static int dt_smart_query_candidate(CPU *c, uint32_t selection,
-                                    uint32_t target_unit,
-                                    uint32_t *result_out,
-                                    uint32_t *flag_out,
-                                    int *low_out)
-{
-    if (result_out) *result_out = 0;
-    if (flag_out) *flag_out = 0;
-    if (low_out) *low_out = 0;
-    if (!c || !selection || !target_unit ||
-        !dt_guest_readable(target_unit, 0x250u)) return 0;
-    DtSmartProbe probe;
-    if (!dt_smart_probe_begin(c, target_unit, &probe)) return 0;
-    uint32_t result = 0;
-    uint32_t flag = 0;
-    int low = 0;
-    const int ok = dt_native_smart_is_low(c, selection, &probe, &result,
-                                          &flag, &low);
-    dt_smart_probe_end(&probe);
-    if (!ok) return 0;
-    if (result_out) *result_out = result;
-    if (flag_out) *flag_out = flag;
-    if (low_out) *low_out = low;
-    return 1;
-}
-
 /* Native unit-smart branch query.  This mirrors L_6F3948B7: the target kind
  * selects either the descriptor query or the per-unit query, and both receive
- * zero as the third argument.  The query locks itself; the outer lock matches
- * the native path and keeps the target descriptor alive for the same window. */
+ * zero as the third argument.  The outer lock keeps the target descriptor
+ * alive for the same window as the native path. */
 static int dt_native_smart_is_low(CPU *c, uint32_t selection,
                                   const DtSmartProbe *probe,
-                                  uint32_t *result_out,
-                                  uint32_t *flag_out,
-                                  int *low_out)
+                                  DtSmartAnswer *answer)
 {
-    if (result_out) *result_out = 0;
-    if (flag_out) *flag_out = 0;
-    if (low_out) *low_out = 0;
-    if (!c || !selection || !probe || !probe->desc) return 0;
-    if (!dt_guest_readable(selection + DT_SELECTION_HEAD, 4u)) return 0;
-    if (!dt_guest_readable(DT_SMART_FLAG_GLOBAL, 4u)) return 0;
-    const uint32_t old_flag = wc3_rd32g(DT_SMART_FLAG_GLOBAL);
-    wc3_wr32g(DT_SMART_FLAG_GLOBAL, 0u);
-    (void)dt_call_thiscall(c, selection, DT_FN_SMART_LOCK, 0, NULL);
+    if (answer) memset(answer, 0, sizeof *answer);
+    if (!c || !selection || !probe || !probe->desc || !answer) return 0;
+
     /* L_6F3948B7 passes zero as the third query argument in both branches.
      * The descriptor query receives the descriptor as the fourth argument;
      * the per-unit query receives the target CUnit instead. */
@@ -4406,68 +4436,58 @@ static int dt_native_smart_is_low(CPU *c, uint32_t selection,
                                       : probe->target_unit;
     const uint32_t args[4] = { probe->order, probe->player_id,
                                0u, query_target };
-    const uint32_t result = dt_call_thiscall(c, selection, query_fn,
-                                             4, args);
-    (void)dt_call_thiscall(c, selection, DT_FN_SMART_UNLOCK, 0, NULL);
-    const uint32_t flag = wc3_rd32g(DT_SMART_FLAG_GLOBAL);
-    wc3_wr32g(DT_SMART_FLAG_GLOBAL, old_flag);
-    const int branch_low = wc3_dt_native_smart_is_low(result, flag);
+    if (!dt_smart_query_run(c, selection, query_fn, args,
+                            &answer->result, &answer->flag))
+        return 0;
 
-    /* The branch result only says whether a unit-target ability accepted
-     * the smart order.  Result 0 is shared by low orders, attack and
-     * repair, so ask the game with each concrete low-list order id to tell
-     * them apart.  Move stays on the branch answer; rally and patrol are
-     * validated here. */
-    uint32_t rally_result = 0;
-    const int rally_ok = dt_native_low_order_query(
-        c, selection, DT_SMART_ORDER_RALLY, probe, &rally_result);
-    const int rally_low = rally_ok && wc3_dt_low_order_is_low(rally_result);
-    uint32_t patrol_result = 0;
-    const int patrol_ok = dt_native_low_order_query(
-        c, selection, DT_SMART_ORDER_PATROL, probe, &patrol_result);
-    const int patrol_low = patrol_ok && wc3_dt_low_order_is_low(patrol_result);
-    const int low = branch_low || rally_low || patrol_low;
+    answer->low = wc3_dt_native_smart_is_low(answer->result, answer->flag);
+    const int branch_low = answer->low;
+
+    /* The branch result only says whether a unit-target ability accepted the
+     * smart order.  Result 0 is shared by low orders, attack and repair, so
+     * ask the game with each concrete low-list order id to tell them apart.
+     * Move stays on the branch answer. */
+    uint32_t low_order_result[DT_LOW_ORDER_COUNT] = { 0 };
+    for (uint32_t i = 0; i < DT_LOW_ORDER_COUNT; i++) {
+        if (dt_native_low_order_query(c, selection,
+                                      kDtConcreteLowOrders[i], probe,
+                                      &low_order_result[i]))
+            answer->low |= wc3_dt_low_order_is_low(low_order_result[i]);
+    }
     dt_log("smart native branch kind=%u query=%08X arg=%08X "
            "result=%08X flag=%u branch_low=%d rally=%08X patrol=%08X "
            "low=%d",
-           probe->target_kind, query_fn, query_target, result, flag,
-           branch_low, rally_result, patrol_result, low);
-    if (result_out) *result_out = result;
-    if (flag_out) *flag_out = flag;
-    if (low_out) *low_out = low;
+           probe->target_kind, query_fn, query_target, answer->result,
+           answer->flag, branch_low,
+           low_order_result[DT_LOW_ORDER_RALLY],
+           low_order_result[DT_LOW_ORDER_PATROL], answer->low);
     return 1;
 }
 
 /* Return the low/high answer from the game's own query on the target unit.
- * The control does not classify the target, its links, abilities or orders:
- * there is no gold_mine/transport/worker/repair/harvest fact model here.
+ * The control does not classify the target, its links, abilities or orders.
  * On a failed probe, fall back to the target's controllability only. */
 static int dt_smart_is_low(CPU *c, uint32_t selection,
-                           int selection_controlled, uint32_t target_unit,
-                           int target_controllable)
+                           uint32_t target_unit, int target_controllable)
 {
-    if (!selection_controlled) return 0;
     if (!selection || !target_unit) return target_controllable;
     if (!dt_selection_nonempty(c, selection)) return target_controllable;
 
-    /* The native builder consumes the validated unit holder.  The control
-     * does not classify the target or its links: it asks the game about the
-     * same object the native click path uses and maps the answer through the
-     * low list. */
-    uint32_t result = 0;
-    uint32_t flag = 0;
-    int low = 0;
-    if (!dt_smart_query_candidate(c, selection, target_unit, &result, &flag,
-                                  &low))
+    DtSmartProbe probe;
+    if (!dt_smart_probe_begin(c, target_unit, &probe))
         return target_controllable;
+    DtSmartAnswer answer;
+    const int ok = dt_native_smart_is_low(c, selection, &probe, &answer);
+    dt_smart_probe_end(&probe);
+    if (!ok) return target_controllable;
 
-    /* The low answer comes from the single game query, which already
-     * combined the branch status with the concrete rally answer.  Do not
-     * recompute it from (result, flag): result 0 is shared by rally and by
-     * high-priority unit-target abilities. */
+    /* The low answer comes from the single game query.  Do not recompute it
+     * from (result, flag): result 0 is shared by rally and by high-priority
+     * unit-target abilities. */
     dt_log("smart target controllable=%d unit=%08X result=%08X flag=%u low=%d",
-           target_controllable, target_unit, result, flag, low);
-    return low;
+           target_controllable, target_unit, answer.result, answer.flag,
+           answer.low);
+    return answer.low;
 }
 
 static void dt_clear_selection(CPU *c, const DtContext *ctx)
@@ -5330,36 +5350,41 @@ static DtOrderResult dt_long_tap_at(CPU *c, const DtContext *ctx,
     dt_log("long-tap pick r=%d object=%08X world=%08X,%08X,%08X",
            r, object, at.wx, at.wy, at.wz);
 
+    uint32_t unit = 0;
+    int target_controllable = 0;
+    uint32_t target_type = 0;
+    int smart_low = 0;
+    Wc3DtFieldTarget target = WC3_DT_FIELD_TARGET_NONE;
     if (r == WC3_DT_PICK_OBJECT) {
-        const uint32_t unit = dt_validate_unit(c, object, unit_out);
+        unit = dt_validate_unit(c, object, unit_out);
         if (unit) {
-            const int target_controllable = dt_unit_controlled(c, unit);
-            const uint32_t target_type = dt_unit_type_id(unit);
-            const int smart_low = dt_smart_is_low(
-                c, dt_selection(c, ctx), 1, unit, target_controllable);
-            const int intent =
-                wc3_dt_long_tap_unit_intent(1, smart_low);
+            target = WC3_DT_FIELD_TARGET_UNIT;
+            target_controllable = dt_unit_controlled(c, unit);
+            target_type = dt_unit_type_id(unit);
+            smart_low = dt_smart_is_low(c, dt_selection(c, ctx), unit,
+                                        target_controllable);
             dt_log("long-tap unit object=%08X unit=%08X "
                    "target_type=%08X target_controlled=%d "
-                   "smart_low=%d intent=%d",
+                   "smart_low=%d",
                    object, unit, target_type, target_controllable,
-                   smart_low, intent);
-            if (intent == WC3_DT_INTENT_SELECT_UNIT) {
-                dt_native_press_deferred(ev, 0);
-                dt_release_object(c, unit);
-                dt_pick_at_free(&at);
-                return DT_ORDER_SELECT;
-            }
-            dt_release_object(c, unit);
-            dt_pick_at_free(&at);
-            return dt_smart_order_at(c, ctx, ev, width, height, 1);
+                   smart_low);
+        } else {
+            /* A decoration/item/destructible is not a selectable CUnit. */
+            target = WC3_DT_FIELD_TARGET_OBJECT_INVALID;
         }
+    } else if (r == WC3_DT_PICK_TERRAIN) {
+        target = WC3_DT_FIELD_TARGET_TERRAIN;
     }
 
-    /* A non-unit object (decoration, item, destructible) is not a
-     * selectable CUnit target.  It stays on the long-tap smart-order leg;
-     * applying the unit policy here would turn it into a selection. */
+    /* One pure decision point: only a validated CUnit can take SELECT. */
+    const int intent =
+        wc3_dt_field_long_tap_intent(target, 1, smart_low);
+    if (unit) dt_release_object(c, unit);
     dt_pick_at_free(&at);
+    if (intent == WC3_DT_INTENT_SELECT_UNIT) {
+        dt_native_press_deferred(ev, 0);
+        return DT_ORDER_SELECT;
+    }
     return dt_smart_order_at(c, ctx, ev, width, height, 1);
 }
 
@@ -5428,12 +5453,15 @@ static void dt_tap(CPU *c, const DtContext *ctx, const Wc3DirectTouchEvent *ev,
             is_unit ? dt_unit_controlled(c, unit) : 0;
         const uint32_t target_type =
             is_unit ? dt_unit_type_id(unit) : 0u;
-        const int smart_low = is_unit
-            ? dt_smart_is_low(c, dt_selection(c, ctx), controlled, unit,
+        const int smart_low = (is_unit && controlled)
+            ? dt_smart_is_low(c, dt_selection(c, ctx), unit,
                               target_controllable)
             : 0;
-        const int intent = wc3_dt_field_tap_intent(
-            WC3_DT_PICK_OBJECT, is_unit, is_unit, controlled, smart_low);
+        const Wc3DtFieldTarget target =
+            is_unit ? WC3_DT_FIELD_TARGET_UNIT
+                    : WC3_DT_FIELD_TARGET_OBJECT_INVALID;
+        const int intent =
+            wc3_dt_field_tap_intent(target, controlled, smart_low);
         dt_log("tap unit object=%08X unit=%08X is_unit=%d "
                "target_type=%08X target_controlled=%d "
                "smart_low=%d intent=%d",
@@ -5489,8 +5517,8 @@ static void dt_tap(CPU *c, const DtContext *ctx, const Wc3DirectTouchEvent *ev,
     }
 
     if (r == WC3_DT_PICK_TERRAIN) {
-        const int intent = wc3_dt_field_tap_intent(WC3_DT_PICK_TERRAIN, 0, 0,
-                                                   controlled, 0);
+        const int intent = wc3_dt_field_tap_intent(
+            WC3_DT_FIELD_TARGET_TERRAIN, controlled, 0);
         dt_log("tap terrain r=2 controlled=%d intent=%d world=%08X,%08X",
                controlled, intent, at.wx, at.wy);
         if (intent == WC3_DT_INTENT_ORDER_GROUND) {
@@ -7063,45 +7091,46 @@ static int dt_smart_order_ready(CPU *c, const DtContext *ctx,
         dt_native_left_busy(WC3_DT_NATIVE_BUSY_FULL));
 }
 
-/* At the long-press deadline, decide whether this hold will be a selection.
- * Only a CUnit target whose long-tap leg is SELECT_UNIT qualifies; terrain,
- * non-unit decorations and an ordinary controllable target keep the deferred
- * order/drag split.  The pick is read-only and is released before returning. */
-static int dt_long_tap_select_ready(CPU *c, const DtContext *ctx,
-                                    const Wc3DirectTouchEvent *ev,
-                                    uint32_t width, uint32_t height)
+/* At the long-press deadline, decide what this deferred hold will do.
+ * Only a validated CUnit has a definitive SELECT/ORDER answer; terrain,
+ * non-unit objects and a failed pick stay UNKNOWN and re-resolve on release.
+ * The pick is read-only and is released before returning. */
+static DtLongDecision dt_long_tap_select_ready(CPU *c, const DtContext *ctx,
+                                               const Wc3DirectTouchEvent *ev,
+                                               uint32_t width, uint32_t height)
 {
-    if (!c || !ctx || !ctx->ui || !ctx->world) return 0;
+    if (!c || !ctx || !ctx->ui || !ctx->world)
+        return DT_LONG_DECISION_UNKNOWN;
 
     DtPickAt at;
     const DtPickAtStatus status =
         dt_pick_at_prepare(c, ev, width, height, &at);
-    if (status != DT_PICK_AT_OK) return 0;
+    if (status != DT_PICK_AT_OK) return DT_LONG_DECISION_UNKNOWN;
 
     const uint32_t unit_out = at.unit_out;
     const int r = dt_pick_at_execute(c, ctx, 1u, &at);
-    int select = 0;
+    DtLongDecision decision = DT_LONG_DECISION_UNKNOWN;
     if (r == WC3_DT_PICK_OBJECT) {
         const uint32_t unit = dt_validate_unit(c, at.object, unit_out);
         if (unit) {
             const int target_controllable = dt_unit_controlled(c, unit);
             const uint32_t target_type = dt_unit_type_id(unit);
-            /* Called only from the dt_smart_order_ready() branch, so the
-             * live selection is controlled.  The policy still receives the
-             * explicit flag rather than a hidden unit-type condition. */
             const int smart_low = dt_smart_is_low(
-                c, dt_selection(c, ctx), 1, unit, target_controllable);
-            select = wc3_dt_long_tap_unit_intent(1, smart_low) ==
-                     WC3_DT_INTENT_SELECT_UNIT;
+                c, dt_selection(c, ctx), unit, target_controllable);
+            const Wc3DtTapIntent intent = wc3_dt_field_long_tap_intent(
+                WC3_DT_FIELD_TARGET_UNIT, 1, smart_low);
+            decision = intent == WC3_DT_INTENT_SELECT_UNIT
+                           ? DT_LONG_DECISION_SELECT
+                           : DT_LONG_DECISION_ORDER;
             dt_log("long-tap-select-ready unit=%08X type=%08X "
-                   "controlled=%d smart_low=%d select=%d",
-                   unit, target_type, target_controllable,
-                   smart_low, select);
+                   "controlled=%d smart_low=%d decision=%d",
+                   unit, target_type, target_controllable, smart_low,
+                   (int)decision);
             dt_release_object(c, unit);
         }
     }
     dt_pick_at_free(&at);
-    return select;
+    return decision;
 }
 
 static void dt_field_select_begin(CPU *c, const DtContext *ctx,
@@ -7117,13 +7146,9 @@ static void dt_field_select_begin(CPU *c, const DtContext *ctx,
         Wc3DirectTouchEvent release = *ev;
         release.kind = WC3_DIRECT_TOUCH_POINTER_UP;
         dt_native_pointer(NULL, &release);
-        g_field_drag.select_active = 0;
-        g_field_drag.select_pointer = 0;
+        dt_field_select_clear();
     }
-    g_field_drag.select_deferred = 0;
-    g_field_drag.select_deferred_pointer = 0;
-    g_field_drag.select_deferred_x = 0.0f;
-    g_field_drag.select_deferred_y = 0.0f;
+    dt_field_deferred_clear();
     if (dt_native_left_busy(WC3_DT_NATIVE_BUSY_FULL)) {
         /* A HUD click or another native press still owns the left button.
          * Do not steal it: the selection drag is dropped instead of posting
@@ -7138,7 +7163,9 @@ static void dt_field_select_begin(CPU *c, const DtContext *ctx,
          * recognition, not after a drag-threshold square.  A stationary
          * release selects the target; a move extends the native selection
          * rectangle immediately. */
-        if (dt_long_tap_select_ready(c, ctx, ev, width, height)) {
+        const DtLongDecision decision =
+            dt_long_tap_select_ready(c, ctx, ev, width, height);
+        if (decision == DT_LONG_DECISION_SELECT) {
             dt_native_begin(ev->x, ev->y);
             g_field_drag.select_active = 1;
             g_field_drag.select_pointer = (int)ev->pointer_id;
@@ -7152,6 +7179,9 @@ static void dt_field_select_begin(CPU *c, const DtContext *ctx,
         g_field_drag.select_deferred_pointer = (int)ev->pointer_id;
         g_field_drag.select_deferred_x = ev->x;
         g_field_drag.select_deferred_y = ev->y;
+        g_field_drag.deferred_decision = (uint8_t)decision;
+        g_field_drag.deferred_selection =
+            decision == DT_LONG_DECISION_ORDER ? dt_selection(c, ctx) : 0u;
         dt_trace("field-select-deferred", dt_bits(ev->x), dt_bits(ev->y));
         dt_log("field-select-deferred ptr=%u", ev->pointer_id);
         return;
@@ -7176,8 +7206,7 @@ static void dt_field_select_drag_begin(CPU *c, const DtContext *ctx,
     }
 
     const int pointer = g_field_drag.select_deferred_pointer;
-    g_field_drag.select_deferred = 0;
-    g_field_drag.select_deferred_pointer = 0;
+    dt_field_deferred_clear();
 
     if (dt_field_target_active(c, ctx)) {
         dt_field_target_gesture_begin(ev);
@@ -7234,13 +7263,13 @@ static void dt_field_select_end(CPU *c, const DtContext *ctx,
         (int)ev->pointer_id == g_field_drag.select_deferred_pointer) {
         const float hold_x = g_field_drag.select_deferred_x;
         const float hold_y = g_field_drag.select_deferred_y;
+        const DtLongDecision decision =
+            (DtLongDecision)g_field_drag.deferred_decision;
+        const uint32_t decision_selection = g_field_drag.deferred_selection;
         Wc3DirectTouchEvent hold = *ev;
         hold.x = hold_x;
         hold.y = hold_y;
-        g_field_drag.select_deferred = 0;
-        g_field_drag.select_deferred_pointer = 0;
-        g_field_drag.select_deferred_x = 0.0f;
-        g_field_drag.select_deferred_y = 0.0f;
+        dt_field_deferred_clear();
 
         /* A reset/cancel path emits END with time_ms 0.  It must not turn a
          * held gesture into an order. */
@@ -7279,8 +7308,18 @@ static void dt_field_select_end(CPU *c, const DtContext *ctx,
             return;
         }
         if (dt_smart_order_ready(c, ctx, &hold)) {
-            const DtOrderResult order =
-                dt_long_tap_at(c, ctx, &hold, width, height);
+            DtOrderResult order;
+            const uint32_t selection = dt_selection(c, ctx);
+            if (decision == DT_LONG_DECISION_ORDER &&
+                decision_selection && selection == decision_selection) {
+                /* BEGIN already paid for the full smart query and chose the
+                 * order leg.  The native executor re-picks with the right
+                 * button, so no second game query is needed here. */
+                dt_log("field-order cached selection=%08X", selection);
+                order = dt_smart_order_at(c, ctx, &hold, width, height, 1);
+            } else {
+                order = dt_long_tap_at(c, ctx, &hold, width, height);
+            }
             dt_log("field-order ptr=%u result=%d", ev->pointer_id, order);
             dt_trace(order == DT_ORDER_SELECT
                          ? "field-long-tap-select"
@@ -7306,8 +7345,7 @@ static void dt_field_select_end(CPU *c, const DtContext *ctx,
     Wc3DirectTouchEvent release = *ev;
     release.kind = WC3_DIRECT_TOUCH_POINTER_UP;
     dt_native_pointer(NULL, &release);
-    g_field_drag.select_active = 0;
-    g_field_drag.select_pointer = 0;
+    dt_field_select_clear();
     dt_trace("field-select-end", dt_bits(ev->x), dt_bits(ev->y));
 }
 
@@ -7319,18 +7357,14 @@ static void dt_field_reset(void)
 {
     g_field_drag.target_active = 0;
     g_field_drag.target_pointer = 0;
-    g_field_drag.select_deferred = 0;
-    g_field_drag.select_deferred_pointer = 0;
-    g_field_drag.select_deferred_x = 0.0f;
-    g_field_drag.select_deferred_y = 0.0f;
+    dt_field_deferred_clear();
     if (g_field_drag.select_active) {
         dt_log("field-reset select ptr=%d native_down=%d",
                g_field_drag.select_pointer, g_native_down);
         if (g_native_down) {
             dt_native_end();
         }
-        g_field_drag.select_active = 0;
-        g_field_drag.select_pointer = 0;
+        dt_field_select_clear();
     }
 }
 

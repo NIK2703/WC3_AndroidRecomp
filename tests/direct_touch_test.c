@@ -836,28 +836,28 @@ static void test_selection_can_order(void)
 static void test_tap_intent_resolution(void)
 {
     /* A miss has no action. */
-    assert(wc3_dt_tap_intent(WC3_DT_PICK_NONE, 0, 0, 0) ==
+    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_NONE, 0, 0) ==
+           WC3_DT_INTENT_NONE);
+    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_NONE, 1, 0) ==
            WC3_DT_INTENT_NONE);
 
     /* A validated non-unit sprite remains a no-op without a controlled
-     * selection; with one it becomes a right-click analogue so the native
-     * handler can resolve the decoration or the ground under it. */
-    assert(wc3_dt_tap_intent(WC3_DT_PICK_OBJECT, 1, 0, 0) ==
+     * selection; with one it becomes the right-click analogue. */
+    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_OBJECT_VALID, 0, 0) ==
            WC3_DT_INTENT_NONE);
-    assert(wc3_dt_tap_intent(WC3_DT_PICK_OBJECT, 1, 0, 1) ==
+    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_OBJECT_VALID, 1, 0) ==
            WC3_DT_INTENT_ORDER_UNIT);
 
-    /* An object that no longer validates is a terrain click.  Terrain
-     * orders only when the selection can receive an order; otherwise it
-     * clears.  A non-empty but uncontrollable selection is not an order
-     * source. */
-    assert(wc3_dt_tap_intent(WC3_DT_PICK_OBJECT, 0, 0, 0) ==
+    /* A non-unit object that no longer validates is the terrain analogue:
+     * clear without a controlled selection, order with one.  Terrain keeps
+     * its own ORDER_GROUND under a controlled selection. */
+    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_OBJECT_INVALID, 0, 0) ==
            WC3_DT_INTENT_CLEAR_SELECTION);
-    assert(wc3_dt_tap_intent(WC3_DT_PICK_OBJECT, 0, 0, 1) ==
+    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_OBJECT_INVALID, 1, 0) ==
            WC3_DT_INTENT_ORDER_UNIT);
-    assert(wc3_dt_tap_intent(WC3_DT_PICK_TERRAIN, 0, 0, 0) ==
+    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_TERRAIN, 0, 0) ==
            WC3_DT_INTENT_CLEAR_SELECTION);
-    assert(wc3_dt_tap_intent(WC3_DT_PICK_TERRAIN, 0, 0, 1) ==
+    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_TERRAIN, 1, 0) ==
            WC3_DT_INTENT_ORDER_GROUND);
 }
 
@@ -865,34 +865,38 @@ static void test_field_tap_intent(void)
 {
     /* Unit leg: the smart class decides the pair; selection controllability
      * gates it.  No controlled selection selects in every case. */
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 0, 1) ==
+    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_UNIT, 0, 1) ==
            WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 0, 0) ==
+    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_UNIT, 0, 0) ==
            WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 1, 1) ==
+    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_UNIT, 1, 1) ==
            WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 1, 0) ==
+    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_UNIT, 1, 0) ==
            WC3_DT_INTENT_ORDER_UNIT);
+}
 
-    /* Non-unit objects keep the legacy smart-order leg. */
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 0, 1, 0) ==
+static void test_field_long_tap_intent(void)
+{
+    /* Only a validated CUnit can take the SELECT leg.  Terrain, non-unit
+     * objects and a failed pick all use the field order executor. */
+    assert(wc3_dt_field_long_tap_intent(WC3_DT_FIELD_TARGET_UNIT, 1, 1) ==
            WC3_DT_INTENT_ORDER_UNIT);
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 0, 0, 0) ==
-           WC3_DT_INTENT_NONE);
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 0, 0, 1, 0) ==
+    assert(wc3_dt_field_long_tap_intent(WC3_DT_FIELD_TARGET_UNIT, 1, 0) ==
+           WC3_DT_INTENT_SELECT_UNIT);
+    assert(wc3_dt_field_long_tap_intent(WC3_DT_FIELD_TARGET_UNIT, 0, 1) ==
+           WC3_DT_INTENT_SELECT_UNIT);
+    assert(wc3_dt_field_long_tap_intent(WC3_DT_FIELD_TARGET_UNIT, 0, 0) ==
+           WC3_DT_INTENT_SELECT_UNIT);
+    assert(wc3_dt_field_long_tap_intent(WC3_DT_FIELD_TARGET_TERRAIN, 1, 0) ==
            WC3_DT_INTENT_ORDER_UNIT);
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 0, 0, 0, 0) ==
-           WC3_DT_INTENT_CLEAR_SELECTION);
-
-    /* Terrain and miss are unchanged. */
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_TERRAIN, 0, 0, 1, 0) ==
-           WC3_DT_INTENT_ORDER_GROUND);
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_TERRAIN, 0, 0, 0, 0) ==
-           WC3_DT_INTENT_CLEAR_SELECTION);
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_NONE, 0, 0, 0, 0) ==
-           WC3_DT_INTENT_NONE);
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_NONE, 0, 0, 1, 0) ==
-           WC3_DT_INTENT_NONE);
+    assert(wc3_dt_field_long_tap_intent(
+               WC3_DT_FIELD_TARGET_OBJECT_INVALID, 1, 0) ==
+           WC3_DT_INTENT_ORDER_UNIT);
+    assert(wc3_dt_field_long_tap_intent(
+               WC3_DT_FIELD_TARGET_OBJECT_VALID, 1, 0) ==
+           WC3_DT_INTENT_ORDER_UNIT);
+    assert(wc3_dt_field_long_tap_intent(WC3_DT_FIELD_TARGET_NONE, 1, 0) ==
+           WC3_DT_INTENT_ORDER_UNIT);
 }
 
 static void test_configured_long_press_and_threshold(void)
@@ -1902,6 +1906,7 @@ int main(void)
     test_selection_can_order();
     test_tap_intent_resolution();
     test_field_tap_intent();
+    test_field_long_tap_intent();
     test_configured_long_press_and_threshold();
     test_smart_order_candidate();
     test_order_route();

@@ -3975,9 +3975,18 @@ def test_native_press_barrier() -> int:
     else:
         block = low_query_fn[1].split("\n}\n", 1)[0]
         for token in ("uint32_t order", "DT_FN_SMART_QUERY_DESC",
-                      "DT_FN_SMART_LOCK", "DT_FN_SMART_UNLOCK"):
+                      "dt_smart_query_run("):
             if token not in block:
                 errors.append(f"low-order query missing native call: {token}")
+    query_run_fn = dt.split("static int dt_smart_query_run(", 1)
+    if len(query_run_fn) != 2:
+        errors.append("native query lock/flag guard missing")
+    else:
+        block = query_run_fn[1].split("\n}\n", 1)[0]
+        for token in ("DT_FN_SMART_LOCK", "DT_FN_SMART_UNLOCK",
+                      "DT_SMART_FLAG_GLOBAL"):
+            if token not in block:
+                errors.append(f"query guard missing native call: {token}")
     for token in ("DT_SMART_ORDER_RALLY", "DT_SMART_ORDER_PATROL",
                   "wc3_dt_low_order_is_low("):
         if token not in dt:
@@ -3992,7 +4001,7 @@ def test_native_press_barrier() -> int:
         errors.append("smart low gate missing")
     else:
         block = low_fn[1].split("\n}\n", 1)[0]
-        if "&low)" not in block or "return low;" not in block:
+        if "answer.low" not in block or "return answer.low;" not in block:
             errors.append("smart low gate ignores the query's combined answer")
         if "wc3_dt_native_smart_is_low(result, flag)" in block:
             errors.append("smart low gate recomputes the branch answer")
@@ -4011,7 +4020,7 @@ def test_native_press_barrier() -> int:
         validate = block.find("dt_validate_unit(c, object, unit_out)")
         controlled = block.find("dt_unit_controlled(c, unit)")
         classify = block.find("dt_smart_is_low(")
-        intent = block.find("wc3_dt_long_tap_unit_intent(")
+        intent = block.find("wc3_dt_field_long_tap_intent(")
         select = block.find("dt_native_press_deferred(ev, 0)",
                             max(intent, 0))
         order = block.find(
@@ -4042,14 +4051,14 @@ def test_native_press_barrier() -> int:
         if (min(probe, native, deferred) < 0 or
                 not (probe < native < deferred)):
             errors.append("long-tap selection does not start at recognition")
-    probe_fn = dt.split("static int dt_long_tap_select_ready(", 1)
+    probe_fn = dt.split("static DtLongDecision dt_long_tap_select_ready(", 1)
     if len(probe_fn) != 2:
         errors.append("long-tap select probe missing")
     else:
         block = probe_fn[1].split("\n}\n", 1)[0]
         validate = block.find("dt_validate_unit(c, at.object, unit_out)")
         classify = block.find("dt_smart_is_low(")
-        intent = block.find("wc3_dt_long_tap_unit_intent(")
+        intent = block.find("wc3_dt_field_long_tap_intent(")
         select = block.find("WC3_DT_INTENT_SELECT_UNIT", max(intent, 0))
         if (min(validate, classify, intent, select) < 0 or
                 not (validate < classify < intent < select)):
@@ -4064,6 +4073,10 @@ def test_native_press_barrier() -> int:
             errors.append("field long tap bypasses dt_long_tap_at")
         if "dt_smart_order_at(c, ctx, ev, width, height, 1)" in block:
             errors.append("field long tap still orders every target")
+        for token in ("deferred_decision", "deferred_selection",
+                      "dt_smart_order_at(c, ctx, &hold, width, height, 1)"):
+            if token not in block:
+                errors.append(f"cached long-tap decision lost: {token}")
         if ("select_deferred_x" not in block or
                 "select_deferred_y" not in block):
             errors.append("field long tap does not use the hold point")
@@ -4148,13 +4161,20 @@ def test_direct_touch_wiring() -> int:
         (ROOT / "runtime" / "hle" / "android" / "hle_direct_touch_intent.h")
         .read_text(encoding="utf-8", errors="replace")
         .replace("\r\n", "\n"))
+    # The smart-order policy now lives in its own pure header; both headers
+    # are the same logical rule for the wiring audit.
+    intent += "\n" + strip_comments(
+        (ROOT / "runtime" / "hle" / "android"
+         / "hle_direct_touch_smart_order.h")
+        .read_text(encoding="utf-8", errors="replace")
+        .replace("\r\n", "\n"))
     errors: list[str] = []
 
     # The pure rule must expose the game branch predicate and the gesture
     # policies; the old fact model/classifier and the rawcode exception
     # must not come back.
     for token in ("wc3_dt_native_smart_is_low", "wc3_dt_low_order_is_low",
-                  "wc3_dt_field_tap_intent",
+                  "wc3_dt_field_tap_intent", "wc3_dt_field_long_tap_intent",
                   "wc3_dt_long_tap_unit_intent"):
         if token not in intent:
             errors.append(f"smart-order pure rule missing: {token}")
@@ -4291,7 +4311,7 @@ def test_direct_touch_wiring() -> int:
             long_tap,
             ("dt_pick_at_prepare(", "dt_pick_at_execute(c, ctx, 1u, &at)",
              "dt_smart_is_low(",
-             "wc3_dt_long_tap_unit_intent",
+             "wc3_dt_field_long_tap_intent",
              "dt_smart_order_at(c, ctx, ev, width, height, 1)"),
             "long tap")
 

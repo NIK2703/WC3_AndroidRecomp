@@ -2460,3 +2460,21 @@ distcc auto: `workers=pc local=7 remote=4 jobs=11`; the unavailable
   ability, fallback-приказ move/patrol). Предикат: result<3 || flag==0
   || result>=0xDC,	result==0 остаётся high.
 - T0 ok, debug APK собран/установлен, приложение запущено.
+
+### rev18: полная дедупликация tap/long-tap архитектуры
+- P0: единый `dt_smart_query_run()` (lock/flag + восстановление),
+  таблица `kDtConcreteLowOrders[]`, `dt_unit_authority()`,
+  `dt_field_deferred_clear()` / `dt_field_select_clear()`.
+- P1: `DtLongDecision` (SELECT/ORDER/UNKNOWN) и кэш
+  `deferred_decision`/`deferred_selection` в `g_field_drag`; END при
+  ORDER и неизменившемся selection идёт сразу в `dt_smart_order_at`,
+  минуя второй smart-запрос. `selection_controlled` убран из
+  `dt_smart_is_low()`; `dt_smart_query_candidate()` поглощён, ответ —
+  `DtSmartAnswer`.
+- P2: `Wc3DtFieldTarget` вместо `(pick_result, validated_object,
+  is_unit)`, `wc3_dt_tap_intent()` удалён, добавлен симметричный
+  `wc3_dt_field_long_tap_intent()`. Smart-order policy вынесена в
+  `hle_direct_touch_smart_order.h`; `hle_direct_touch_intent.h` включает
+  его, аудит читает оба header-а.
+- T0 `direct_touch` и `direct_touch_wiring` — ok. Debug APK собран и
+  установлен (проверка жестов пользователем).
