@@ -136,11 +136,21 @@ revision, the patch snapshot and the reason.
   features from the adapter, degrades the corresponding `GetDeviceCaps`
   values, clamps fill mode to `VK_POLYGON_MODE_FILL`, returns zero user clip
   planes and omits the `ClipDistance` capability from FF/dxso shaders,
-  rejects BC formats in `CheckDeviceFormat` and texture creation, clamps
-  anisotropy to 1, reuses the cube dummy view when `imageCubeArray` is
+  clamps anisotropy to 1, reuses the cube dummy view when `imageCubeArray` is
   absent, falls back to `vkCmdResetQueryPool` without host query reset, and
   refuses precise occlusion or pipeline-statistics queries the device cannot
   execute.
+  `dxvk-1.10.3-wc3-bc-feature.patch` is a follow-up on top of that snapshot.
+  BC availability must come from `vkGetPhysicalDeviceFormatProperties()` for
+  BC1/BC2/BC3, not from the global `textureCompressionBC` feature bit: the
+  system Adreno driver reports the bit false but exposes usable BC formats,
+  and the original guard made every BLP/DXT texture black while Turnip's
+  3.1.1 path was fine.  `GetDeviceFeatures()` now requests the feature when
+  the formats are usable, `CheckDeviceFormat()` relies on the existing
+  per-format `CheckDeviceVkFormat()` query, and `vkCreateDevice` retries
+  without the forced feature if the driver rejects it.  The texture-creation
+  guard stays and now reads the enabled feature, so a genuinely BC-less driver
+  still degrades safely.
   3.1.1 remains the Vulkan 1.3 path; 1.10.3 is the fallback that this device
   actually selects.  The patch also carries runtime-gated `[DXVK_DEBUG]`
   stage markers for `CreateDeviceEx`, `InitialReset`, swapchain/presenter and

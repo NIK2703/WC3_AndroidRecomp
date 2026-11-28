@@ -575,7 +575,8 @@ foreach ($marker in @(
     'WC3 DXVK: createDevice begin',
     'WC3 DXVK: vkCreateDevice result=',
     'WC3 D3D9: InitialReset',
-    'WC3 D3D9: missing adapter core features')) {
+    'WC3 D3D9: missing adapter core features',
+    'WC3 D3D9: BC formats usable=')) {
     if (-not $packagedStrings.Contains($marker)) {
         Write-Host "[apk] DXVK WC3 marker is absent from the packaged .so: $marker"
         Write-Host '[apk] rebuild the native library: tools/android/build_app.ps1'

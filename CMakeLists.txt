@@ -961,7 +961,8 @@ if(WC3_BUILD_APP)
 
     add_library(wc3gameactivity SHARED
         "${WC3_ROOT}/apps/android_gameactivity/src/main/cpp/host_shell.c"
-        "${WC3_ROOT}/apps/android_gameactivity/src/main/cpp/movie_ffmpeg.c")
+        "${WC3_ROOT}/apps/android_gameactivity/src/main/cpp/movie_ffmpeg.c"
+        "${WC3_ROOT}/runtime/diag/wc3_log_tee.c")
     if(_wc3_pgo_lower STREQUAL "generate")
         # The Android process has no reliable atexit on a force-stop.  This
         # training-only writer snapshots the counters after startup so the
@@ -1016,6 +1017,14 @@ if(WC3_BUILD_APP)
         # trampoline that restores the process cpuset.
         -Wl,--wrap=pthread_create
         ${WC3_PRODUCT_LINK_OPTIONS})
+    if(WC3_DEBUG)
+        # Mirror logcat-only diagnostics into the boot log so a user crash
+        # report contains the GPU/present/input path, not just the signal
+        # handler's register dump.  Release keeps a no-op stub and no wrap.
+        target_link_options(wc3gameactivity PRIVATE
+            -Wl,--wrap=__android_log_print
+            -Wl,--wrap=__android_log_vprint)
+    endif()
     if(WC3_PACK_DYN_RELOCS)
         if(NOT ANDROID)
             message(FATAL_ERROR "WC3_PACK_DYN_RELOCS requires the Android toolchain")

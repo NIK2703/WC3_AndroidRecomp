@@ -20,6 +20,9 @@ public final class Wc3RocActivity extends Wc3GameActivity {
 
     @Override
     protected void onCreate(final Bundle savedInstanceState) {
+        // RoC uses <state>/roc as its state dir; the native exporter reads
+        // wc3_diag_extra.txt from that same directory.
+        CrashDiagnostics.install(this, "roc");
         setGameMode("roc");
         super.onCreate(savedInstanceState);
     }

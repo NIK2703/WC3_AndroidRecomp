@@ -265,7 +265,8 @@ for m in \
     'WC3 DXVK: createDevice begin' \
     'WC3 DXVK: vkCreateDevice result=' \
     'WC3 D3D9: InitialReset' \
-    'WC3 D3D9: missing adapter core features'; do
+    'WC3 D3D9: missing adapter core features' \
+    'WC3 D3D9: BC formats usable='; do
     grep -a -q -F -- "$m" "$dxvk1_iso" || {
         echo "[app] DXVK archive is stale: $dxvk1_iso lacks '$m'" >&2
         echo "[app] rebuild: tools/android/build_dxvk.sh --variant $dxvk_variant --full" >&2
@@ -478,7 +479,7 @@ if f.get("overlapped_save_io") is None:
 PY
 
 so_strings=$("$strings" "$so" |
-    grep -E 'WC3_SAVE_LIST_STRIP_W3Z|WC3_HIDE_CURSOR|WC3_SELECTION|WC3_SELECTION_CAP|WC3 DXVK: createDevice begin|WC3 DXVK: vkCreateDevice result=|WC3 D3D9: InitialReset|WC3 D3D9: missing adapter core features' || true)
+    grep -E 'WC3_SAVE_LIST_STRIP_W3Z|WC3_HIDE_CURSOR|WC3_SELECTION|WC3_SELECTION_CAP|WC3 DXVK: createDevice begin|WC3 DXVK: vkCreateDevice result=|WC3 D3D9: InitialReset|WC3 D3D9: missing adapter core features|WC3 D3D9: BC formats usable=' || true)
 grep -q WC3_SAVE_LIST_STRIP_W3Z <<<"$so_strings" || {
     echo '[app] save-list marker absent from the product .so' >&2; exit 1; }
 grep -q WC3_HIDE_CURSOR <<<"$so_strings" || {
@@ -493,7 +494,8 @@ for m in \
     'WC3 DXVK: createDevice begin' \
     'WC3 DXVK: vkCreateDevice result=' \
     'WC3 D3D9: InitialReset' \
-    'WC3 D3D9: missing adapter core features'; do
+    'WC3 D3D9: missing adapter core features' \
+    'WC3 D3D9: BC formats usable='; do
     grep -q -F -- "$m" <<<"$so_strings" || {
         echo "[app] DXVK WC3 marker absent from the product .so: $m" >&2
         echo "[app] rebuild DXVK: tools/android/build_dxvk.sh --variant $dxvk_variant --full" >&2

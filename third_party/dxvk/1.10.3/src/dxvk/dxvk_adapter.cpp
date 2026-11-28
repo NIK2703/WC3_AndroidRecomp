@@ -482,11 +482,27 @@ namespace dxvk {
     if (devExtensions.amdMemoryOverallocationBehaviour)
       overallocInfo.pNext = std::exchange(info.pNext, &overallocInfo);
     
+    /* WC3: D3D9 may force textureCompressionBC for a driver that exposes
+     * the BC formats but reports the feature bit false.  Remember that so
+     * vkCreateDevice can be retried without it if the driver rejects it. */
+    const bool bcFeatureForced =
+      enabledFeatures.core.features.textureCompressionBC
+      && !m_deviceFeatures.core.features.textureCompressionBC;
+
     VkDevice device = VK_NULL_HANDLE;
     Logger::debug(str::format("[DXVK_DEBUG] WC3 DXVK: vkCreateDevice queues=", info.queueCreateInfoCount,
       " extensions=", info.enabledExtensionCount));
     VkResult vr = m_vki->vkCreateDevice(m_handle, &info, nullptr, &device);
     Logger::debug(str::format("[DXVK_DEBUG] WC3 DXVK: vkCreateDevice result=", int32_t(vr)));
+
+    if (vr == VK_ERROR_FEATURE_NOT_PRESENT && bcFeatureForced) {
+      Logger::debug("[DXVK_DEBUG] WC3 DXVK: vkCreateDevice rejected forced "
+                    "textureCompressionBC; retrying without it");
+      enabledFeatures.core.features.textureCompressionBC = VK_FALSE;
+      device = VK_NULL_HANDLE;
+      vr = m_vki->vkCreateDevice(m_handle, &info, nullptr, &device);
+      Logger::debug(str::format("[DXVK_DEBUG] WC3 DXVK: retry vkCreateDevice result=", int32_t(vr)));
+    }
 
     if (vr != VK_SUCCESS && enableCudaInterop) {
       // Enabling certain Vulkan extensions can cause device creation to fail on

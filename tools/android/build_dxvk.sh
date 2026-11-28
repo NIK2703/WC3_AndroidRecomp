@@ -128,6 +128,7 @@ for p in "$dxvk1" "$dxvk3" "$dxvk_ll" "$shim" \
          "$dxvk_root/patches/dxvk-3.1.1-lowmem-placed.patch" \
          "$dxvk_root/patches/dxvk-1.10.3-lowmem-placed.patch" \
          "$dxvk_root/patches/dxvk-1.10.3-wc3-d3d9.patch" \
+         "$dxvk_root/patches/dxvk-1.10.3-wc3-bc-feature.patch" \
          "$shim/wc3_lowmem.h" "$shim/wc3_vulkan_lowmem.h" \
          "$probe" "$isolate"; do
     [ -e "$p" ] || { echo "[dxvk] vendored input missing: $p" >&2; exit 1; }
@@ -209,11 +210,14 @@ need "$dxvk1/src/util/util_fps_limiter.cpp" 'clock_nanosleep(CLOCK_MONOTONIC, TI
 need "$dxvk1/src/d3d9/d3d9_swapchain.cpp" 'if (status != VK_SUCCESS && status != VK_SUBOPTIMAL_KHR)'
 need "$dxvk1/src/d3d9/d3d9_swapchain.cpp" 'the frame was displayed, so that result must not destroy'
 
-# DXVK 1.10.3 optional-feature compatibility.  Every forced VkPhysicalDeviceFeatures
-# flag must come from adapter support, and the dependent paths must stay gated.
+# DXVK 1.10.3 optional-feature compatibility.  Forced VkPhysicalDeviceFeatures
+# flags come from adapter support; BC is additionally requested when the BC
+# formats are actually usable (Adreno reports the feature bit false), and the
+# dependent paths must stay gated.
 need "$dxvk1/src/d3d9/d3d9_device.cpp" 'enabled.core.features.fillModeNonSolid = supported.core.features.fillModeNonSolid'
 need "$dxvk1/src/d3d9/d3d9_device.cpp" 'enabled.core.features.shaderClipDistance = supported.core.features.shaderClipDistance'
-need "$dxvk1/src/d3d9/d3d9_device.cpp" 'enabled.core.features.textureCompressionBC = supported.core.features.textureCompressionBC'
+need "$dxvk1/src/d3d9/d3d9_device.cpp" 'supported.core.features.textureCompressionBC || bcFormats'
+need "$dxvk1/src/d3d9/d3d9_device.cpp" 'BC formats usable='
 need "$dxvk1/src/d3d9/d3d9_device.cpp" 'enabled.extHostQueryReset.hostQueryReset = supported.extHostQueryReset.hostQueryReset'
 need "$dxvk1/src/d3d9/d3d9_device.cpp" 'if (!m_dxvkDevice->features().core.features.fillModeNonSolid)'
 need "$dxvk1/src/d3d9/d3d9_device.cpp" 'if (!m_dxvkDevice->features().core.features.samplerAnisotropy)'
@@ -233,6 +237,7 @@ need "$dxvk1/src/dxso/dxso_compiler.cpp" 'm_moduleInfo.options.supportsClipDista
 need "$dxvk1/src/dxvk/dxvk_cmdlist.cpp" 'extHostQueryReset'
 need "$dxvk1/src/dxvk/dxvk_cmdlist.cpp" 'vkResetQueryPoolEXT'
 need "$dxvk1/src/dxvk/dxvk_cmdlist.cpp" 'vkCmdResetQueryPool'
+need "$dxvk1/src/dxvk/dxvk_adapter.cpp" 'vkCreateDevice rejected forced'
 need "$dxvk1/src/dxvk/dxvk_unbound.cpp" 'core.features.imageCubeArray'
 
 # DXVK 1.10.3 startup diagnostics.  These are debug-level vendor log lines
@@ -412,6 +417,7 @@ need_archive "$iso1" 'WC3 DXVK: createDevice begin'
 need_archive "$iso1" 'WC3 DXVK: vkCreateDevice result='
 need_archive "$iso1" 'WC3 D3D9: InitialReset'
 need_archive "$iso1" 'WC3 D3D9: missing adapter core features'
+need_archive "$iso1" 'WC3 D3D9: BC formats usable='
 echo '[dxvk] isolating 3.1.1 symbols'
 "$isolate" wc3_dxvk3_ "$iso3" "$archive3"
 echo '[dxvk] isolating low-latency symbols'

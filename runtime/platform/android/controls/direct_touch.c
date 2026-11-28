@@ -83,6 +83,7 @@ static const char *dt_route_name(uint32_t route)
     case WC3_DIRECT_TOUCH_ROUTE_PORTRAIT: return "PORTRAIT";
     case WC3_DIRECT_TOUCH_ROUTE_MINIMAP: return "MINIMAP";
     case WC3_DIRECT_TOUCH_ROUTE_MENU: return "MENU";
+    case WC3_DIRECT_TOUCH_ROUTE_HERO: return "HERO";
     default: return "?";
     }
 }

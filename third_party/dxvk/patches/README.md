@@ -34,15 +34,28 @@ feature therefore cannot make `vkCreateDevice` return
 `VK_ERROR_FEATURE_NOT_PRESENT`.  The dependent D3D9 paths degrade instead of
 creating an invalid pipeline or sampler: point/wireframe fill clamps to solid,
 user clip planes report zero and the fixed-function/dxso shaders omit
-`ClipDistance`, BC formats are rejected by `CheckDeviceFormat` and texture
-creation, anisotropy is clamped to 1, the unbound cube-array dummy view reuses
-the cube view, and query reset falls back to `vkCmdResetQueryPool` when
+`ClipDistance`, anisotropy is clamped to 1, the unbound cube-array dummy view
+reuses the cube view, and query reset falls back to `vkCmdResetQueryPool` when
 `VK_EXT_host_query_reset` is absent.  Occlusion queries drop the precise flag
 and `D3DQUERYTYPE_VERTEXSTATS` is refused when the corresponding feature is
 missing.  The rationale is in `../../VENDOR_PATCHES.md`; the Mali-G57 MC2
 device that exposed the original failure reports `fillModeNonSolid`,
 `multiViewport`, `textureCompressionBC`, `shaderClipDistance` and
 `shaderCullDistance` false on Vulkan 1.1.177.
+
+`dxvk-1.10.3-wc3-bc-feature.patch` is a follow-up delta on top of that
+snapshot.  The original BC guard rejected DXT1/DXT3/DXT5 whenever the global
+`textureCompressionBC` feature bit was false.  Qualcomm's system Adreno Vulkan
+driver reports that bit false while still exposing BC formats that work; in
+0.1.1, which forced the feature to `VK_TRUE`, those textures rendered fine.
+The follow-up checks `vkGetPhysicalDeviceFormatProperties()` for BC1/BC2/BC3
+instead, requests the feature when the formats are usable, drops the stale
+guard in `CheckDeviceFormat` (the existing `CheckDeviceVkFormat()` already
+queries the exact format), and retries `vkCreateDevice` without the feature if
+a driver rejects it.  The texture-creation guard remains as a safety net and
+now sees the actually enabled feature.  This restores DXT textures on the
+system driver without reintroducing the Mali `VK_ERROR_FEATURE_NOT_PRESENT`
+failure; 3.1.1/Turnip is untouched.
 
 The same snapshot carries runtime-gated `[DXVK_DEBUG]` stage markers for
 `CreateDeviceEx`, `InitialReset`, swapchain/presenter and `vkCreateDevice`.

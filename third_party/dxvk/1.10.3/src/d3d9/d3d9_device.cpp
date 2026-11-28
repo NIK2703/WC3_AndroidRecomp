@@ -3891,6 +3891,21 @@ namespace dxvk {
   }
 
 
+  static bool dxvkHasUsableBcFormats(const Rc<DxvkAdapter>& adapter) {
+    static constexpr VkFormat kFormats[] = {
+      VK_FORMAT_BC1_RGBA_UNORM_BLOCK,   /* DXT1 */
+      VK_FORMAT_BC2_UNORM_BLOCK,        /* DXT3 */
+      VK_FORMAT_BC3_UNORM_BLOCK,        /* DXT5 */
+    };
+    for (VkFormat format : kFormats) {
+      VkFormatProperties props = adapter->formatProperties(format);
+      if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+        return false;
+    }
+    return true;
+  }
+
+
   DxvkDeviceFeatures D3D9DeviceEx::GetDeviceFeatures(const Rc<DxvkAdapter>& adapter) {
     DxvkDeviceFeatures supported = adapter->features();
     DxvkDeviceFeatures enabled = {};
@@ -3938,8 +3953,19 @@ namespace dxvk {
     enabled.core.features.shaderClipDistance = supported.core.features.shaderClipDistance;
     enabled.core.features.shaderCullDistance = supported.core.features.shaderCullDistance;
 
-    // Ensure we support real BC formats and unofficial vendor ones.
-    enabled.core.features.textureCompressionBC = supported.core.features.textureCompressionBC;
+    /* WC3: some Adreno Vulkan drivers report textureCompressionBC = VK_FALSE
+     * while still exposing BC1/BC2/BC3 as sampled image formats.  The
+     * pre-compat build forced this feature and those drivers accepted it.
+     * Request it when the formats are actually usable; a spec-compliant
+     * driver that reports the feature false also reports the formats
+     * unsupported, so it is not forced there. */
+    const bool bcFormats = dxvkHasUsableBcFormats(adapter);
+    enabled.core.features.textureCompressionBC =
+      supported.core.features.textureCompressionBC || bcFormats;
+    Logger::debug(str::format(
+      "[DXVK_DEBUG] WC3 D3D9: BC formats usable=", bcFormats ? 1 : 0,
+      " requested textureCompressionBC=",
+      enabled.core.features.textureCompressionBC ? 1 : 0));
 
     enabled.extDepthClipEnable.depthClipEnable = supported.extDepthClipEnable.depthClipEnable;
     enabled.extHostQueryReset.hostQueryReset = supported.extHostQueryReset.hostQueryReset;

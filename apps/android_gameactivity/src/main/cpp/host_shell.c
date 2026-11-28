@@ -49,6 +49,7 @@
 #include "platform_android.h"
 #include "wc3_crash.h"
 #include "wc3_debug.h"
+#include "wc3_log_tee.h"
 #include "wc3_trace.h"
 
 #if WC3_WITH_ASBUILT_HLE
@@ -1551,6 +1552,10 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
      * comma-separated worker CPU list, and the main-thread CPU last, or
      * values are copied into the wrong slot. */
     (void)clazz;
+    /* Enable the logcat tee before the first GPU/present log of this process.
+     * Those lines arrive before android_main opens the boot log, so the tee
+     * buffers them until the flush in app_boot. */
+    wc3_log_tee_enable();
     wc3_legacy_set_grid_disabled_callback(on_grid_runtime_disabled);
     grid_android_configure(grid_enabled ? 1 : 0, (int)grid_darken_percent,
                            (int)grid_cycle_seconds);
@@ -3127,6 +3132,9 @@ JNIEXPORT void android_main(struct android_app *app)
     capture_process_cpu_mask();
     WC3_TRACE_THREAD_NAME("wc3-ui");
     WC3_TRACE_SCOPE("wc3.android_main");
+    /* A direct ADB launch never calls nativeApplyLaunchSettings; the tee must
+     * still be armed for the driver logs below. */
+    wc3_log_tee_enable();
     LOGI("android_main pid=%d", (int)getpid());
     g_app = app;
     app->onAppCmd = on_app_cmd;

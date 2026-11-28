@@ -250,11 +250,14 @@ if (-not (Select-String -LiteralPath $lowmem1Memory -Pattern 'm_usePlacedMemory'
     throw "DXVK 1.10.3 source does not contain the WC3 low-memory placed-mapping patch"
 }
 
-# DXVK 1.10.3 optional-feature compatibility.  Every forced
-# VkPhysicalDeviceFeatures flag must come from adapter support, and the
-# dependent paths must stay gated.
+# DXVK 1.10.3 optional-feature compatibility.  Forced
+# VkPhysicalDeviceFeatures flags come from adapter support; BC is additionally
+# requested when the BC formats are actually usable (Adreno reports the
+# feature bit false), and the dependent paths must stay gated.
 $compat1Patch = Join-Path $dxvkRoot 'patches\dxvk-1.10.3-wc3-d3d9.patch'
 if (-not (Test-Path $compat1Patch)) { throw "DXVK 1.10.3 compatibility patch missing: $compat1Patch" }
+$bcFix1Patch = Join-Path $dxvkRoot 'patches\dxvk-1.10.3-wc3-bc-feature.patch'
+if (-not (Test-Path $bcFix1Patch)) { throw "DXVK 1.10.3 BC feature patch missing: $bcFix1Patch" }
 $device1 = Join-Path $dxvk1 'src\d3d9\d3d9_device.cpp'
 $device1Header = Join-Path $dxvk1 'src\d3d9\d3d9_device.h'
 $adapter1 = Join-Path $dxvk1 'src\d3d9\d3d9_adapter.cpp'
@@ -265,9 +268,11 @@ $dxsoOptions1 = Join-Path $dxvk1 'src\dxso\dxso_options.h'
 $dxsoCompiler1 = Join-Path $dxvk1 'src\dxso\dxso_compiler.cpp'
 $cmdlist1 = Join-Path $dxvk1 'src\dxvk\dxvk_cmdlist.cpp'
 $unbound1 = Join-Path $dxvk1 'src\dxvk\dxvk_unbound.cpp'
+$vkAdapter1 = Join-Path $dxvk1 'src\dxvk\dxvk_adapter.cpp'
 if (-not (Select-String -LiteralPath $device1 -SimpleMatch -Pattern 'enabled.core.features.fillModeNonSolid = supported.core.features.fillModeNonSolid' -Quiet) -or
     -not (Select-String -LiteralPath $device1 -SimpleMatch -Pattern 'enabled.core.features.shaderClipDistance = supported.core.features.shaderClipDistance' -Quiet) -or
-    -not (Select-String -LiteralPath $device1 -SimpleMatch -Pattern 'enabled.core.features.textureCompressionBC = supported.core.features.textureCompressionBC' -Quiet) -or
+    -not (Select-String -LiteralPath $device1 -SimpleMatch -Pattern 'supported.core.features.textureCompressionBC || bcFormats' -Quiet) -or
+    -not (Select-String -LiteralPath $device1 -SimpleMatch -Pattern 'BC formats usable=' -Quiet) -or
     -not (Select-String -LiteralPath $device1 -SimpleMatch -Pattern 'enabled.extHostQueryReset.hostQueryReset = supported.extHostQueryReset.hostQueryReset' -Quiet) -or
     -not (Select-String -LiteralPath $device1 -SimpleMatch -Pattern 'if (!m_dxvkDevice->features().core.features.fillModeNonSolid)' -Quiet) -or
     -not (Select-String -LiteralPath $device1 -SimpleMatch -Pattern 'if (!m_dxvkDevice->features().core.features.samplerAnisotropy)' -Quiet) -or
@@ -287,6 +292,7 @@ if (-not (Select-String -LiteralPath $device1 -SimpleMatch -Pattern 'enabled.cor
     -not (Select-String -LiteralPath $cmdlist1 -SimpleMatch -Pattern 'extHostQueryReset' -Quiet) -or
     -not (Select-String -LiteralPath $cmdlist1 -SimpleMatch -Pattern 'vkResetQueryPoolEXT' -Quiet) -or
     -not (Select-String -LiteralPath $cmdlist1 -SimpleMatch -Pattern 'vkCmdResetQueryPool' -Quiet) -or
+    -not (Select-String -LiteralPath $vkAdapter1 -SimpleMatch -Pattern 'vkCreateDevice rejected forced' -Quiet) -or
     -not (Select-String -LiteralPath $unbound1 -SimpleMatch -Pattern 'core.features.imageCubeArray' -Quiet)) {
     throw "DXVK 1.10.3 source does not contain the WC3 optional-feature fallbacks"
 }

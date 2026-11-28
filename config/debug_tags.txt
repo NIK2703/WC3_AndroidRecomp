@@ -1,7 +1,35 @@
 # Debug build tags.  Read and validated by tools/android/build_app.sh and
-# build_app.ps1.  PARALLEL enables the parallel-execution counters and the
-# live tuner; INPUT exposes the direct-touch executor and the legacy input
-# path; SELECTION enables the selection/order traces.  Release enables none.
+# build_app.ps1.  Release enables none.
+#
+# Product-facing crash set: these are the subsystems that differ between
+# devices and therefore cannot be reproduced on the development device.  A
+# crash report from a user must carry enough context to name the failing
+# subsystem before the signal handler runs.  The handler itself always emits
+# host pc/lr, guest registers, the guest EBP chain, the dispatch ring and the
+# HLE call ring, so those do not depend on a tag.
+#
+#   BOOT        startup, module load order, init-array and environment probes
+#   MEMORY      PE mapping, guest heap, window/surface allocations
+#   CPU         main-thread pin and worker affinity (big.LITTLE devices)
+#   GRAPHICS    D3D9 bridge, swapchain, present mode, scaling decisions
+#   RESOLUTION  screen modes and widescreen adaptation
+#   GPU_DRIVERS ICD/ADPkg/adrenotools selection and DXVK loader shim
+#   AUDIO       Mss32/Miles and AAudio init/playback path
+#   INPUT       direct-touch executor and legacy input path
+#   SELECTION   selection/order traces
+#   PARALLEL    parallel-execution counters and the live tuner
+#
+# Heavy or behaviour-changing tags stay out of the default set and are enabled
+# ad hoc for a targeted repro: HLE (per-dispatch lock tracing), DXVK_DEBUG
+# (Vulkan validation and verbose vendor logs), NET/BATTLE_NET (packet traces),
+# PERF (Perfetto/counters), MOVIE (codec traces), SAVE/JASS (gameplay data).
 PARALLEL
 INPUT
 SELECTION
+BOOT
+MEMORY
+CPU
+GRAPHICS
+RESOLUTION
+GPU_DRIVERS
+AUDIO

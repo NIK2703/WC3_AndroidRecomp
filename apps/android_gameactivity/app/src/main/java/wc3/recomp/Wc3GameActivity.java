@@ -191,6 +191,9 @@ public class Wc3GameActivity extends GameActivity {
 
     @Override
     protected void onCreate(final Bundle savedInstanceState) {
+        // Install before GameActivity starts android_main: a Java crash or
+        // ANR before the native boot log opens still needs a report path.
+        CrashDiagnostics.install(this, null);
         final Bundle launch = resolveLaunchBundle(getIntent());
         if (!sNativeStarted) {
             applyLaunchSettings(launch);

@@ -147,6 +147,46 @@ static size_t report_append(char *buffer, size_t capacity, size_t offset,
     return offset + (size_t)length;
 }
 
+/* The activity writes uncaught Java stacks, ANR watchdog dumps and previous
+ * process traces into a sibling of the boot log.  Include that file in every
+ * export and remove it once delivered, so a later run does not duplicate it.
+ * A failed export leaves the file in place for the next attempt. */
+static void append_extra_diagnostics(int out)
+{
+    static const char header[] =
+        "\n===== java / anr / tombstone diagnostics =====\n";
+    static const char footer[] =
+        "===== end extra diagnostics =====\n";
+    char path[WC3_CRASH_PATH_MAX];
+    const char *slash;
+    size_t dir_len;
+    int in;
+
+    if (!g_log_path[0])
+        return;
+    slash = strrchr(g_log_path, '/');
+    if (!slash)
+        return;
+    dir_len = (size_t)(slash - g_log_path);
+    if (dir_len + 1u + sizeof("wc3_diag_extra.txt") > sizeof path)
+        return;
+    memcpy(path, g_log_path, dir_len);
+    path[dir_len] = '/';
+    memcpy(path + dir_len + 1u, "wc3_diag_extra.txt",
+           sizeof("wc3_diag_extra.txt"));
+
+    in = open(path, O_RDONLY);
+    if (in < 0)
+        return;
+    close(in);
+
+    if (write_full(out, header, sizeof header - 1u) == 0) {
+        (void)copy_log_to(out, path);
+        (void)write_full(out, footer, sizeof footer - 1u);
+    }
+    unlink(path);
+}
+
 static void persist_report(const char *report, size_t length)
 {
     const int same_file =
@@ -158,6 +198,7 @@ static void persist_report(const char *report, size_t length)
         out = open_download(1);
         if (out >= 0) {
             (void)write_full(out, report, length);
+            append_extra_diagnostics(out);
             close(out);
             return;
         }
@@ -169,6 +210,7 @@ static void persist_report(const char *report, size_t length)
     if (out >= 0) {
         (void)copy_log_to(out, g_log_path);
         (void)write_full(out, report, length);
+        append_extra_diagnostics(out);
         close(out);
     }
     (void)write_full(2, report, length);
@@ -215,6 +257,8 @@ void wc3_crash_export_log(void)
         return;
     }
     ok = copy_log_to(out, g_log_path) == 0;
+    if (ok)
+        append_extra_diagnostics(out);
     (void)fsync(out);
     if (close(out) != 0)
         ok = 0;

@@ -156,18 +156,10 @@ namespace dxvk {
     if (mapping.FormatColor == VK_FORMAT_UNDEFINED)
       return D3DERR_NOTAVAILABLE;
 
-    /* WC3: BC formats are usable only when the device exposes
-     * textureCompressionBC.  Without this check a game that ignores the
-     * failed format query can ask DXVK to create an image the driver
-     * cannot sample. */
-    if (!m_adapter->features().core.features.textureCompressionBC) {
-      const DxvkFormatInfo* formatInfo = imageFormatInfo(mapping.FormatColor);
-      if (formatInfo != nullptr && formatInfo->blockSize.width > 1) {
-        Logger::debug(str::format("[DXVK_DEBUG] WC3 D3D9: rejecting block-compressed format ",
-          CheckFormat, ": textureCompressionBC missing"));
-        return D3DERR_NOTAVAILABLE;
-      }
-    }
+    /* WC3: BC availability is decided by CheckDeviceVkFormat below from
+     * the actual VkFormatProperties for this format and usage.  Do not
+     * gate it on the global textureCompressionBC feature bit: Adreno
+     * reports that bit false while exposing BC formats that work. */
 
     if (mapping.FormatSrgb  == VK_FORMAT_UNDEFINED && srgb)
       return D3DERR_NOTAVAILABLE;

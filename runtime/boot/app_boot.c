@@ -26,6 +26,7 @@
 #include "present_target.h"
 #include "wc3_crash.h"
 #include "wc3_debug.h"
+#include "wc3_log_tee.h"
 #include "wc3_trace.h"
 
 #ifndef WC3_DEBUG
@@ -81,6 +82,9 @@ static int open_log(const char *path)
         return -1;
     setvbuf(stderr, NULL, _IOLBF, 0);
     wc3_crash_set_log_path(path);
+    /* stderr now points at the boot log: publish the early logcat lines that
+     * the tee buffered before this point. */
+    wc3_log_tee_flush();
     LOGI("boot log %s", path);
     return 0;
 }
