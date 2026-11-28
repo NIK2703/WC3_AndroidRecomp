@@ -2452,3 +2452,11 @@ distcc auto: `workers=pc local=7 remote=4 jobs=11`; the unavailable
   rally и patrol; `wc3_dt_low_order_is_low()` — общее чистое правило.
   T0 обновлён, аудит требует оба ID.
 - T0 ok, debug APK собран/установлен, приложение запущено.
+
+### rev-17: branch-коды 1/2признаны low
+- T2 отряд → свой юнит: result=1 flag=1, branch_low=0, concrete
+  rally/patrol=0xDD, low=0 → тап отдал patrol.
+- `0x6F370DA0` мапит только коды 3..0xDB; 1/2 идут в default (нет
+  ability, fallback-приказ move/patrol). Предикат: result<3 || flag==0
+  || result>=0xDC,	result==0 остаётся high.
+- T0 ok, debug APK собран/установлен, приложение запущено.

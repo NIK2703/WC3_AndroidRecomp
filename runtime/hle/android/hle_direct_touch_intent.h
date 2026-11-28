@@ -269,17 +269,22 @@ static inline int wc3_dt_selection_can_order(uint32_t owner,
  *
  *   result == 0                          -> ability order (high)
  *   result != 0, flag == 0               -> ground path (low)
- *   result != 0, flag != 0, result < 0xDC  -> ability order (high)
- *   result != 0, flag != 0, result >= 0xDC -> unit target, no ability (low)
+ *   result 1..2, flag != 0               -> no ability in the dispatch table (low)
+ *   result 3..0xDB, flag != 0            -> ability order (high)
+ *   result >= 0xDC                       -> unit target, no ability (low)
  *
  * 0xDC is the unit-target marker, not an accepted ability; 0xDD is the
- * ground-move code.  The flag only explains why the native unit path was
+ * ground-move code.  The dispatch table at 0x6F370DA0 only maps codes
+ * 3..0xDB (`result - 3 <= 0xD8`); codes 1 and 2 fall through to its
+ * default, so the unit path finds no ability and the fallback point order
+ * issues move/patrol.  The flag only explains why the native unit path was
  * taken.  The low-priority list is move 0xD0012, rally 0xD000C and
  * patrol 0xD0016.
  */
 static inline int wc3_dt_native_smart_is_low(uint32_t result, uint32_t flag)
 {
-    return result != 0u && (flag == 0u || result >= 0xDCu);
+    if (result == 0u) return 0;
+    return result < 3u || flag == 0u || result >= 0xDCu;
 }
 
 /*

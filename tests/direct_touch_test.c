@@ -725,6 +725,14 @@ static void test_native_smart_branch(void)
     assert(wc3_dt_native_smart_is_low(0x98u, 0u));
     assert(!wc3_dt_native_smart_is_low(0x98u, 1u));
 
+    /* 0x6F370DA0 maps only 3..0xDB.  Codes 1 and 2 fall through to the
+     * default, so no ability order is issued and the fallback point order
+     * is move/patrol even when another validator set the 0xDC flag. */
+    assert(wc3_dt_native_smart_is_low(1u, 0u));
+    assert(wc3_dt_native_smart_is_low(1u, 1u));
+    assert(wc3_dt_native_smart_is_low(2u, 1u));
+    assert(!wc3_dt_native_smart_is_low(3u, 1u));
+
     /* Concrete low-list query: the game accepts rally 0xD000C and patrol
      * 0xD0016 with 0 and rejects them with 0xDD.  Attack/repair under the
      * smart order returns 0 in the branch query but 0xDD here. */

@@ -4166,6 +4166,13 @@ def test_direct_touch_wiring() -> int:
                 f"legacy target classifier still in the pure header: {token}")
     if "wc3_dt_unit_type_tap_order" in intent:
         errors.append("rawcode tap-order exception still in the pure header")
+    # 0x6F370DA0 maps only 3..0xDB; codes 1 and 2 are no-ability fallbacks
+    # and must stay low even when the 0xDC flag is set.
+    if "static inline int wc3_dt_native_smart_is_low(" in intent:
+        body = intent.split("static inline int wc3_dt_native_smart_is_low(",
+                            1)[1].split("}\n", 1)[0]
+        if "result < 3u" not in body:
+            errors.append("smart branch predicate drops the 1/2 fallback codes")
 
     def function_body(marker: str) -> str:
         start = dt.rfind(marker)
