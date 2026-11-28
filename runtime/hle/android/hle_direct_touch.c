@@ -374,9 +374,12 @@
 #define DT_FN_SMART_UNLOCK      0x6F3760D0u
 #define DT_SMART_FLAG_GLOBAL    0x6FD707E8u
 #define DT_SMART_ORDER_GLOBAL   0x6FB77DDCu
-/* Low-list order ids.  Control owns only these two; the game decides
- * whether the selection can resolve a smart order to either of them. */
+/* Low-list order ids.  Control owns only these; the game decides whether
+ * the selection can resolve a smart order to any of them.  Verified in
+ * game.dll's order registry: "move"=0xD0012, "rally"=0xD000C,
+ * "patrol"=0xD0016 (0xD0019 is "holdposition", not patrol). */
 #define DT_SMART_ORDER_RALLY    0xD000Cu
+#define DT_SMART_ORDER_PATROL   0xD0016u
 #define DT_SMART_DESC_SIZE      0x18u
 
 /* Non-group overlay bindings keep the original key-signal path. */
@@ -4306,20 +4309,19 @@ static void dt_smart_probe_end(DtSmartProbe *probe)
 }
 
 /*
- * Ask the game to validate the concrete set-rally order against this
- * selection.  The smart query result alone cannot separate rally from
- * attack/repair: every accepted unit-target ability returns 0.  But
- * CAbilityRally's query validator (vtable+0x250, 0x6F43B5F0) maps smart
- * 0xD0003 to 0xD000C itself and passes an already concrete 0xD000C through
- * unchanged, while other abilities reject it.  Result 0 therefore means the
- * game resolves this selection's smart order as set rally.
+ * Ask the game to validate one concrete low-list order against this
+ * selection.  The smart query result alone cannot separate a low order from
+ * attack/repair: every accepted unit-target ability returns 0.  Re-asking
+ * with the concrete order id lets the game decide; result 0 means the
+ * selection resolves the smart order to that low order.
  *
  * Control supplies only the low-list order id.  It does not classify the
  * target, its abilities, its vtables or its rawcode.
  */
-static int dt_native_rally_query_unit(CPU *c, uint32_t selection,
-                                      const DtSmartProbe *probe,
-                                      uint32_t *result_out)
+static int dt_native_low_order_query(CPU *c, uint32_t selection,
+                                     uint32_t order,
+                                     const DtSmartProbe *probe,
+                                     uint32_t *result_out)
 {
     if (result_out) *result_out = 0;
     if (!c || !selection || !probe || !probe->desc) return 0;
@@ -4328,14 +4330,14 @@ static int dt_native_rally_query_unit(CPU *c, uint32_t selection,
     const uint32_t old_flag = wc3_rd32g(DT_SMART_FLAG_GLOBAL);
     wc3_wr32g(DT_SMART_FLAG_GLOBAL, 0u);
     (void)dt_call_thiscall(c, selection, DT_FN_SMART_LOCK, 0, NULL);
-    const uint32_t args[4] = { DT_SMART_ORDER_RALLY, probe->player_id,
+    const uint32_t args[4] = { order, probe->player_id,
                                0u, probe->desc };
     const uint32_t result = dt_call_thiscall(c, selection,
                                              DT_FN_SMART_QUERY_DESC, 4, args);
     (void)dt_call_thiscall(c, selection, DT_FN_SMART_UNLOCK, 0, NULL);
     wc3_wr32g(DT_SMART_FLAG_GLOBAL, old_flag);
-    dt_log("rally native branch query=%08X arg=%08X result=%08X",
-           DT_FN_SMART_QUERY_DESC, probe->desc, result);
+    dt_log("low-order native branch order=%08X query=%08X arg=%08X "
+           "result=%08X", order, DT_FN_SMART_QUERY_DESC, probe->desc, result);
     if (result_out) *result_out = result;
     return 1;
 }
@@ -4412,17 +4414,24 @@ static int dt_native_smart_is_low(CPU *c, uint32_t selection,
     const int branch_low = wc3_dt_native_smart_is_low(result, flag);
 
     /* The branch result only says whether a unit-target ability accepted
-     * the smart order.  Result 0 is shared by rally, attack and repair, so
-     * ask the game with the concrete rally order id to tell them apart. */
+     * the smart order.  Result 0 is shared by low orders, attack and
+     * repair, so ask the game with each concrete low-list order id to tell
+     * them apart.  Move stays on the branch answer; rally and patrol are
+     * validated here. */
     uint32_t rally_result = 0;
-    const int rally_ok = dt_native_rally_query_unit(c, selection, probe,
-                                                    &rally_result);
-    const int rally_low = rally_ok && wc3_dt_rally_is_low(rally_result);
-    const int low = branch_low || rally_low;
+    const int rally_ok = dt_native_low_order_query(
+        c, selection, DT_SMART_ORDER_RALLY, probe, &rally_result);
+    const int rally_low = rally_ok && wc3_dt_low_order_is_low(rally_result);
+    uint32_t patrol_result = 0;
+    const int patrol_ok = dt_native_low_order_query(
+        c, selection, DT_SMART_ORDER_PATROL, probe, &patrol_result);
+    const int patrol_low = patrol_ok && wc3_dt_low_order_is_low(patrol_result);
+    const int low = branch_low || rally_low || patrol_low;
     dt_log("smart native branch kind=%u query=%08X arg=%08X "
-           "result=%08X flag=%u branch_low=%d rally=%08X rally_low=%d low=%d",
+           "result=%08X flag=%u branch_low=%d rally=%08X patrol=%08X "
+           "low=%d",
            probe->target_kind, query_fn, query_target, result, flag,
-           branch_low, rally_result, rally_low, low);
+           branch_low, rally_result, patrol_result, low);
     if (result_out) *result_out = result;
     if (flag_out) *flag_out = flag;
     if (low_out) *low_out = low;

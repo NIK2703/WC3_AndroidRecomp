@@ -274,7 +274,8 @@ static inline int wc3_dt_selection_can_order(uint32_t owner,
  *
  * 0xDC is the unit-target marker, not an accepted ability; 0xDD is the
  * ground-move code.  The flag only explains why the native unit path was
- * taken.  The low-priority list remains move 0xD0012 and rally 0xD000C.
+ * taken.  The low-priority list is move 0xD0012, rally 0xD000C and
+ * patrol 0xD0016.
  */
 static inline int wc3_dt_native_smart_is_low(uint32_t result, uint32_t flag)
 {
@@ -282,21 +283,23 @@ static inline int wc3_dt_native_smart_is_low(uint32_t result, uint32_t flag)
 }
 
 /*
- * The branch result cannot tell rally apart from other accepted unit-target
- * abilities: all of them return 0.  Re-asking the game with the concrete
- * rally order id gives a separate answer; 0 means the game resolves the
- * smart order as set rally (the low list) and every other code leaves the
- * branch answer unchanged.  The unit-target gesture policy is the only
- * consumer: terrain keeps its own tap-order / long-tap-attack-move layout.
+ * The branch result cannot tell a low concrete order apart from other
+ * accepted unit-target abilities: all of them return 0.  Re-asking the game
+ * with a concrete low-list order id gives a separate answer; 0 means the
+ * game resolves the smart order as that order and every other code leaves
+ * the branch answer unchanged.  The concrete low list is rally 0xD000C and
+ * patrol 0xD0016 (move 0xD0012 stays on the branch answer).  The unit-target
+ * gesture policy is the only consumer: terrain keeps its own tap-order /
+ * long-tap-attack-move layout.
  */
-static inline int wc3_dt_rally_is_low(uint32_t result)
+static inline int wc3_dt_low_order_is_low(uint32_t result)
 {
     return result == 0u;
 }
 
 /*
  * Tap/long-tap policy for a unit target.  `smart_is_low` is the game's
- * selection-wide answer (1 = low-priority move/rally, 0 = high):
+ * selection-wide answer (1 = low-priority move/rally/patrol, 0 = high):
  *
  *   controlled selection? | smart_is_low | tap    | long tap
  *   no                    | any          | select | select

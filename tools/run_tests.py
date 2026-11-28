@@ -3964,22 +3964,26 @@ def test_native_press_barrier() -> int:
         if "probe->target_link" in block or "DT_FN_SMART_TARGET_LINK" in block:
             errors.append("native smart query still passes the target link")
 
-    # The branch result alone cannot separate rally from other accepted
-    # unit-target abilities.  The executor must ask the game again with the
-    # concrete rally order id and consume the pure rally predicate before
-    # the unit gesture policy is chosen.  Terrain must stay on its own leg.
-    rally_fn = dt.split("static int dt_native_rally_query_unit(", 1)
-    if len(rally_fn) != 2:
-        errors.append("concrete rally query missing")
+    # The branch result alone cannot separate the low concrete orders from
+    # other accepted unit-target abilities.  The executor must ask the game
+    # again with every concrete low-list order id and consume the pure
+    # predicate before the unit gesture policy is chosen.  Terrain must
+    # stay on its own leg.
+    low_query_fn = dt.split("static int dt_native_low_order_query(", 1)
+    if len(low_query_fn) != 2:
+        errors.append("concrete low-order query missing")
     else:
-        block = rally_fn[1].split("\n}\n", 1)[0]
-        for token in ("DT_SMART_ORDER_RALLY", "DT_FN_SMART_QUERY_DESC",
+        block = low_query_fn[1].split("\n}\n", 1)[0]
+        for token in ("uint32_t order", "DT_FN_SMART_QUERY_DESC",
                       "DT_FN_SMART_LOCK", "DT_FN_SMART_UNLOCK"):
             if token not in block:
-                errors.append(f"rally query missing native call: {token}")
-    if ("wc3_dt_rally_is_low(" not in dt or
-            "DT_FN_SMART_QUERY_GROUND" in dt):
-        errors.append("rally policy is not wired to the unit-target query only")
+                errors.append(f"low-order query missing native call: {token}")
+    for token in ("DT_SMART_ORDER_RALLY", "DT_SMART_ORDER_PATROL",
+                  "wc3_dt_low_order_is_low("):
+        if token not in dt:
+            errors.append(f"low-list wiring missing: {token}")
+    if "DT_FN_SMART_QUERY_GROUND" in dt:
+        errors.append("low-order policy must stay on the unit-target query only")
     # The combined low answer must reach the gesture policy.  Recomputing it
     # from the branch (result, flag) inside dt_smart_is_low silently drops
     # the concrete rally answer (result 0 is shared by attack/repair).
@@ -4149,7 +4153,7 @@ def test_direct_touch_wiring() -> int:
     # The pure rule must expose the game branch predicate and the gesture
     # policies; the old fact model/classifier and the rawcode exception
     # must not come back.
-    for token in ("wc3_dt_native_smart_is_low", "wc3_dt_rally_is_low",
+    for token in ("wc3_dt_native_smart_is_low", "wc3_dt_low_order_is_low",
                   "wc3_dt_field_tap_intent",
                   "wc3_dt_long_tap_unit_intent"):
         if token not in intent:

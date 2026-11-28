@@ -2443,3 +2443,12 @@ distcc auto: `workers=pc local=7 remote=4 jobs=11`; the unavailable
   T0-аудит запрещает пересчёт.
 - T0 ok, debug APK собран и установлен (lastUpdateTime 23:13:26),
   приложение запущено. T2: повторить здание → свой юнит.
+
+### rev-16: patrol в low-list
+- По реестру `game.dll`: `patrol = 0xD0016` (не `0xD0019`, это
+  holdposition). Low-list: move `0xD0012`, rally `0xD000C`,
+  patrol `0xD0016`.
+- `dt_native_low_order_query()` запрашивает concrete order для
+  rally и patrol; `wc3_dt_low_order_is_low()` — общее чистое правило.
+  T0 обновлён, аудит требует оба ID.
+- T0 ok, debug APK собран/установлен, приложение запущено.

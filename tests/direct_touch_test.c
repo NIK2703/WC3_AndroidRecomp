@@ -725,12 +725,12 @@ static void test_native_smart_branch(void)
     assert(wc3_dt_native_smart_is_low(0x98u, 0u));
     assert(!wc3_dt_native_smart_is_low(0x98u, 1u));
 
-    /* The concrete rally query: the game accepts set rally with 0 and
-     * rejects it with 0xDD.  Attack/repair under the smart order returns 0
-     * in the branch query but 0xDD here, so only rally flips to low. */
-    assert(wc3_dt_rally_is_low(0u));
-    assert(!wc3_dt_rally_is_low(0xDDu));
-    assert(!wc3_dt_rally_is_low(0x98u));
+    /* Concrete low-list query: the game accepts rally 0xD000C and patrol
+     * 0xD0016 with 0 and rejects them with 0xDD.  Attack/repair under the
+     * smart order returns 0 in the branch query but 0xDD here. */
+    assert(wc3_dt_low_order_is_low(0u));
+    assert(!wc3_dt_low_order_is_low(0xDDu));
+    assert(!wc3_dt_low_order_is_low(0x98u));
 }
 
 static void test_tap_unit_intent(void)
