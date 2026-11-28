@@ -735,10 +735,18 @@ static void test_native_smart_branch(void)
 
     /* Concrete low-list query: the game accepts rally 0xD000C and patrol
      * 0xD0016 with 0 and rejects them with 0xDD.  Attack/repair under the
-     * smart order returns 0 in the branch query but 0xDD here. */
+     * smart order returns 0 in the branch query but 0xDD here.  Only branch
+     * result 0 is ambiguous, so only it pays for the concrete queries. */
     assert(wc3_dt_low_order_is_low(0u));
     assert(!wc3_dt_low_order_is_low(0xDDu));
     assert(!wc3_dt_low_order_is_low(0x98u));
+    assert(wc3_dt_smart_needs_concrete(0u));
+    assert(!wc3_dt_smart_needs_concrete(1u));
+    assert(!wc3_dt_smart_needs_concrete(2u));
+    assert(!wc3_dt_smart_needs_concrete(3u));
+    assert(!wc3_dt_smart_needs_concrete(0x98u));
+    assert(!wc3_dt_smart_needs_concrete(0xDCu));
+    assert(!wc3_dt_smart_needs_concrete(0xDDu));
 }
 
 static void test_tap_unit_intent(void)
@@ -969,9 +977,9 @@ static void test_order_route(void)
      * 0x6F21B730 rejects it.  It is still a unit target: the native right
      * click, never A + left click on a friendly unit. */
     assert(wc3_dt_order_route(WC3_DT_PICK_OBJECT, 0, 1) ==
-           WC3_DT_ORDER_ROUTE_NATIVE);
+           WC3_DT_ORDER_ROUTE_FALLBACK);
     assert(wc3_dt_order_route(WC3_DT_PICK_OBJECT, 0, 0) ==
-           WC3_DT_ORDER_ROUTE_NATIVE);
+           WC3_DT_ORDER_ROUTE_FALLBACK);
     /* A hostile/neutral unit or a decoration is a validated ghost. */
     assert(wc3_dt_order_route(WC3_DT_PICK_OBJECT, 1, 1) ==
            WC3_DT_ORDER_ROUTE_UNIT);
@@ -984,7 +992,7 @@ static void test_order_route(void)
            WC3_DT_ORDER_ROUTE_ATTACK_MOVE);
     /* A failed pick: tap falls back to native, long tap keeps attack-move. */
     assert(wc3_dt_order_route(WC3_DT_PICK_NONE, 0, 0) ==
-           WC3_DT_ORDER_ROUTE_NATIVE);
+           WC3_DT_ORDER_ROUTE_FALLBACK);
     assert(wc3_dt_order_route(WC3_DT_PICK_NONE, 0, 1) ==
            WC3_DT_ORDER_ROUTE_ATTACK_MOVE);
 }

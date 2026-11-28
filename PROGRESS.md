@@ -2478,3 +2478,44 @@ distcc auto: `workers=pc local=7 remote=4 jobs=11`; the unavailable
   его, аудит читает оба header-а.
 - T0 `direct_touch` и `direct_touch_wiring` — ok. Debug APK собран и
   установлен (проверка жестов пользователем).
+
+### rev19: остаточная дедупликация unit tap/long-tap (план)
+Источник: `docs/research/DIRECT_TOUCH_UNIT_GESTURE_DEDUP_REVIEW_2026-11-29.md`
+(gitignored). План записан до изменений; батч A реализован.
+
+Батч A — безопасная механика, без изменения жестов:
+- concrete low-order queries только при `result == 0` (result 0 —
+  единственный неоднозначный branch-код; repair остаётся high);
+- свернуть `WC3_DT_ORDER_ROUTE_NATIVE/NONE` в один `FALLBACK`;
+- `DtDeferredHold` вместо плоских `select_deferred*`/`deferred_*`;
+- `dt_field_select_start()` / `dt_field_select_release()` для native
+  button ownership;
+- release validated CUnit после действия в long tap, как в tap;
+- убрать недостижимые unit-case из tap-switch.
+- T0: `direct_touch`, `direct_touch_wiring`, `native_press_barrier`,
+  `controls_mode`, `gesture_lifetime`, `gesture_button_swipe`,
+  `input_adapter`, `inventory_gesture`, `controls_idle`, `overlay` — ok.
+  Полный `--unit` в этом окружении падает на несвязанных toolchain-тестах
+  (`ETIMEDOUT`, `guest_window.h`, `g_guest_host_base`), а `gesture_mode` —
+  на старых camera-scroll expectations.
+- Debug APK собран и установлен на `emulator-5554`; ждём логи жестов.
+
+Батч B — унификация потока:
+- `DtFieldTargetState` + единый target resolver для tap/long/select-ready;
+- `DtLongTapPlan` с target class, чтобы terrain/non-unit long tap не
+  делал второй left pick;
+- controlled-гейт перенести в long-tap policy;
+- tri-state `DtSmartPriority` (`UNKNOWN/HIGH/LOW`) вместо fallback
+  `target_controllable`;
+- `DtFieldGate` snapshot против повторных проверок.
+
+Батч C — latency/API:
+- fast path для уже известного controllable CUnit (native right click
+  без второго right pick/ghost validate);
+- selection snapshot;
+- переименования (`dt_long_tap_plan`, `NON_UNIT`);
+- table-driven policy tests и сокращение wiring-аудита.
+
+Порядок: A -> T0 -> debug APK/install -> логи пользователя -> B ->
+T0/APK -> C. Статус: батч A реализован, debug APK установлен; ждём
+пользовательские жесты и логи.

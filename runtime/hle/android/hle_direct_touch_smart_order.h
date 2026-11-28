@@ -85,6 +85,18 @@ static inline int wc3_dt_native_smart_is_low(uint32_t result, uint32_t flag)
 }
 
 /*
+ * Only branch result 0 is ambiguous between a high ability and a low
+ * rally/patrol order.  Every nonzero result is already classified by
+ * wc3_dt_native_smart_is_low(): codes 1/2, the flag-clear ground path and
+ * >=0xDC are low, while 3..0xDB with the flag set is a high ability.  The
+ * concrete low-list queries are therefore needed only for result 0.
+ */
+static inline int wc3_dt_smart_needs_concrete(uint32_t result)
+{
+    return result == 0u;
+}
+
+/*
  * The branch result cannot tell a low concrete order apart from other
  * accepted unit-target abilities: all of them return 0.  Re-asking the game
  * with a concrete low-list order id gives a separate answer; 0 means the

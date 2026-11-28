@@ -3770,11 +3770,12 @@ def test_native_press_barrier() -> int:
     # A touch-originated world selection is not a modal replay.  The
     # select-unit intent must arm the idle gateway; the synchronous replay is
     # reserved for target/placement confirmation.
-    select_case = dt.split("case WC3_DT_INTENT_SELECT_UNIT:", 1)
+    select_case = dt.split("if (intent == WC3_DT_INTENT_SELECT_UNIT)", 1)
     if len(select_case) != 2:
         errors.append("select-unit intent case missing")
     else:
-        block = select_case[1].split("case ", 1)[0]
+        block = select_case[1].split(
+            "} else if (intent == WC3_DT_INTENT_ORDER_UNIT)", 1)[0]
         if "dt_native_press_deferred(ev, 0)" not in block:
             errors.append("select-unit tap bypasses the idle gateway")
         if "dt_native_left_click" in block:
@@ -3963,6 +3964,10 @@ def test_native_press_barrier() -> int:
             errors.append("native smart query does not use both native forms")
         if "probe->target_link" in block or "DT_FN_SMART_TARGET_LINK" in block:
             errors.append("native smart query still passes the target link")
+        if "wc3_dt_smart_needs_concrete(" not in block:
+            errors.append("concrete low-order queries are not result-gated")
+        if "if (concrete_queried)" not in block:
+            errors.append("concrete low-order queries still run unconditionally")
 
     # The branch result alone cannot separate the low concrete orders from
     # other accepted unit-target abilities.  The executor must ask the game
@@ -4044,9 +4049,9 @@ def test_native_press_barrier() -> int:
     else:
         block = begin_fn[1].split("\n}\n", 1)[0]
         probe = block.find("dt_long_tap_select_ready(")
-        native = block.find("dt_native_begin(ev->x, ev->y)",
+        native = block.find("dt_field_select_start(",
                             max(probe, 0))
-        deferred = block.find("g_field_drag.select_deferred = 1",
+        deferred = block.find("g_field_drag.deferred.active = 1",
                               max(probe, 0))
         if (min(probe, native, deferred) < 0 or
                 not (probe < native < deferred)):
@@ -4073,12 +4078,11 @@ def test_native_press_barrier() -> int:
             errors.append("field long tap bypasses dt_long_tap_at")
         if "dt_smart_order_at(c, ctx, ev, width, height, 1)" in block:
             errors.append("field long tap still orders every target")
-        for token in ("deferred_decision", "deferred_selection",
+        for token in ("deferred.decision", "deferred.selection",
                       "dt_smart_order_at(c, ctx, &hold, width, height, 1)"):
             if token not in block:
                 errors.append(f"cached long-tap decision lost: {token}")
-        if ("select_deferred_x" not in block or
-                "select_deferred_y" not in block):
+        if ("deferred.x" not in block or "deferred.y" not in block):
             errors.append("field long tap does not use the hold point")
 
     # A selected neutral unit is not an order source, even though the broad
@@ -4090,10 +4094,10 @@ def test_native_press_barrier() -> int:
         errors.append("selection controllability gate missing")
     else:
         block = selection_fn[1].split("\n}\n", 1)[0]
-        owner = block.find("wc3_rd16g(primary + 0x58u)")
-        gate = block.find("wc3_dt_selection_can_order(")
-        if owner < 0 or gate < 0 or owner > gate:
-            errors.append("selection controllability ignores neutral owner")
+        authority = block.find("dt_unit_authority(c, primary, &authority)")
+        gate = block.find("return authority.can_order;")
+        if authority < 0 or gate < 0 or authority > gate:
+            errors.append("selection controllability bypasses unit authority")
     # A target uses the same owner gate: native 0x6F66EC60 alone accepted a
     # selected neutral ngad, so a neutral target must not fall into the
     # ordinary controllable pair.
@@ -4102,10 +4106,19 @@ def test_native_press_barrier() -> int:
         errors.append("target controllability gate missing")
     else:
         block = unit_fn[1].split("\n}\n", 1)[0]
+        authority = block.find("dt_unit_authority(c, unit, &authority)")
+        gate = block.find("authority.can_order")
+        if authority < 0 or gate < 0 or authority > gate:
+            errors.append("target controllability bypasses unit authority")
+    authority_fn = dt.split("static int dt_unit_authority(", 1)
+    if len(authority_fn) != 2:
+        errors.append("unit authority helper missing")
+    else:
+        block = authority_fn[1].split("\n}\n", 1)[0]
         owner = block.find("wc3_rd16g(unit + 0x58u)")
         gate = block.find("wc3_dt_selection_can_order(")
         if owner < 0 or gate < 0 or owner > gate:
-            errors.append("target controllability ignores neutral owner")
+            errors.append("unit authority ignores neutral owner")
     # The selected-unit grid's buttons use the +0x90 visible flag, not the
     # CFrame +0x54 flag that dt_console_rect_snapshot() checks.  Reading the
     # rect through the snapshot helper silently rejected every cell, so keep
@@ -4174,6 +4187,7 @@ def test_direct_touch_wiring() -> int:
     # policies; the old fact model/classifier and the rawcode exception
     # must not come back.
     for token in ("wc3_dt_native_smart_is_low", "wc3_dt_low_order_is_low",
+                  "wc3_dt_smart_needs_concrete",
                   "wc3_dt_field_tap_intent", "wc3_dt_field_long_tap_intent",
                   "wc3_dt_long_tap_unit_intent"):
         if token not in intent:

@@ -374,12 +374,12 @@ static inline int wc3_dt_smart_order_candidate(int controlled,
  *
  * Terrain and a failed pick use the attack-move only when the caller asked
  * for it (long tap); tap keeps the right-click smart move and the native
- * fallback.
+ * fallback.  A CUnit pick and a failed tap pick share the same FALLBACK leg:
+ * the game's native right click is the fallback in both cases.
  */
 typedef enum {
-    WC3_DT_ORDER_ROUTE_NONE = 0,
+    WC3_DT_ORDER_ROUTE_FALLBACK = 0,
     WC3_DT_ORDER_ROUTE_UNIT,
-    WC3_DT_ORDER_ROUTE_NATIVE,
     WC3_DT_ORDER_ROUTE_GROUND,
     WC3_DT_ORDER_ROUTE_ATTACK_MOVE
 } Wc3DtOrderRoute;
@@ -390,14 +390,14 @@ static inline Wc3DtOrderRoute wc3_dt_order_route(int pick_result,
 {
     if (pick_result == WC3_DT_PICK_OBJECT) {
         return ghost_valid ? WC3_DT_ORDER_ROUTE_UNIT
-                           : WC3_DT_ORDER_ROUTE_NATIVE;
+                           : WC3_DT_ORDER_ROUTE_FALLBACK;
     }
     if (pick_result == WC3_DT_PICK_TERRAIN) {
         return attack_move ? WC3_DT_ORDER_ROUTE_ATTACK_MOVE
                            : WC3_DT_ORDER_ROUTE_GROUND;
     }
     return attack_move ? WC3_DT_ORDER_ROUTE_ATTACK_MOVE
-                       : WC3_DT_ORDER_ROUTE_NATIVE;
+                       : WC3_DT_ORDER_ROUTE_FALLBACK;
 }
 
 /* Beacon button (MinimapSignal) release decision.  A release on the button
