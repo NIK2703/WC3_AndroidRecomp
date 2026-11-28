@@ -2431,3 +2431,15 @@ distcc auto: `workers=pc local=7 remote=4 jobs=11`; the unavailable
   процесс запущен. T2: проверить здание → юнит (должен быть select на
   тапе и order на long tap), рабочий → повреждённое здание (repair на
   тапе) и обычный movement без регрессии.
+
+### rev-15a: комбинированный low терялся между query и gate
+- T2 rev15: rally-запрос вернул 0 и `smart native branch ... low=1`,
+  но `smart target ... low=0` и `tap unit ... smart_low=0 intent=2`
+  (снова point order). Причина: `dt_smart_query_candidate()` не
+  пробрасывал `low_out`, а `dt_smart_is_low()` пересчитывал low из
+  `(result, flag)`, где 0 — общий код rally/attack/repair.
+- Исправлено: `dt_smart_query_candidate(..., int *low_out)`,
+  `dt_smart_is_low()` использует готовый комбинированный ответ;
+  T0-аудит запрещает пересчёт.
+- T0 ok, debug APK собран и установлен (lastUpdateTime 23:13:26),
+  приложение запущено. T2: повторить здание → свой юнит.

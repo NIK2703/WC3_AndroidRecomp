@@ -3980,6 +3980,18 @@ def test_native_press_barrier() -> int:
     if ("wc3_dt_rally_is_low(" not in dt or
             "DT_FN_SMART_QUERY_GROUND" in dt):
         errors.append("rally policy is not wired to the unit-target query only")
+    # The combined low answer must reach the gesture policy.  Recomputing it
+    # from the branch (result, flag) inside dt_smart_is_low silently drops
+    # the concrete rally answer (result 0 is shared by attack/repair).
+    low_fn = dt.split("static int dt_smart_is_low(", 1)
+    if len(low_fn) != 2:
+        errors.append("smart low gate missing")
+    else:
+        block = low_fn[1].split("\n}\n", 1)[0]
+        if "&low)" not in block or "return low;" not in block:
+            errors.append("smart low gate ignores the query's combined answer")
+        if "wc3_dt_native_smart_is_low(result, flag)" in block:
+            errors.append("smart low gate recomputes the branch answer")
     if "dt_pick_source" in dt or "dt_smart_try_ghost" in dt:
         errors.append("opaque pick wrapper / ghost candidate probe still present")
 

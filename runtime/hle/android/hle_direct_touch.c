@@ -4351,10 +4351,12 @@ static int dt_native_smart_is_low(CPU *c, uint32_t selection,
 static int dt_smart_query_candidate(CPU *c, uint32_t selection,
                                     uint32_t target_unit,
                                     uint32_t *result_out,
-                                    uint32_t *flag_out)
+                                    uint32_t *flag_out,
+                                    int *low_out)
 {
     if (result_out) *result_out = 0;
     if (flag_out) *flag_out = 0;
+    if (low_out) *low_out = 0;
     if (!c || !selection || !target_unit ||
         !dt_guest_readable(target_unit, 0x250u)) return 0;
     DtSmartProbe probe;
@@ -4368,6 +4370,7 @@ static int dt_smart_query_candidate(CPU *c, uint32_t selection,
     if (!ok) return 0;
     if (result_out) *result_out = result;
     if (flag_out) *flag_out = flag;
+    if (low_out) *low_out = low;
     return 1;
 }
 
@@ -4444,10 +4447,15 @@ static int dt_smart_is_low(CPU *c, uint32_t selection,
      * low list. */
     uint32_t result = 0;
     uint32_t flag = 0;
-    if (!dt_smart_query_candidate(c, selection, target_unit, &result, &flag))
+    int low = 0;
+    if (!dt_smart_query_candidate(c, selection, target_unit, &result, &flag,
+                                  &low))
         return target_controllable;
 
-    const int low = wc3_dt_native_smart_is_low(result, flag);
+    /* The low answer comes from the single game query, which already
+     * combined the branch status with the concrete rally answer.  Do not
+     * recompute it from (result, flag): result 0 is shared by rally and by
+     * high-priority unit-target abilities. */
     dt_log("smart target controllable=%d unit=%08X result=%08X flag=%u low=%d",
            target_controllable, target_unit, result, flag, low);
     return low;
