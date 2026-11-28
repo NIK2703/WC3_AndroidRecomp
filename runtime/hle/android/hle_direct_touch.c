@@ -358,6 +358,27 @@
 /* DT_PLAYER_MANAGER (+0x28 local player id) -> 0x6F1E0EA0 -> player +0x34
  * is the live selection manager, the same chain the native handler uses. */
 #define DT_FN_PLAYER_BY_ID   0x6F1E0EA0u
+/* Native unit-smart resolution.  The left-click CUnit path L_6F3948B7 asks
+ * 0x6F6528C0(target) which query form applies, builds the descriptor with
+ * 0x6F6A2CA0, clears 0x6FD707E8, and passes 0 as the query's third
+ * argument.  A nonzero answer uses the descriptor query 0x6F293FB0; zero
+ * uses the per-unit query 0x6F293F10 with the target CUnit as the fourth
+ * argument.  The query only validates abilities; it does not issue the
+ * order. */
+#define DT_FN_SMART_PREP        0x6F0731A0u
+#define DT_FN_SMART_DESC_BUILD_UNIT 0x6F6A2CA0u
+#define DT_FN_SMART_TARGET_KIND 0x6F6528C0u
+#define DT_FN_SMART_QUERY_DESC  0x6F293FB0u
+#define DT_FN_SMART_QUERY_UNIT  0x6F293F10u
+#define DT_FN_SMART_LOCK        0x6F3774E0u
+#define DT_FN_SMART_UNLOCK      0x6F3760D0u
+#define DT_SMART_FLAG_GLOBAL    0x6FD707E8u
+#define DT_SMART_ORDER_GLOBAL   0x6FB77DDCu
+/* Low-list order ids.  Control owns only these two; the game decides
+ * whether the selection can resolve a smart order to either of them. */
+#define DT_SMART_ORDER_RALLY    0xD000Cu
+#define DT_SMART_DESC_SIZE      0x18u
+
 /* Non-group overlay bindings keep the original key-signal path. */
 #define DT_FN_KEY_SIGNAL     0x6F358940u
 #define DT_FN_SET_KEY_STATE  0x6F35A9F0u
@@ -4203,6 +4224,235 @@ static uint32_t dt_unit_type_id(uint32_t unit)
     return wc3_rd32g(unit + 0x30u);
 }
 
+/* Smart-order probe context.  The target descriptor and the two globals are
+ * read once per gesture and shared by the native branch query and the
+ * ability walk.  The descriptor is guest memory owned by the scratch arena;
+ * the caller must pair begin with end. */
+typedef struct {
+    uint32_t desc;
+    uint32_t order;
+    uint32_t player_id;
+    uint32_t target_unit;
+    uint32_t target_kind;
+} DtSmartProbe;
+
+/* Smart descriptors come from the game's own builders.  A left pick on a
+ * controllable target returns a CUnit, and the native left-click path builds
+ * its descriptor with 0x6F6A2CA0 (L_6F3948B7) before querying the selection.
+ * The opaque pick wrapper at CUnit+0x28 / pick+0x08 is not a ghost and must
+ * never be probed: rev 11 validated an arbitrary wrapper field, passed it to
+ * 0x6F21B730, and called through a non-code vtable.
+ */
+
+
+/* Build the target descriptor with the game's own CUnit builder.  The native
+ * left-click path calls 0x6F6528C0(target) to choose the query form, then
+ * 0x6F6A2CA0 to build the descriptor.  The query's third argument is always
+ * zero in that path: it is not the target holder and not a handle pair.
+ * Passing the target holder (rev 13) made every selected unit's order owner
+ * mismatch and the game returned 0xDD for every target. */
+static int dt_smart_probe_begin(CPU *c, uint32_t target_unit,
+                                DtSmartProbe *probe)
+{
+    if (probe) memset(probe, 0, sizeof *probe);
+    if (!c || !target_unit || !probe) return 0;
+    if (!dt_guest_readable(target_unit, 0x250u)) return 0;
+    if (!dt_guest_readable(DT_SMART_ORDER_GLOBAL, 4u) ||
+        !dt_guest_readable(DT_PLAYER_MANAGER, 4u)) return 0;
+    const uint32_t manager = wc3_rd32g(DT_PLAYER_MANAGER);
+    if (!manager || !dt_guest_readable(manager + 0x28u, 2u)) return 0;
+    probe->player_id = wc3_rd16g(manager + 0x28u);
+    probe->order = wc3_rd32g(DT_SMART_ORDER_GLOBAL);
+    probe->target_unit = target_unit;
+
+    /* L_6F3948B7 calls 0x6F6528C0(target) before building the descriptor.
+     * The answer selects the descriptor query or the per-unit query. */
+    probe->target_kind = dt_call_thiscall(c, target_unit,
+                                          DT_FN_SMART_TARGET_KIND, 0, NULL);
+
+    probe->desc = dt_scratch_alloc();
+    if (!probe->desc) return 0;
+    /* L_6F393058 runs 0x6F0731A0 before the descriptor builder and clears
+     * the branch flag before the query.  Match that order. */
+    const uint32_t prep = dt_call_thiscall(c, 0u, DT_FN_SMART_PREP, 0, NULL);
+    if (dt_guest_readable(DT_SMART_FLAG_GLOBAL, 4u))
+        wc3_wr32g(DT_SMART_FLAG_GLOBAL, 0u);
+
+    (void)dt_call_thiscall(c, probe->desc, DT_FN_SMART_DESC_BUILD_UNIT, 1,
+                           &target_unit);
+
+    dt_log("smart probe prep=%08X target=%08X desc=%08X order=%08X "
+           "player=%u kind=%u "
+           "fields=%08X,%08X,%08X,%08X,%08X,%08X",
+           prep, target_unit, probe->desc, probe->order, probe->player_id,
+           probe->target_kind,
+           wc3_rd32g(probe->desc + 0x00u), wc3_rd32g(probe->desc + 0x04u),
+           wc3_rd32g(probe->desc + 0x08u), wc3_rd32g(probe->desc + 0x0Cu),
+           wc3_rd32g(probe->desc + 0x10u), wc3_rd32g(probe->desc + 0x14u));
+    if (!dt_guest_readable(probe->desc, DT_SMART_DESC_SIZE)) {
+        dt_log("smart probe desc unreadable desc=%08X", probe->desc);
+        dt_scratch_free(probe->desc);
+        probe->desc = 0;
+        return 0;
+    }
+    return 1;
+}
+
+static void dt_smart_probe_end(DtSmartProbe *probe)
+{
+    if (!probe) return;
+    if (probe->desc) dt_scratch_free(probe->desc);
+    probe->desc = 0;
+}
+
+/*
+ * Ask the game to validate the concrete set-rally order against this
+ * selection.  The smart query result alone cannot separate rally from
+ * attack/repair: every accepted unit-target ability returns 0.  But
+ * CAbilityRally's query validator (vtable+0x250, 0x6F43B5F0) maps smart
+ * 0xD0003 to 0xD000C itself and passes an already concrete 0xD000C through
+ * unchanged, while other abilities reject it.  Result 0 therefore means the
+ * game resolves this selection's smart order as set rally.
+ *
+ * Control supplies only the low-list order id.  It does not classify the
+ * target, its abilities, its vtables or its rawcode.
+ */
+static int dt_native_rally_query_unit(CPU *c, uint32_t selection,
+                                      const DtSmartProbe *probe,
+                                      uint32_t *result_out)
+{
+    if (result_out) *result_out = 0;
+    if (!c || !selection || !probe || !probe->desc) return 0;
+    if (!dt_guest_readable(selection + DT_SELECTION_HEAD, 4u)) return 0;
+    if (!dt_guest_readable(DT_SMART_FLAG_GLOBAL, 4u)) return 0;
+    const uint32_t old_flag = wc3_rd32g(DT_SMART_FLAG_GLOBAL);
+    wc3_wr32g(DT_SMART_FLAG_GLOBAL, 0u);
+    (void)dt_call_thiscall(c, selection, DT_FN_SMART_LOCK, 0, NULL);
+    const uint32_t args[4] = { DT_SMART_ORDER_RALLY, probe->player_id,
+                               0u, probe->desc };
+    const uint32_t result = dt_call_thiscall(c, selection,
+                                             DT_FN_SMART_QUERY_DESC, 4, args);
+    (void)dt_call_thiscall(c, selection, DT_FN_SMART_UNLOCK, 0, NULL);
+    wc3_wr32g(DT_SMART_FLAG_GLOBAL, old_flag);
+    dt_log("rally native branch query=%08X arg=%08X result=%08X",
+           DT_FN_SMART_QUERY_DESC, probe->desc, result);
+    if (result_out) *result_out = result;
+    return 1;
+}
+
+static int dt_native_smart_is_low(CPU *c, uint32_t selection,
+                                  const DtSmartProbe *probe,
+                                  uint32_t *result_out, uint32_t *flag_out,
+                                  int *low_out);
+
+/* Ask the game to resolve the smart order against one candidate CUnit.
+ * The game owns the ability walk and returns the code; this helper only
+ * assembles the input descriptor and reads the branch flag back. */
+static int dt_smart_query_candidate(CPU *c, uint32_t selection,
+                                    uint32_t target_unit,
+                                    uint32_t *result_out,
+                                    uint32_t *flag_out)
+{
+    if (result_out) *result_out = 0;
+    if (flag_out) *flag_out = 0;
+    if (!c || !selection || !target_unit ||
+        !dt_guest_readable(target_unit, 0x250u)) return 0;
+    DtSmartProbe probe;
+    if (!dt_smart_probe_begin(c, target_unit, &probe)) return 0;
+    uint32_t result = 0;
+    uint32_t flag = 0;
+    int low = 0;
+    const int ok = dt_native_smart_is_low(c, selection, &probe, &result,
+                                          &flag, &low);
+    dt_smart_probe_end(&probe);
+    if (!ok) return 0;
+    if (result_out) *result_out = result;
+    if (flag_out) *flag_out = flag;
+    return 1;
+}
+
+/* Native unit-smart branch query.  This mirrors L_6F3948B7: the target kind
+ * selects either the descriptor query or the per-unit query, and both receive
+ * zero as the third argument.  The query locks itself; the outer lock matches
+ * the native path and keeps the target descriptor alive for the same window. */
+static int dt_native_smart_is_low(CPU *c, uint32_t selection,
+                                  const DtSmartProbe *probe,
+                                  uint32_t *result_out,
+                                  uint32_t *flag_out,
+                                  int *low_out)
+{
+    if (result_out) *result_out = 0;
+    if (flag_out) *flag_out = 0;
+    if (low_out) *low_out = 0;
+    if (!c || !selection || !probe || !probe->desc) return 0;
+    if (!dt_guest_readable(selection + DT_SELECTION_HEAD, 4u)) return 0;
+    if (!dt_guest_readable(DT_SMART_FLAG_GLOBAL, 4u)) return 0;
+    const uint32_t old_flag = wc3_rd32g(DT_SMART_FLAG_GLOBAL);
+    wc3_wr32g(DT_SMART_FLAG_GLOBAL, 0u);
+    (void)dt_call_thiscall(c, selection, DT_FN_SMART_LOCK, 0, NULL);
+    /* L_6F3948B7 passes zero as the third query argument in both branches.
+     * The descriptor query receives the descriptor as the fourth argument;
+     * the per-unit query receives the target CUnit instead. */
+    const uint32_t query_fn = probe->target_kind
+                                  ? DT_FN_SMART_QUERY_DESC
+                                  : DT_FN_SMART_QUERY_UNIT;
+    const uint32_t query_target = probe->target_kind
+                                      ? probe->desc
+                                      : probe->target_unit;
+    const uint32_t args[4] = { probe->order, probe->player_id,
+                               0u, query_target };
+    const uint32_t result = dt_call_thiscall(c, selection, query_fn,
+                                             4, args);
+    (void)dt_call_thiscall(c, selection, DT_FN_SMART_UNLOCK, 0, NULL);
+    const uint32_t flag = wc3_rd32g(DT_SMART_FLAG_GLOBAL);
+    wc3_wr32g(DT_SMART_FLAG_GLOBAL, old_flag);
+    const int branch_low = wc3_dt_native_smart_is_low(result, flag);
+
+    /* The branch result only says whether a unit-target ability accepted
+     * the smart order.  Result 0 is shared by rally, attack and repair, so
+     * ask the game with the concrete rally order id to tell them apart. */
+    uint32_t rally_result = 0;
+    const int rally_ok = dt_native_rally_query_unit(c, selection, probe,
+                                                    &rally_result);
+    const int rally_low = rally_ok && wc3_dt_rally_is_low(rally_result);
+    const int low = branch_low || rally_low;
+    dt_log("smart native branch kind=%u query=%08X arg=%08X "
+           "result=%08X flag=%u branch_low=%d rally=%08X rally_low=%d low=%d",
+           probe->target_kind, query_fn, query_target, result, flag,
+           branch_low, rally_result, rally_low, low);
+    if (result_out) *result_out = result;
+    if (flag_out) *flag_out = flag;
+    if (low_out) *low_out = low;
+    return 1;
+}
+
+/* Return the low/high answer from the game's own query on the target unit.
+ * The control does not classify the target, its links, abilities or orders:
+ * there is no gold_mine/transport/worker/repair/harvest fact model here.
+ * On a failed probe, fall back to the target's controllability only. */
+static int dt_smart_is_low(CPU *c, uint32_t selection,
+                           int selection_controlled, uint32_t target_unit,
+                           int target_controllable)
+{
+    if (!selection_controlled) return 0;
+    if (!selection || !target_unit) return target_controllable;
+    if (!dt_selection_nonempty(c, selection)) return target_controllable;
+
+    /* The native builder consumes the validated unit holder.  The control
+     * does not classify the target or its links: it asks the game about the
+     * same object the native click path uses and maps the answer through the
+     * low list. */
+    uint32_t result = 0;
+    uint32_t flag = 0;
+    if (!dt_smart_query_candidate(c, selection, target_unit, &result, &flag))
+        return target_controllable;
+
+    const int low = wc3_dt_native_smart_is_low(result, flag);
+    dt_log("smart target controllable=%d unit=%08X result=%08X flag=%u low=%d",
+           target_controllable, target_unit, result, flag, low);
+    return low;
+}
+
 static void dt_clear_selection(CPU *c, const DtContext *ctx)
 {
     const uint32_t selection = dt_selection(c, ctx);
@@ -4824,6 +5074,7 @@ static uint32_t dt_order_ground(CPU *c, const DtContext *ctx,
     return dt_call_thiscall(c, ctx->mode, DT_FN_GROUND_ORDER, 2, args);
 }
 
+
 /*
  * Build the same CGhostSpriteClickEvent OnSelect builds for a unit, then let
  * the native dispatcher validate the target and issue the smart order.  The
@@ -5015,8 +5266,8 @@ static DtOrderResult dt_smart_order_at(CPU *c, const DtContext *ctx,
  * wc3_dt_unit_gesture_policy():
  *   - an ordinary controllable unit/building takes the smart order through
  *     dt_smart_order_at();
- *   - a controllable exception target (gold mine, transport, zeppelin, air
- *     barge) or an uncontrollable CUnit selects with the native left click;
+ *   - a target whose game smart order resolves low (low list: move/rally)
+ *     or an uncontrollable CUnit selects with the native left click;
  *   - terrain keeps the rev 10 long-tap attack-move;
  *   - a non-unit object/decoration stays on the smart-order leg because it
  *     is not a selectable CUnit target.
@@ -5067,15 +5318,15 @@ static DtOrderResult dt_long_tap_at(CPU *c, const DtContext *ctx,
         if (unit) {
             const int target_controllable = dt_unit_controlled(c, unit);
             const uint32_t target_type = dt_unit_type_id(unit);
-            const int target_tap_order =
-                wc3_dt_unit_type_tap_order(target_type);
-            const int intent = wc3_dt_long_tap_unit_intent(
-                1, target_controllable, target_tap_order);
+            const int smart_low = dt_smart_is_low(
+                c, dt_selection(c, ctx), 1, unit, target_controllable);
+            const int intent =
+                wc3_dt_long_tap_unit_intent(1, smart_low);
             dt_log("long-tap unit object=%08X unit=%08X "
                    "target_type=%08X target_controlled=%d "
-                   "target_tap_order=%d intent=%d",
+                   "smart_low=%d intent=%d",
                    object, unit, target_type, target_controllable,
-                   target_tap_order, intent);
+                   smart_low, intent);
             if (intent == WC3_DT_INTENT_SELECT_UNIT) {
                 dt_native_press_deferred(ev, 0);
                 dt_release_object(c, unit);
@@ -5156,26 +5407,28 @@ static void dt_tap(CPU *c, const DtContext *ctx, const Wc3DirectTouchEvent *ev,
     if (r == WC3_DT_PICK_OBJECT) {
         const uint32_t unit = dt_validate_unit(c, object, unit_out);
         const int is_unit = unit != 0;
-        const int target_controllable = dt_unit_controlled(c, unit);
+        const int target_controllable =
+            is_unit ? dt_unit_controlled(c, unit) : 0;
         const uint32_t target_type =
             is_unit ? dt_unit_type_id(unit) : 0u;
-        const int target_tap_order =
-            wc3_dt_unit_type_tap_order(target_type);
+        const int smart_low = is_unit
+            ? dt_smart_is_low(c, dt_selection(c, ctx), controlled, unit,
+                              target_controllable)
+            : 0;
         const int intent = wc3_dt_field_tap_intent(
-            WC3_DT_PICK_OBJECT, is_unit, is_unit, controlled,
-            target_controllable, target_tap_order);
+            WC3_DT_PICK_OBJECT, is_unit, is_unit, controlled, smart_low);
         dt_log("tap unit object=%08X unit=%08X is_unit=%d "
                "target_type=%08X target_controlled=%d "
-               "target_tap_order=%d intent=%d",
+               "smart_low=%d intent=%d",
                object, unit, is_unit, target_type, target_controllable,
-               target_tap_order, intent);
+               smart_low, intent);
 #if WC3_DEBUG && WC3_DEBUG_INPUT
         if (g_map_contacts > 0 && g_map_contacts <= DT_MAP_AUDIT_CONTACTS) {
             dt_log("map-tap#%u pick object=%08X unit=%08X type=%08X "
                    "intent=%d controlled=%d target_controlled=%d "
-                   "target_tap_order=%d", g_map_contacts, object, unit,
+                   "smart_low=%d", g_map_contacts, object, unit,
                    target_type, intent, controlled, target_controllable,
-                   target_tap_order);
+                   smart_low);
         }
 #endif
         switch (intent) {
@@ -5220,7 +5473,7 @@ static void dt_tap(CPU *c, const DtContext *ctx, const Wc3DirectTouchEvent *ev,
 
     if (r == WC3_DT_PICK_TERRAIN) {
         const int intent = wc3_dt_field_tap_intent(WC3_DT_PICK_TERRAIN, 0, 0,
-                                                   controlled, 0, 0);
+                                                   controlled, 0);
         dt_log("tap terrain r=2 controlled=%d intent=%d world=%08X,%08X",
                controlled, intent, at.wx, at.wy);
         if (intent == WC3_DT_INTENT_ORDER_GROUND) {
@@ -6719,8 +6972,9 @@ static void dt_camera_pan_apply(CPU *c, const DtContext *ctx,
  * rectangle.  The recognizer emits BEGIN at the configured long-press
  * deadline and END on release.
  *
- * If the target's long-tap leg is SELECT_UNIT (gold mine/transport or an
- * uncontrollable CUnit), the executor starts the native LMB at BEGIN.  A
+ * If the target's long-tap leg is SELECT_UNIT (the game smart order resolves
+ * low, or the CUnit is uncontrollable), the executor starts the native LMB
+ * at BEGIN.  A
  * stationary release selects that target; a move extends the native
  * selection rectangle immediately.  Ordinary long tap and long-tap drag are
  * therefore one action with no drag-threshold wait.
@@ -6815,18 +7069,17 @@ static int dt_long_tap_select_ready(CPU *c, const DtContext *ctx,
         if (unit) {
             const int target_controllable = dt_unit_controlled(c, unit);
             const uint32_t target_type = dt_unit_type_id(unit);
-            const int target_tap_order =
-                wc3_dt_unit_type_tap_order(target_type);
             /* Called only from the dt_smart_order_ready() branch, so the
              * live selection is controlled.  The policy still receives the
              * explicit flag rather than a hidden unit-type condition. */
-            select = wc3_dt_long_tap_unit_intent(
-                         1, target_controllable, target_tap_order) ==
+            const int smart_low = dt_smart_is_low(
+                c, dt_selection(c, ctx), 1, unit, target_controllable);
+            select = wc3_dt_long_tap_unit_intent(1, smart_low) ==
                      WC3_DT_INTENT_SELECT_UNIT;
             dt_log("long-tap-select-ready unit=%08X type=%08X "
-                   "controlled=%d tap_order=%d select=%d",
+                   "controlled=%d smart_low=%d select=%d",
                    unit, target_type, target_controllable,
-                   target_tap_order, select);
+                   smart_low, select);
             dt_release_object(c, unit);
         }
     }

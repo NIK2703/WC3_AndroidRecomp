@@ -3900,29 +3900,93 @@ def test_native_press_barrier() -> int:
         attack = block.find("WC3_DT_ORDER_ROUTE_ATTACK_MOVE")
         if route < 0 or attack < 0 or route > attack:
             errors.append("smart-order executor bypasses wc3_dt_order_route")
-    # The tap exception must read the same CUnit+0x30 rawcode that native
-    # GetUnitTypeId returns, classify it before the intent call, and feed the
-    # result into the single field-tap decision point.
+    # The tap must ask the game's smart-order query before the single
+    # field-tap decision point, not classify the target from a rawcode
+    # exception list.  The rawcode helper must be gone from both the
+    # executor and the pure header.
     tap_fn = dt.split("static void dt_tap(", 1)
     if len(tap_fn) != 2:
         errors.append("tap executor missing")
     else:
         block = tap_fn[1].split("\n}\n", 1)[0]
         validate = block.find("dt_validate_unit(c, object, unit_out)")
-        type_read = block.find("dt_unit_type_id(unit)")
-        type_rule = block.find("wc3_dt_unit_type_tap_order(target_type)")
+        classify = block.find("dt_smart_is_low(")
         intent = block.find("wc3_dt_field_tap_intent(")
-        if (min(validate, type_read, type_rule, intent) < 0 or
-                not (validate < type_read < type_rule < intent)):
-            errors.append("tap executor bypasses the unit-type exception")
-    if dt.find("wc3_rd32g(unit + 0x30u)") < 0:
-        errors.append("unit-type rawcode is not read from CUnit+0x30")
+        if (min(validate, classify, intent) < 0 or
+                not (validate < classify < intent)):
+            errors.append("tap executor bypasses the smart-order classifier")
+    if "wc3_dt_unit_type_tap_order" in dt:
+        errors.append("rawcode tap-order exception still present")
 
-    # Long tap consumes the same tap/long policy as tap.  Ordinary
-    # controllable units order; the gold-mine/transport exception and an
-    # uncontrollable CUnit select.  A non-unit object is not a selectable
-    # CUnit target and stays on the smart-order leg.  The target type must be
-    # classified at the hold point before the policy call.
+    # The control must not classify the target or enumerate abilities.
+    # The game's own query is the only resolver; these legacy probes must
+    # stay deleted.
+    for token in ("dt_unit_ability_flags(", "dt_smart_source_facts(",
+                  "dt_smart_target_facts(", "dt_collect_smart_sources(",
+                  "wc3_dt_smart_unit_class(", "manual_low", "gold_mine",
+                  "transport", "DT_VT_ABILITY_", "DT_ABILITY_"):
+        if token in dt:
+            errors.append(
+                f"legacy target/ability classifier still present: {token}")
+
+    # The CUnit descriptor must be built by the game's own 0x6F6A2CA0
+    # builder from the validated CUnit.  The opaque pick wrapper at
+    # CUnit+0x28 / pick+0x08 is not a ghost; probing its fields and validating
+    # them as ghosts crashed rev 11.  L_6F3948B7 asks 0x6F6528C0(target)
+    # which query form applies and passes zero as the third query argument;
+    # the target holder is not the link.
+    probe_fn = dt.split("static int dt_smart_probe_begin(", 1)
+    if len(probe_fn) != 2:
+        errors.append("smart probe builder missing")
+    else:
+        block = probe_fn[1].split("\n}\n", 1)[0]
+        if "DT_FN_SMART_DESC_BUILD_UNIT" not in block:
+            errors.append("smart probe does not call the native CUnit builder")
+        if ("DT_FN_SMART_TARGET_KIND" not in block or
+                "target_kind" not in block):
+            errors.append("smart probe does not resolve the native query form")
+        if "DT_FN_SMART_TARGET_LINK" in block or "target_link" in block:
+            errors.append("smart probe still uses the target holder as link")
+        for token in ("dt_smart_try_ghost", "target_source", "source_ok",
+                      "dt_pick_source", "ghost_offs"):
+            if token in block:
+                errors.append(f"smart probe still probes ghost fields: {token}")
+    query_fn = dt.split("static int dt_native_smart_is_low(", 1)
+    if len(query_fn) != 2:
+        errors.append("native smart query missing")
+    else:
+        block = query_fn[1].split("\n}\n", 1)[0]
+        if "probe->target_kind" not in block:
+            errors.append("native smart query ignores the target query form")
+        if ("DT_FN_SMART_QUERY_DESC" not in block or
+                "DT_FN_SMART_QUERY_UNIT" not in block):
+            errors.append("native smart query does not use both native forms")
+        if "probe->target_link" in block or "DT_FN_SMART_TARGET_LINK" in block:
+            errors.append("native smart query still passes the target link")
+
+    # The branch result alone cannot separate rally from other accepted
+    # unit-target abilities.  The executor must ask the game again with the
+    # concrete rally order id and consume the pure rally predicate before
+    # the unit gesture policy is chosen.  Terrain must stay on its own leg.
+    rally_fn = dt.split("static int dt_native_rally_query_unit(", 1)
+    if len(rally_fn) != 2:
+        errors.append("concrete rally query missing")
+    else:
+        block = rally_fn[1].split("\n}\n", 1)[0]
+        for token in ("DT_SMART_ORDER_RALLY", "DT_FN_SMART_QUERY_DESC",
+                      "DT_FN_SMART_LOCK", "DT_FN_SMART_UNLOCK"):
+            if token not in block:
+                errors.append(f"rally query missing native call: {token}")
+    if ("wc3_dt_rally_is_low(" not in dt or
+            "DT_FN_SMART_QUERY_GROUND" in dt):
+        errors.append("rally policy is not wired to the unit-target query only")
+    if "dt_pick_source" in dt or "dt_smart_try_ghost" in dt:
+        errors.append("opaque pick wrapper / ghost candidate probe still present")
+
+    # Long tap consumes the same tap/long policy as tap.  The smart class,
+    # not a rawcode exception, chooses whether a stationary hold selects or
+    # orders.  A non-unit object is not a selectable CUnit target and stays
+    # on the smart-order leg.
     long_fn = dt.split("static DtOrderResult dt_long_tap_at", 1)
     if len(long_fn) != 2:
         errors.append("long-tap executor missing")
@@ -3930,19 +3994,15 @@ def test_native_press_barrier() -> int:
         block = long_fn[1].split("\n}\n", 1)[0]
         validate = block.find("dt_validate_unit(c, object, unit_out)")
         controlled = block.find("dt_unit_controlled(c, unit)")
-        type_read = block.find("dt_unit_type_id(unit)")
-        type_rule = block.find("wc3_dt_unit_type_tap_order(target_type)")
+        classify = block.find("dt_smart_is_low(")
         intent = block.find("wc3_dt_long_tap_unit_intent(")
-        intent_args = block.find("target_controllable, target_tap_order",
-                                 max(intent, 0))
         select = block.find("dt_native_press_deferred(ev, 0)",
                             max(intent, 0))
         order = block.find(
             "dt_smart_order_at(c, ctx, ev, width, height, 1)")
-        if (min(validate, controlled, type_read, type_rule, intent,
-                intent_args, select, order) < 0
-                or not (validate < controlled < type_read < type_rule
-                        < intent < intent_args < select < order)):
+        if (min(validate, controlled, classify, intent, select, order) < 0
+                or not (validate < controlled < classify < intent
+                        < select < order)):
             errors.append("long-tap executor bypasses the tap/long policy")
         # The unit policy is only valid for a validated CUnit.  A non-unit
         # decoration must fall through to the smart-order leg; an `is_unit`
@@ -3972,10 +4032,11 @@ def test_native_press_barrier() -> int:
     else:
         block = probe_fn[1].split("\n}\n", 1)[0]
         validate = block.find("dt_validate_unit(c, at.object, unit_out)")
+        classify = block.find("dt_smart_is_low(")
         intent = block.find("wc3_dt_long_tap_unit_intent(")
         select = block.find("WC3_DT_INTENT_SELECT_UNIT", max(intent, 0))
-        if (min(validate, intent, select) < 0 or
-                not (validate < intent < select)):
+        if (min(validate, classify, intent, select) < 0 or
+                not (validate < classify < intent < select)):
             errors.append("long-tap select probe bypasses the CUnit policy")
 
     end_fn = dt.split("static void dt_field_select_end", 1)
@@ -4072,6 +4133,23 @@ def test_direct_touch_wiring() -> int:
         .read_text(encoding="utf-8", errors="replace")
         .replace("\r\n", "\n"))
     errors: list[str] = []
+
+    # The pure rule must expose the game branch predicate and the gesture
+    # policies; the old fact model/classifier and the rawcode exception
+    # must not come back.
+    for token in ("wc3_dt_native_smart_is_low", "wc3_dt_rally_is_low",
+                  "wc3_dt_field_tap_intent",
+                  "wc3_dt_long_tap_unit_intent"):
+        if token not in intent:
+            errors.append(f"smart-order pure rule missing: {token}")
+    for token in ("wc3_dt_smart_unit_class", "Wc3DtSmartTargetFacts",
+                  "Wc3DtSmartSourceFacts", "gold_mine", "transport",
+                  "manual_low"):
+        if token in intent:
+            errors.append(
+                f"legacy target classifier still in the pure header: {token}")
+    if "wc3_dt_unit_type_tap_order" in intent:
+        errors.append("rawcode tap-order exception still in the pure header")
 
     def function_body(marker: str) -> str:
         start = dt.rfind(marker)
@@ -4189,7 +4267,7 @@ def test_direct_touch_wiring() -> int:
         require_order(
             long_tap,
             ("dt_pick_at_prepare(", "dt_pick_at_execute(c, ctx, 1u, &at)",
-             "wc3_dt_unit_type_tap_order(target_type)",
+             "dt_smart_is_low(",
              "wc3_dt_long_tap_unit_intent",
              "dt_smart_order_at(c, ctx, ev, width, height, 1)"),
             "long tap")

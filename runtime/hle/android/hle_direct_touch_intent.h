@@ -241,34 +241,6 @@ typedef enum {
 } Wc3DtTapIntent;
 
 /*
- * Unit-type rawcodes are big-endian FourCC dwords: the high byte is the
- * first character, so 'egol' is 0x65676F6C.  Native GetUnitTypeId
- * (0x6F2040C0) returns this dword from CUnit+0x30.
- */
-#define WC3_DT_RAWCODE(a, b, c, d) \
-    (((uint32_t)(a) << 24) | ((uint32_t)(b) << 16) | \
-     ((uint32_t)(c) << 8) | (uint32_t)(d))
-
-#define WC3_DT_UNIT_TYPE_ENTANGLED_GOLD_MINE \
-    WC3_DT_RAWCODE('e', 'g', 'o', 'l')
-#define WC3_DT_UNIT_TYPE_HAUNTED_GOLD_MINE \
-    WC3_DT_RAWCODE('u', 'g', 'o', 'l')
-#define WC3_DT_UNIT_TYPE_HUMAN_TRANSPORT \
-    WC3_DT_RAWCODE('h', 'b', 'o', 't')
-#define WC3_DT_UNIT_TYPE_ORC_TRANSPORT \
-    WC3_DT_RAWCODE('o', 'b', 'o', 't')
-#define WC3_DT_UNIT_TYPE_UNDEAD_TRANSPORT \
-    WC3_DT_RAWCODE('u', 'b', 'o', 't')
-#define WC3_DT_UNIT_TYPE_NEUTRAL_TRANSPORT \
-    WC3_DT_RAWCODE('n', 'b', 'o', 't')
-#define WC3_DT_UNIT_TYPE_NIGHT_ELF_TRANSPORT \
-    WC3_DT_RAWCODE('e', 't', 'r', 's')
-#define WC3_DT_UNIT_TYPE_UNDEAD_AIR_BARGE \
-    WC3_DT_RAWCODE('u', 'a', 'r', 'b')
-#define WC3_DT_UNIT_TYPE_GOBLIN_ZEPPELIN \
-    WC3_DT_RAWCODE('n', 'z', 'e', 'p')
-
-/*
  * Warcraft III 1.27 has twelve playable player slots, 0..11.  Slots 12..15
  * are the neutral players (Passive/Hostile/Victim/Extra).  A neutral unit
  * can be selected, but it is not an order source for the local player.
@@ -290,68 +262,50 @@ static inline int wc3_dt_selection_can_order(uint32_t owner,
 }
 
 /*
- * Target types whose tap must use the native right-click smart order even
- * when the target itself is controllable.  This is also the exception class
- * whose tap/long pair is swapped: tap orders, long tap selects.  The pair
- * itself is built by wc3_dt_unit_gesture_policy().  These are the base-game
- * rawcodes from Units\UnitData.slk and Units\UnitAbilities.slk:
- *   egol Entangled Gold Mine, ugol Haunted Gold Mine,
- *   hbot/obot/ubot/nbot/etrs transport ships,
- *   nzep Goblin Zeppelin, uarb Undead air barge.
- * The neutral gold mine ngol is intentionally absent: it is not
- * controllable, so tap already orders through the uncontrollable-target leg
- * and long tap selects.
- * A custom map can clone these units under new rawcodes; an ability-based
- * check (Aegm/Abgm/Acar) is possible but not proven yet.  Keep this decision
- * pure so T0 can lock the list without a guest image.
+ * Native unit-smart branch.  The game is the only resolver: the control
+ * does not classify the target, its abilities or the order.  The native
+ * handler 0x6F393058 clears 0x6FD707E8, calls the selection-wide query
+ * 0x6F293FB0, then:
+ *
+ *   result == 0                          -> ability order (high)
+ *   result != 0, flag == 0               -> ground path (low)
+ *   result != 0, flag != 0, result < 0xDC  -> ability order (high)
+ *   result != 0, flag != 0, result >= 0xDC -> unit target, no ability (low)
+ *
+ * 0xDC is the unit-target marker, not an accepted ability; 0xDD is the
+ * ground-move code.  The flag only explains why the native unit path was
+ * taken.  The low-priority list remains move 0xD0012 and rally 0xD000C.
  */
-static inline int wc3_dt_unit_type_tap_order(uint32_t type_id)
+static inline int wc3_dt_native_smart_is_low(uint32_t result, uint32_t flag)
 {
-    switch (type_id) {
-    case WC3_DT_UNIT_TYPE_ENTANGLED_GOLD_MINE:
-    case WC3_DT_UNIT_TYPE_HAUNTED_GOLD_MINE:
-    case WC3_DT_UNIT_TYPE_HUMAN_TRANSPORT:
-    case WC3_DT_UNIT_TYPE_ORC_TRANSPORT:
-    case WC3_DT_UNIT_TYPE_UNDEAD_TRANSPORT:
-    case WC3_DT_UNIT_TYPE_NEUTRAL_TRANSPORT:
-    case WC3_DT_UNIT_TYPE_NIGHT_ELF_TRANSPORT:
-    case WC3_DT_UNIT_TYPE_UNDEAD_AIR_BARGE:
-    case WC3_DT_UNIT_TYPE_GOBLIN_ZEPPELIN:
-        return 1;
-    default:
-        return 0;
-    }
+    return result != 0u && (flag == 0u || result >= 0xDCu);
 }
 
 /*
- * Tap/long-tap policy for a unit target.  This pair is the only place that
- * decides whether the two gestures are direct or swapped:
+ * The branch result cannot tell rally apart from other accepted unit-target
+ * abilities: all of them return 0.  Re-asking the game with the concrete
+ * rally order id gives a separate answer; 0 means the game resolves the
+ * smart order as set rally (the low list) and every other code leaves the
+ * branch answer unchanged.  The unit-target gesture policy is the only
+ * consumer: terrain keeps its own tap-order / long-tap-attack-move layout.
+ */
+static inline int wc3_dt_rally_is_low(uint32_t result)
+{
+    return result == 0u;
+}
+
+/*
+ * Tap/long-tap policy for a unit target.  `smart_is_low` is the game's
+ * selection-wide answer (1 = low-priority move/rally, 0 = high):
  *
- *   controlled selection? | target kind                | tap    | long tap
- *   no                    | any                        | select | select
- *   yes                   | controllable exception     | order  | select
- *   yes                   | controllable ordinary      | select | order
- *   yes                   | uncontrollable             | order  | select
+ *   controlled selection? | smart_is_low | tap    | long tap
+ *   no                    | any          | select | select
+ *   yes                   | low          | select | order
+ *   yes                   | high/unknown | order  | select
  *
- * With a controlled selection every unit target therefore has exactly one
- * selection and one order gesture.  Only the ordinary controllable class is
- * the direct pair; the exception and uncontrollable classes are swapped.
- * Without a controlled selection there is no order source, so both gestures
- * select/clear.  Rev 12 changed the ordinary long tap from select to order;
- * rev 13 changed the uncontrollable long tap from order to select so the
- * pair never loses either action.
- *
- * `target_tap_order` marks the controllable exception class (gold mine,
- * transport, zeppelin, air barge).  Their tap is the native right-click
- * order, so the long tap is the selection gesture.  An ordinary own unit is
- * the direct pair: tap selects, long tap orders.  Callers consume exactly
- * one field; no second condition is allowed in the executor.
- *
- * `target_controllable` is the owner-gated native 0x6F66EC60 result for the
- * CUnit under the finger: the native predicate plus playable owner 0..11.
- * `selection_controlled` uses the same gate for the primary.  An
- * uncontrollable target (hostile, neutral, or an ally without shared
- * control) keeps the smart order on tap and uses long tap to select it.
+ * With a controlled selection every target has exactly one selection and
+ * one order gesture.  The executor consumes exactly one field; no second
+ * condition is allowed there.
  */
 typedef struct {
     Wc3DtTapIntent tap;
@@ -359,20 +313,16 @@ typedef struct {
 } Wc3DtUnitGesturePolicy;
 
 static inline Wc3DtUnitGesturePolicy wc3_dt_unit_gesture_policy(
-    int selection_controlled, int target_controllable, int target_tap_order)
+    int selection_controlled, int smart_is_low)
 {
     Wc3DtUnitGesturePolicy policy;
     if (!selection_controlled) {
-        /* No order source: both gestures are selection/clear. */
         policy.tap = WC3_DT_INTENT_SELECT_UNIT;
         policy.long_tap = WC3_DT_INTENT_SELECT_UNIT;
-    } else if (target_controllable && !target_tap_order) {
-        /* Ordinary controllable target: direct pair. */
+    } else if (smart_is_low) {
         policy.tap = WC3_DT_INTENT_SELECT_UNIT;
         policy.long_tap = WC3_DT_INTENT_ORDER_UNIT;
     } else {
-        /* Exception or uncontrollable target: swapped pair.  Long tap is
-         * the selection gesture, so both actions stay available. */
         policy.tap = WC3_DT_INTENT_ORDER_UNIT;
         policy.long_tap = WC3_DT_INTENT_SELECT_UNIT;
     }
@@ -381,23 +331,18 @@ static inline Wc3DtUnitGesturePolicy wc3_dt_unit_gesture_policy(
 
 /* Tap leg.  Kept as the named entry point for wc3_dt_field_tap_intent(). */
 static inline Wc3DtTapIntent wc3_dt_tap_unit_intent(
-    int selection_controlled, int target_controllable,
-    int target_tap_order)
+    int selection_controlled, int smart_is_low)
 {
-    return wc3_dt_unit_gesture_policy(selection_controlled,
-                                      target_controllable,
-                                      target_tap_order).tap;
+    return wc3_dt_unit_gesture_policy(selection_controlled, smart_is_low).tap;
 }
 
-/* Long-tap leg.  The policy, not a second controllable test, decides
- * whether a stationary hold selects or orders. */
+/* Long-tap leg.  The policy, not a second condition, decides whether a
+ * stationary hold selects or orders. */
 static inline Wc3DtTapIntent wc3_dt_long_tap_unit_intent(
-    int selection_controlled, int target_controllable,
-    int target_tap_order)
+    int selection_controlled, int smart_is_low)
 {
     return wc3_dt_unit_gesture_policy(selection_controlled,
-                                      target_controllable,
-                                      target_tap_order).long_tap;
+                                      smart_is_low).long_tap;
 }
 
 /*
@@ -409,6 +354,8 @@ static inline Wc3DtTapIntent wc3_dt_long_tap_unit_intent(
  * With a controlled selection every non-unit object and the terrain become
  * the right-click analogue, so the executor re-picks with the right button
  * and lets the native handler resolve the decoration or ground target.
+ * Terrain keeps the right-click order on tap and the legacy attack-move on
+ * long tap: the low-list layout switch applies only to a CUnit target.
  */
 static inline Wc3DtTapIntent wc3_dt_tap_intent(int pick_result,
                                                int validated_object,
@@ -435,13 +382,10 @@ static inline Wc3DtTapIntent wc3_dt_tap_intent(int pick_result,
  */
 static inline Wc3DtTapIntent wc3_dt_field_tap_intent(
     int pick_result, int validated_object, int is_unit,
-    int selection_controlled, int target_controllable,
-    int target_tap_order)
+    int selection_controlled, int smart_is_low)
 {
     if (pick_result == WC3_DT_PICK_OBJECT && validated_object && is_unit)
-        return wc3_dt_tap_unit_intent(selection_controlled,
-                                      target_controllable,
-                                      target_tap_order);
+        return wc3_dt_tap_unit_intent(selection_controlled, smart_is_low);
     return wc3_dt_tap_intent(pick_result, validated_object, is_unit,
                              selection_controlled);
 }

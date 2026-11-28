@@ -1849,6 +1849,8 @@ distcc auto: `workers=pc local=7 remote=4 jobs=11`; the unavailable
 - Pager растянут на всю ширину; горизонтальные отступы 24dp оставлены у
   шапки, вкладок и содержимого страниц, чтобы элементы не липли к краям.
 - «Непрозрачность элементов управления» поднята в начало «Управления».
+- Кнопки «Установить ZIP»/«Удалить»: auto-size 10–13sp, `maxLines=1`,
+  padding 10dp — длинная подпись не переносится и не ломает центровку.
 - Сборка не запускалась; T2 не проверялся. При следующей сборке проверить
   свайп и тапы вкладок, сохранение настроек на всех трёх страницах,
   видимость grid/gesture-групп и поведение при повороте.
@@ -2050,3 +2052,382 @@ distcc auto: `workers=pc local=7 remote=4 jobs=11`; the unavailable
   подгруппе оставляет весь отряд и подсвечивает подгруппу (`grid-switch`
   без `grid-select`); повторный тап по той же ячейке выбирает один юнит
   (`grid-select`); drag по сетке переключает подгруппы.
+
+## 2026-11-28: дизайн политики tap/long-tap по смарт-приказу
+
+- Написан `docs/research/SMART_ORDER_GESTURE_POLICY_2026-11-28.md`
+  (rev 1, `proposed`, не норма). Это дизайн, код не менялся.
+- Правило: low-priority только move (`0xD0012`) и set rally
+  (`0xD000C`). Если смарт-приказ выделения по цели тапа резолвится в
+  low — tap select / long order; иначе tap order / long select; без
+  подконтрольного выделения оба жеста select/clear.
+- Текущее rawcode-исключение `egol/ugol/hbot/obot/ubot/nbot/etrs/nzep/
+  uarb` заменяется факт-классификатором: hostile, gold_mine,
+  transport, damaged+mechanical, item, tree, а также source-факты
+  move/attack/harvest/repair/rally/inventory/building. Агрегат:
+  high, если хотя бы один выбранный юнит резолвит high; low только
+  если все low; unknown = high.
+- Доказательная база: ability-list walk `CUnit+0x1DC`/`0x6F061320`,
+  next `+0x24` (тот же walk, что в `0x6F69E040`); vtables
+  `CAbilityMove/Attack/Harvest/Repair/Rally/Inventory/GoldMine/
+  CargoHold`; mechanical `[CUnit+0x248] & 0x10`; building
+  `0x6F68C190(unit, 0)`; life/max life через `0x6F687270`; hostility
+  через alliance mask `0x6F25BA40`/`0x6F056A40`; нативный
+  selection-wide query `0x6F293FB0` — не Order ID resolver, поэтому
+  нужен собственный классификатор.
+- Рекомендация: этап 1 — только unit-цели (закрывает текущее
+  исключение); этап 2 — ground (буквальное правило меняет tap move →
+  select и long attack-move → smart move, нужно отдельное решение);
+  этап 3 — non-unit объекты (нужен контракт «select» для item/дерева).
+- Fallback при неудачной пробе — `target_controllable` (ordinary/
+  uncontrollable), с логом `facts=0`; rawcode-список в продакшн-путь
+  не возвращается.
+- Документ добавлен в `docs/README.md`. На момент записи T0/T2 не
+  запускались, исходники не менялись. Обновление: этап 1 реализован,
+  см. следующую запись.
+
+## 2026-11-28: этап 1 политики tap/long-tap по смарт-приказу (source-only)
+
+- Реализован этап 1: для целей-юнитов решение принимается по фактам
+  смарт-приказа, rawcode-исключение `egol/ugol/транспорты` удалено из
+  продакшн-пути.
+- `runtime/hle/android/hle_direct_touch_intent.h`: добавлены
+  `Wc3DtSmartTargetKind`, `Wc3DtSmartClass`, `Wc3DtSmartSourceFacts`,
+  `Wc3DtSmartTargetFacts`, `wc3_dt_smart_unit_class()`,
+  `wc3_dt_smart_is_low()`; политика
+  `wc3_dt_unit_gesture_policy(selection_controlled, smart_is_low)`;
+  обёртки `wc3_dt_tap_unit_intent()`, `wc3_dt_long_tap_unit_intent()`,
+  `wc3_dt_field_tap_intent()` переведены на 5 аргументов. Rawcode-
+  макросы и `wc3_dt_unit_type_tap_order()` удалены.
+- `runtime/hle/android/hle_direct_touch.c`: добавлены
+  `dt_unit_ability_flags()` (walk `CUnit+0x1DC` → `0x6F061320`, next
+  `+0x24`, vtable `[ability]`), `dt_player_is_enemy()` (manager →
+  local player → `0x6F25BA40` → `0x6F056A40(alliance+0x38)` → bit
+  owner slot `CUnit+0x58`), `dt_unit_damaged()` (`0x6F687270`,
+  state 0/1), `dt_smart_source_facts()`, `dt_smart_target_facts()`,
+  `dt_collect_smart_sources()` (`selection+0x1F4`, unit `+8`, next
+  `+4`, cap 40, только `controlled=1`), `dt_smart_is_low()`.
+  `dt_tap()`, `dt_long_tap_at()`, `dt_long_tap_select_ready()`
+  вызывают `dt_smart_is_low()` и новую политику.
+- Gold-harvest отделён от lumber-only: `CAbilityHarvest`,
+  `CAbilityAcolyteHarvest`, `CAbilityWispHarvest` дают
+  `has_gold_harvest`; `CAbilityHarvestLumber` — только
+  `has_harvest`. Ghoul на руднике теперь low.
+- Neutral Passive (slot 12) рудник/транспорт обрабатывается до hostile:
+  нейтральный `ngol` + рабочий → harvest (high), нейтральный транспорт
+  + подвижный → board (high); вражеский (player-owned) остаётся в
+  hostile-ветке.
+- Tree: рабочий harvest, боец attack; tree без harvest и без attack —
+  move (low).
+- Нечитаемая ability-цепь или `GetUnitState` — не «нет способностей»,
+  а fallback `target_controllable`; добавлен sentinel
+  `DT_ABILITY_INVALID`.
+- Fallback при нечитаемых фактах — `smart_is_low =
+  target_controllable`; rawcode-список не возвращается. Ground и
+  non-unit объекты не тронуты (этапы 2/3 остаются отдельными
+  решениями).
+- Лог: `smart target hostile=… neutral=… gold=… transport=…
+  damaged=… mechanical=… sources=… low=…`.
+- T0: `direct_touch` — ok; `direct_touch_wiring` — ok;
+  `native_press_barrier` — ok; объект `hle_direct_touch.c`
+  собирается в debug NDK сборке. Полный `--unit` в этом окружении
+  падает на посторонних тестах (`platform_headless` — `ETIMEDOUT` и
+  `guest_window.h`, `docs` — старые broken links, `gesture_mode` —
+  camera scroll), к этой правке отношения не имеют.
+- T2 не прогонялся. Проверить матрицу §12.2 документа: рабочий/
+  не-рабочий на `ugol`/`egol`/`ngol`, транспорт, damaged mechanical,
+  hostile, item/tree (этап 1 — без изменений), ground (без
+  изменений), смешанное выделение, `facts=0`.
+- `docs/research/SMART_ORDER_GESTURE_POLICY_2026-11-28.md` переведён
+  в rev 2, статус «реализовано, этап 1». `docs/README.md` уже
+  содержит документ. `git diff --check` — см. финальную проверку.
+
+## 2026-11-28: T2 fix — повреждённое здание без mechanical-бита
+
+- T2: рабочий + повреждённое custom-здание `eaom` (rawcode `65616F6D`)
+  дал `smart target ... damaged=1 mechanical=0 ... low=1`; tap выбрал
+  здание вместо repair. Причина: `is_building` не входил в target-факты,
+  а repair-ветка требовала `mechanical`.
+- Добавлен `Wc3DtSmartTargetFacts.is_building`
+  (`0x6F68C190(unit, 0)`); repair-ветка:
+  `damaged && !neutral_passive && (mechanical || is_building)`.
+  Neutral Passive исключён.
+- Лог расширен: `building=…` и per-source
+  `smart source[i] move=… attack=… harvest=… gold=… repair=… rally=…
+  inventory=… building=…`.
+- T0: `direct_touch`, `direct_touch_wiring`, `native_press_barrier` —
+  ok; объект собирается. Остальные T2-сценарии ещё не прогонялись.
+- Документ переведён в rev 3; §4.2/§5.1/§8.3/§12.1/§12.2.1/§13.6c
+  обновлены.
+
+## 2026-11-28: rev 4 — нативный обход способностей вместо ручного классификатора
+
+- Найден read-only путь получить именно ту способность, которую игра
+  выберет для смарт-приказа. `0x6F69E040` (внутренний обход
+  `0x6F293FB0`) для каждой способности вызывает `vtable+0xA0` (тип цели)
+  и `vtable+0x250(order, player_id, desc, 3)` (query-валидатор). Это не
+  исполнитель приказа: move/harvest/repair используют общий
+  `0x6F43B7A0`, rally — `0x6F43B5F0`, attack — `0x6F49EFC0`; все только
+  возвращают `0`/`0xDD`.
+- В `hle_direct_touch.c` добавлены `dt_ability_target_type()`,
+  `dt_ability_query()`, `dt_native_smart_unit_ability()` и
+  `dt_native_smart_ability_low()`. Обход идёт по `CUnit+0x1DC` /
+  `ability+0x24`, резолвит через `0x6F061320`, пропускает
+  `vtable+0xA0 != 0` и принимает `+0x250 == 0` только когда поля
+  способности `+0x40`, `+0x3C`, `+0x44` не положительны (иначе `0`
+  превращается в `0xDD`/`0xB9`, как в `0x6F69E040`). Обход ведёт
+  минимум кода и логирует каждую способность (`smart ability`).
+- Классификация выбранной способности: `CAbilityMove` (`0x6FB62794`) и
+  `CAbilityRally` (`0x6FAD71CC`) — low; всё остальное — high. Агрегат:
+  low только если все подконтрольные юниты выбрали move/rally; любой
+  high или неразрешённый юнит — high.
+- `dt_smart_is_low()` теперь: нативный обход способностей → старый
+  selection-wide branch query `0x6F293FB0` → `target_controllable`.
+  Ручной классификатор только считается для сравнения в логе
+  (`manual_low`), но больше не участвует в решении.
+- `Wc3DtSmartSourceFacts` получил поле `unit` (guest CUnit), чтобы
+  нативный обход использовал тот же юнит, из которого прочитаны факты.
+- Документ переведён в rev 4; добавлен §3.1 с описанием нативного
+  обхода и таблицей vtable → low/high.
+- T0: `direct_touch` — ok; объект `hle_direct_touch.c` собирается.
+- Дальше: полная debug-сборка/APK, T2 рабочего на повреждённом `eaom`
+  и остальная unit-матрица; проверить в trace `smart native ability[...]`
+  и `ability_low`.
+
+## 2026-11-28: rev 5 — один проход обхода, smart-lock и защита указателей
+
+- Rev 4 debug APK падал с SIGSEGV (exit 139) на тапе по зданию при
+  выделенном отряде. Trace обрывался после `smart source[7]`: ни
+  `smart ability`, ни `smart native branch`, ни `smart target` не
+  печатались. Tombstone и `[crash]` handler отсутствуют.
+- Найдены две неэффективности rev 4: `dt_smart_is_low()` всегда вызывал
+  и обход способностей, и selection-wide branch query `0x6F293FB0`;
+  `dt_native_smart_ability_low()` заново собирал источники и строил
+  второй target descriptor.
+- Rev 5 в `hle_direct_touch.c`:
+  - `DtSmartProbe` (`desc`, `order`, `player_id`) строится один раз в
+    `dt_smart_probe_begin()` и освобождается в `dt_smart_probe_end()`;
+  - `dt_smart_is_low()` собирает источники один раз и передаёт их в
+    `dt_native_smart_ability_low(c, selection, sources, count, &probe,
+    &low)`;
+  - обход способностей — основной путь; `dt_native_smart_is_low()`
+    вызывается только если обход вернул 0 (не смог назвать
+    способность), а не безусловно;
+  - ранний выход на первом high-юните: остальные юниты уже не могут
+    сделать агрегат low;
+  - обход держит smart-lock `0x6F3774E0` / `0x6F3760D0` на всех путях,
+    включая ошибку;
+  - `dt_guest_code()` проверяет, что `vtable+0xA0` и `vtable+0x250`
+    указывают в `.text` игры (`0x6F001000..0x6FA7B74A`) и страница
+    committed; битый handle не может увести исполнение в данные;
+  - добавлены пошаговые логи `smart probe desc`, `smart walk`,
+    `smart walk resolve`, `smart ability target-call`,
+    `smart ability query-call`, чтобы следующее падение точно
+    локализовалось.
+- Ручной классификатор (`manual_low`) по-прежнему только
+  диагностическая строка trace; решение не принимает. Удалить после T2.
+- T0: `direct_touch` и `direct_touch_wiring` — ok; объект
+  `hle_direct_touch.c.o` собирается. Debug native собран
+  (`build_app.sh --variant debug`, distcc по умолчанию, без
+  `WC3_DIST_AUTO=0`); APK ставится/запускается.
+- Дальше: воспроизвести «выделенный отряд + тап по зданию», проверить
+  последнюю строку `smart walk` и отсутствие падения; затем T2:
+  рабочий + повреждённый `eaom` (repair, high), целое здание (move, low),
+  `ugol`/`egol`/`ngol` рабочий vs не-рабочий, транспорты, враг,
+  item/дерево, без выделения, нейтральный `ngol`/`nbot`, вражеский
+  рудник/транспорт.
+
+### rev-6: дескриптор без резолвера позиции, устранение SIGSEGV на отряде
+- `0x6F6A2C50` валился на здании/руднике: `0x6F058900(target+0x30)` →
+  `0x6F05A970` → `0x6F161040(0)`. `dt_smart_probe_begin()` теперь сам
+  заполняет 0x18-байтный дескриптор из `[target+0x50/+0x58/+0x5C]`,
+  `[target+0x48]&0xFF` и берёт позицию из pick-контекста (`at.wx/at.wy`).
+  Обход способностей и `0x6F293FB0` остаются игровыми.
+- Пробный вызов `0x6F21B730(handle=pick+0x08)` привёл к SIGSEGV с
+  выделенным отрядом (trace обрывался сразу после `smart source[7]`):
+  функция читает `[handle]` как vtable и вызывает `[vtable+0x1C]`, а
+  `pick+0x08` — непрозрачный указатель. Вызов полностью убран, сборка
+  и APK переустановлены.
+- Поведение «тап по руднику/зданию выделяет вместо приказа» остаётся:
+  валидаторы `vtable+0x250` возвращают `0xDD`, fallback —
+  `target_controllable`. Ручной классификатор в решение не допущен.
+- Проверять только по логам: тапы на устройство запрещены пользователем.
+
+### rev-7: резолв смарт-приказа только игровым запросом
+- Удалён ручной обход vtables способностей из пути решения
+  (`dt_native_smart_ability_low` и его хелперы). В реализации остался
+  только список низких приказов move `0xD0012` / rally `0xD000C`.
+- `dt_smart_is_low()` запрашивает игру через `0x6F293FB0` для двух
+  кандидатов дескриптора (pick-юнит и `[pick+0x50]`) и выбирает
+  результат, который игра приняла (код < `0xDD`). Логи
+  `smart candidate[i]` и `smart native branch` показывают оба вызова.
+- Замерено по lifted-коду: `0x6F69E040` берёт минимальный код по
+  способностям; `0xDD` = «ни одна способность не приняла» → move;
+  `0` = принятый ability order. Вне клик-хендлера валидаторы
+  возвращают `0xDD`, поэтому нужен корректный дескриптор цели.
+- T0: `direct_touch` — ok; debug native собран. APK перепакован.
+  Тапы на устройство не посылались (запрет пользователя); T2
+  ожидает проверки пользователем по логам.
+
+### rev-7: диагноз, почему probe не определяет приказ
+- Разбор trace: для CUnit-pick `0x6F21B730` отклоняет объект
+  (`valid=00000000`), синтетический ghost-хендлер не вызывается
+  (`route=2 result=5`), приказ выдаёт только native right-click replay.
+  Жест при этом решает отдельный probe — конвейеры не согласованы.
+- Probe вручную собирает дескриптор из CUnit: `desc+4=[unit+0x58]` —
+  это owner (0), а move-валидатор `0x6F6AF0A0` проверяет
+  `byte [desc+4] & 0x1E`; поэтому candidate[0] всегда `0xDD`.
+- candidate[1] = `[unit+0x50]` — link/attachment (`vtable=6F6D6355`),
+  не юнит; только он даёт коды `< 0xDD` (`0xDC`/`0xB9`/`0x98`), и от
+  него зависит решение.
+- `0xDC` — не high: `0x6F36D390` для него не выдаёт приказ
+  (`0x6F370DA0(0xDC)=0`). Политика `result != 0 && flag == 0`
+  считает `0xDC` high, отсюда тапы-приказы по `etol`/`emow`/`eate`.
+- Точная причина пяти ошибочных тапов: `0x6F69E089` ставит
+  `[0x6FD707E8]=1` только при `eax == 0xDC`. Это маркер
+  «цель-юнит, способность не принята», а не «high». `0x6F36D390`
+  для `0xDC` приказ не выдаёт (`0x6F370DA0(0xDC)=0`). Граница
+  должна быть high ⇔ `result < 0xDC`; текущее
+  `result != 0 && flag == 0` считает `0xDC` high. Trace: 8×`0x98`
+  (flag=1), 5×`0xDC` (flag=1), 7×`0xDD` (flag=0).
+- Решение: сначала поправить границу на `< 0xDC` и проверить те же
+  пять тапов плюс `0x98`-кейсы; структурный вариант (нативное
+  действие + наблюдение приказа либо нативный запрос по классу
+  цели) — только если останутся расхождения. Подробности —
+  `docs/research/SMART_ORDER_GESTURE_POLICY_2026-11-28.md`, §12.3.8.
+
+### rev-8: граница `0xDC` и удаление ручного классификатора (реализовано)
+- `wc3_dt_native_smart_is_low` теперь
+  `result != 0 && (flag == 0 || result >= 0xDC)`. Это сохраняет
+  `flag=0` → ground move (low) и делает `0xDC`/flag=1 низким
+  (цель-юнит, способность не принята), а `< 0xDC`/flag=1 — высоким.
+- В цикле кандидатов `dt_smart_is_low` break при `result < 0xDC`
+  (было `< 0xDD`), чтобы `0xDC` не обрывал поиск второго кандидата.
+- Удалён ручной классификатор и определение рудника/транспорта:
+  `Wc3DtSmartSourceFacts`/`Wc3DtSmartTargetFacts`,
+  `wc3_dt_smart_unit_class`/`wc3_dt_smart_is_low`,
+  `dt_smart_source_facts`/`dt_smart_target_facts`/
+  `dt_collect_smart_sources`/`dt_unit_ability_flags`,
+  `dt_unit_damaged`/`dt_player_is_enemy`, `DT_VT_ABILITY_*`,
+  `DT_ABILITY_*`, логи `gold=`, `transport=`, `manual_low=`,
+  `smart source[...]`.  Решение — только ответ игры
+  `0x6F293FB0` + low-list move/rally.
+- T0: `test_smart_unit_class`/`test_smart_is_low` удалены;
+  `test_native_smart_branch` обновлён (`0xDD`/flag=1 → low,
+  `0xDC`/flag=0|1 → low, `0x98`/flag=0|1 → low|high).
+  `direct_touch` и `direct_touch_wiring` зелёные; source audit
+  теперь запрещает старые fact-probes и `gold_mine`/`transport`.
+- Native debug build (distcc) — ok; `hle_direct_touch.c` собран,
+  `.so` слинкован, финальный аудит чистый.  APK собран, установлен
+  и запущен (`wc3.recomp.debug`).
+- Дальше: T2 по логам — пять бывших ошибочных тапов + повреждённое
+  здание.  Детали, критерии и откат — §16 документа политики.
+
+### rev-8b: убран link-кандидат `[target_unit+0x50]` (реализовано)
+- Свежий trace после rev 8: `0xDC`/flag=1 уже low=1, но `eaom`
+  (t=21519930), `egol` (t=21523581), `ewsp` (t=21542256) всё ещё
+  tap-order.  У всех target unit = `0xDD` low, `[+0x50]` = `0x98`
+  high; минимум выбирал `0x98`.
+- `dt_smart_is_low` теперь опрашивает только `target_unit`.
+  Link-кандидат удалён: его `0x98` — способность выделенных юнитов
+  (harvest), а не резолв цели.  Лог:
+  `smart target controllable=... unit=... result=... flag=... low=...`;
+  `smart candidate[...]` больше нет.
+- Ожидание: `0xDC`/`0xDD` целевого юнита → low/select (пять бывших
+  целей, целое здание, рудник); `0x98` целевого юнита → high/repair
+  (повреждённое здание); `0`/`<0xDC` → high по правилу.
+- T0: `direct_touch`, `direct_touch_wiring` — ok.  Native debug
+  собран (`built debug`, SoftFloat audit clean); в `.so` есть
+  `smart target controllable=`, строки `smart candidate` нет.
+  APK собран, установлен и запущен (`wc3.recomp.debug`, PID 15497).
+  T2 — по логам.
+
+### rev-8c (откат): `0` остаётся high; selection — корень
+- Попытка трактовать `0` на controllable цели как low ошибочна:
+  `0` — принятая ability выделенного юнита (entangle/replenish),
+  игра сама говорит high; tap order, long tap select.  Override
+  ломал `emow`/ability и противоречил таблице §16.6.
+- Trace 19:35: long-tap жест сработал (`long-tap-select-ready`
+  t=23993454/23994405), но `controlled selection` — предыдущая
+  цель (`egol`/`etol`), не герой.  Tap-select меняет выделение;
+  следующий tap/long tap идёт от цели.  Пять бывших багов с
+  героем — только первый tap (t=23988929 `0xDD low=1`).
+- Правильная проверка: перед каждым target снова выделить
+  героя/отряд.  Тогда пять целей `0xDC`/`0xDD` low, long tap
+  заказывает от героя.
+- Override убран из рабочего дерева; T0 `direct_touch`/
+  `direct_touch_wiring` — ok; native debug пересобирается.
+
+### rev-9 (план → реализация): подлинный дескриптор смарт-приказа
+- Trace 19:46: виспы на руднике и повреждённое здание дают
+  `0xDD low=1` → select; `0x98` в лоте нет.  Причина — ручной
+  дескриптор: `+0x10/+0x14` = world-координаты вместо выхода
+  `0x6F058900 → 0x6F05A970` (нативный билдер `0x6F6A2C50`).
+- План задокументирован в `docs/research/SMART_ORDER_GESTURE_POLICY_2026-11-28.md`
+  §16.11.  В `dt_smart_probe_begin` добавлен вызов
+  `0x6F6A2C50(desc, target_unit)`; поля читаются обратно в лог
+  (`d0/d4/d8/dC/d10/d14`), world-координаты остаются только в
+  логе.  При отказе билдера — `smart probe desc-build-failed` и
+  fallback `target_controllable`.
+- Predicate/политика/аргументы запроса не менялись.  Нет
+  классификатора, rawcode/target-class, link-override и
+  `0 + controllable`.
+- T0 и сборка — после правки.
+
+### rev-9 (откат): `0x6F6A2C50` падает на зданиях/руднике
+- Trace 20:07: тап по `egol` с отрядом вызвал SIGSEGV.  `smart probe
+  prep` нет — падение внутри `dt_smart_probe_begin` до лога.
+  Backtrace: `wc3_hle_direct_touch_service` → `wc3_hle_call_guest`
+  → `L_6F6A2C50+A0` → `L_6F058900+88` → `L_6F05A970+F4` →
+  `L_6F161040+3C`; signal 11 at `0x100000074`.
+- Корень: `0x6F6A2C50` передаёт `ecx=target+0x30` в `0x6F058900`
+  → `0x6F05A970`, которая трактует его как живой position-handle.
+  У зданий/рудника его нет.  Старый ручной дескриптор обходил этот
+  путь; hypothesis «0x6F058900 только zero local» была неполной.
+- Вызов `0x6F6A2C50` откачен, восстановлен ручной дескриптор.
+  Стабильность возвращена; кейс виспов остаётся нерешённым.
+- Дальше: вариант 1 §12.3.7 — native right-click + чтение реального
+  приказа + сравнение только с `0xD0012`/`0xD000C`, low → rollback
+  в select.  Подробности в §16.12 проекта документа.
+
+### rev-10: дескриптор из ghost-объекта пика
+- Корень rev-9 найден: `0x6F6A2C50` ждёт ghost из pick context
+  (`pick+0x08`, он же `CUnit+0x28`), а не CUnit.  У CUnit `+0x30`
+  — rawcode; у ghost `+0x30` — position handle, а
+  `+0x48/+0x50/+0x58/+0x5C` — нужные резолверу поля.
+- Trace 20:19: `tap pickctx +08=628E12D4 +0C=64A90634`,
+  `probe tap-picked ... f28=628E12D4`; старый probe читал
+  `t50=64730198` с CUnit и получал `0xDD low=1`.
+- `dt_pick_source(&at)` читает ghost из `pick+0x08`; fallback —
+  `[unit+0x28]`.  `dt_smart_probe_begin` берёт
+  `+0x00/+0x04/+0x08/+0x0C` у ghost, `+0x10/+0x14` — world из
+  pick.  `0x6F058900/0x6F05A970` не вызываются, SIGSEGV-путь
+  закрыт.  Три call site передают source.
+- Логи: `smart probe prep ... src=... svt=... src_ok=...` и
+  `smart probe fields s50=... t50=...`.
+- T0 `direct_touch`/`direct_touch_wiring` — ok.  Native debug
+  собран (SoftFloat clean), APK установлен и запущен
+  (PID 14257).  Ждём T2: виспы→`egol`, повреждённое здание,
+  пять целей с повторным выделением героя.
+
+### rev-15: rally отделяется от attack/repair concrete-order запросом
+- Корень: `0x6F293FB0` возвращает статус валидатора, а не Order ID.
+  `result=0` означает «любая принятая unit-target способность»: rally,
+  attack, repair. Rev 14 считал 0 high, поэтому rally не фильтровался.
+  Movement даёт `0xDC`/`0xDD` и уже low.
+- По `game.dll`: rally vtable `0x6FAD71CC`, `+0x250 = 0x6F43B5F0`
+  мапит smart `0xD0003` → `0xD000C` и зовёт `+0x264 = 0x6F43B550`,
+  который возвращает 0 при успехе. `CAbilityMove` (`0x6FB62794`)
+  `0xD000C` отвергает. Повтор запроса с concrete `0xD000C`
+  отделяет rally без перечисления ability/vtable в контроле.
+- `dt_native_rally_query_unit()` + чистая `wc3_dt_rally_is_low()`;
+  `dt_native_smart_is_low()` комбинирует `branch_low || rally_low`
+  и логирует `rally=... rally_low=... low=...`.
+- Раскладка меняется только для подконтрольного выделения и юнит-цели
+  (уточнение пользователя). Земля не тронута: tap-order и long-tap
+  attack-move как были. Repair (`0x98` branch + `0xDD` rally) остаётся high.
+- T0 `direct_touch`/`direct_touch_wiring` — ok. Сборка debug через
+  дефолтный distcc, APK установлен (lastUpdateTime 23:00:39),
+  процесс запущен. T2: проверить здание → юнит (должен быть select на
+  тапе и order на long tap), рабочий → повреждённое здание (repair на
+  тапе) и обычный movement без регрессии.

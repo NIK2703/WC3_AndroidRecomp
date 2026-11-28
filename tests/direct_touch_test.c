@@ -708,60 +708,42 @@ static void test_coordinate_mapping(void)
                 359.4f);
 }
 
-static void test_unit_type_tap_order(void)
+static void test_native_smart_branch(void)
 {
-    /* Lock the big-endian rawcode dwords, not just the helper's internal
-     * consistency: these are the dwords native GetUnitTypeId returns.
-     * Device log 2026-11-27: egol arrived as 0x65676F6C. */
-    assert(wc3_dt_unit_type_tap_order(0x65676F6Cu));
-    assert(WC3_DT_UNIT_TYPE_ENTANGLED_GOLD_MINE == 0x65676F6Cu);
-    assert(WC3_DT_UNIT_TYPE_HAUNTED_GOLD_MINE == 0x75676F6Cu);
-    assert(WC3_DT_UNIT_TYPE_HUMAN_TRANSPORT == 0x68626F74u);
-    assert(WC3_DT_UNIT_TYPE_ORC_TRANSPORT == 0x6F626F74u);
-    assert(WC3_DT_UNIT_TYPE_UNDEAD_TRANSPORT == 0x75626F74u);
-    assert(WC3_DT_UNIT_TYPE_NEUTRAL_TRANSPORT == 0x6E626F74u);
-    assert(WC3_DT_UNIT_TYPE_NIGHT_ELF_TRANSPORT == 0x65747273u);
-    assert(WC3_DT_UNIT_TYPE_UNDEAD_AIR_BARGE == 0x75617262u);
-    assert(WC3_DT_UNIT_TYPE_GOBLIN_ZEPPELIN == 0x6E7A6570u);
+    /* L_6F393058: result == 0 is an ability order.  A nonzero result
+     * with the 0x6FD707E8 flag clear is the ground path.  With the flag
+     * set, the unit path accepts an ability below 0xDC; 0xDC is the
+     * unit-target marker and 0xDD is the ground-move code, both low. */
+    assert(!wc3_dt_native_smart_is_low(0u, 0u));
+    assert(!wc3_dt_native_smart_is_low(0u, 1u));
+    assert(wc3_dt_native_smart_is_low(0xDDu, 0u));
+    assert(wc3_dt_native_smart_is_low(0xDDu, 1u));
+    assert(wc3_dt_native_smart_is_low(0xB8u, 0u));
+    assert(!wc3_dt_native_smart_is_low(0xB8u, 1u));
+    assert(wc3_dt_native_smart_is_low(0xDCu, 0u));
+    assert(wc3_dt_native_smart_is_low(0xDCu, 1u));
+    assert(wc3_dt_native_smart_is_low(0x98u, 0u));
+    assert(!wc3_dt_native_smart_is_low(0x98u, 1u));
 
-    /* Base-game gold mines and cargo transports are the only controllable
-     * targets that take the smart-order leg. */
-    assert(wc3_dt_unit_type_tap_order(
-        WC3_DT_UNIT_TYPE_ENTANGLED_GOLD_MINE));
-    assert(wc3_dt_unit_type_tap_order(
-        WC3_DT_UNIT_TYPE_HAUNTED_GOLD_MINE));
-    assert(wc3_dt_unit_type_tap_order(WC3_DT_UNIT_TYPE_HUMAN_TRANSPORT));
-    assert(wc3_dt_unit_type_tap_order(WC3_DT_UNIT_TYPE_ORC_TRANSPORT));
-    assert(wc3_dt_unit_type_tap_order(WC3_DT_UNIT_TYPE_UNDEAD_TRANSPORT));
-    assert(wc3_dt_unit_type_tap_order(WC3_DT_UNIT_TYPE_NEUTRAL_TRANSPORT));
-    assert(wc3_dt_unit_type_tap_order(
-        WC3_DT_UNIT_TYPE_NIGHT_ELF_TRANSPORT));
-    assert(wc3_dt_unit_type_tap_order(WC3_DT_UNIT_TYPE_UNDEAD_AIR_BARGE));
-    assert(wc3_dt_unit_type_tap_order(WC3_DT_UNIT_TYPE_GOBLIN_ZEPPELIN));
-
-    /* The neutral gold mine is not controllable; its normal leg already
-     * orders.  Ordinary units and a missing type stay on select. */
-    assert(!wc3_dt_unit_type_tap_order(WC3_DT_RAWCODE('n', 'g', 'o', 'l')));
-    assert(!wc3_dt_unit_type_tap_order(WC3_DT_RAWCODE('h', 'f', 'o', 'o')));
-    assert(!wc3_dt_unit_type_tap_order(0));
+    /* The concrete rally query: the game accepts set rally with 0 and
+     * rejects it with 0xDD.  Attack/repair under the smart order returns 0
+     * in the branch query but 0xDD here, so only rally flips to low. */
+    assert(wc3_dt_rally_is_low(0u));
+    assert(!wc3_dt_rally_is_low(0xDDu));
+    assert(!wc3_dt_rally_is_low(0x98u));
 }
 
 static void test_tap_unit_intent(void)
 {
-    /* A controllable target is selected even while another controlled
-     * selection is live.  An uncontrollable target is a smart order only
-     * when the live selection can receive one. */
-    assert(wc3_dt_tap_unit_intent(0, 0, 0) == WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_tap_unit_intent(0, 1, 0) == WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_tap_unit_intent(1, 0, 0) == WC3_DT_INTENT_ORDER_UNIT);
-    assert(wc3_dt_tap_unit_intent(1, 1, 0) == WC3_DT_INTENT_SELECT_UNIT);
+    /* No controlled selection: both gestures select. */
+    assert(wc3_dt_tap_unit_intent(0, 0) == WC3_DT_INTENT_SELECT_UNIT);
+    assert(wc3_dt_tap_unit_intent(0, 1) == WC3_DT_INTENT_SELECT_UNIT);
 
-    /* The exception classes order a controlled selection, but a tap with no
-     * order source still selects the target. */
-    assert(wc3_dt_tap_unit_intent(1, 1, 1) == WC3_DT_INTENT_ORDER_UNIT);
-    assert(wc3_dt_tap_unit_intent(0, 1, 1) == WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_tap_unit_intent(1, 0, 1) == WC3_DT_INTENT_ORDER_UNIT);
-    assert(wc3_dt_tap_unit_intent(0, 0, 1) == WC3_DT_INTENT_SELECT_UNIT);
+    /* Smart-low: tap selects, long tap orders. */
+    assert(wc3_dt_tap_unit_intent(1, 1) == WC3_DT_INTENT_SELECT_UNIT);
+
+    /* Smart-high: tap orders, long tap selects. */
+    assert(wc3_dt_tap_unit_intent(1, 0) == WC3_DT_INTENT_ORDER_UNIT);
 }
 
 static void test_unit_gesture_policy(void)
@@ -770,34 +752,20 @@ static void test_unit_gesture_policy(void)
 
     /* Without a controlled selection both gestures are selection/clear;
      * the executor does not defer the native press in this case. */
-    policy = wc3_dt_unit_gesture_policy(0, 0, 0);
+    policy = wc3_dt_unit_gesture_policy(0, 0);
     assert(policy.tap == WC3_DT_INTENT_SELECT_UNIT);
     assert(policy.long_tap == WC3_DT_INTENT_SELECT_UNIT);
-    policy = wc3_dt_unit_gesture_policy(0, 1, 0);
-    assert(policy.tap == WC3_DT_INTENT_SELECT_UNIT);
-    assert(policy.long_tap == WC3_DT_INTENT_SELECT_UNIT);
-    policy = wc3_dt_unit_gesture_policy(0, 1, 1);
+    policy = wc3_dt_unit_gesture_policy(0, 1);
     assert(policy.tap == WC3_DT_INTENT_SELECT_UNIT);
     assert(policy.long_tap == WC3_DT_INTENT_SELECT_UNIT);
 
-    /* Direct pair: an ordinary controllable unit selects on tap and orders
-     * on a stationary long tap. */
-    policy = wc3_dt_unit_gesture_policy(1, 1, 0);
+    /* Smart-low: tap selects, long tap orders. */
+    policy = wc3_dt_unit_gesture_policy(1, 1);
     assert(policy.tap == WC3_DT_INTENT_SELECT_UNIT);
     assert(policy.long_tap == WC3_DT_INTENT_ORDER_UNIT);
 
-    /* Swapped pair: the gold-mine/transport exception orders on tap and
-     * selects on a stationary long tap. */
-    policy = wc3_dt_unit_gesture_policy(1, 1, 1);
-    assert(policy.tap == WC3_DT_INTENT_ORDER_UNIT);
-    assert(policy.long_tap == WC3_DT_INTENT_SELECT_UNIT);
-
-    /* Uncontrollable target: tap orders, long tap selects.  The exception
-     * flag is irrelevant here.  This keeps both actions in the pair. */
-    policy = wc3_dt_unit_gesture_policy(1, 0, 0);
-    assert(policy.tap == WC3_DT_INTENT_ORDER_UNIT);
-    assert(policy.long_tap == WC3_DT_INTENT_SELECT_UNIT);
-    policy = wc3_dt_unit_gesture_policy(1, 0, 1);
+    /* Smart-high: tap orders, long tap selects. */
+    policy = wc3_dt_unit_gesture_policy(1, 0);
     assert(policy.tap == WC3_DT_INTENT_ORDER_UNIT);
     assert(policy.long_tap == WC3_DT_INTENT_SELECT_UNIT);
 
@@ -805,43 +773,37 @@ static void test_unit_gesture_policy(void)
      * has exactly one select and one order gesture.  A future condition may
      * choose the direct or swapped pair, but it may not collapse both legs
      * into the same intent. */
-    for (int controllable = 0; controllable <= 1; ++controllable) {
-        for (int tap_order = 0; tap_order <= 1; ++tap_order) {
-            policy = wc3_dt_unit_gesture_policy(1, controllable, tap_order);
-            assert((policy.tap == WC3_DT_INTENT_SELECT_UNIT &&
-                    policy.long_tap == WC3_DT_INTENT_ORDER_UNIT) ||
-                   (policy.tap == WC3_DT_INTENT_ORDER_UNIT &&
-                    policy.long_tap == WC3_DT_INTENT_SELECT_UNIT));
+    for (int controlled = 0; controlled <= 1; ++controlled) {
+        for (int low = 0; low <= 1; ++low) {
+            policy = wc3_dt_unit_gesture_policy(controlled, low);
+            if (!controlled) {
+                assert(policy.tap == WC3_DT_INTENT_SELECT_UNIT);
+                assert(policy.long_tap == WC3_DT_INTENT_SELECT_UNIT);
+            } else {
+                assert((policy.tap == WC3_DT_INTENT_SELECT_UNIT &&
+                        policy.long_tap == WC3_DT_INTENT_ORDER_UNIT) ||
+                       (policy.tap == WC3_DT_INTENT_ORDER_UNIT &&
+                        policy.long_tap == WC3_DT_INTENT_SELECT_UNIT));
+            }
         }
     }
 }
 
 static void test_long_tap_unit_intent(void)
 {
-    /* Ordinary controllable unit: tap selects, long tap orders. */
-    assert(wc3_dt_long_tap_unit_intent(1, 1, 0) ==
+    /* Smart-low: tap selects, long tap orders. */
+    assert(wc3_dt_long_tap_unit_intent(1, 1) ==
            WC3_DT_INTENT_ORDER_UNIT);
 
-    /* Controllable exception: tap orders, long tap selects. */
-    assert(wc3_dt_long_tap_unit_intent(1, 1, 1) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-
-    /* Uncontrollable target: tap orders, long tap selects.  This is the
-     * second leg of the pair, not a smart order. */
-    assert(wc3_dt_long_tap_unit_intent(1, 0, 0) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_long_tap_unit_intent(1, 0, 1) ==
+    /* Smart-high: tap orders, long tap selects. */
+    assert(wc3_dt_long_tap_unit_intent(1, 0) ==
            WC3_DT_INTENT_SELECT_UNIT);
 
     /* Without a controlled selection the executor never defers; the native
      * press selects.  The helper stays consistent for that case. */
-    assert(wc3_dt_long_tap_unit_intent(0, 1, 0) ==
+    assert(wc3_dt_long_tap_unit_intent(0, 1) ==
            WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_long_tap_unit_intent(0, 1, 1) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_long_tap_unit_intent(0, 0, 0) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_long_tap_unit_intent(0, 0, 1) ==
+    assert(wc3_dt_long_tap_unit_intent(0, 0) ==
            WC3_DT_INTENT_SELECT_UNIT);
 }
 
@@ -860,7 +822,7 @@ static void test_selection_can_order(void)
     /* A neutral target remains selectable; only the selection gate changes.
      * This locks the behavior that tapping egol with ngad selected selects
      * egol instead of issuing an order. */
-    assert(wc3_dt_tap_unit_intent(0, 1, 1) == WC3_DT_INTENT_SELECT_UNIT);
+    assert(wc3_dt_tap_unit_intent(0, 0) == WC3_DT_INTENT_SELECT_UNIT);
 }
 
 static void test_tap_intent_resolution(void)
@@ -893,49 +855,35 @@ static void test_tap_intent_resolution(void)
 
 static void test_field_tap_intent(void)
 {
-    /* Unit leg: target controllability decides before selection
-     * controllability.  T=1 selects with or without a controlled selection;
-     * T=0 orders only when the live selection can receive one.  The final
-     * argument marks the gold-mine/transport exception classes. */
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 0, 1, 0) ==
+    /* Unit leg: the smart class decides the pair; selection controllability
+     * gates it.  No controlled selection selects in every case. */
+    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 0, 1) ==
            WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 1, 1, 0) ==
+    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 0, 0) ==
            WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 1, 0, 0) ==
+    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 1, 1) ==
+           WC3_DT_INTENT_SELECT_UNIT);
+    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 1, 0) ==
            WC3_DT_INTENT_ORDER_UNIT);
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 0, 0, 0) ==
-           WC3_DT_INTENT_SELECT_UNIT);
 
-    /* A controllable exception target orders only while the live selection
-     * can receive one; without a selection it is selected normally. */
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 1, 1, 1) ==
+    /* Non-unit objects keep the legacy smart-order leg. */
+    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 0, 1, 0) ==
            WC3_DT_INTENT_ORDER_UNIT);
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 0, 1, 1) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 1, 0, 1) ==
-           WC3_DT_INTENT_ORDER_UNIT);
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 1, 0, 0, 1) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-
-    /* Non-unit objects: a controlled selection orders, otherwise a
-     * validated sprite is a no-op and an invalid object clears. */
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 0, 1, 0, 0) ==
-           WC3_DT_INTENT_ORDER_UNIT);
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 0, 0, 0, 0) ==
+    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 1, 0, 0, 0) ==
            WC3_DT_INTENT_NONE);
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 0, 0, 1, 0, 0) ==
+    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 0, 0, 1, 0) ==
            WC3_DT_INTENT_ORDER_UNIT);
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 0, 0, 0, 0, 0) ==
+    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_OBJECT, 0, 0, 0, 0) ==
            WC3_DT_INTENT_CLEAR_SELECTION);
 
-    /* Terrain and miss. */
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_TERRAIN, 0, 0, 1, 0, 0) ==
+    /* Terrain and miss are unchanged. */
+    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_TERRAIN, 0, 0, 1, 0) ==
            WC3_DT_INTENT_ORDER_GROUND);
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_TERRAIN, 0, 0, 0, 0, 0) ==
+    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_TERRAIN, 0, 0, 0, 0) ==
            WC3_DT_INTENT_CLEAR_SELECTION);
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_NONE, 0, 0, 0, 0, 0) ==
+    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_NONE, 0, 0, 0, 0) ==
            WC3_DT_INTENT_NONE);
-    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_NONE, 0, 0, 1, 0, 0) ==
+    assert(wc3_dt_field_tap_intent(WC3_DT_PICK_NONE, 0, 0, 1, 0) ==
            WC3_DT_INTENT_NONE);
 }
 
@@ -1939,7 +1887,7 @@ int main(void)
     test_reset_discards_pending();
     test_pointer_snapshot();
     test_coordinate_mapping();
-    test_unit_type_tap_order();
+    test_native_smart_branch();
     test_tap_unit_intent();
     test_unit_gesture_policy();
     test_long_tap_unit_intent();
