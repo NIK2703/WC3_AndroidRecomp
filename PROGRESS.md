@@ -2519,3 +2519,87 @@ distcc auto: `workers=pc local=7 remote=4 jobs=11`; the unavailable
 Порядок: A -> T0 -> debug APK/install -> логи пользователя -> B ->
 T0/APK -> C. Статус: батч A реализован, debug APK установлен; ждём
 пользовательские жесты и логи.
+
+### rev19 research: target-initiated smart-приказы (код не менялся)
+Изучен lifted-код для transport boarding / Moon Well. Найдена game-native
+точка перехвата: `0x6F69E040(target_unit, smart, playerId, 0, source_desc)`
+— per-unit ability validator, который игра сама вызывает из
+`0x6F293FB0`/`0x6F293F10`. Если дескриптор собрать не из цели, а из primary
+выделенного юнита через `0x6F6A2CA0`, то `result == 0` означает, что ability
+**цели** приняла smart-order над выделенным юнитом (board/replenish). Это не
+перечисление ability/rawcode/vtable в контроле.
+
+Отвергнут путь через `[primary+0x1E8]`: это active ability выделенного юнита,
+а не цели (`0x6F3930EA` читает `ebx` из `0x6F290240`, а не target).
+
+Риск: target-side query может вернуть 0 и для рудника с не-воркером. Нужно
+сначала добавить trace-only лог `target-side ...` рядом с `smart native branch`,
+собрать debug APK дефолтным distcc и проверить кейсы transport/Moon Well/gold
+mine по пользовательским логам. Только после подтверждения включать override
+в политику (совместимо с tri-state `DtSmartPriority` из batch B).
+
+Детали: `docs/research/DIRECT_TOUCH_TARGET_INITIATED_ACTION_RESEARCH_2026-11-29.md`.
+
+### rev19 design (superseded): система target-action жестов
+Продумана полная схема смены tap/long-tap для target-initiated smart-приказов.
+Детали: `docs/research/DIRECT_TOUCH_TARGET_ACTION_GESTURE_SYSTEM_2026-11-29.md`.
+
+Ключевое решение: four-state `Wc3DtSmartPriority`
+(`UNKNOWN/LOW/HIGH/TARGET_ACTION`). `TARGET_ACTION` — подмножество high:
+tap order / long tap select. `UNKNOWN` тоже mapped в high; никогда в low.
+Target-side `0x6F69E040(target, smart, player, 0, source_desc)` даёт только
+**кандидата**; confirmation — concrete move query на цели должен быть
+отвергнут. Compile-time `WC3_DT_TARGET_ACTION_ENABLE = 0` в фазе 1: probe и
+trace есть, поведение не меняется; включение только после пользовательских
+логов. Кэш long tap расширяется полями `target`/`priority`.
+
+Оговорён риск ложных 0 на Priest/shop/gold mine: target-side probe — не
+нативный order-loop, поэтому фича не включается без логов и не заменяется
+control-side классификатором.
+
+### rev19 implementation: target-action дал ложные срабатывания
+Target-side probe `0x6F69E040(target, smart, player, 0, source_desc)` был
+включён в политику. Лог 2026-11-29 подтвердил Moon Well (`wome`:
+`smart=0`, `move=0xDD`), но те же ответы дали обычные здания `eaom`,
+`eate`, `etol` и `emow`. Они получали smart-приказ вместо выбора.
+Транспорт `nzep` дал `smart=0xDC`, `move=0` и остался low/select.
+Причина ложных срабатываний: smart-запрос цели принимает rally-способность
+обычного здания; `move` не отделяет Moon Well от здания, а `smart/move`
+не отделяют транспорт от обычного юнита (у дружественного `earc` тоже
+`smart=0xDC`, `move=0`).
+
+### rev20: ghost-путь отвергнут
+Проверен нативный правый клик `L_6F393058`: он строит target descriptor
+через `0x6F6A2C50` и спрашивает selection через `0x6F293FB0`. Но
+`0x6F6A2C50` ждёт `CGhostImage`, а right pick по подконтрольному CUnit
+возвращает тот же CUnit; `0x6F21B730` даёт `valid=00000000`. Ghost-путь
+не покрывает Moon Well, обычные здания и транспорт. Сборка с этим
+изменением была остановлена до установки; APK не устанавливался.
+
+### rev21 (текущее): CUnit descriptor + concrete-order gate
+Вернулись к CUnit descriptor builder `0x6F6A2CA0` и selection-wide
+запросу `0x6F293FB0`. Target-side `0x6F69E040` остаётся
+**validation-only**: он спрашивает список способностей цели и не выдаёт
+приказ. Контроль не читает rawcode, ability-классы, vtable и не
+классифицирует цель.
+
+Три состояния `Wc3DtSmartPriority` (`UNKNOWN/LOW/HIGH`) сохранены;
+подтверждённый target action поднимает `LOW` до `HIGH` (tap — приказ,
+long tap — выбор). Gate требует подконтрольную цель и один из двух
+game-derived наборов ответов:
+
+- Moon Well: `smart == 0`, `move != 0`, `rally != 0`;
+  обычное rally-здание отклоняется по concrete `rally` (`0xD000C`);
+- транспорт: `smart != 0`, `move == 0`, `board == 0`;
+  обычный юнит отклоняется по concrete `board` (`0xD004B`), потому что
+  его `move` тоже равен 0. `board` — только запрос к способностям цели,
+  control его никогда не выдаёт.
+
+Ошибка запроса (`UINT32_MAX`) не считается подтверждением. Непод-
+контрольная цель (рудник и т.п.) не проходит gate по controllability.
+
+Изменены: `runtime/hle/android/hle_direct_touch.c`,
+`runtime/hle/android/hle_direct_touch_smart_order.h` (три состояния),
+`tests/direct_touch_test.c`, `tools/run_tests.py`, этот файл и
+research-документы. Статус: debug APK с rev21 собран дефолтным distcc
+и установлен; ждём пользовательские жесты и `dt_trace.txt`.

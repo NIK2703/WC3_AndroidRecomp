@@ -749,58 +749,75 @@ static void test_native_smart_branch(void)
     assert(!wc3_dt_smart_needs_concrete(0xDDu));
 }
 
+static void test_smart_priority(void)
+{
+    /* The three-state priority keeps LOW separate and maps HIGH and UNKNOWN
+     * to the high layout. */
+    assert(wc3_dt_smart_is_low(WC3_DT_SMART_LOW));
+    assert(!wc3_dt_smart_is_low(WC3_DT_SMART_HIGH));
+    assert(!wc3_dt_smart_is_low(WC3_DT_SMART_UNKNOWN));
+}
+
 static void test_tap_unit_intent(void)
 {
-    /* No controlled selection: both gestures select. */
-    assert(wc3_dt_tap_unit_intent(0, 0) == WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_tap_unit_intent(0, 1) == WC3_DT_INTENT_SELECT_UNIT);
+    static const Wc3DtSmartPriority priorities[] = {
+        WC3_DT_SMART_UNKNOWN,
+        WC3_DT_SMART_LOW,
+        WC3_DT_SMART_HIGH,
+    };
+
+    for (unsigned i = 0; i < sizeof priorities / sizeof priorities[0]; ++i) {
+        const Wc3DtSmartPriority priority = priorities[i];
+        /* No controlled selection: both gestures select. */
+        assert(wc3_dt_tap_unit_intent(0, priority) ==
+               WC3_DT_INTENT_SELECT_UNIT);
+        assert(wc3_dt_long_tap_unit_intent(0, priority) ==
+               WC3_DT_INTENT_SELECT_UNIT);
+    }
 
     /* Smart-low: tap selects, long tap orders. */
-    assert(wc3_dt_tap_unit_intent(1, 1) == WC3_DT_INTENT_SELECT_UNIT);
+    assert(wc3_dt_tap_unit_intent(1, WC3_DT_SMART_LOW) ==
+           WC3_DT_INTENT_SELECT_UNIT);
+    assert(wc3_dt_long_tap_unit_intent(1, WC3_DT_SMART_LOW) ==
+           WC3_DT_INTENT_ORDER_UNIT);
 
-    /* Smart-high: tap orders, long tap selects. */
-    assert(wc3_dt_tap_unit_intent(1, 0) == WC3_DT_INTENT_ORDER_UNIT);
+    /* High and unknown share the swapped high layout. */
+    assert(wc3_dt_tap_unit_intent(1, WC3_DT_SMART_HIGH) ==
+           WC3_DT_INTENT_ORDER_UNIT);
+    assert(wc3_dt_tap_unit_intent(1, WC3_DT_SMART_UNKNOWN) ==
+           WC3_DT_INTENT_ORDER_UNIT);
+    assert(wc3_dt_long_tap_unit_intent(1, WC3_DT_SMART_HIGH) ==
+           WC3_DT_INTENT_SELECT_UNIT);
+    assert(wc3_dt_long_tap_unit_intent(1, WC3_DT_SMART_UNKNOWN) ==
+           WC3_DT_INTENT_SELECT_UNIT);
 }
 
 static void test_unit_gesture_policy(void)
 {
+    static const Wc3DtSmartPriority priorities[] = {
+        WC3_DT_SMART_UNKNOWN,
+        WC3_DT_SMART_LOW,
+        WC3_DT_SMART_HIGH,
+    };
     Wc3DtUnitGesturePolicy policy;
 
-    /* Without a controlled selection both gestures are selection/clear;
-     * the executor does not defer the native press in this case. */
-    policy = wc3_dt_unit_gesture_policy(0, 0);
-    assert(policy.tap == WC3_DT_INTENT_SELECT_UNIT);
-    assert(policy.long_tap == WC3_DT_INTENT_SELECT_UNIT);
-    policy = wc3_dt_unit_gesture_policy(0, 1);
-    assert(policy.tap == WC3_DT_INTENT_SELECT_UNIT);
-    assert(policy.long_tap == WC3_DT_INTENT_SELECT_UNIT);
+    for (unsigned i = 0; i < sizeof priorities / sizeof priorities[0]; ++i) {
+        const Wc3DtSmartPriority priority = priorities[i];
+        /* Without a controlled selection both gestures are selection/clear;
+         * the executor does not defer the native press in this case. */
+        policy = wc3_dt_unit_gesture_policy(0, priority);
+        assert(policy.tap == WC3_DT_INTENT_SELECT_UNIT);
+        assert(policy.long_tap == WC3_DT_INTENT_SELECT_UNIT);
 
-    /* Smart-low: tap selects, long tap orders. */
-    policy = wc3_dt_unit_gesture_policy(1, 1);
-    assert(policy.tap == WC3_DT_INTENT_SELECT_UNIT);
-    assert(policy.long_tap == WC3_DT_INTENT_ORDER_UNIT);
-
-    /* Smart-high: tap orders, long tap selects. */
-    policy = wc3_dt_unit_gesture_policy(1, 0);
-    assert(policy.tap == WC3_DT_INTENT_ORDER_UNIT);
-    assert(policy.long_tap == WC3_DT_INTENT_SELECT_UNIT);
-
-    /* Architecture invariant: with a controlled selection every unit target
-     * has exactly one select and one order gesture.  A future condition may
-     * choose the direct or swapped pair, but it may not collapse both legs
-     * into the same intent. */
-    for (int controlled = 0; controlled <= 1; ++controlled) {
-        for (int low = 0; low <= 1; ++low) {
-            policy = wc3_dt_unit_gesture_policy(controlled, low);
-            if (!controlled) {
-                assert(policy.tap == WC3_DT_INTENT_SELECT_UNIT);
-                assert(policy.long_tap == WC3_DT_INTENT_SELECT_UNIT);
-            } else {
-                assert((policy.tap == WC3_DT_INTENT_SELECT_UNIT &&
-                        policy.long_tap == WC3_DT_INTENT_ORDER_UNIT) ||
-                       (policy.tap == WC3_DT_INTENT_ORDER_UNIT &&
-                        policy.long_tap == WC3_DT_INTENT_SELECT_UNIT));
-            }
+        /* Architecture invariant: with a controlled selection every unit
+         * target has exactly one select and one order gesture. */
+        policy = wc3_dt_unit_gesture_policy(1, priority);
+        if (priority == WC3_DT_SMART_LOW) {
+            assert(policy.tap == WC3_DT_INTENT_SELECT_UNIT);
+            assert(policy.long_tap == WC3_DT_INTENT_ORDER_UNIT);
+        } else {
+            assert(policy.tap == WC3_DT_INTENT_ORDER_UNIT);
+            assert(policy.long_tap == WC3_DT_INTENT_SELECT_UNIT);
         }
     }
 }
@@ -808,18 +825,20 @@ static void test_unit_gesture_policy(void)
 static void test_long_tap_unit_intent(void)
 {
     /* Smart-low: tap selects, long tap orders. */
-    assert(wc3_dt_long_tap_unit_intent(1, 1) ==
+    assert(wc3_dt_long_tap_unit_intent(1, WC3_DT_SMART_LOW) ==
            WC3_DT_INTENT_ORDER_UNIT);
 
-    /* Smart-high: tap orders, long tap selects. */
-    assert(wc3_dt_long_tap_unit_intent(1, 0) ==
+    /* High and unknown: tap orders, long tap selects. */
+    assert(wc3_dt_long_tap_unit_intent(1, WC3_DT_SMART_HIGH) ==
+           WC3_DT_INTENT_SELECT_UNIT);
+    assert(wc3_dt_long_tap_unit_intent(1, WC3_DT_SMART_UNKNOWN) ==
            WC3_DT_INTENT_SELECT_UNIT);
 
     /* Without a controlled selection the executor never defers; the native
      * press selects.  The helper stays consistent for that case. */
-    assert(wc3_dt_long_tap_unit_intent(0, 1) ==
+    assert(wc3_dt_long_tap_unit_intent(0, WC3_DT_SMART_LOW) ==
            WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_long_tap_unit_intent(0, 0) ==
+    assert(wc3_dt_long_tap_unit_intent(0, WC3_DT_SMART_UNKNOWN) ==
            WC3_DT_INTENT_SELECT_UNIT);
 }
 
@@ -838,72 +857,99 @@ static void test_selection_can_order(void)
     /* A neutral target remains selectable; only the selection gate changes.
      * This locks the behavior that tapping egol with ngad selected selects
      * egol instead of issuing an order. */
-    assert(wc3_dt_tap_unit_intent(0, 0) == WC3_DT_INTENT_SELECT_UNIT);
+    assert(wc3_dt_tap_unit_intent(0, WC3_DT_SMART_UNKNOWN) ==
+           WC3_DT_INTENT_SELECT_UNIT);
 }
 
 static void test_tap_intent_resolution(void)
 {
     /* A miss has no action. */
-    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_NONE, 0, 0) ==
+    assert(wc3_dt_field_tap_intent(
+               WC3_DT_FIELD_TARGET_NONE, 0, WC3_DT_SMART_UNKNOWN) ==
            WC3_DT_INTENT_NONE);
-    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_NONE, 1, 0) ==
+    assert(wc3_dt_field_tap_intent(
+               WC3_DT_FIELD_TARGET_NONE, 1, WC3_DT_SMART_UNKNOWN) ==
            WC3_DT_INTENT_NONE);
 
     /* A validated non-unit sprite remains a no-op without a controlled
      * selection; with one it becomes the right-click analogue. */
-    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_OBJECT_VALID, 0, 0) ==
-           WC3_DT_INTENT_NONE);
-    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_OBJECT_VALID, 1, 0) ==
-           WC3_DT_INTENT_ORDER_UNIT);
+    assert(wc3_dt_field_tap_intent(
+               WC3_DT_FIELD_TARGET_OBJECT_VALID, 0,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_INTENT_NONE);
+    assert(wc3_dt_field_tap_intent(
+               WC3_DT_FIELD_TARGET_OBJECT_VALID, 1,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_INTENT_ORDER_UNIT);
 
     /* A non-unit object that no longer validates is the terrain analogue:
      * clear without a controlled selection, order with one.  Terrain keeps
      * its own ORDER_GROUND under a controlled selection. */
-    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_OBJECT_INVALID, 0, 0) ==
-           WC3_DT_INTENT_CLEAR_SELECTION);
-    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_OBJECT_INVALID, 1, 0) ==
-           WC3_DT_INTENT_ORDER_UNIT);
-    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_TERRAIN, 0, 0) ==
-           WC3_DT_INTENT_CLEAR_SELECTION);
-    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_TERRAIN, 1, 0) ==
-           WC3_DT_INTENT_ORDER_GROUND);
+    assert(wc3_dt_field_tap_intent(
+               WC3_DT_FIELD_TARGET_OBJECT_INVALID, 0,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_INTENT_CLEAR_SELECTION);
+    assert(wc3_dt_field_tap_intent(
+               WC3_DT_FIELD_TARGET_OBJECT_INVALID, 1,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_INTENT_ORDER_UNIT);
+    assert(wc3_dt_field_tap_intent(
+               WC3_DT_FIELD_TARGET_TERRAIN, 0,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_INTENT_CLEAR_SELECTION);
+    assert(wc3_dt_field_tap_intent(
+               WC3_DT_FIELD_TARGET_TERRAIN, 1,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_INTENT_ORDER_GROUND);
 }
 
 static void test_field_tap_intent(void)
 {
+    static const Wc3DtSmartPriority high_priorities[] = {
+        WC3_DT_SMART_UNKNOWN,
+        WC3_DT_SMART_HIGH,
+    };
+
     /* Unit leg: the smart class decides the pair; selection controllability
      * gates it.  No controlled selection selects in every case. */
-    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_UNIT, 0, 1) ==
+    for (unsigned i = 0; i < sizeof high_priorities / sizeof high_priorities[0];
+         ++i) {
+        assert(wc3_dt_field_tap_intent(
+                   WC3_DT_FIELD_TARGET_UNIT, 0, high_priorities[i]) ==
+               WC3_DT_INTENT_SELECT_UNIT);
+        assert(wc3_dt_field_tap_intent(
+                   WC3_DT_FIELD_TARGET_UNIT, 1, high_priorities[i]) ==
+               WC3_DT_INTENT_ORDER_UNIT);
+    }
+    assert(wc3_dt_field_tap_intent(
+               WC3_DT_FIELD_TARGET_UNIT, 1, WC3_DT_SMART_LOW) ==
            WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_UNIT, 0, 0) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_UNIT, 1, 1) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_field_tap_intent(WC3_DT_FIELD_TARGET_UNIT, 1, 0) ==
-           WC3_DT_INTENT_ORDER_UNIT);
 }
 
 static void test_field_long_tap_intent(void)
 {
     /* Only a validated CUnit can take the SELECT leg.  Terrain, non-unit
      * objects and a failed pick all use the field order executor. */
-    assert(wc3_dt_field_long_tap_intent(WC3_DT_FIELD_TARGET_UNIT, 1, 1) ==
-           WC3_DT_INTENT_ORDER_UNIT);
-    assert(wc3_dt_field_long_tap_intent(WC3_DT_FIELD_TARGET_UNIT, 1, 0) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_field_long_tap_intent(WC3_DT_FIELD_TARGET_UNIT, 0, 1) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_field_long_tap_intent(WC3_DT_FIELD_TARGET_UNIT, 0, 0) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_field_long_tap_intent(WC3_DT_FIELD_TARGET_TERRAIN, 1, 0) ==
+    assert(wc3_dt_field_long_tap_intent(
+               WC3_DT_FIELD_TARGET_UNIT, 1, WC3_DT_SMART_LOW) ==
            WC3_DT_INTENT_ORDER_UNIT);
     assert(wc3_dt_field_long_tap_intent(
-               WC3_DT_FIELD_TARGET_OBJECT_INVALID, 1, 0) ==
+               WC3_DT_FIELD_TARGET_UNIT, 1, WC3_DT_SMART_HIGH) ==
+           WC3_DT_INTENT_SELECT_UNIT);
+    assert(wc3_dt_field_long_tap_intent(
+               WC3_DT_FIELD_TARGET_UNIT, 1, WC3_DT_SMART_UNKNOWN) ==
+           WC3_DT_INTENT_SELECT_UNIT);
+    assert(wc3_dt_field_long_tap_intent(
+               WC3_DT_FIELD_TARGET_UNIT, 0, WC3_DT_SMART_LOW) ==
+           WC3_DT_INTENT_SELECT_UNIT);
+    assert(wc3_dt_field_long_tap_intent(
+               WC3_DT_FIELD_TARGET_UNIT, 0, WC3_DT_SMART_UNKNOWN) ==
+           WC3_DT_INTENT_SELECT_UNIT);
+    assert(wc3_dt_field_long_tap_intent(
+               WC3_DT_FIELD_TARGET_TERRAIN, 1, WC3_DT_SMART_UNKNOWN) ==
            WC3_DT_INTENT_ORDER_UNIT);
     assert(wc3_dt_field_long_tap_intent(
-               WC3_DT_FIELD_TARGET_OBJECT_VALID, 1, 0) ==
-           WC3_DT_INTENT_ORDER_UNIT);
-    assert(wc3_dt_field_long_tap_intent(WC3_DT_FIELD_TARGET_NONE, 1, 0) ==
+               WC3_DT_FIELD_TARGET_OBJECT_INVALID, 1,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_INTENT_ORDER_UNIT);
+    assert(wc3_dt_field_long_tap_intent(
+               WC3_DT_FIELD_TARGET_OBJECT_VALID, 1,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_INTENT_ORDER_UNIT);
+    assert(wc3_dt_field_long_tap_intent(
+               WC3_DT_FIELD_TARGET_NONE, 1, WC3_DT_SMART_UNKNOWN) ==
            WC3_DT_INTENT_ORDER_UNIT);
 }
 
@@ -1908,6 +1954,7 @@ int main(void)
     test_pointer_snapshot();
     test_coordinate_mapping();
     test_native_smart_branch();
+    test_smart_priority();
     test_tap_unit_intent();
     test_unit_gesture_policy();
     test_long_tap_unit_intent();

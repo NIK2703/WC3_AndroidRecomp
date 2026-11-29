@@ -3911,7 +3911,7 @@ def test_native_press_barrier() -> int:
     else:
         block = tap_fn[1].split("\n}\n", 1)[0]
         validate = block.find("dt_validate_unit(c, object, unit_out)")
-        classify = block.find("dt_smart_is_low(")
+        classify = block.find("dt_smart_decide(")
         intent = block.find("wc3_dt_field_tap_intent(")
         if (min(validate, classify, intent) < 0 or
                 not (validate < classify < intent)):
@@ -3930,38 +3930,46 @@ def test_native_press_barrier() -> int:
             errors.append(
                 f"legacy target/ability classifier still present: {token}")
 
-    # The CUnit descriptor must be built by the game's own 0x6F6A2CA0
-    # builder from the validated CUnit.  The opaque pick wrapper at
-    # CUnit+0x28 / pick+0x08 is not a ghost; probing its fields and validating
-    # them as ghosts crashed rev 11.  L_6F3948B7 asks 0x6F6528C0(target)
-    # which query form applies and passes zero as the third query argument;
-    # the target holder is not the link.
+    # A left pick returns a CUnit, so the smart descriptor must come from the
+    # CUnit builder 0x6F6A2CA0.  The right-click ghost builder 0x6F6A2C50
+    # needs a CGhostImage; a right pick on a friendly CUnit returns that same
+    # CUnit and 0x6F21B730 rejects it, so there is no ghost to build from.
     probe_fn = dt.split("static int dt_smart_probe_begin(", 1)
     if len(probe_fn) != 2:
         errors.append("smart probe builder missing")
     else:
         block = probe_fn[1].split("\n}\n", 1)[0]
         if "DT_FN_SMART_DESC_BUILD_UNIT" not in block:
-            errors.append("smart probe does not call the native CUnit builder")
-        if ("DT_FN_SMART_TARGET_KIND" not in block or
-                "target_kind" not in block):
-            errors.append("smart probe does not resolve the native query form")
+            errors.append("smart probe does not call the CUnit builder")
+        if "&target_unit" not in block:
+            errors.append("smart probe does not build from the target CUnit")
+        if "DT_FN_SMART_DESC_BUILD_CLICK" in block or "desc_source" in block:
+            errors.append("smart probe still uses the rejected ghost builder")
+        if "target_kind" in block or "DT_FN_SMART_TARGET_KIND" in block:
+            errors.append("smart probe still uses the left-click query form")
         if "DT_FN_SMART_TARGET_LINK" in block or "target_link" in block:
             errors.append("smart probe still uses the target holder as link")
         for token in ("dt_smart_try_ghost", "target_source", "source_ok",
                       "dt_pick_source", "ghost_offs"):
             if token in block:
                 errors.append(f"smart probe still probes ghost fields: {token}")
+    for token in ("DT_GHOST_OFFSET", "dt_pick_ghost_at(",
+                  "DT_FN_SMART_DESC_BUILD_CLICK"):
+        if token in dt:
+            errors.append(f"rejected right-click ghost path still present: {token}")
+    if "dt_smart_decide(c, dt_selection(c, ctx), unit," not in dt:
+        errors.append("smart decision is not fed the validated unit target")
     query_fn = dt.split("static int dt_native_smart_is_low(", 1)
     if len(query_fn) != 2:
         errors.append("native smart query missing")
     else:
         block = query_fn[1].split("\n}\n", 1)[0]
-        if "probe->target_kind" not in block:
-            errors.append("native smart query ignores the target query form")
-        if ("DT_FN_SMART_QUERY_DESC" not in block or
-                "DT_FN_SMART_QUERY_UNIT" not in block):
-            errors.append("native smart query does not use both native forms")
+        if "probe->target_kind" in block:
+            errors.append("native smart query still uses the left-click form")
+        if "DT_FN_SMART_QUERY_DESC" not in block:
+            errors.append("native smart query does not use the descriptor form")
+        if "DT_FN_SMART_QUERY_UNIT" in block:
+            errors.append("native smart query still uses the per-unit form")
         if "probe->target_link" in block or "DT_FN_SMART_TARGET_LINK" in block:
             errors.append("native smart query still passes the target link")
         if "wc3_dt_smart_needs_concrete(" not in block:
@@ -3983,7 +3991,7 @@ def test_native_press_barrier() -> int:
                       "dt_smart_query_run("):
             if token not in block:
                 errors.append(f"low-order query missing native call: {token}")
-    query_run_fn = dt.split("static int dt_smart_query_run(", 1)
+    query_run_fn = dt.split("static int dt_smart_query_run_raw(", 1)
     if len(query_run_fn) != 2:
         errors.append("native query lock/flag guard missing")
     else:
@@ -3992,24 +4000,74 @@ def test_native_press_barrier() -> int:
                       "DT_SMART_FLAG_GLOBAL"):
             if token not in block:
                 errors.append(f"query guard missing native call: {token}")
+    for token in ("static int dt_smart_query_run(",
+                  "static int dt_smart_query_run_object("):
+        if token not in dt:
+            errors.append(f"smart query entry point missing: {token}")
     for token in ("DT_SMART_ORDER_RALLY", "DT_SMART_ORDER_PATROL",
                   "wc3_dt_low_order_is_low("):
         if token not in dt:
             errors.append(f"low-list wiring missing: {token}")
     if "DT_FN_SMART_QUERY_GROUND" in dt:
         errors.append("low-order policy must stay on the unit-target query only")
-    # The combined low answer must reach the gesture policy.  Recomputing it
-    # from the branch (result, flag) inside dt_smart_is_low silently drops
-    # the concrete rally answer (result 0 is shared by attack/repair).
-    low_fn = dt.split("static int dt_smart_is_low(", 1)
-    if len(low_fn) != 2:
-        errors.append("smart low gate missing")
+    # The target descriptor is a CUnit descriptor.  The ghost builder and
+    # the per-unit left-click form are both rejected: the former has no
+    # ghost for a friendly CUnit, the latter made ordinary buildings look
+    # like target actions and left transports low.
+    for token in ("DT_FN_SMART_DESC_BUILD_UNIT 0x6F6A2CA0u",
+                  "DT_FN_SMART_QUERY_DESC  0x6F293FB0u",
+                  "DT_FN_SMART_QUERY_TARGET 0x6F69E040u",
+                  "DT_SMART_ORDER_BOARD", "0xD004Bu"):
+        if token not in dt:
+            errors.append(f"unit-target smart query missing: {token}")
+    for token in ("DT_FN_SMART_DESC_BUILD_CLICK", "DT_FN_SMART_QUERY_UNIT",
+                  "DT_FN_SMART_TARGET_KIND", "desc_source"):
+        if token in dt:
+            errors.append(f"rejected smart probe path still present: {token}")
+
+    # A target-side answer alone is not the gesture.  The target's own
+    # ability list must be asked concrete orders, and the gate must use the
+    # concrete answers rather than a rawcode/class check.  Moon Well accepts
+    # smart but not move/rally; a transport accepts board; an ordinary rally
+    # building accepts rally.  A normal friendly unit also accepts move, so
+    # the transport branch must require board, not move alone.
+    target_probe_fn = dt.split("static int dt_target_action_probe(", 1)
+    if len(target_probe_fn) != 2:
+        errors.append("target-side concrete-order probe missing")
     else:
-        block = low_fn[1].split("\n}\n", 1)[0]
-        if "answer.low" not in block or "return answer.low;" not in block:
-            errors.append("smart low gate ignores the query's combined answer")
-        if "wc3_dt_native_smart_is_low(result, flag)" in block:
-            errors.append("smart low gate recomputes the branch answer")
+        block = target_probe_fn[1].split("\n}\n", 1)[0]
+        for token in ("DT_FN_SMART_QUERY_TARGET", "DT_FN_SELECTION_PRIMARY_UNIT",
+                      "DT_SMART_ORDER_SMART", "DT_SMART_ORDER_MOVE",
+                      "DT_SMART_ORDER_RALLY", "DT_SMART_ORDER_PATROL",
+                      "DT_SMART_ORDER_BOARD",
+                      "dt_smart_query_run_object("):
+            if token not in block:
+                errors.append(f"target-side probe missing: {token}")
+    gate_fn = dt.split("static int dt_target_action_gate(", 1)
+    if len(gate_fn) != 2:
+        errors.append("target-side gesture gate missing")
+    else:
+        block = gate_fn[1].split("\n}\n", 1)[0]
+        for token in ("probe->smart", "probe->move", "probe->rally",
+                      "probe->board"):
+            if token not in block:
+                errors.append(f"target-side gate missing answer: {token}")
+
+    # The selection-side low answer must reach the gesture policy, and only
+    # the target-side gate may lift it.  Recomputing it from (result, flag)
+    # inside the decision silently drops the concrete rally answer.
+    decide_fn = dt.split("static Wc3DtSmartPriority dt_smart_decide(", 1)
+    if len(decide_fn) != 2:
+        errors.append("smart decision missing")
+    else:
+        block = decide_fn[1].split("\n}\n", 1)[0]
+        for token in ("answer.low", "WC3_DT_SMART_LOW", "WC3_DT_SMART_HIGH",
+                      "dt_smart_probe_end(", "dt_target_action_probe(",
+                      "dt_target_action_gate(", "target_action"):
+            if token not in block:
+                errors.append(f"smart decision missing: {token}")
+        if "wc3_dt_native_smart_is_low(answer->result, answer->flag)" in block:
+            errors.append("smart decision recomputes the branch answer")
     if "dt_pick_source" in dt or "dt_smart_try_ghost" in dt:
         errors.append("opaque pick wrapper / ghost candidate probe still present")
 
@@ -4024,7 +4082,7 @@ def test_native_press_barrier() -> int:
         block = long_fn[1].split("\n}\n", 1)[0]
         validate = block.find("dt_validate_unit(c, object, unit_out)")
         controlled = block.find("dt_unit_controlled(c, unit)")
-        classify = block.find("dt_smart_is_low(")
+        classify = block.find("dt_smart_decide(")
         intent = block.find("wc3_dt_field_long_tap_intent(")
         select = block.find("dt_native_press_deferred(ev, 0)",
                             max(intent, 0))
@@ -4062,7 +4120,7 @@ def test_native_press_barrier() -> int:
     else:
         block = probe_fn[1].split("\n}\n", 1)[0]
         validate = block.find("dt_validate_unit(c, at.object, unit_out)")
-        classify = block.find("dt_smart_is_low(")
+        classify = block.find("dt_smart_decide(")
         intent = block.find("wc3_dt_field_long_tap_intent(")
         select = block.find("WC3_DT_INTENT_SELECT_UNIT", max(intent, 0))
         if (min(validate, classify, intent, select) < 0 or
@@ -4187,17 +4245,18 @@ def test_direct_touch_wiring() -> int:
     # policies; the old fact model/classifier and the rawcode exception
     # must not come back.
     for token in ("wc3_dt_native_smart_is_low", "wc3_dt_low_order_is_low",
-                  "wc3_dt_smart_needs_concrete",
+                  "wc3_dt_smart_needs_concrete", "wc3_dt_smart_is_low",
                   "wc3_dt_field_tap_intent", "wc3_dt_field_long_tap_intent",
                   "wc3_dt_long_tap_unit_intent"):
         if token not in intent:
             errors.append(f"smart-order pure rule missing: {token}")
-    for token in ("wc3_dt_smart_unit_class", "Wc3DtSmartTargetFacts",
+    for token in ("wc3_dt_smart_is_target_action", "WC3_DT_SMART_TARGET_ACTION",
+                  "wc3_dt_smart_unit_class", "Wc3DtSmartTargetFacts",
                   "Wc3DtSmartSourceFacts", "gold_mine", "transport",
                   "manual_low"):
         if token in intent:
             errors.append(
-                f"legacy target classifier still in the pure header: {token}")
+                f"rejected target classifier still in the pure header: {token}")
     if "wc3_dt_unit_type_tap_order" in intent:
         errors.append("rawcode tap-order exception still in the pure header")
     # 0x6F370DA0 maps only 3..0xDB; codes 1 and 2 are no-ability fallbacks
@@ -4324,7 +4383,7 @@ def test_direct_touch_wiring() -> int:
         require_order(
             long_tap,
             ("dt_pick_at_prepare(", "dt_pick_at_execute(c, ctx, 1u, &at)",
-             "dt_smart_is_low(",
+             "dt_smart_decide(",
              "wc3_dt_field_long_tap_intent",
              "dt_smart_order_at(c, ctx, ev, width, height, 1)"),
             "long tap")

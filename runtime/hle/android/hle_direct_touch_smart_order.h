@@ -112,13 +112,32 @@ static inline int wc3_dt_low_order_is_low(uint32_t result)
 }
 
 /*
- * Tap/long-tap policy for a unit target.  `smart_is_low` is the game's
- * selection-wide answer (1 = low-priority move/rally/patrol, 0 = high):
+ * Resolved smart-order priority for a unit target.  LOW is the game's
+ * move/rally/patrol answer.  HIGH is an accepted ability order.  UNKNOWN is
+ * a failed game query with no controllable-target fallback; it keeps the
+ * high layout so a read failure can never turn a tap into an order.  The
+ * compatibility fallback for a controllable target whose query failed stays
+ * LOW, matching the old dt_smart_is_low() return value.
+ */
+typedef enum {
+    WC3_DT_SMART_UNKNOWN = 0,
+    WC3_DT_SMART_LOW,
+    WC3_DT_SMART_HIGH
+} Wc3DtSmartPriority;
+
+static inline int wc3_dt_smart_is_low(Wc3DtSmartPriority priority)
+{
+    return priority == WC3_DT_SMART_LOW;
+}
+
+/*
+ * Tap/long-tap policy for a unit target.  The three-state priority is the
+ * only input besides controllability:
  *
- *   controlled selection? | smart_is_low | tap    | long tap
- *   no                    | any          | select | select
- *   yes                   | low          | select | order
- *   yes                   | high/unknown | order  | select
+ *   controlled selection? | priority        | tap    | long tap
+ *   no                    | any             | select | select
+ *   yes                   | LOW             | select | order
+ *   yes                   | HIGH/UNKNOWN    | order  | select
  *
  * With a controlled selection every target has exactly one selection and
  * one order gesture.  The executor consumes exactly one field; no second
@@ -130,13 +149,13 @@ typedef struct {
 } Wc3DtUnitGesturePolicy;
 
 static inline Wc3DtUnitGesturePolicy wc3_dt_unit_gesture_policy(
-    int selection_controlled, int smart_is_low)
+    int selection_controlled, Wc3DtSmartPriority priority)
 {
     Wc3DtUnitGesturePolicy policy;
     if (!selection_controlled) {
         policy.tap = WC3_DT_INTENT_SELECT_UNIT;
         policy.long_tap = WC3_DT_INTENT_SELECT_UNIT;
-    } else if (smart_is_low) {
+    } else if (wc3_dt_smart_is_low(priority)) {
         policy.tap = WC3_DT_INTENT_SELECT_UNIT;
         policy.long_tap = WC3_DT_INTENT_ORDER_UNIT;
     } else {
@@ -148,18 +167,18 @@ static inline Wc3DtUnitGesturePolicy wc3_dt_unit_gesture_policy(
 
 /* Tap leg.  Kept as the named entry point for wc3_dt_field_tap_intent(). */
 static inline Wc3DtTapIntent wc3_dt_tap_unit_intent(
-    int selection_controlled, int smart_is_low)
+    int selection_controlled, Wc3DtSmartPriority priority)
 {
-    return wc3_dt_unit_gesture_policy(selection_controlled, smart_is_low).tap;
+    return wc3_dt_unit_gesture_policy(selection_controlled, priority).tap;
 }
 
 /* Long-tap leg.  The policy, not a second condition, decides whether a
  * stationary hold selects or orders. */
 static inline Wc3DtTapIntent wc3_dt_long_tap_unit_intent(
-    int selection_controlled, int smart_is_low)
+    int selection_controlled, Wc3DtSmartPriority priority)
 {
     return wc3_dt_unit_gesture_policy(selection_controlled,
-                                      smart_is_low).long_tap;
+                                      priority).long_tap;
 }
 
 /*
@@ -173,11 +192,12 @@ static inline Wc3DtTapIntent wc3_dt_long_tap_unit_intent(
  * lets the native handler resolve the decoration or ground target.
  */
 static inline Wc3DtTapIntent wc3_dt_field_tap_intent(
-    Wc3DtFieldTarget target, int selection_controlled, int smart_is_low)
+    Wc3DtFieldTarget target, int selection_controlled,
+    Wc3DtSmartPriority priority)
 {
     switch (target) {
     case WC3_DT_FIELD_TARGET_UNIT:
-        return wc3_dt_tap_unit_intent(selection_controlled, smart_is_low);
+        return wc3_dt_tap_unit_intent(selection_controlled, priority);
     case WC3_DT_FIELD_TARGET_TERRAIN:
         return selection_controlled ? WC3_DT_INTENT_ORDER_GROUND
                                     : WC3_DT_INTENT_CLEAR_SELECTION;
@@ -201,11 +221,11 @@ static inline Wc3DtTapIntent wc3_dt_field_tap_intent(
  * switch applies only to a CUnit target.
  */
 static inline Wc3DtTapIntent wc3_dt_field_long_tap_intent(
-    Wc3DtFieldTarget target, int selection_controlled, int smart_is_low)
+    Wc3DtFieldTarget target, int selection_controlled,
+    Wc3DtSmartPriority priority)
 {
     if (target == WC3_DT_FIELD_TARGET_UNIT)
-        return wc3_dt_long_tap_unit_intent(selection_controlled,
-                                           smart_is_low);
+        return wc3_dt_long_tap_unit_intent(selection_controlled, priority);
     return WC3_DT_INTENT_ORDER_UNIT;
 }
 
