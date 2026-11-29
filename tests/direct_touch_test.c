@@ -734,9 +734,13 @@ static void test_native_smart_branch(void)
     assert(!wc3_dt_native_smart_is_low(3u, 1u));
 
     /* Concrete low-list query: the game accepts rally 0xD000C and patrol
-     * 0xD0016 with 0 and rejects them with 0xDD.  Attack/repair under the
-     * smart order returns 0 in the branch query but 0xDD here.  Only branch
-     * result 0 is ambiguous, so only it pays for the concrete queries. */
+     * 0xD0016 with 0 and rejects them with 0xDD.  The move answer is
+     * authoritative only on the unit path (result != 0 or flag != 0).
+     * A damaged Ancient with a Wisp's Renew returns branch 0/flag 0 and a
+     * concrete move answer of 0 (the ground-move fallback), while rally and
+     * patrol reject with 0xDD; the move answer must not demote the ability.
+     * Only branch result 0 is ambiguous, so only it pays for the concrete
+     * queries. */
     assert(wc3_dt_low_order_is_low(0u));
     assert(!wc3_dt_low_order_is_low(0xDDu));
     assert(!wc3_dt_low_order_is_low(0x98u));
@@ -747,6 +751,16 @@ static void test_native_smart_branch(void)
     assert(!wc3_dt_smart_needs_concrete(0x98u));
     assert(!wc3_dt_smart_needs_concrete(0xDCu));
     assert(!wc3_dt_smart_needs_concrete(0xDDu));
+
+    assert(!wc3_dt_concrete_move_authoritative(0u, 0u));
+    assert(wc3_dt_concrete_move_authoritative(0u, 1u));
+    assert(wc3_dt_concrete_move_authoritative(0xDCu, 0u));
+    assert(wc3_dt_concrete_move_authoritative(0xDDu, 1u));
+    assert(wc3_dt_concrete_low(0u, 0u, 0u, 0xDDu, 0xDDu) == 0);
+    assert(wc3_dt_concrete_low(0u, 1u, 0u, 0xDDu, 0xDDu) == 1);
+    assert(wc3_dt_concrete_low(0u, 0u, 0xDDu, 0u, 0xDDu) == 1);
+    assert(wc3_dt_concrete_low(0u, 0u, 0xDDu, 0xDDu, 0u) == 1);
+    assert(wc3_dt_concrete_low(0u, 0u, 0xDDu, 0xDDu, 0xDDu) == 0);
 }
 
 static void test_smart_priority(void)
@@ -756,6 +770,109 @@ static void test_smart_priority(void)
     assert(wc3_dt_smart_is_low(WC3_DT_SMART_LOW));
     assert(!wc3_dt_smart_is_low(WC3_DT_SMART_HIGH));
     assert(!wc3_dt_smart_is_low(WC3_DT_SMART_UNKNOWN));
+}
+
+static void test_smart_answer_ok(void)
+{
+    /* Concrete low-list queries are needed only for branch result 0.  If any
+     * move/patrol/rally query fails, the low answer is unknown, not HIGH: the
+     * caller must apply the controllable-target fallback. */
+    assert(wc3_dt_smart_answer_ok(0, 0));
+    assert(wc3_dt_smart_answer_ok(0, 1));
+    assert(wc3_dt_smart_answer_ok(1, 1));
+    assert(!wc3_dt_smart_answer_ok(1, 0));
+}
+
+static void test_native_target_accepted(void)
+{
+    /* The game's unit-target validator answers 0 for an ordinary accepted
+     * order and 0x52 for the Cargo Hold validator.  The 0xDC/0xDD codes are
+     * no-ability markers, and a failed query is not an acceptance. */
+    assert(wc3_dt_native_target_accepted(0u));
+    assert(wc3_dt_native_target_accepted(0x52u));
+    assert(!wc3_dt_native_target_accepted(0xDCu));
+    assert(!wc3_dt_native_target_accepted(0xDDu));
+    assert(!wc3_dt_native_target_accepted(0x10u));
+    assert(!wc3_dt_native_target_accepted(UINT32_MAX));
+}
+
+static void test_smart_priority_rule(void)
+{
+    /* A native target acceptance always uses the high layout, even when the
+     * target is not owned/controllable by the selecting player.  Target
+     * ownership is not an input to this rule. */
+    assert(wc3_dt_smart_priority(1, 1, 1, 1) == WC3_DT_SMART_HIGH);
+    assert(wc3_dt_smart_priority(1, 1, 1, 0) == WC3_DT_SMART_HIGH);
+
+    /* Without target acceptance, the selection-side answer is authoritative:
+     * LOW stays low, HIGH stays high.  Target acceptance never demotes a HIGH
+     * selection answer. */
+    assert(wc3_dt_smart_priority(1, 1, 0, 1) == WC3_DT_SMART_LOW);
+    assert(wc3_dt_smart_priority(1, 1, 0, 0) == WC3_DT_SMART_LOW);
+    assert(wc3_dt_smart_priority(1, 0, 0, 1) == WC3_DT_SMART_HIGH);
+    assert(wc3_dt_smart_priority(1, 0, 0, 0) == WC3_DT_SMART_HIGH);
+    assert(wc3_dt_smart_priority(1, 0, 1, 1) == WC3_DT_SMART_HIGH);
+
+    /* A failed selection query keeps the native-controllable-target
+     * fallback; the owner slot is not part of this decision.  Target
+     * acceptance is meaningless when the selection query failed: it is only
+     * consulted after a successful query, so it cannot manufacture HIGH. */
+    assert(wc3_dt_smart_priority(0, 0, 0, 1) == WC3_DT_SMART_LOW);
+    assert(wc3_dt_smart_priority(0, 0, 0, 0) == WC3_DT_SMART_UNKNOWN);
+    assert(wc3_dt_smart_priority(0, 0, 1, 1) == WC3_DT_SMART_LOW);
+    assert(wc3_dt_smart_priority(0, 0, 1, 0) == WC3_DT_SMART_UNKNOWN);
+}
+
+/* The executor and the host tests must compose the target snapshot the same
+ * way.  Exhaust the attempted/query_ok/answer/controllable space so a target
+ * acceptance can never lift a failed query, a non-low selection answer, or a
+ * missing snapshot. */
+static void test_smart_decide_policy(void)
+{
+    static const uint32_t answers[] = {
+        0u, 0x52u, 0xDCu, 0xDDu, UINT32_MAX
+    };
+
+    assert(!wc3_dt_target_accepts_for_selection(1, 1, NULL));
+
+    for (int selection_ok = 0; selection_ok <= 1; selection_ok++) {
+        for (int selection_low = 0; selection_low <= 1; selection_low++) {
+            for (int attempted = 0; attempted <= 1; attempted++) {
+                for (int query_ok = 0; query_ok <= 1; query_ok++) {
+                    for (size_t i = 0; i < sizeof(answers) / sizeof(answers[0]);
+                         i++) {
+                        Wc3DtTargetAnswer target;
+                        target.attempted = attempted;
+                        target.query_ok = query_ok;
+                        target.answer = answers[i];
+
+                        const int accepts =
+                            wc3_dt_target_accepts_for_selection(
+                                selection_ok, selection_low, &target);
+                        int want_accepts = 0;
+                        if (selection_ok && selection_low &&
+                            attempted && query_ok)
+                            want_accepts =
+                                wc3_dt_native_target_accepted(answers[i]);
+                        assert(accepts == want_accepts);
+
+                        for (int controllable = 0; controllable <= 1;
+                             controllable++) {
+                            const Wc3DtSmartPriority got =
+                                wc3_dt_smart_decide_policy(
+                                    selection_ok, selection_low, &target,
+                                    controllable);
+                            const Wc3DtSmartPriority want =
+                                wc3_dt_smart_priority(
+                                    selection_ok, selection_low,
+                                    want_accepts, controllable);
+                            assert(got == want);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 static void test_tap_unit_intent(void)
@@ -856,7 +973,9 @@ static void test_selection_can_order(void)
 
     /* A neutral target remains selectable; only the selection gate changes.
      * This locks the behavior that tapping egol with ngad selected selects
-     * egol instead of issuing an order. */
+     * egol instead of issuing an order.  The rule is the selection-source
+     * gate only: it is not applied to the target, so a neutral mine remains
+     * a valid order recipient resolved by the target-side answers. */
     assert(wc3_dt_tap_unit_intent(0, WC3_DT_SMART_UNKNOWN) ==
            WC3_DT_INTENT_SELECT_UNIT);
 }
@@ -871,18 +990,9 @@ static void test_tap_intent_resolution(void)
                WC3_DT_FIELD_TARGET_NONE, 1, WC3_DT_SMART_UNKNOWN) ==
            WC3_DT_INTENT_NONE);
 
-    /* A validated non-unit sprite remains a no-op without a controlled
-     * selection; with one it becomes the right-click analogue. */
-    assert(wc3_dt_field_tap_intent(
-               WC3_DT_FIELD_TARGET_OBJECT_VALID, 0,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_INTENT_NONE);
-    assert(wc3_dt_field_tap_intent(
-               WC3_DT_FIELD_TARGET_OBJECT_VALID, 1,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_INTENT_ORDER_UNIT);
-
-    /* A non-unit object that no longer validates is the terrain analogue:
-     * clear without a controlled selection, order with one.  Terrain keeps
-     * its own ORDER_GROUND under a controlled selection. */
+    /* A non-unit object is the terrain analogue: clear without a controlled
+     * selection, order with one.  Terrain keeps its own ORDER_GROUND under
+     * a controlled selection. */
     assert(wc3_dt_field_tap_intent(
                WC3_DT_FIELD_TARGET_OBJECT_INVALID, 0,
                WC3_DT_SMART_UNKNOWN) == WC3_DT_INTENT_CLEAR_SELECTION);
@@ -946,11 +1056,117 @@ static void test_field_long_tap_intent(void)
                WC3_DT_FIELD_TARGET_OBJECT_INVALID, 1,
                WC3_DT_SMART_UNKNOWN) == WC3_DT_INTENT_ORDER_UNIT);
     assert(wc3_dt_field_long_tap_intent(
-               WC3_DT_FIELD_TARGET_OBJECT_VALID, 1,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_INTENT_ORDER_UNIT);
-    assert(wc3_dt_field_long_tap_intent(
                WC3_DT_FIELD_TARGET_NONE, 1, WC3_DT_SMART_UNKNOWN) ==
            WC3_DT_INTENT_ORDER_UNIT);
+}
+
+static void test_gesture_action(void)
+{
+    /* Tap: no-hit is an explicit native right click only when there is a
+     * controlled selection; otherwise there is nothing to do. */
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_NONE, 1,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_NATIVE_RIGHT);
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_NONE, 0,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_NONE);
+
+    /* Tap unit follows the same SELECT/ORDER pair as the intent policy. */
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 0,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_NATIVE_LEFT);
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
+               WC3_DT_SMART_LOW) == WC3_DT_ACTION_NATIVE_LEFT);
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
+               WC3_DT_SMART_HIGH) == WC3_DT_ACTION_SMART_ORDER);
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_SMART_ORDER);
+
+    /* Tap terrain/non-unit clears without a controlled selection and uses
+     * the right-pick smart executor with one. */
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_TERRAIN, 0,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_CLEAR);
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_TERRAIN, 1,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_SMART_ORDER);
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_OBJECT_INVALID, 0,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_CLEAR);
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_OBJECT_INVALID, 1,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_SMART_ORDER);
+
+    /* Long tap: low unit order keeps the legacy attack-move executor;
+     * high/unknown unit and every non-unit target take the native left
+     * click.  A missing controlled selection selects/clears natively. */
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
+               WC3_DT_SMART_LOW) == WC3_DT_ACTION_ATTACK_MOVE);
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
+               WC3_DT_SMART_HIGH) == WC3_DT_ACTION_NATIVE_LEFT);
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_NATIVE_LEFT);
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_TERRAIN, 1,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_ATTACK_MOVE);
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_OBJECT_INVALID, 1,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_ATTACK_MOVE);
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_NONE, 1,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_ATTACK_MOVE);
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_TERRAIN, 0,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_NATIVE_LEFT);
+}
+
+static void test_tap_long_symmetry(void)
+{
+    /* One symmetric policy for both gestures.  There is no third input and no
+     * gesture-specific override: LOW selects on tap and orders on long tap,
+     * HIGH/UNKNOWN does the opposite.  Both gestures go through the same
+     * wc3_dt_gesture_action() entry point. */
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
+               WC3_DT_SMART_LOW) == WC3_DT_ACTION_NATIVE_LEFT);
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
+               WC3_DT_SMART_LOW) == WC3_DT_ACTION_ATTACK_MOVE);
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
+               WC3_DT_SMART_HIGH) == WC3_DT_ACTION_SMART_ORDER);
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
+               WC3_DT_SMART_HIGH) == WC3_DT_ACTION_NATIVE_LEFT);
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_SMART_ORDER);
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_NATIVE_LEFT);
+
+    /* Without a controlled source both gestures select; the policy, not the
+     * executor, owns that branch. */
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 0,
+               WC3_DT_SMART_HIGH) == WC3_DT_ACTION_NATIVE_LEFT);
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_UNIT, 0,
+               WC3_DT_SMART_HIGH) == WC3_DT_ACTION_NATIVE_LEFT);
+
+    /* Terrain keeps its own layout in both gestures. */
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_TERRAIN, 1,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_SMART_ORDER);
+    assert(wc3_dt_gesture_action(
+               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_TERRAIN, 1,
+               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_ATTACK_MOVE);
 }
 
 static void test_configured_long_press_and_threshold(void)
@@ -1955,6 +2171,10 @@ int main(void)
     test_coordinate_mapping();
     test_native_smart_branch();
     test_smart_priority();
+    test_smart_answer_ok();
+    test_native_target_accepted();
+    test_smart_priority_rule();
+    test_smart_decide_policy();
     test_tap_unit_intent();
     test_unit_gesture_policy();
     test_long_tap_unit_intent();
@@ -1962,6 +2182,8 @@ int main(void)
     test_tap_intent_resolution();
     test_field_tap_intent();
     test_field_long_tap_intent();
+    test_gesture_action();
+    test_tap_long_symmetry();
     test_configured_long_press_and_threshold();
     test_smart_order_candidate();
     test_order_route();
