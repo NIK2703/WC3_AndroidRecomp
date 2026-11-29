@@ -33,7 +33,6 @@ typedef enum {
     WC3_DT_FIELD_TARGET_NONE = 0,
     WC3_DT_FIELD_TARGET_TERRAIN,
     WC3_DT_FIELD_TARGET_OBJECT_INVALID,
-    WC3_DT_FIELD_TARGET_OBJECT_VALID,
     WC3_DT_FIELD_TARGET_UNIT
 } Wc3DtFieldTarget;
 
@@ -48,9 +47,10 @@ typedef enum {
  * A live selection can receive an order only when its primary unit belongs
  * to a playable player and the native 0x6F66EC60 predicate accepts it.
  * 0x6F66EC60 alone is too broad for this decision: on 2026-11-27 a selected
- * neutral Goblin Ammo Dump (ngad, owner 15) returned can_order=1, so a tap
- * on egol took the order path instead of selecting the mine.  Owner 12..15
- * must stay a select-only selection.
+ * neutral Goblin Ammo Dump (ngad, owner 15) returned native_controllable=1,
+ * so a tap on egol took the order path instead of selecting the mine.  Owner
+ * 12..15 must stay a select-only selection.  This rule gates the order
+ * source only; the target path does not use the owner slot.
  */
 static inline int wc3_dt_selection_can_order(uint32_t owner,
                                              int native_controllable)
@@ -75,8 +75,8 @@ static inline int wc3_dt_selection_can_order(uint32_t owner,
  * 3..0xDB (`result - 3 <= 0xD8`); codes 1 and 2 fall through to its
  * default, so the unit path finds no ability and the fallback point order
  * issues move/patrol.  The flag only explains why the native unit path was
- * taken.  The low-priority list is move 0xD0012, rally 0xD000C and
- * patrol 0xD0016.
+ * taken.  The concrete low-list filter is move 0xD0012, patrol 0xD0016 and
+ * rally 0xD000C — the three outcomes the smart order may resolve into.
  */
 static inline int wc3_dt_native_smart_is_low(uint32_t result, uint32_t flag)
 {
@@ -85,9 +85,9 @@ static inline int wc3_dt_native_smart_is_low(uint32_t result, uint32_t flag)
 }
 
 /*
- * Only branch result 0 is ambiguous between a high ability and a low
- * rally/patrol order.  Every nonzero result is already classified by
- * wc3_dt_native_smart_is_low(): codes 1/2, the flag-clear ground path and
+ * Only branch result 0 is ambiguous between a high unit-target ability and
+ * a low move/patrol/rally order.  Every nonzero result is already classified
+ * by wc3_dt_native_smart_is_low(): codes 1/2, the flag-clear ground path and
  * >=0xDC are low, while 3..0xDB with the flag set is a high ability.  The
  * concrete low-list queries are therefore needed only for result 0.
  */
@@ -101,10 +101,10 @@ static inline int wc3_dt_smart_needs_concrete(uint32_t result)
  * accepted unit-target abilities: all of them return 0.  Re-asking the game
  * with a concrete low-list order id gives a separate answer; 0 means the
  * game resolves the smart order as that order and every other code leaves
- * the branch answer unchanged.  The concrete low list is rally 0xD000C and
- * patrol 0xD0016 (move 0xD0012 stays on the branch answer).  The unit-target
- * gesture policy is the only consumer: terrain keeps its own tap-order /
- * long-tap-attack-move layout.
+ * the branch answer unchanged.  The concrete low list is move 0xD0012,
+ * patrol 0xD0016 and rally 0xD000C.  The unit-target gesture policy is the
+ * only consumer: terrain keeps its own tap-order / long-tap-attack-move
+ * layout.
  */
 static inline int wc3_dt_low_order_is_low(uint32_t result)
 {
@@ -112,12 +112,47 @@ static inline int wc3_dt_low_order_is_low(uint32_t result)
 }
 
 /*
+ * The concrete move answer is authoritative only on the unit/no-ability
+ * path.  Branch result 0 with the flag clear is the native ability path:
+ * the concrete move query can still accept a ground move to the same point
+ * (for example a damaged Ancient with a Wisp's Renew), so it must not
+ * demote the ability.  A set flag is the unit path, where the concrete move
+ * answer decides.  The concrete rally and patrol answers are authoritative
+ * on both paths.
+ */
+static inline int wc3_dt_concrete_move_authoritative(uint32_t result,
+                                                     uint32_t flag)
+{
+    return result != 0u || flag != 0u;
+}
+
+/*
+ * Combined low answer for branch result 0.  The native branch predicate
+ * already classifies every nonzero result; the concrete answers only refine
+ * the ambiguous zero.  A move answer is ignored on the ability path, while
+ * rally/patrol acceptance always means LOW.
+ */
+static inline int wc3_dt_concrete_low(uint32_t result, uint32_t flag,
+                                      uint32_t move, uint32_t rally,
+                                      uint32_t patrol)
+{
+    int low = wc3_dt_native_smart_is_low(result, flag);
+    if (wc3_dt_concrete_move_authoritative(result, flag))
+        low |= wc3_dt_low_order_is_low(move);
+    low |= wc3_dt_low_order_is_low(rally);
+    low |= wc3_dt_low_order_is_low(patrol);
+    return low;
+}
+
+/*
  * Resolved smart-order priority for a unit target.  LOW is the game's
  * move/rally/patrol answer.  HIGH is an accepted ability order.  UNKNOWN is
- * a failed game query with no controllable-target fallback; it keeps the
- * high layout so a read failure can never turn a tap into an order.  The
- * compatibility fallback for a controllable target whose query failed stays
- * LOW, matching the old dt_smart_is_low() return value.
+ * a failed game query for a target rejected by the native 0x6F66EC60
+ * predicate; it keeps the high layout, so tap orders and long tap selects.
+ * A native-controllable target whose query failed uses LOW instead, so tap
+ * selects and long tap orders.  The owner slot is not part of this rule; it
+ * only gates the selection source.  This preserves the old
+ * dt_smart_is_low() fallback without hiding a failed query behind an order.
  */
 typedef enum {
     WC3_DT_SMART_UNKNOWN = 0,
@@ -128,6 +163,78 @@ typedef enum {
 static inline int wc3_dt_smart_is_low(Wc3DtSmartPriority priority)
 {
     return priority == WC3_DT_SMART_LOW;
+}
+
+/*
+ * Concrete target-side answers.  UINT32_MAX is the "query failed" sentinel;
+ * a real answer of 0 means the target accepted that concrete order.  The
+ * gate only uses the game's answers, never a rawcode/ability/class check.
+ */
+typedef struct {
+    uint32_t smart;
+    uint32_t move;
+    uint32_t rally;
+    uint32_t board;
+} Wc3DtTargetAnswers;
+
+typedef enum {
+    WC3_DT_TARGET_ACTION_NONE = 0,
+    WC3_DT_TARGET_ACTION_REPLENISH,
+    WC3_DT_TARGET_ACTION_BOARD
+} Wc3DtTargetAction;
+
+/*
+ * Replenish pattern: smart accepted, move rejected, rally rejected.
+ * Transport pattern: smart rejected, move accepted, board accepted.  A
+ * target that accepts rally stays out of the replenish branch; a target that
+ * rejects board stays out of the transport branch.  Failed concrete queries
+ * (UINT32_MAX) never match.
+ */
+static inline Wc3DtTargetAction wc3_dt_target_action_gate(
+    const Wc3DtTargetAnswers *answers)
+{
+    if (!answers) return WC3_DT_TARGET_ACTION_NONE;
+    if (answers->smart == 0u &&
+        answers->move != 0u && answers->move != UINT32_MAX &&
+        answers->rally != 0u && answers->rally != UINT32_MAX)
+        return WC3_DT_TARGET_ACTION_REPLENISH;
+    if (answers->smart != 0u && answers->smart != UINT32_MAX &&
+        answers->move == 0u && answers->board == 0u)
+        return WC3_DT_TARGET_ACTION_BOARD;
+    return WC3_DT_TARGET_ACTION_NONE;
+}
+
+/*
+ * A concrete low-order answer is usable only when every required query
+ * completed.  If the branch result is 0 and one of the move/patrol/rally
+ * queries failed, the low answer is unknown, not HIGH.  The caller falls
+ * back to LOW for a target accepted by the native predicate and UNKNOWN for
+ * every other target.
+ */
+static inline int wc3_dt_smart_answer_ok(int concrete_queried,
+                                         int concrete_ok)
+{
+    return !concrete_queried || concrete_ok != 0;
+}
+
+/*
+ * Single priority rule for a unit target.  A failed selection query keeps
+ * the native-controllable fallback.  The owner slot is not part of the
+ * target decision; it only gates the selection source in
+ * wc3_dt_selection_can_order().  Only a confirmed target action may lift
+ * the answer to HIGH; the target action is never inferred from a rawcode
+ * or class.
+ */
+static inline Wc3DtSmartPriority wc3_dt_smart_priority(
+    int query_ok, int selection_low, int target_controllable,
+    Wc3DtTargetAction target_action)
+{
+    if (target_action != WC3_DT_TARGET_ACTION_NONE)
+        return WC3_DT_SMART_HIGH;
+    if (!query_ok)
+        return target_controllable ? WC3_DT_SMART_LOW
+                                   : WC3_DT_SMART_UNKNOWN;
+    return selection_low ? WC3_DT_SMART_LOW : WC3_DT_SMART_HIGH;
 }
 
 /*
@@ -184,12 +291,10 @@ static inline Wc3DtTapIntent wc3_dt_long_tap_unit_intent(
 /*
  * Single decision point for a battlefield tap.  The executor and T0 call
  * only this helper, so a unit tap can never be resolved by the non-unit leg
- * and the two rules cannot drift apart.  `OBJECT_INVALID` covers a non-unit
- * object whose validation failed; native treats that as a terrain click.
- * A validated non-unit sprite is a no-op without a controlled selection.
- * With a controlled selection every non-unit object and the terrain become
- * the right-click analogue: the executor re-picks with the right button and
- * lets the native handler resolve the decoration or ground target.
+ * and the two rules cannot drift apart.  `OBJECT_INVALID` covers every
+ * non-unit object; native treats it as the right-click analogue.  With a
+ * controlled selection the executor re-picks with the right button and lets
+ * the native handler resolve the decoration or ground target.
  */
 static inline Wc3DtTapIntent wc3_dt_field_tap_intent(
     Wc3DtFieldTarget target, int selection_controlled,
@@ -204,9 +309,6 @@ static inline Wc3DtTapIntent wc3_dt_field_tap_intent(
     case WC3_DT_FIELD_TARGET_OBJECT_INVALID:
         return selection_controlled ? WC3_DT_INTENT_ORDER_UNIT
                                     : WC3_DT_INTENT_CLEAR_SELECTION;
-    case WC3_DT_FIELD_TARGET_OBJECT_VALID:
-        return selection_controlled ? WC3_DT_INTENT_ORDER_UNIT
-                                    : WC3_DT_INTENT_NONE;
     case WC3_DT_FIELD_TARGET_NONE:
     default:
         return WC3_DT_INTENT_NONE;
@@ -215,10 +317,10 @@ static inline Wc3DtTapIntent wc3_dt_field_tap_intent(
 
 /*
  * Long-tap leg.  Only a validated CUnit can select; terrain, non-unit
- * objects and a failed pick use the order executor with attack_move=1.
- * ORDER_UNIT here means "run the field order executor", whose right pick
- * decides unit order, ground move or attack-move.  The low-list layout
- * switch applies only to a CUnit target.
+ * objects and a failed pick use the order executor with the legacy
+ * attack-move action.  ORDER_UNIT here means "run the field order executor",
+ * whose right pick decides unit order, ground move or attack-move.  The
+ * low-list layout switch applies only to a CUnit target.
  */
 static inline Wc3DtTapIntent wc3_dt_field_long_tap_intent(
     Wc3DtFieldTarget target, int selection_controlled,
@@ -227,6 +329,59 @@ static inline Wc3DtTapIntent wc3_dt_field_long_tap_intent(
     if (target == WC3_DT_FIELD_TARGET_UNIT)
         return wc3_dt_long_tap_unit_intent(selection_controlled, priority);
     return WC3_DT_INTENT_ORDER_UNIT;
+}
+
+/*
+ * Gesture action, not target type.  The executor switches on this enum and
+ * never decides SELECT/ORDER/CLEAR itself.  SMART_ORDER still right-picks
+ * and lets the native route choose a unit order or ground order; the target
+ * enum only chose the tap/long-tap policy above.  A no-hit tap on a
+ * controlled selection is an explicit native right click; a no-hit long tap
+ * keeps the legacy attack-move fallback.
+ */
+typedef enum {
+    WC3_DT_GESTURE_TAP = 0,
+    WC3_DT_GESTURE_LONG_TAP
+} Wc3DtGesture;
+
+typedef enum {
+    WC3_DT_ACTION_NONE = 0,
+    WC3_DT_ACTION_NATIVE_LEFT,
+    WC3_DT_ACTION_NATIVE_RIGHT,
+    WC3_DT_ACTION_SMART_ORDER,
+    WC3_DT_ACTION_ATTACK_MOVE,
+    WC3_DT_ACTION_CLEAR
+} Wc3DtGestureAction;
+
+static inline Wc3DtGestureAction wc3_dt_gesture_action(
+    Wc3DtGesture gesture, Wc3DtFieldTarget target,
+    int selection_controlled, Wc3DtSmartPriority priority)
+{
+    if (gesture == WC3_DT_GESTURE_LONG_TAP) {
+        /* dt_long_tap_at() keeps the no-selection early exit: a native left
+         * click selects/clears even for terrain. */
+        if (!selection_controlled) return WC3_DT_ACTION_NATIVE_LEFT;
+        return wc3_dt_field_long_tap_intent(target, 1, priority) ==
+                       WC3_DT_INTENT_SELECT_UNIT
+                   ? WC3_DT_ACTION_NATIVE_LEFT
+                   : WC3_DT_ACTION_ATTACK_MOVE;
+    }
+
+    switch (wc3_dt_field_tap_intent(target, selection_controlled, priority)) {
+    case WC3_DT_INTENT_SELECT_UNIT:
+        return WC3_DT_ACTION_NATIVE_LEFT;
+    case WC3_DT_INTENT_ORDER_UNIT:
+    case WC3_DT_INTENT_ORDER_GROUND:
+        return WC3_DT_ACTION_SMART_ORDER;
+    case WC3_DT_INTENT_CLEAR_SELECTION:
+        return WC3_DT_ACTION_CLEAR;
+    case WC3_DT_INTENT_NONE:
+    default:
+        /* A controlled no-hit tap is the native right-click fallback.  With
+         * no controlled selection there is nothing to clear or order. */
+        return selection_controlled ? WC3_DT_ACTION_NATIVE_RIGHT
+                                    : WC3_DT_ACTION_NONE;
+    }
 }
 
 #ifdef __cplusplus

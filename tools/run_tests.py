@@ -3693,6 +3693,10 @@ def test_native_press_barrier() -> int:
     dt = strip_comments(
         (ROOT / "runtime" / "hle" / "android" / "hle_direct_touch.c")
         .read_text(encoding="utf-8", errors="replace"))
+    smart_hdr = strip_comments(
+        (ROOT / "runtime" / "hle" / "android"
+         / "hle_direct_touch_smart_order.h")
+        .read_text(encoding="utf-8", errors="replace"))
     ha = strip_comments(
         (ROOT / "runtime" / "hle" / "android" / "hle_android.c")
         .read_text(encoding="utf-8", errors="replace"))
@@ -3768,18 +3772,25 @@ def test_native_press_barrier() -> int:
             errors.append(f"late native release bypasses the idle gateway: "
                           f"{token} missing")
     # A touch-originated world selection is not a modal replay.  The
-    # select-unit intent must arm the idle gateway; the synchronous replay is
-    # reserved for target/placement confirmation.
-    select_case = dt.split("if (intent == WC3_DT_INTENT_SELECT_UNIT)", 1)
-    if len(select_case) != 2:
-        errors.append("select-unit intent case missing")
+    # select-unit action must arm the idle gateway in the single executor;
+    # the synchronous replay is reserved for target/placement confirmation.
+    tap_block = dt.split("static void dt_tap(", 1)
+    tap_block = tap_block[1].split("\n}\n", 1)[0] if len(tap_block) == 2 else ""
+    if "case WC3_DT_ACTION_NATIVE_LEFT:" not in tap_block:
+        errors.append("select-unit action case missing")
+    elif 'dt_trace("tap-select-unit-native"' not in tap_block:
+        errors.append("select-unit action lost its tap trace")
+    if "dt_native_left_click" in tap_block:
+        errors.append("select-unit tap uses the modal replay")
+    exec_fn = dt.split("static DtOrderResult dt_execute_action(", 1)
+    if len(exec_fn) != 2:
+        errors.append("gesture action executor missing")
     else:
-        block = select_case[1].split(
-            "} else if (intent == WC3_DT_INTENT_ORDER_UNIT)", 1)[0]
+        block = exec_fn[1].split("\n}\n", 1)[0]
+        if "case WC3_DT_ACTION_NATIVE_LEFT:" not in block:
+            errors.append("executor lost native-left action")
         if "dt_native_press_deferred(ev, 0)" not in block:
-            errors.append("select-unit tap bypasses the idle gateway")
-        if "dt_native_left_click" in block:
-            errors.append("select-unit tap uses the modal replay")
+            errors.append("native-left action bypasses the idle gateway")
     # The message-pump fallback is only for a late native UI release whose
     # modal loop may stop polling GetCursorPos.  A field release must not use
     # it: the first world tap would be hit-tested against stale hot control.
@@ -3910,12 +3921,21 @@ def test_native_press_barrier() -> int:
         errors.append("tap executor missing")
     else:
         block = tap_fn[1].split("\n}\n", 1)[0]
-        validate = block.find("dt_validate_unit(c, object, unit_out)")
-        classify = block.find("dt_smart_decide(")
-        intent = block.find("wc3_dt_field_tap_intent(")
-        if (min(validate, classify, intent) < 0 or
-                not (validate < classify < intent)):
+        resolve = block.find("dt_resolve_target_at(")
+        classify = block.find("dt_decide_target(")
+        action = block.find("wc3_dt_gesture_action(")
+        execute = block.find("dt_execute_action(")
+        if (min(resolve, classify, action, execute) < 0 or
+                not (resolve < classify < action < execute)):
             errors.append("tap executor bypasses the smart-order classifier")
+        if "dt_smart_order_at(" in block:
+            errors.append("tap executor bypasses the action executor")
+        if "dt_field_target_from_kind(" not in block:
+            errors.append("tap executor bypasses the target-kind mapping")
+        if "switch (target.kind)" in block:
+            errors.append("tap executor duplicates the target-kind mapping")
+        if "dt_validate_unit(" in block or "dt_unit_controlled(" in block:
+            errors.append("tap executor bypasses the target resolver")
     if "wc3_dt_unit_type_tap_order" in dt:
         errors.append("rawcode tap-order exception still present")
 
@@ -3957,8 +3977,10 @@ def test_native_press_barrier() -> int:
                   "DT_FN_SMART_DESC_BUILD_CLICK"):
         if token in dt:
             errors.append(f"rejected right-click ghost path still present: {token}")
-    if "dt_smart_decide(c, dt_selection(c, ctx), unit," not in dt:
-        errors.append("smart decision is not fed the validated unit target")
+    if "dt_decide_target(" not in dt:
+        errors.append("smart decision is not fed the resolved target")
+    if "dt_smart_decide(c, dt_selection(c, ctx)" in dt:
+        errors.append("smart decision still re-reads the live selection")
     query_fn = dt.split("static int dt_native_smart_is_low(", 1)
     if len(query_fn) != 2:
         errors.append("native smart query missing")
@@ -3976,6 +3998,8 @@ def test_native_press_barrier() -> int:
             errors.append("concrete low-order queries are not result-gated")
         if "if (concrete_queried)" not in block:
             errors.append("concrete low-order queries still run unconditionally")
+        if "wc3_dt_smart_answer_ok(" not in block:
+            errors.append("partial concrete-query failure is not treated as unknown")
 
     # The branch result alone cannot separate the low concrete orders from
     # other accepted unit-target abilities.  The executor must ask the game
@@ -4005,7 +4029,7 @@ def test_native_press_barrier() -> int:
         if token not in dt:
             errors.append(f"smart query entry point missing: {token}")
     for token in ("DT_SMART_ORDER_RALLY", "DT_SMART_ORDER_PATROL",
-                  "wc3_dt_low_order_is_low("):
+                  "wc3_dt_concrete_low("):
         if token not in dt:
             errors.append(f"low-list wiring missing: {token}")
     if "DT_FN_SMART_QUERY_GROUND" in dt:
@@ -4031,25 +4055,40 @@ def test_native_press_barrier() -> int:
     # smart but not move/rally; a transport accepts board; an ordinary rally
     # building accepts rally.  A normal friendly unit also accepts move, so
     # the transport branch must require board, not move alone.
+    # Order ids live in one table shared by init, query and logging; the
+    # probe body only walks that table, so the ids need not be repeated there.
+    order_table = dt.split("static const DtTargetOrderSpec kDtTargetOrders[]", 1)
+    if len(order_table) != 2:
+        errors.append("target-side order table missing")
+    else:
+        block = order_table[1].split("};", 1)[0]
+        for token in ("DT_SMART_ORDER_SMART", "DT_SMART_ORDER_MOVE",
+                      "DT_SMART_ORDER_RALLY", "DT_SMART_ORDER_BOARD"):
+            if token not in block:
+                errors.append(f"target-side order table missing: {token}")
+        if "DT_SMART_ORDER_PATROL" in block:
+            errors.append("target-side probe queries the unused patrol order")
     target_probe_fn = dt.split("static int dt_target_action_probe(", 1)
     if len(target_probe_fn) != 2:
         errors.append("target-side concrete-order probe missing")
     else:
         block = target_probe_fn[1].split("\n}\n", 1)[0]
-        for token in ("DT_FN_SMART_QUERY_TARGET", "DT_FN_SELECTION_PRIMARY_UNIT",
-                      "DT_SMART_ORDER_SMART", "DT_SMART_ORDER_MOVE",
-                      "DT_SMART_ORDER_RALLY", "DT_SMART_ORDER_PATROL",
-                      "DT_SMART_ORDER_BOARD",
+        for token in ("DT_FN_SMART_QUERY_TARGET",
+                      "dt_guest_readable(source, 0x60u)",
+                      "kDtTargetOrders[", "dt_target_answer_slot(",
                       "dt_smart_query_run_object("):
             if token not in block:
                 errors.append(f"target-side probe missing: {token}")
-    gate_fn = dt.split("static int dt_target_action_gate(", 1)
+        if "DT_FN_SELECTION_PRIMARY_UNIT" in block:
+            errors.append("target-side probe re-reads the live selection")
+    gate_fn = smart_hdr.split(
+        "static inline Wc3DtTargetAction wc3_dt_target_action_gate(", 1)
     if len(gate_fn) != 2:
         errors.append("target-side gesture gate missing")
     else:
         block = gate_fn[1].split("\n}\n", 1)[0]
-        for token in ("probe->smart", "probe->move", "probe->rally",
-                      "probe->board"):
+        for token in ("answers->smart", "answers->move", "answers->rally",
+                      "answers->board"):
             if token not in block:
                 errors.append(f"target-side gate missing answer: {token}")
 
@@ -4061,13 +4100,31 @@ def test_native_press_barrier() -> int:
         errors.append("smart decision missing")
     else:
         block = decide_fn[1].split("\n}\n", 1)[0]
-        for token in ("answer.low", "WC3_DT_SMART_LOW", "WC3_DT_SMART_HIGH",
-                      "dt_smart_probe_end(", "dt_target_action_probe(",
-                      "dt_target_action_gate(", "target_action"):
+        for token in ("answer.low", "dt_smart_probe_end(",
+                      "dt_target_action_probe(", "wc3_dt_target_action_gate(",
+                      "wc3_dt_smart_priority(", "target_action"):
             if token not in block:
                 errors.append(f"smart decision missing: {token}")
+        guard_pos = block.find("if (ok) {")
+        probe_pos = block.find("dt_target_action_probe(")
+        if guard_pos < 0 or probe_pos < 0 or guard_pos > probe_pos:
+            errors.append("target-side probe is not gated by selection ok alone")
+        elif "target_controllable" in block[guard_pos:probe_pos]:
+            errors.append("target-side probe is still gated by target ownership")
+        if "ok && target_controllable" in block:
+            errors.append("target-side probe is still gated by target controllability")
         if "wc3_dt_native_smart_is_low(answer->result, answer->flag)" in block:
             errors.append("smart decision recomputes the branch answer")
+    if "dt_snapshot_has_unit" in dt:
+        errors.append("tap-only selection-membership override still present")
+    table = dt.split("kDtConcreteLowOrders[DT_LOW_ORDER_COUNT]", 1)
+    if len(table) != 2:
+        errors.append("concrete low-order table missing")
+    else:
+        for token in ("DT_SMART_ORDER_MOVE", "DT_SMART_ORDER_RALLY",
+                      "DT_SMART_ORDER_PATROL"):
+            if token not in table[1].split("};", 1)[0]:
+                errors.append(f"concrete low-order table missing: {token}")
     if "dt_pick_source" in dt or "dt_smart_try_ghost" in dt:
         errors.append("opaque pick wrapper / ghost candidate probe still present")
 
@@ -4080,22 +4137,25 @@ def test_native_press_barrier() -> int:
         errors.append("long-tap executor missing")
     else:
         block = long_fn[1].split("\n}\n", 1)[0]
-        validate = block.find("dt_validate_unit(c, object, unit_out)")
-        controlled = block.find("dt_unit_controlled(c, unit)")
-        classify = block.find("dt_smart_decide(")
-        intent = block.find("wc3_dt_field_long_tap_intent(")
-        select = block.find("dt_native_press_deferred(ev, 0)",
-                            max(intent, 0))
-        order = block.find(
-            "dt_smart_order_at(c, ctx, ev, width, height, 1)")
-        if (min(validate, controlled, classify, intent, select, order) < 0
-                or not (validate < controlled < classify < intent
-                        < select < order)):
+        resolve = block.find("dt_resolve_target_at(")
+        classify = block.find("dt_decide_target(")
+        action = block.find("wc3_dt_gesture_action(")
+        execute = block.find("dt_execute_action(", max(action, 0))
+        if (min(resolve, classify, action, execute) < 0 or
+                not (resolve < classify < action < execute)):
             errors.append("long-tap executor bypasses the tap/long policy")
-        # The unit policy is only valid for a validated CUnit.  A non-unit
+        if "dt_smart_order_at(" in block:
+            errors.append("long-tap executor bypasses the action executor")
+        if "dt_field_target_from_kind(" not in block:
+            errors.append("long-tap executor bypasses the target-kind mapping")
+        if "switch (target.kind)" in block:
+            errors.append("long-tap executor duplicates the target-kind mapping")
+        if "dt_validate_unit(" in block or "dt_unit_controlled(" in block:
+            errors.append("long-tap executor bypasses the target resolver")
+        # The unit policy is only valid for a resolved CUnit.  A non-unit
         # decoration must fall through to the smart-order leg; an `is_unit`
         # style policy call would turn it into a selection.
-        if "is_unit = unit != 0" in block or "if (unit)" not in block:
+        if "target.kind == DT_TARGET_UNIT" not in block:
             errors.append("long-tap policy is not gated on a CUnit")
     # When long tap is the selection gesture, BEGIN must start the native
     # selection immediately instead of deferring until the drag-threshold
@@ -4119,27 +4179,30 @@ def test_native_press_barrier() -> int:
         errors.append("long-tap select probe missing")
     else:
         block = probe_fn[1].split("\n}\n", 1)[0]
-        validate = block.find("dt_validate_unit(c, at.object, unit_out)")
-        classify = block.find("dt_smart_decide(")
-        intent = block.find("wc3_dt_field_long_tap_intent(")
-        select = block.find("WC3_DT_INTENT_SELECT_UNIT", max(intent, 0))
-        if (min(validate, classify, intent, select) < 0 or
-                not (validate < classify < intent < select)):
+        resolve = block.find("dt_resolve_target_at(")
+        classify = block.find("dt_decide_target(")
+        action = block.find("wc3_dt_gesture_action(")
+        select = block.find("WC3_DT_ACTION_NATIVE_LEFT", max(action, 0))
+        if (min(resolve, classify, action, select) < 0 or
+                not (resolve < classify < action < select)):
             errors.append("long-tap select probe bypasses the CUnit policy")
+        if "dt_validate_unit(" in block or "dt_smart_decide(" in block:
+            errors.append("long-tap select probe bypasses the target resolver")
 
     end_fn = dt.split("static void dt_field_select_end", 1)
     if len(end_fn) != 2:
         errors.append("field-select-end executor missing")
     else:
         block = end_fn[1].split("\n}\n", 1)[0]
-        if "dt_long_tap_at(c, ctx, &hold, width, height)" not in block:
+        if ("dt_long_tap_at(" not in block or
+                "c, ctx, &hold, width, height," not in block):
             errors.append("field long tap bypasses dt_long_tap_at")
-        if "dt_smart_order_at(c, ctx, ev, width, height, 1)" in block:
-            errors.append("field long tap still orders every target")
+        if "dt_smart_order_at(" in block:
+            errors.append("field long tap still replays a cached order")
         for token in ("deferred.decision", "deferred.selection",
-                      "dt_smart_order_at(c, ctx, &hold, width, height, 1)"):
-            if token not in block:
-                errors.append(f"cached long-tap decision lost: {token}")
+                      "deferred.target", "deferred.priority"):
+            if token in block:
+                errors.append(f"stale long-tap cache still present: {token}")
         if ("deferred.x" not in block or "deferred.y" not in block):
             errors.append("field long tap does not use the hold point")
 
@@ -4147,27 +4210,38 @@ def test_native_press_barrier() -> int:
     # native 0x6F66EC60 predicate accepted it in the 2026-11-27 device log.
     # The selection gate must read the primary owner and apply the pure
     # owner/neutrality rule before any tap can take the order leg.
-    selection_fn = dt.split("static int dt_selection_controlled(", 1)
+    selection_fn = dt.split("static int dt_selection_snapshot(", 1)
     if len(selection_fn) != 2:
         errors.append("selection controllability gate missing")
     else:
         block = selection_fn[1].split("\n}\n", 1)[0]
         authority = block.find("dt_unit_authority(c, primary, &authority)")
-        gate = block.find("return authority.can_order;")
+        gate = block.find("out->controlled = authority.can_order;")
         if authority < 0 or gate < 0 or authority > gate:
             errors.append("selection controllability bypasses unit authority")
-    # A target uses the same owner gate: native 0x6F66EC60 alone accepted a
-    # selected neutral ngad, so a neutral target must not fall into the
-    # ordinary controllable pair.
+    # The target path must not use the owner gate.  A neutral gold mine is a
+    # valid order recipient: tap orders, long tap selects.  The selection
+    # source keeps can_order; the target helper uses the native predicate
+    # only.
     unit_fn = dt.split("static int dt_unit_controlled(", 1)
     if len(unit_fn) != 2:
-        errors.append("target controllability gate missing")
+        errors.append("target controllability helper missing")
     else:
         block = unit_fn[1].split("\n}\n", 1)[0]
-        authority = block.find("dt_unit_authority(c, unit, &authority)")
-        gate = block.find("authority.can_order")
-        if authority < 0 or gate < 0 or authority > gate:
-            errors.append("target controllability bypasses unit authority")
+        if "dt_unit_native_controllable(c, unit)" not in block:
+            errors.append("target controllability bypasses the native predicate")
+        if ("dt_unit_authority" in block or "can_order" in block or
+                "0x58u" in block):
+            errors.append("target controllability still uses the owner gate")
+    native_fn = dt.split("static int dt_unit_native_controllable(", 1)
+    if len(native_fn) != 2:
+        errors.append("native target controllability helper missing")
+    else:
+        block = native_fn[1].split("\n}\n", 1)[0]
+        if "DT_FN_UNIT_CONTROLLABLE" not in block:
+            errors.append("native target controllability lost 0x6F66EC60")
+        if "0x58u" in block or "can_order" in block:
+            errors.append("native target controllability reads the owner slot")
     authority_fn = dt.split("static int dt_unit_authority(", 1)
     if len(authority_fn) != 2:
         errors.append("unit authority helper missing")
@@ -4245,11 +4319,19 @@ def test_direct_touch_wiring() -> int:
     # policies; the old fact model/classifier and the rawcode exception
     # must not come back.
     for token in ("wc3_dt_native_smart_is_low", "wc3_dt_low_order_is_low",
+                  "wc3_dt_concrete_move_authoritative",
+                  "wc3_dt_concrete_low",
                   "wc3_dt_smart_needs_concrete", "wc3_dt_smart_is_low",
+                  "wc3_dt_smart_answer_ok", "wc3_dt_target_action_gate",
+                  "wc3_dt_smart_priority", "WC3_DT_TARGET_ACTION_REPLENISH",
+                  "WC3_DT_TARGET_ACTION_BOARD", "UINT32_MAX",
                   "wc3_dt_field_tap_intent", "wc3_dt_field_long_tap_intent",
-                  "wc3_dt_long_tap_unit_intent"):
+                  "wc3_dt_long_tap_unit_intent", "wc3_dt_gesture_action",
+                  "WC3_DT_ACTION_ATTACK_MOVE"):
         if token not in intent:
             errors.append(f"smart-order pure rule missing: {token}")
+    if "wc3_dt_tap_action" in intent:
+        errors.append("gesture-specific tap override still in the pure header")
     for token in ("wc3_dt_smart_is_target_action", "WC3_DT_SMART_TARGET_ACTION",
                   "wc3_dt_smart_unit_class", "Wc3DtSmartTargetFacts",
                   "Wc3DtSmartSourceFacts", "gold_mine", "transport",
@@ -4370,23 +4452,68 @@ def test_direct_touch_wiring() -> int:
                  "dt_grid_reset"),
                 "grid UP")
 
-    # Phase 2 long tap: one coordinate conversion, one left pick, then the
-    # native smart order (right pick) or the deferred native press.
+    # Phase 2/3 long tap: the shared resolver owns the single coordinate
+    # conversion and left pick, then the shared target decision feeds the
+    # pure policy before the native smart order (right pick).
     long_tap = function_body("static DtOrderResult dt_long_tap_at(")
     if not long_tap:
         errors.append("dt_long_tap_at definition missing")
     else:
-        if long_tap.count("dt_pick_at_prepare(") != 1:
-            errors.append("long tap converts/picks the point more than once")
+        if "dt_pick_at_prepare(" in long_tap:
+            errors.append("long tap bypasses the shared target resolver")
         if "dt_event_point(" in long_tap:
             errors.append("long tap repeats coordinate conversion")
         require_order(
             long_tap,
-            ("dt_pick_at_prepare(", "dt_pick_at_execute(c, ctx, 1u, &at)",
-             "dt_smart_decide(",
-             "wc3_dt_field_long_tap_intent",
-             "dt_smart_order_at(c, ctx, ev, width, height, 1)"),
+            ("dt_resolve_target_at(", "dt_decide_target(",
+             "wc3_dt_gesture_action(", "dt_execute_action("),
             "long tap")
+        if "dt_smart_order_at(" in long_tap:
+            errors.append("long tap bypasses the action executor")
+        if "dt_field_target_from_kind(" not in long_tap:
+            errors.append("long tap bypasses the target-kind mapping")
+    if dt.count("static Wc3DtFieldTarget dt_field_target_from_kind(") != 1:
+        errors.append("target-kind mapping must have one definition")
+
+    # Phase 7 invariants.  All three gesture entry points share the one
+    # resolver; the decision reads the snapshot once and gates the costly
+    # target probe; the deferred hold keeps only the hold point.  These are
+    # structural checks, not exact call strings, so helper renames that keep
+    # the invariant do not break the gate.
+    for marker in ("static DtOrderResult dt_long_tap_at(",
+                   "static void dt_tap(",
+                   "static DtLongDecision dt_long_tap_select_ready("):
+        body = function_body(marker)
+        if not body:
+            errors.append(f"gesture entry point missing: {marker}")
+        elif "dt_resolve_target_at(" not in body:
+            errors.append(f"gesture entry point bypasses the resolver: {marker}")
+    decide = function_body("static Wc3DtSmartPriority dt_smart_decide(")
+    if not decide:
+        errors.append("dt_smart_decide definition missing")
+    else:
+        if "dt_selection_nonempty(" in decide:
+            errors.append("dt_smart_decide re-reads the selection count")
+        probe_pos = decide.find("dt_target_action_probe(")
+        guard_pos = decide.find("if (ok)")
+        if probe_pos < 0:
+            errors.append("dt_smart_decide lost the target probe")
+        elif guard_pos < 0 or guard_pos > probe_pos:
+            errors.append("target probe is not gated by selection ok alone")
+        elif "target_controllable" in decide[guard_pos:probe_pos]:
+            errors.append("target probe is still gated by target ownership")
+        if "ok && target_controllable" in decide:
+            errors.append("target probe is still gated by target controllability")
+        if "answer.low &&" in decide:
+            errors.append("target probe still depends on the selection axis")
+    hold = re.search(r"typedef struct \{([^}]*)\}\s*DtDeferredHold\s*;", dt, re.S)
+    if not hold:
+        errors.append("DtDeferredHold definition missing")
+    else:
+        for field in ("decision", "selection", "target", "priority", "answer"):
+            if re.search(r"\b" + field + r"\s*[;\[]", hold.group(1)):
+                errors.append(
+                    f"stale long-tap cache field back in DtDeferredHold: {field}")
 
     # Tap and long tap must consume the same policy pair.  A second
     # condition in either wrapper would reintroduce the drift this policy
