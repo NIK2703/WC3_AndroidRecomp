@@ -57,6 +57,11 @@ Thumbs.db
 /reports/generated/
 
 # --- local-only documentation and assistant state --------------------------
+# Notes, plans and assistant state live locally, not in source control.
+# README files stay tracked: they are the project's entry points.  Vendored
+# third-party trees keep their upstream docs as part of the pinned snapshot.
+/*.md
+!/README.md
 /docs/
 /AGENTS.md
 /.workbuddy-ai/
