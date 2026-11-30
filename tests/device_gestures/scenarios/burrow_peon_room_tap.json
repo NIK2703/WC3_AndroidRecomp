@@ -1,0 +1,39 @@
+{
+  "schema": "wc3.dt.action_scenario.v1",
+  "id": "burrow_peon_room_tap",
+  "expected": {
+    "priority": "HIGH",
+    "tap": "ORDER",
+    "long": "SELECT"
+  },
+  "provenance": {
+    "kind": "device",
+    "complete": false,
+    "missing": ["cargo_raw", "cargo_slot_out"],
+    "required_facts": ["cargo_raw", "cargo_slot_out", "cargo_slot_queried"],
+    "blocked_reason": "the retained roomy trace predates raw/slot logging and cannot distinguish a roomy Burrow from a full one",
+    "trace_excerpt": "traces/burrow_peon_room_tap_stale.txt",
+    "trace_excerpt_sha256": "4c4e2892bc4868bd919c0db9cf1beb79a8317ba6cd64f38c18ba0509aac814e7",
+    "source_trace": "build/device_dt_trace_after_install_roomy_20261130.txt",
+    "source_sha256": "f52db9551e094731f0317602fdf84d9cec8eb4682e58a7a37a6273f724501557",
+    "source_lines": [1198, 1199, 1200, 1201],
+    "app_sha256": ""
+  },
+  "evidence": {
+    "controlled": 1,
+    "selection": "LOW",
+    "selection_result": 220,
+    "target_kind": "UNIT",
+    "unit_status": "OK",
+    "unit_answer": 221,
+    "unit_flag": 0,
+    "descriptor_status": "OK",
+    "descriptor_answer": 221,
+    "cargo_status": "OK",
+    "cargo_answer": 0,
+    "cargo_raw": null,
+    "cargo_slot_ret": null,
+    "cargo_slot_out": null,
+    "cargo_slot_queried": 0
+  }
+}

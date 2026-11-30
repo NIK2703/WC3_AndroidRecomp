@@ -349,8 +349,8 @@ static inline Wc3DtInventoryRelease wc3_dt_inventory_release(
 /*
  * Smart-order gate for a long tap without drag.  The caller has already
  * resolved the live selection, the field rectangle and the published HUD
- * rectangles; the target itself is resolved on release, so no pick is part of
- * the gate.  A long tap is an order only when every condition holds; any
+ * rectangles; the target itself is resolved at the hold deadline, so no pick
+ * is part of the gate.  A long tap is an order only when every condition holds; any
  * failure falls back to the ordinary native press/click, so a HUD edge, a
  * paused game or a target/placement mode can never become a world order.
  */
@@ -368,14 +368,21 @@ static inline int wc3_dt_smart_order_candidate(int controlled,
 /*
  * Order route for a right-button pick.  WC3_DT_PICK_OBJECT is not only a
  * CGhostImage: a controllable unit is returned as a CUnit, and 0x6F21B730
- * accepts only the ghost.  A CUnit pick is still a unit target and must use
- * the native right click, never the terrain attack-move: A + left click on a
- * friendly unit is not a valid confirmation and the game drops the order.
+ * accepts only the ghost.  A CUnit pick is still a unit target: native
+ * click builds the 0x1A0064 CSpriteClickEvent and 0x6F394B90 dispatches by
+ * button, issuing the smart order for +0x28 == 4 and selecting for
+ * +0x28 == 1.  So it never uses the terrain attack-move.  0x6F394D50 is
+ * the 0x1A0066 track handler and is not an order route.  A + left click on
+ * a friendly unit is not a valid confirmation and the game drops that
+ * order.
  *
  * Terrain and a failed pick use the attack-move only when the caller asked
  * for it (long tap); tap keeps the right-click smart move and the native
- * fallback.  A CUnit pick and a failed tap pick share the same FALLBACK leg:
- * the game's native right click is the fallback in both cases.
+ * fallback.  Only a failed tap pick keeps the FALLBACK leg: the game's
+ * native right click is the fallback when no unit event could issue the
+ * order.  Once a unit/ghost event was dispatched, its eax cannot turn the
+ * action into a selection: zero drops the order instead of replaying a
+ * right-click.
  */
 typedef enum {
     WC3_DT_ORDER_ROUTE_FALLBACK = 0,
@@ -385,12 +392,12 @@ typedef enum {
 } Wc3DtOrderRoute;
 
 static inline Wc3DtOrderRoute wc3_dt_order_route(int pick_result,
-                                                 int ghost_valid,
+                                                 int unit_valid,
                                                  int attack_move)
 {
     if (pick_result == WC3_DT_PICK_OBJECT) {
-        return ghost_valid ? WC3_DT_ORDER_ROUTE_UNIT
-                           : WC3_DT_ORDER_ROUTE_FALLBACK;
+        return unit_valid ? WC3_DT_ORDER_ROUTE_UNIT
+                          : WC3_DT_ORDER_ROUTE_FALLBACK;
     }
     if (pick_result == WC3_DT_PICK_TERRAIN) {
         return attack_move ? WC3_DT_ORDER_ROUTE_ATTACK_MOVE

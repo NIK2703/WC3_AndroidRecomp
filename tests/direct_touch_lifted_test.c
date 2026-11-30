@@ -29,7 +29,10 @@ typedef struct {
     uint32_t source;
     uint32_t hero;
     uint32_t ability;
+    uint32_t ability2;
+    uint32_t source_ability;
     uint32_t vtable;
+    uint32_t vtable2;
     uint32_t selection;
     uint32_t node;
     uint32_t desc;
@@ -56,6 +59,134 @@ static void failf(const char *fmt, ...)
             failf(__VA_ARGS__);                                              \
     } while (0)
 
+/*
+ * Scenario compatibility layer.  The native bodies below still produce the
+ * raw selection and target answers; these local aliases translate the old
+ * scenario vocabulary to the rev3 verdict/decision API.  They contain no
+ * production policy: every verdict and action comes from the pure header.
+ */
+typedef Wc3DtPriority Wc3DtSmartPriority;
+typedef Wc3DtGestureAction Wc3DtTapIntent;
+
+#define WC3_DT_SMART_UNKNOWN WC3_DT_PRIORITY_NONE
+#define WC3_DT_SMART_LOW WC3_DT_PRIORITY_LOW
+#define WC3_DT_SMART_HIGH WC3_DT_PRIORITY_HIGH
+
+#define WC3_DT_INTENT_NONE WC3_DT_ACTION_NONE
+#define WC3_DT_INTENT_SELECT_UNIT WC3_DT_ACTION_NATIVE_LEFT
+#define WC3_DT_INTENT_ORDER_UNIT WC3_DT_ACTION_SMART_ORDER
+#define WC3_DT_INTENT_ORDER_GROUND WC3_DT_ACTION_SMART_ORDER
+#define WC3_DT_INTENT_CLEAR_SELECTION WC3_DT_ACTION_NATIVE_LEFT
+
+typedef struct {
+    Wc3DtGestureAction tap;
+    Wc3DtGestureAction long_tap;
+} Wc3DtUnitGesturePolicy;
+
+/* Compatibility struct for scenarios that still supply the old raw fields.
+ * The adapter below turns those fields into a rev3 target snapshot; no rule
+ * reads the struct directly. */
+typedef struct {
+    int attempted;
+    int query_ok;
+    uint32_t answer;
+    int target_descriptor_ok;
+    uint32_t target_descriptor_answer;
+    int capacity_ok;
+    uint32_t capacity_answer;
+} Wc3DtTargetAnswer;
+
+static Wc3DtNativeTargetSnapshot target_snapshot_from_raw(
+    const Wc3DtTargetAnswer *raw)
+{
+    Wc3DtNativeTargetSnapshot snapshot;
+    memset(&snapshot, 0, sizeof snapshot);
+    snapshot.attempted = raw && raw->attempted;
+    snapshot.unit_status = WC3_DT_ADAPTER_NOT_APPLICABLE;
+    snapshot.descriptor_status = WC3_DT_ADAPTER_NOT_APPLICABLE;
+    snapshot.cargo_status = WC3_DT_ADAPTER_NOT_APPLICABLE;
+    snapshot.unit_answer = UINT32_MAX;
+    snapshot.descriptor_answer = UINT32_MAX;
+    snapshot.cargo_answer = UINT32_MAX;
+    if (raw && raw->attempted) {
+        snapshot.unit_status = raw->query_ok ? WC3_DT_ADAPTER_OK
+                                            : WC3_DT_ADAPTER_FAILED;
+        snapshot.unit_answer = raw->answer;
+    }
+    if (raw && raw->target_descriptor_ok) {
+        snapshot.descriptor_status = WC3_DT_ADAPTER_OK;
+        snapshot.descriptor_answer = raw->target_descriptor_answer;
+    }
+    if (raw && raw->capacity_ok) {
+        snapshot.cargo_status = WC3_DT_ADAPTER_OK;
+        snapshot.cargo_answer = raw->capacity_answer;
+        snapshot.cargo_facts_present = 1;
+        snapshot.cargo_facts.queried = 1;
+        snapshot.cargo_facts.raw = raw->capacity_answer;
+        snapshot.cargo_facts.slot_ret = UINT32_MAX;
+        snapshot.cargo_facts.slot_out = dt_lifted_cargo_slot_answer;
+    }
+    return snapshot;
+}
+
+static Wc3DtSelectionVerdict selection_verdict_from_raw(
+    int selection_ok, int selection_low)
+{
+    if (!selection_ok) return WC3_DT_SELECTION_FALLBACK;
+    return selection_low ? WC3_DT_SELECTION_LOW : WC3_DT_SELECTION_HIGH;
+}
+
+static Wc3DtGestureAction gesture_for_priority(int controlled,
+                                               Wc3DtSmartPriority priority,
+                                               int long_gesture)
+{
+    Wc3DtSelectionVerdict selection = WC3_DT_SELECTION_FALLBACK;
+    if (controlled) {
+        if (priority == WC3_DT_SMART_LOW)
+            selection = WC3_DT_SELECTION_LOW;
+        else if (priority == WC3_DT_SMART_HIGH)
+            selection = WC3_DT_SELECTION_HIGH;
+    }
+    const Wc3DtDecision decision = wc3_dt_gesture_decision(
+        controlled, selection, WC3_DT_TARGET_UNKNOWN,
+        WC3_DT_FIELD_TARGET_UNIT);
+    return long_gesture ? decision.long_action : decision.tap_action;
+}
+
+static Wc3DtUnitGesturePolicy wc3_dt_unit_gesture_policy(
+    int controlled, Wc3DtSmartPriority priority)
+{
+    Wc3DtUnitGesturePolicy policy;
+    policy.tap = gesture_for_priority(controlled, priority, 0);
+    policy.long_tap = gesture_for_priority(controlled, priority, 1);
+    return policy;
+}
+
+static int wc3_dt_target_accepts_for_selection(
+    int selection_ok, int selection_low, uint32_t selection_result,
+    const Wc3DtTargetAnswer *raw)
+{
+    (void)selection_ok;
+    (void)selection_low;
+    const Wc3DtNativeTargetSnapshot snapshot =
+        target_snapshot_from_raw(raw);
+    return wc3_dt_target_verdict(selection_result, &snapshot) ==
+           WC3_DT_TARGET_ACCEPT_EXECUTION;
+}
+
+static Wc3DtSmartPriority wc3_dt_smart_decide_policy(
+    int selection_ok, int selection_low, uint32_t selection_result,
+    const Wc3DtTargetAnswer *raw)
+{
+    const Wc3DtNativeTargetSnapshot snapshot =
+        target_snapshot_from_raw(raw);
+    const Wc3DtDecision decision = wc3_dt_gesture_decision(
+        1, selection_verdict_from_raw(selection_ok, selection_low),
+        wc3_dt_target_verdict(selection_result, &snapshot),
+        WC3_DT_FIELD_TARGET_UNIT);
+    return decision.priority;
+}
+
 static const char *priority_name(Wc3DtSmartPriority priority)
 {
     switch (priority) {
@@ -69,11 +200,11 @@ static const char *priority_name(Wc3DtSmartPriority priority)
 static const char *intent_name(Wc3DtTapIntent intent)
 {
     switch (intent) {
-    case WC3_DT_INTENT_SELECT_UNIT: return "SELECT";
-    case WC3_DT_INTENT_ORDER_UNIT: return "ORDER";
-    case WC3_DT_INTENT_ORDER_GROUND: return "GROUND";
-    case WC3_DT_INTENT_CLEAR_SELECTION: return "CLEAR";
-    case WC3_DT_INTENT_NONE:
+    case WC3_DT_ACTION_NATIVE_LEFT: return "SELECT";
+    case WC3_DT_ACTION_SMART_ORDER: return "ORDER";
+    case WC3_DT_ACTION_ATTACK_MOVE: return "GROUND";
+    case WC3_DT_ACTION_NATIVE_RIGHT: return "RIGHT";
+    case WC3_DT_ACTION_NONE:
     default: return "NONE";
     }
 }
@@ -87,14 +218,19 @@ static int scene_init(Scene *s)
     s->source = dt_lifted_alloc(0x100u, 0x10u);
     s->hero = dt_lifted_alloc(0x100u, 0x10u);
     s->ability = dt_lifted_alloc(0x100u, 0x10u);
+    s->ability2 = dt_lifted_alloc(0x100u, 0x10u);
+    s->source_ability = dt_lifted_alloc(0x100u, 0x10u);
     s->vtable = dt_lifted_alloc(0x400u, 0x10u);
+    s->vtable2 = dt_lifted_alloc(0x400u, 0x10u);
     s->selection = dt_lifted_alloc(0x300u, 0x10u);
     s->node = dt_lifted_alloc(0x20u, 0x10u);
     s->desc = dt_lifted_alloc(0x100u, 0x10u);
     s->owner = dt_lifted_alloc(0x100u, 0x10u);
     s->holder = dt_lifted_alloc(0x100u, 0x10u);
     if (!s->target || !s->source || !s->hero || !s->ability || !s->vtable ||
-        !s->selection || !s->node || !s->desc || !s->owner || !s->holder) {
+        !s->ability2 || !s->source_ability || !s->vtable2 ||
+        !s->selection || !s->node ||
+        !s->desc || !s->owner || !s->holder) {
         failf("guest allocation failed");
         return 0;
     }
@@ -113,6 +249,29 @@ static int scene_init(Scene *s)
     wr32(s->ability + 0x40u, 0u);
     wr32(s->ability + 0x44u, 0u);
 
+    /* Second ability used by the multi-ability oracle scenario.  Its list is
+     * empty; the scenario links it after the first ability. */
+    wr32(s->ability2 + 0x00u, s->vtable);
+    wr32(s->ability2 + 0x24u, 0xFFFFFFFFu);
+    wr32(s->ability2 + 0x28u, 0xFFFFFFFFu);
+    wr32(s->ability2 + 0x30u, s->owner);
+    wr32(s->ability2 + 0x3Cu, 0u);
+    wr32(s->ability2 + 0x40u, 0u);
+    wr32(s->ability2 + 0x44u, 0u);
+
+    /* Source-side ability for the ambiguous-high scenarios.  The selection
+     * query walks the selected source; the target oracle walks the target.
+     * Distinct ability objects let the two native answers differ. */
+    wr32(s->source + 0x1DCu, 0u);
+    wr32(s->source + 0x1E0u, 0u);
+    wr32(s->source_ability + 0x00u, s->vtable);
+    wr32(s->source_ability + 0x24u, 0xFFFFFFFFu);
+    wr32(s->source_ability + 0x28u, 0xFFFFFFFFu);
+    wr32(s->source_ability + 0x30u, s->owner);
+    wr32(s->source_ability + 0x3Cu, 0u);
+    wr32(s->source_ability + 0x40u, 0u);
+    wr32(s->source_ability + 0x44u, 0u);
+
     wr32(s->vtable + 0x000u, DT_STUB_VT_DTOR);
     wr32(s->vtable + 0x0A0u, DT_STUB_VT_A0);
     wr32(s->vtable + 0x0B8u, DT_STUB_VT_B8);
@@ -124,12 +283,19 @@ static int scene_init(Scene *s)
     wr32(s->vtable + 0x2F8u, DT_STUB_VT_2F8);
     wr32(s->vtable + 0x2FCu, DT_VA_CARGO_VALIDATOR);
 
+    memcpy((void *)(uintptr_t)s->vtable2,
+           (const void *)(uintptr_t)s->vtable, 0x400u);
+    wr32(s->vtable2 + 0x0A0u, DT_STUB_VT_A0_REJECT);
+
     wr32(s->selection + 0x1F4u, s->node);
     wr32(s->node + 0x04u, 0u);
     wr32(s->node + 0x08u, s->target);
 
     /* Selection source.  +0x30 is a rawcode-shaped diagnostic value; the
-     * decision does not read it.  +0x58 is the source owner. */
+     * decision does not read it.  +0x58 is the source owner.  The vtable is
+     * needed by the native Cargo Hold accept path, which calls the source's
+     * +0xB8 slot after the capacity check. */
+    wr32(s->source, s->vtable);
     wr32(s->source + 0x30u, 0x68706561u);
     wr32(s->source + 0x58u, s->owner);
 
@@ -159,6 +325,7 @@ static int call_lifted(CPU *c, uint32_t va, uint32_t this_va,
         return 0;
     }
 
+    dt_lifted_note_hit(va);
     dt_lifted_cpu_init(c);
     wr32(DT_GUEST_FS_BASE, 0u);
     c->ecx = this_va;
@@ -210,6 +377,9 @@ static int run_target_oracle(Scene *s, uint32_t order, uint32_t player,
                              uint32_t source, uint32_t *answer,
                              uint32_t *flag)
 {
+    /* L_6F69DF70 signature: (order, player, target-kind, source).  It
+     * compares target-kind with the ability's +0xA0 slot and then calls the
+     * ability's +0x260 entry with (order, player, source, 3). */
     const uint32_t args[4] = { order, player, 0u, source };
     const uint32_t old_flag = rd32(DT_SMART_FLAG_GLOBAL);
     CPU c;
@@ -223,30 +393,54 @@ static int run_target_oracle(Scene *s, uint32_t order, uint32_t player,
     return ok;
 }
 
+/*
+ * Wire the selection query to the selected source's own ability.  This lets
+ * the selection answer differ from the clicked target's answer, which is the
+ * ambiguous-high case: the source resolves to result 0/flag 0 while the
+ * target validator may reject the order.
+ */
+static void scene_source_answer(Scene *s, uint32_t answer, uint32_t flag)
+{
+    wr32(s->node + 0x08u, s->source);
+    dt_lifted_source_list = s->source + 0x1DCu;
+    dt_lifted_source_ability = s->source_ability;
+    dt_lifted_source_answer = answer;
+    dt_lifted_source_flag = flag;
+}
+
 /* Scenarios must not duplicate the executor's composition.  Both helpers
  * build the same Wc3DtTargetAnswer snapshot and call the shared pure rules. */
 static int target_accepts(int selection_ok, int selection_low,
-                          int called, uint32_t answer)
+                          uint32_t selection_result, int called,
+                          uint32_t answer)
 {
     Wc3DtTargetAnswer target;
     target.attempted = called;
     target.query_ok = called && answer != UINT32_MAX;
     target.answer = answer;
+    target.target_descriptor_ok = 0;
+    target.target_descriptor_answer = UINT32_MAX;
+    target.capacity_ok = 0;
+    target.capacity_answer = UINT32_MAX;
     return wc3_dt_target_accepts_for_selection(selection_ok, selection_low,
-                                               &target);
+                                               selection_result, &target);
 }
 
 static Wc3DtSmartPriority decide_from_answer(int selection_ok,
                                              int selection_low,
-                                             int called, uint32_t answer,
-                                             int controllable)
+                                             uint32_t selection_result,
+                                             int called, uint32_t answer)
 {
     Wc3DtTargetAnswer target;
     target.attempted = called;
     target.query_ok = called && answer != UINT32_MAX;
     target.answer = answer;
-    return wc3_dt_smart_decide_policy(selection_ok, selection_low, &target,
-                                      controllable);
+    target.target_descriptor_ok = 0;
+    target.target_descriptor_answer = UINT32_MAX;
+    target.capacity_ok = 0;
+    target.capacity_answer = UINT32_MAX;
+    return wc3_dt_smart_decide_policy(selection_ok, selection_low,
+                                      selection_result, &target);
 }
 
 static int run_old_oracle(Scene *s, uint32_t order, uint32_t player,
@@ -269,7 +463,9 @@ static int run_old_oracle(Scene *s, uint32_t order, uint32_t player,
 static int run_cargo_entry(Scene *s, uint32_t order, uint32_t player,
                            uint32_t source, uint32_t *answer)
 {
-    const uint32_t args[4] = { order, player, 0u, source };
+    /* The +0x260 entry signature is (order, player, source, target-kind).
+     * L_6F69DF70 supplies target-kind 3 when it calls this slot. */
+    const uint32_t args[4] = { order, player, source, 3u };
     CPU c;
     const int ok = call_lifted(&c, DT_VA_CARGO_ENTRY, s->target,
                                args, 4);
@@ -277,15 +473,89 @@ static int run_cargo_entry(Scene *s, uint32_t order, uint32_t player,
     return ok;
 }
 
-static int run_cargo_validator(Scene *s, uint32_t order, uint32_t arg2,
+static int run_cargo_validator(Scene *s, uint32_t order, uint32_t source,
                                uint32_t *answer)
 {
-    const uint32_t args[2] = { order, arg2 };
+    /* L_6F4965D0 signature: (order, source). */
+    const uint32_t args[2] = { order, source };
     CPU c;
     const int ok = call_lifted(&c, DT_VA_CARGO_VALIDATOR, s->target,
                                args, 2);
     *answer = c.eax;
     return ok;
+}
+
+/*
+ * Orc Burrow uses the same Cargo Hold ability family as a transport.  The
+ * target is a friendly building-shaped CUnit with one ability in its list;
+ * the selected source is a Peon-shaped CUnit with an empty list.  The test
+ * never reads a rawcode: the target-side answer comes from the real
+ * L_6F49EF50 -> L_6F43B760 -> L_6F4965D0 composition.
+ */
+static void scene_cargo_hold(Scene *s)
+{
+    wr32(s->vtable + 0x260u, DT_VA_CARGO_ENTRY);
+    wr32(s->vtable + 0x2FCu, DT_VA_CARGO_VALIDATOR);
+
+    /* The selected worker has no smart-order ability of its own, so the
+     * selection side stays LOW and only the target validator can lift it. */
+    wr32(s->source + 0x1DCu, 0u);
+    wr32(s->source + 0x1E0u, 0u);
+    wr32(s->node + 0x08u, s->source);
+    dt_lifted_source_list = s->source + 0x1DCu;
+    dt_lifted_source_ability = 0u;
+    dt_lifted_ability_list = s->ability + 0x24u;
+}
+
+/*
+ * Link two abilities in the target's +0x24 list.  The first ability uses a
+ * vtable whose +0xA0 slot rejects the target-kind probe; the second uses the
+ * normal vtable and accepts.  Both oracle loops must walk to the second entry,
+ * which is the only way the real L_6F69DFA4 / L_6F69E074 tails are reached.
+ */
+static void scene_two_abilities(Scene *s)
+{
+    wr32(s->ability, s->vtable2);
+    wr32(s->ability + 0x24u, s->ability2);
+    wr32(s->ability + 0x28u, s->ability2);
+    wr32(s->ability2, s->vtable);
+    wr32(s->ability2 + 0x24u, 0xFFFFFFFFu);
+    wr32(s->ability2 + 0x28u, 0xFFFFFFFFu);
+
+    wr32(s->target + 0x1DCu, s->ability);
+    wr32(s->target + 0x1E0u, s->ability);
+    dt_lifted_target_list = s->target + 0x1DCu;
+    dt_lifted_iter_ability = s->ability;
+    dt_lifted_ability_list = s->ability + 0x24u;
+    dt_lifted_ability_seq[0] = s->ability2;
+    dt_lifted_ability_seq_len = 1;
+    dt_lifted_ability_seq_pos = 0;
+}
+
+/* Target-side Replenish wiring shared by the branch scenarios. */
+static void scene_replenish_target(Scene *s)
+{
+    wr32(s->source + 0x1DCu, 0u);
+    wr32(s->source + 0x1E0u, 0u);
+    wr32(s->node + 0x08u, s->source);
+    dt_lifted_source_list = s->source + 0x1DCu;
+    dt_lifted_source_ability = 0u;
+    dt_lifted_ability_list = s->ability + 0x24u;
+
+    wr32(s->vtable + 0x260u, DT_VA_ABILITY_ENTRY);
+    wr32(s->vtable + 0x2FCu, DT_VA_REPLENISH_VALIDATOR);
+    wr32(s->vtable + 0x308u, DT_STUB_VT_308);
+    wr32(s->vtable + 0x30Cu, DT_STUB_VT_30C);
+    wr32(s->vtable + 0x314u, DT_STUB_VT_314);
+    wr32(s->vtable + 0x318u, DT_STUB_VT_318);
+    wr32(s->vtable + 0x31Cu, DT_STUB_VT_31C);
+    wr32(s->vtable + 0x320u, DT_STUB_VT_320);
+    wr32(s->vtable + 0x328u, DT_STUB_VT_328);
+    wr32(s->vtable + 0x348u, DT_STUB_VT_348);
+    wr32(s->vtable + 0x34Cu, DT_STUB_VT_34C);
+    wr32(s->vtable + 0x368u, DT_STUB_VT_368);
+    wr32(s->vtable + 0x3DCu, DT_STUB_VT_3DC);
+    wr32(s->vtable + 0x3ECu, DT_STUB_VT_3EC);
 }
 
 static void print_row(const char *name, int have_sel, uint32_t sel,
@@ -340,9 +610,10 @@ static void scenario_transport_accept(void)
                                        &tgt, &tgt_flag);
         CHECK(tgt_called, "transport_accept target query failed");
     }
-    const int accepts = target_accepts(sel_ok, low, tgt_called, tgt);
+    const int accepts = target_accepts(sel_ok, low, sel, tgt_called,
+                                       tgt);
     const Wc3DtSmartPriority priority = decide_from_answer(
-        sel_ok, low, tgt_called, tgt, 0);
+        sel_ok, low, sel, tgt_called, tgt);
     const Wc3DtUnitGesturePolicy policy =
         wc3_dt_unit_gesture_policy(1, priority);
 
@@ -398,9 +669,10 @@ static void scenario_transport_reject(void)
                                        &tgt, &tgt_flag);
         CHECK(tgt_called, "transport_reject target query failed");
     }
-    const int accepts = target_accepts(sel_ok, low, tgt_called, tgt);
+    const int accepts = target_accepts(sel_ok, low, sel, tgt_called,
+                                       tgt);
     const Wc3DtSmartPriority priority = decide_from_answer(
-        sel_ok, low, tgt_called, tgt, 0);
+        sel_ok, low, sel, tgt_called, tgt);
     const Wc3DtUnitGesturePolicy policy =
         wc3_dt_unit_gesture_policy(1, priority);
 
@@ -449,9 +721,10 @@ static void scenario_ordinary_unit(void)
                                        &tgt, &tgt_flag);
         CHECK(tgt_called, "ordinary_unit target query failed");
     }
-    const int accepts = target_accepts(sel_ok, low, tgt_called, tgt);
+    const int accepts = target_accepts(sel_ok, low, sel, tgt_called,
+                                       tgt);
     const Wc3DtSmartPriority priority = decide_from_answer(
-        sel_ok, low, tgt_called, tgt, 0);
+        sel_ok, low, sel, tgt_called, tgt);
     const Wc3DtUnitGesturePolicy policy =
         wc3_dt_unit_gesture_policy(1, priority);
 
@@ -475,9 +748,9 @@ static void scenario_ordinary_unit(void)
 }
 
 /* Exercise the descriptor selection query 0x6F293FB0 -> old +0x250 path.
- * The production executor chooses this form from the game's target-kind
- * answer; the lifted test calls it directly so the body is executed rather
- * than only whitelisted.  The new target oracle still supplies Axis B. */
+ * The production executor always uses this form for the tap layout; the
+ * lifted test calls it directly so the body is executed rather than only
+ * whitelisted.  The new target oracle still supplies Axis B. */
 static void scenario_descriptor(const char *name, uint32_t desc_answer,
                                 uint32_t unit_answer,
                                 Wc3DtSmartPriority want_priority,
@@ -514,13 +787,18 @@ static void scenario_descriptor(const char *name, uint32_t desc_answer,
     target.attempted = tgt_called;
     target.query_ok = tgt_called && tgt != UINT32_MAX;
     target.answer = tgt;
+    target.target_descriptor_ok = 0;
+    target.target_descriptor_answer = UINT32_MAX;
+    target.capacity_ok = 0;
+    target.capacity_answer = UINT32_MAX;
     const Wc3DtSmartPriority priority = wc3_dt_smart_decide_policy(
-        sel_ok, low, &target, 0);
+        sel_ok, low, sel, &target);
     const Wc3DtUnitGesturePolicy policy =
         wc3_dt_unit_gesture_policy(1, priority);
 
     print_row(name, 1, sel, sel_flag, tgt_called, tgt,
-              wc3_dt_target_accepts_for_selection(sel_ok, low, &target),
+              wc3_dt_target_accepts_for_selection(sel_ok, low, sel,
+                                                  &target),
               priority, policy);
     CHECK(sel_ok, "%s selection query failed", name);
     CHECK(sel == desc_answer, "%s selection=%08X, want %08X",
@@ -536,6 +814,115 @@ static void scenario_descriptor(const char *name, uint32_t desc_answer,
     CHECK(dt_lifted_target_calls == want_target_calls,
           "%s new +0x260 calls=%d, want %d",
           name, dt_lifted_target_calls, want_target_calls);
+    CHECK(dt_lifted_unknown_calls == 0, "%s unknown dispatch %08X",
+          name, dt_lifted_unknown_target);
+}
+
+/*
+ * Live single-query shape.  The lifted per-unit query 0x6F293F10 is the base
+ * (0xDC/flag 1 for an ordinary unit, a building and an Orc Burrow).  The
+ * target's own unit-target oracle 0x6F69DF70 answers 0 for an ordinary unit,
+ * 0x52 for a roomy Cargo Hold/Burrow, and 0xDD for a full one.  The target
+ * descriptor answer is supplied directly because the executor asks it
+ * through a separate lifted body.  The test asserts both the lifted answers
+ * and the shared policy, so a deviation in the lifted body or in the lift
+ * rule fails.
+ */
+static uint32_t g_slot_next;
+
+static void scenario_live_target(const char *name,
+                                 uint32_t target_answer,
+                                 uint32_t target_descriptor_answer,
+                                 uint32_t capacity_answer,
+                                 Wc3DtSmartPriority want_priority,
+                                 Wc3DtTapIntent want_tap,
+                                 Wc3DtTapIntent want_long)
+{
+    Scene s;
+    if (!scene_init(&s))
+        return;
+    /* scene_init resets the lifted fixture, so apply the per-scenario slot
+     * answer after it, not before the call. */
+    dt_lifted_cargo_slot_answer = g_slot_next;
+    g_slot_next = 0u;
+
+    const uint32_t order = 0xD0003u;
+    scene_source_answer(&s, 0xDCu, 1u);
+    dt_lifted_target_kind = 0u;
+    dt_lifted_unit_answer = target_answer;
+    dt_lifted_unit_flag = 0u;
+
+    uint32_t sel = 0, sel_flag = 0;
+    const int sel_ok = run_selection(&s, DT_VA_SELECTION_UNIT, order, 0u,
+                                     s.target, &sel, &sel_flag);
+    const int low = wc3_dt_native_smart_is_low(sel, sel_flag);
+
+    uint32_t tgt = 0, tgt_flag = 0;
+    int tgt_ok = 0;
+    if (sel_ok && low) {
+        tgt_ok = run_target_oracle(&s, order, 0u, s.source,
+                                   &tgt, &tgt_flag);
+        CHECK(tgt_ok, "%s target oracle failed", name);
+    }
+
+    Wc3DtTargetAnswer target;
+    target.attempted = tgt_ok;
+    target.query_ok = tgt_ok && tgt != UINT32_MAX;
+    target.answer = tgt;
+    target.target_descriptor_ok = target_descriptor_answer != UINT32_MAX;
+    target.target_descriptor_answer = target_descriptor_answer;
+    /* The production Cargo adapter maps the native slot helper onto the
+     * validator answer: raw 0 + no free slot (0xFFFFFFFF) becomes 0xDD.
+     * This is a provisional mapping, not a device-proven discriminator:
+     * the captured full-Burrow trace shows slot_out 0 as well.  Use the same
+     * pure function as production instead of a second copy of the rule. */
+    Wc3DtCargoFacts cargo_facts = {
+        1, capacity_answer, UINT32_MAX, dt_lifted_cargo_slot_answer
+    };
+    target.capacity_answer =
+        wc3_dt_cargo_answer_from_facts(&cargo_facts);
+    target.capacity_ok = target.capacity_answer != UINT32_MAX;
+
+    const int accepts = wc3_dt_target_accepts_for_selection(
+        sel_ok, low, sel, &target);
+    const Wc3DtSmartPriority priority = wc3_dt_smart_decide_policy(
+        sel_ok, low, sel, &target);
+    const Wc3DtUnitGesturePolicy policy =
+        wc3_dt_unit_gesture_policy(1, priority);
+
+    print_row(name, 1, sel, sel_flag, tgt_ok, tgt, accepts,
+              priority, policy);
+    CHECK(sel_ok, "%s per-unit query failed", name);
+    CHECK(sel == 0xDCu, "%s per-unit result=%08X, want 000000DC",
+          name, sel);
+    CHECK(sel_flag == 1u, "%s per-unit flag=%u, want 1", name, sel_flag);
+    CHECK(low, "%s per-unit result is not LOW", name);
+    CHECK(tgt_ok, "%s target oracle failed", name);
+    CHECK(tgt == target_answer, "%s target=%08X, want %08X",
+          name, tgt, target_answer);
+    CHECK(tgt_flag == 0u, "%s target flag=%u, want 0", name, tgt_flag);
+    CHECK(accepts == (want_priority == WC3_DT_SMART_HIGH),
+          "%s accepts=%d, want %d", name, accepts,
+          want_priority == WC3_DT_SMART_HIGH);
+    CHECK(priority == want_priority, "%s priority=%s, want %s",
+          name, priority_name(priority), priority_name(want_priority));
+    CHECK(policy.tap == want_tap, "%s tap=%s, want %s",
+          name, intent_name(policy.tap), intent_name(want_tap));
+    CHECK(policy.long_tap == want_long, "%s long=%s, want %s",
+          name, intent_name(policy.long_tap), intent_name(want_long));
+    CHECK(dt_lifted_source_calls == 1,
+          "%s source +0x260 calls=%d, want 1 (per-unit base)",
+          name, dt_lifted_source_calls);
+    CHECK(dt_lifted_old_calls == 0,
+          "%s old +0x250 calls=%d, want 0 (no descriptor probe)",
+          name, dt_lifted_old_calls);
+    CHECK(dt_lifted_target_calls == 2,
+          "%s +0x260 calls=%d, want 2 "
+          "(source per-unit + target oracle)", name,
+          dt_lifted_target_calls);
+    CHECK(dt_lifted_source_iter_calls == 1,
+          "%s source list calls=%d, want 1 (per-unit only)", name,
+          dt_lifted_source_iter_calls);
     CHECK(dt_lifted_unknown_calls == 0, "%s unknown dispatch %08X",
           name, dt_lifted_unknown_target);
 }
@@ -581,8 +968,9 @@ static void scenario_replenish(const char *name, uint32_t organic,
     wr32(s.vtable + 0x318u, DT_STUB_VT_318);
     wr32(s.vtable + 0x348u, DT_STUB_VT_348);
     wr32(s.vtable + 0x34Cu, DT_STUB_VT_34C);
-    wr32(s.vtable + 0x320u, DT_STUB_VT_368);
-    wr32(s.vtable + 0x328u, DT_STUB_VT_368);
+    wr32(s.vtable + 0x31Cu, DT_STUB_VT_31C);
+    wr32(s.vtable + 0x320u, DT_STUB_VT_320);
+    wr32(s.vtable + 0x328u, DT_STUB_VT_328);
     wr32(s.vtable + 0x368u, DT_STUB_VT_368);
     wr32(s.vtable + 0x3DCu, DT_STUB_VT_3DC);
     wr32(s.vtable + 0x3ECu, DT_STUB_VT_3EC);
@@ -605,6 +993,7 @@ static void scenario_replenish(const char *name, uint32_t organic,
 
     const uint32_t order = 0xD0012u;
     dt_lifted_replenish_arg = order;
+    dt_lifted_replenish_sentinel = order;
     uint32_t sel = 0, sel_flag = 0;
     const int sel_ok = run_selection(&s, DT_VA_SELECTION_UNIT, order, 0u,
                                      s.source, &sel, &sel_flag);
@@ -618,9 +1007,10 @@ static void scenario_replenish(const char *name, uint32_t organic,
         CHECK(tgt_called, "%s target query failed", name);
     }
 
-    const int accepts = target_accepts(sel_ok, low, tgt_called, tgt);
+    const int accepts = target_accepts(sel_ok, low, sel, tgt_called,
+                                       tgt);
     const Wc3DtSmartPriority priority = decide_from_answer(
-        sel_ok, low, tgt_called, tgt, 0);
+        sel_ok, low, sel, tgt_called, tgt);
     const Wc3DtUnitGesturePolicy policy =
         wc3_dt_unit_gesture_policy(1, priority);
 
@@ -657,8 +1047,131 @@ static void scenario_replenish(const char *name, uint32_t organic,
           name, dt_lifted_unknown_target);
 }
 
+static void run_replenish_branch(const char *name, Scene *s, uint32_t order,
+                                 uint32_t want_answer)
+{
+    uint32_t answer = 0, flag = 0;
+    const int ok = run_target_oracle(s, order, 0u, s->source, &answer, &flag);
+    printf("%-28s tgt=%08X flag=%u\n", name, answer, flag);
+    CHECK(ok, "%s target query failed", name);
+    CHECK(answer == want_answer, "%s target=%08X, want %08X",
+          name, answer, want_answer);
+    CHECK(dt_lifted_unknown_calls == 0, "%s unknown dispatch %08X",
+          name, dt_lifted_unknown_target);
+}
+
+/*
+ * Reachable Replenish branch variants.  Each scene runs the real generic
+ * +0x260 entry and the real +0x2FC validator; only ability metadata is
+ * injected.  The first two exercise the +0x314 autocast walk, the next two
+ * exercise the equal-metadata path, and the last two exercise the
+ * target-kind and owner fallbacks.
+ */
+static void scenario_replenish_branches(void)
+{
+    const uint32_t order = 0xD0012u;
+
+    {
+        Scene s;
+        if (scene_init(&s)) {
+            scene_replenish_target(&s);
+            dt_lifted_replenish_arg = order;
+            dt_lifted_replenish_autocast = 1u;
+            wr32(s.ability + 0xA0u, 0u);
+            wr32(s.ability + 0xA4u, 0u);
+            dt_lifted_autocast_list = s.ability + 0xA0u;
+            dt_lifted_autocast_ability = s.ability2;
+            wr32(s.ability2 + 0x20u, 0x200u);
+            run_replenish_branch("replenish_autocast_accept", &s, order, 0u);
+        }
+    }
+
+    {
+        Scene s;
+        if (scene_init(&s)) {
+            scene_replenish_target(&s);
+            dt_lifted_replenish_arg = order;
+            dt_lifted_replenish_autocast = 1u;
+            wr32(s.ability + 0xA0u, 0xFFFFFFFFu);
+            wr32(s.ability + 0xA4u, 0xFFFFFFFFu);
+            run_replenish_branch("replenish_autocast_refused", &s, order,
+                                 0xDDu);
+        }
+    }
+
+    /* Autocast list is nonempty, but the +0x368 order check rejects the
+     * order and jumps to the alternate L_6F3FE58D tail. */
+    {
+        Scene s;
+        if (scene_init(&s)) {
+            scene_replenish_target(&s);
+            dt_lifted_replenish_arg = order + 1u;
+            dt_lifted_replenish_autocast = 1u;
+            wr32(s.ability + 0xA0u, 0u);
+            wr32(s.ability + 0xA4u, 0u);
+            dt_lifted_autocast_list = s.ability + 0xA0u;
+            dt_lifted_autocast_ability = s.ability2;
+            wr32(s.ability2 + 0x20u, 0x200u);
+            run_replenish_branch("replenish_autocast_order", &s, order,
+                                 0xDDu);
+        }
+    }
+
+    {
+        Scene s;
+        if (scene_init(&s)) {
+            scene_replenish_target(&s);
+            dt_lifted_replenish_arg = order;
+            dt_lifted_replenish_sentinel = order;
+            dt_lifted_replenish_order_mask = 0u;
+            run_replenish_branch("replenish_mask_refused", &s, order, 0xDDu);
+        }
+    }
+
+    {
+        Scene s;
+        if (scene_init(&s)) {
+            scene_replenish_target(&s);
+            dt_lifted_replenish_arg = order;
+            dt_lifted_replenish_target = order;
+            dt_lifted_replenish_sentinel = order + 1u;
+            dt_lifted_replenish_unit_mask = order + 2u;
+            dt_lifted_replenish_order_mask = 4u;
+            run_replenish_branch("replenish_metadata_accept", &s, order, 0u);
+        }
+    }
+
+    {
+        Scene s;
+        if (scene_init(&s)) {
+            scene_replenish_target(&s);
+            dt_lifted_replenish_arg = order;
+            dt_lifted_replenish_sentinel = order + 1u;
+            dt_lifted_replenish_unit_mask = order + 2u;
+            dt_lifted_replenish_owner = order + 3u;
+            run_replenish_branch("replenish_sentinel_mismatch", &s, order,
+                                 0xDDu);
+        }
+    }
+
+    {
+        Scene s;
+        if (scene_init(&s)) {
+            scene_replenish_target(&s);
+            dt_lifted_replenish_arg = order;
+            dt_lifted_replenish_sentinel = order;
+            dt_lifted_replenish_sentinel_seq[0] = order;
+            dt_lifted_replenish_sentinel_seq[1] = order + 1u;
+            dt_lifted_replenish_sentinel_seq_len = 2;
+            dt_lifted_replenish_unit_mask = order;
+            dt_lifted_replenish_order_mask = 4u;
+            run_replenish_branch("replenish_owner_mismatch", &s, order, 0u);
+        }
+    }
+}
+
 static void scenario_ability_high(const char *name, uint32_t answer,
-                                  uint32_t flag, int target_controllable)
+                                  uint32_t flag)
 {
     Scene s;
     if (!scene_init(&s))
@@ -683,9 +1196,10 @@ static void scenario_ability_high(const char *name, uint32_t answer,
         CHECK(tgt_called, "%s target query failed", name);
     }
     const int explicit_calls = dt_lifted_target_calls - before_target;
-    const int accepts = target_accepts(sel_ok, low, tgt_called, tgt);
+    const int accepts = target_accepts(sel_ok, low, sel, tgt_called,
+                                       tgt);
     const Wc3DtSmartPriority priority = decide_from_answer(
-        sel_ok, low, tgt_called, tgt, target_controllable);
+        sel_ok, low, sel, tgt_called, tgt);
     const Wc3DtUnitGesturePolicy policy =
         wc3_dt_unit_gesture_policy(1, priority);
 
@@ -708,30 +1222,159 @@ static void scenario_ability_high(const char *name, uint32_t answer,
           "%s unknown dispatch %08X", name, dt_lifted_unknown_target);
 }
 
+/*
+ * Ambiguous HIGH: the selected source's native query returns 0 with the flag
+ * clear.  The native branch treats that as the ability path, so it is final
+ * HIGH.  The target validator must not run: a rejection would otherwise
+ * demote a gold mine or damaged building to selection.
+ */
+static void scenario_ambiguous_high(const char *name,
+                                    Wc3DtSmartPriority want_priority,
+                                    Wc3DtTapIntent want_tap,
+                                    Wc3DtTapIntent want_long)
+{
+    Scene s;
+    if (!scene_init(&s))
+        return;
+
+    const uint32_t order = 0xD0012u;
+    scene_source_answer(&s, 0u, 0u);
+    dt_lifted_unit_answer = 0xDDu;
+    dt_lifted_unit_flag = 0u;
+    dt_lifted_target_kind = 0u;
+
+    uint32_t sel = 0, sel_flag = 0;
+    const int sel_ok = run_selection(&s, DT_VA_SELECTION_UNIT, order, 0u,
+                                     s.source, &sel, &sel_flag);
+    const int low = wc3_dt_native_smart_is_low(sel, sel_flag);
+    const int ambiguous =
+        wc3_dt_native_smart_is_ambiguous_high(sel, sel_flag);
+    const int source_calls = dt_lifted_source_calls;
+    const int before_target = dt_lifted_target_calls;
+
+    uint32_t tgt = 0, tgt_flag = 0;
+    int tgt_called = 0;
+    if (sel_ok && low) {
+        tgt_called = run_target_oracle(&s, order, 0u, s.source,
+                                       &tgt, &tgt_flag);
+        CHECK(tgt_called, "%s target query failed", name);
+    }
+    const int explicit_calls = dt_lifted_target_calls - before_target;
+    const int accepts = target_accepts(sel_ok, low, sel, tgt_called,
+                                       tgt);
+    const Wc3DtSmartPriority priority = decide_from_answer(
+        sel_ok, low, sel, tgt_called, tgt);
+    const Wc3DtUnitGesturePolicy policy =
+        wc3_dt_unit_gesture_policy(1, priority);
+
+    print_row(name, 1, sel, sel_flag, tgt_called, tgt, accepts,
+              priority, policy);
+    CHECK(sel_ok, "%s selection query failed", name);
+    CHECK(sel == 0u, "%s selection=%08X, want 00000000", name, sel);
+    CHECK(sel_flag == 0u, "%s flag=%u, want 0", name, sel_flag);
+    CHECK(!low, "%s selection unexpectedly low", name);
+    CHECK(ambiguous, "%s selection is not ambiguous high", name);
+    CHECK(source_calls == 1, "%s source +0x260 calls=%d, want 1",
+          name, source_calls);
+    CHECK(explicit_calls == 0, "%s explicit target calls=%d, want 0",
+          name, explicit_calls);
+    CHECK(priority == want_priority, "%s priority=%s, want %s", name,
+          priority_name(priority), priority_name(want_priority));
+    CHECK(policy.tap == want_tap, "%s tap=%s, want %s", name,
+          intent_name(policy.tap), intent_name(want_tap));
+    CHECK(policy.long_tap == want_long, "%s long=%s, want %s", name,
+          intent_name(policy.long_tap), intent_name(want_long));
+    CHECK(dt_lifted_unknown_calls == 0,
+          "%s unknown dispatch %08X", name, dt_lifted_unknown_target);
+}
+
+/*
+ * LOW selection with a target answer.  The 0xDC unit-target marker plus a
+ * generic 0 is the live Town Hall / Great Hall case: the building ability
+ * (Return Resources) answers 0, but a tap must select.  The same marker plus
+ * 0x52 is the Cargo Hold accept and must order.  The 0xDD ground path plus a
+ * generic 0 is the Replenish case and must also order.
+ */
+static void scenario_low_target(const char *name, uint32_t selection_answer,
+                                uint32_t selection_flag,
+                                uint32_t target_answer,
+                                Wc3DtSmartPriority want_priority,
+                                Wc3DtTapIntent want_tap,
+                                Wc3DtTapIntent want_long)
+{
+    Scene s;
+    if (!scene_init(&s))
+        return;
+
+    const uint32_t order = 0xD0012u;
+    scene_source_answer(&s, selection_answer, selection_flag);
+    dt_lifted_unit_answer = target_answer;
+    dt_lifted_unit_flag = 0u;
+    dt_lifted_target_kind = 0u;
+
+    uint32_t sel = 0, sel_flag = 0;
+    const int sel_ok = run_selection(&s, DT_VA_SELECTION_UNIT, order, 0u,
+                                     s.source, &sel, &sel_flag);
+    const int low = wc3_dt_native_smart_is_low(sel, sel_flag);
+
+    uint32_t tgt = 0, tgt_flag = 0;
+    int tgt_called = 0;
+    if (sel_ok && low) {
+        tgt_called = run_target_oracle(&s, order, 0u, s.source,
+                                       &tgt, &tgt_flag);
+        CHECK(tgt_called, "%s target query failed", name);
+    }
+
+    const int accepts = target_accepts(sel_ok, low, sel, tgt_called, tgt);
+    const Wc3DtSmartPriority priority = decide_from_answer(
+        sel_ok, low, sel, tgt_called, tgt);
+    const Wc3DtUnitGesturePolicy policy =
+        wc3_dt_unit_gesture_policy(1, priority);
+
+    print_row(name, 1, sel, sel_flag, tgt_called, tgt, accepts,
+              priority, policy);
+    CHECK(sel_ok, "%s selection query failed", name);
+    CHECK(sel == selection_answer, "%s selection=%08X, want %08X",
+          name, sel, selection_answer);
+    CHECK(sel_flag == selection_flag, "%s flag=%u, want %u",
+          name, sel_flag, selection_flag);
+    CHECK(low, "%s selection unexpectedly not low", name);
+    CHECK(tgt_called, "%s target query not called", name);
+    CHECK(tgt == target_answer, "%s target=%08X, want %08X",
+          name, tgt, target_answer);
+    CHECK(tgt_flag == 0u, "%s target flag=%u, want 0", name, tgt_flag);
+    CHECK(accepts == (want_priority == WC3_DT_SMART_HIGH),
+          "%s accepts=%d, want %d", name, accepts,
+          want_priority == WC3_DT_SMART_HIGH);
+    CHECK(priority == want_priority, "%s priority=%s, want %s",
+          name, priority_name(priority), priority_name(want_priority));
+    CHECK(policy.tap == want_tap, "%s tap=%s, want %s",
+          name, intent_name(policy.tap), intent_name(want_tap));
+    CHECK(policy.long_tap == want_long, "%s long=%s, want %s",
+          name, intent_name(policy.long_tap), intent_name(want_long));
+    CHECK(dt_lifted_target_calls == 2,
+          "%s +0x260 calls=%d, want 2 (source + target)", name,
+          dt_lifted_target_calls);
+    CHECK(dt_lifted_old_calls == 0, "%s old +0x250 calls=%d, want 0",
+          name, dt_lifted_old_calls);
+    CHECK(dt_lifted_unknown_calls == 0,
+          "%s unknown dispatch %08X", name, dt_lifted_unknown_target);
+}
+
 static void scenario_terrain(void)
 {
-    const Wc3DtSmartPriority priority = WC3_DT_SMART_LOW;
-    const Wc3DtTapIntent tap = wc3_dt_field_tap_intent(
-        WC3_DT_FIELD_TARGET_TERRAIN, 1, priority);
-    const Wc3DtTapIntent long_tap = wc3_dt_field_long_tap_intent(
-        WC3_DT_FIELD_TARGET_TERRAIN, 1, priority);
-    const Wc3DtGestureAction tap_action = wc3_dt_gesture_action(
-        WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_TERRAIN, 1, priority);
-    const Wc3DtGestureAction long_action = wc3_dt_gesture_action(
-        WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_TERRAIN, 1, priority);
-
-    Wc3DtUnitGesturePolicy unused;
-    unused.tap = tap;
-    unused.long_tap = long_tap;
-    print_row("terrain", 0, 0, 0, 0, 0, 0, priority, unused);
-    CHECK(tap == WC3_DT_INTENT_ORDER_GROUND,
-          "terrain tap=%s, want GROUND", intent_name(tap));
-    CHECK(long_tap == WC3_DT_INTENT_ORDER_UNIT,
-          "terrain long=%s, want ORDER", intent_name(long_tap));
-    CHECK(tap_action == WC3_DT_ACTION_SMART_ORDER,
-          "terrain tap action=%d, want SMART_ORDER", (int)tap_action);
-    CHECK(long_action == WC3_DT_ACTION_ATTACK_MOVE,
-          "terrain long action=%d, want ATTACK_MOVE", (int)long_action);
+    const Wc3DtDecision decision = wc3_dt_gesture_decision(
+        1, WC3_DT_SELECTION_LOW, WC3_DT_TARGET_UNKNOWN,
+        WC3_DT_FIELD_TARGET_TERRAIN);
+    Wc3DtUnitGesturePolicy policy;
+    policy.tap = decision.tap_action;
+    policy.long_tap = decision.long_action;
+    print_row("terrain", 0, 0, 0, 0, 0, 0, decision.priority, policy);
+    CHECK(policy.tap == WC3_DT_ACTION_SMART_ORDER,
+          "terrain tap=%s, want SMART_ORDER", intent_name(policy.tap));
+    CHECK(policy.long_tap == WC3_DT_ACTION_ATTACK_MOVE,
+          "terrain long=%s, want ATTACK_MOVE",
+          intent_name(policy.long_tap));
 }
 
 static void scenario_uncontrolled_unit(void)
@@ -785,14 +1428,92 @@ static void scenario_old_vs_new_oracle(void)
 }
 
 /*
+ * Two abilities in the target list: the first rejects the target-kind probe,
+ * the second accepts.  The new oracle must reach L_6F69DFA4 and the old oracle
+ * must reach L_6F69E074, proving both list-walk continuations are exercised.
+ */
+static void scenario_oracle_multi_ability(void)
+{
+    Scene s;
+    if (!scene_init(&s))
+        return;
+
+    scene_two_abilities(&s);
+    const uint32_t order = 0xD0012u;
+    dt_lifted_unit_answer = 0x52u;
+    dt_lifted_unit_flag = 0u;
+    dt_lifted_desc_answer = 0xDCu;
+    dt_lifted_target_kind = 0u;
+
+    uint32_t new_answer = 0, new_flag = 0;
+    const int new_ok = run_target_oracle(&s, order, 0u, s.source,
+                                         &new_answer, &new_flag);
+    dt_lifted_ability_seq_pos = 0;
+    uint32_t old_answer = 0, old_flag = 0;
+    const int old_ok = run_old_oracle(&s, order, 0u, s.source,
+                                      &old_answer, &old_flag);
+
+    printf("oracle_multi_ability          old=%08X flag=%u new=%08X flag=%u\n",
+           old_answer, old_flag, new_answer, new_flag);
+    CHECK(new_ok, "oracle_multi_ability new call failed");
+    CHECK(old_ok, "oracle_multi_ability old call failed");
+    CHECK(new_answer == 0x52u,
+          "oracle_multi_ability new=%08X, want 00000052", new_answer);
+    CHECK(old_answer == 0xDCu,
+          "oracle_multi_ability old=%08X, want 000000DC", old_answer);
+    CHECK(dt_lifted_target_calls == 1,
+          "oracle_multi_ability new +0x260 calls=%d, want 1",
+          dt_lifted_target_calls);
+    CHECK(dt_lifted_old_calls == 1,
+          "oracle_multi_ability old +0x250 calls=%d, want 1",
+          dt_lifted_old_calls);
+    CHECK(dt_lifted_unknown_calls == 0,
+          "oracle_multi_ability unknown dispatch %08X",
+          dt_lifted_unknown_target);
+}
+
+/*
+ * Empty ability list: both oracles must take their native empty-list tail.
+ * The old oracle's tail is a distinct entry (L_6F69E0FC).
+ */
+static void scenario_oracle_empty_list(void)
+{
+    Scene s;
+    if (!scene_init(&s))
+        return;
+
+    wr32(s.target + 0x1DCu, 0xFFFFFFFFu);
+    wr32(s.target + 0x1E0u, 0xFFFFFFFFu);
+    const uint32_t order = 0xD0012u;
+
+    uint32_t new_answer = 0, new_flag = 0;
+    uint32_t old_answer = 0, old_flag = 0;
+    const int new_ok = run_target_oracle(&s, order, 0u, s.source,
+                                         &new_answer, &new_flag);
+    const int old_ok = run_old_oracle(&s, order, 0u, s.source,
+                                      &old_answer, &old_flag);
+
+    printf("oracle_empty_list             old=%08X flag=%u new=%08X flag=%u\n",
+           old_answer, old_flag, new_answer, new_flag);
+    CHECK(new_ok, "oracle_empty_list new call failed");
+    CHECK(old_ok, "oracle_empty_list old call failed");
+    CHECK(new_answer == 0xDDu,
+          "oracle_empty_list new=%08X, want 000000DD", new_answer);
+    CHECK(old_answer == 0xDDu,
+          "oracle_empty_list old=%08X, want 000000DD", old_answer);
+    CHECK(dt_lifted_unknown_calls == 0,
+          "oracle_empty_list unknown dispatch %08X",
+          dt_lifted_unknown_target);
+}
+
+/*
  * Run the real Cargo Hold entry and validator for a refused load.  The
- * capacity/loadability helper and the target-side unit check are the only
- * injected answers.  A nonzero capacity answer is the native refusal marker;
- * a nonzero unit-check answer is the target's unit refusal.  Both must stay
- * LOW: tap selects the target and long tap issues the ordinary order.  Only
- * refusal paths are used because the native entry puts a target-kind code in
- * the validator's source slot; accepted loads are covered by
- * scenario_transport_accept() through the recording +0x260 stub.
+ * capacity helper and the order/owner helper are the only injected answers.
+ * A nonzero capacity answer is the native refusal marker; a nonzero
+ * order/owner answer refuses the order before capacity is checked.  Both must
+ * stay LOW: tap selects the target and long tap issues the ordinary order.
+ * The entry forwards the selected source to the validator, so accepted loads
+ * use the same composition in scenario_burrow().
  */
 static void scenario_cargo_reject(const char *name, uint32_t capacity_answer,
                                   uint32_t owner_check_answer)
@@ -810,11 +1531,11 @@ static void scenario_cargo_reject(const char *name, uint32_t capacity_answer,
     const int entry_ok = run_cargo_entry(&s, order, 0u, s.source,
                                          &entry_answer);
     uint32_t direct_answer = 0;
-    const int direct_ok = run_cargo_validator(&s, order, 0u,
+    const int direct_ok = run_cargo_validator(&s, order, s.source,
                                               &direct_answer);
 
     const Wc3DtSmartPriority priority = decide_from_answer(
-        1, 1, 1, entry_answer, 0);
+        1, 1, 0, 1, entry_answer);
     const Wc3DtUnitGesturePolicy policy =
         wc3_dt_unit_gesture_policy(1, priority);
 
@@ -830,7 +1551,7 @@ static void scenario_cargo_reject(const char *name, uint32_t capacity_answer,
           "%s capacity calls=%d, want %d", name,
           dt_lifted_capacity_calls, owner_check_answer ? 0 : 2);
     CHECK(dt_lifted_owner_check_calls == 2,
-          "%s unit-check calls=%d, want 2", name,
+          "%s order/owner check calls=%d, want 2", name,
           dt_lifted_owner_check_calls);
     CHECK(dt_lifted_target_calls == 0,
           "%s cargo path used +0x260 %d times", name,
@@ -848,8 +1569,8 @@ static void scenario_cargo_reject(const char *name, uint32_t capacity_answer,
 /*
  * A hero with room must load exactly like any other unit.  The native
  * validator receives the hero unit as its source and, with capacity and the
- * target-side unit check both accepting, returns 0x52.  The decision must
- * become HIGH: tap orders the load, long tap selects.
+ * order/owner check both accepting, returns 0x52.  The decision must become
+ * HIGH: tap orders the load, long tap selects.
  */
 static void scenario_cargo_hero_room(void)
 {
@@ -865,7 +1586,7 @@ static void scenario_cargo_hero_room(void)
     uint32_t answer = 0;
     const int ok = run_cargo_validator(&s, order, s.hero, &answer);
     const Wc3DtSmartPriority priority = decide_from_answer(
-        1, 1, 1, answer, 0);
+        1, 1, 0, 1, answer);
     const Wc3DtUnitGesturePolicy policy =
         wc3_dt_unit_gesture_policy(1, priority);
 
@@ -877,7 +1598,7 @@ static void scenario_cargo_hero_room(void)
           "cargo_hero_room capacity calls=%d, want 1",
           dt_lifted_capacity_calls);
     CHECK(dt_lifted_owner_check_calls == 1,
-          "cargo_hero_room unit-check calls=%d, want 1",
+          "cargo_hero_room order/owner check calls=%d, want 1",
           dt_lifted_owner_check_calls);
     CHECK(dt_lifted_target_calls == 0,
           "cargo_hero_room used +0x260 %d times",
@@ -895,6 +1616,100 @@ static void scenario_cargo_hero_room(void)
           intent_name(policy.long_tap));
 }
 
+/*
+ * Load a worker into an Orc Burrow through the full target-side composition.
+ *
+ * The order is the Cargo Hold smart order, the target ability's +0x260 slot
+ * is L_6F49EF50, and its +0x2FC slot is the native L_6F4965D0 validator.
+ * The fourth argument to the +0x260 entry is the game's target-kind code
+ * (3); L_6F43B760 forwards the selected worker as the validator's source,
+ * so an accepted load executes the complete path.  The two helper answers
+ * model the game's capacity and order/owner checks; they do not decide the
+ * accept/refuse branch.
+ */
+static void scenario_burrow(const char *name, uint32_t capacity_answer,
+                            uint32_t owner_check_answer,
+                            uint32_t want_target_answer,
+                            Wc3DtSmartPriority want_priority,
+                            Wc3DtTapIntent want_tap,
+                            Wc3DtTapIntent want_long)
+{
+    Scene s;
+    if (!scene_init(&s))
+        return;
+
+    scene_cargo_hold(&s);
+
+    const uint32_t order = 0xD0003u;
+    dt_lifted_capacity_answer = capacity_answer;
+    dt_lifted_owner_check_answer = owner_check_answer;
+    dt_lifted_loadable_answer = 0u;
+    dt_lifted_target_kind = 0u;
+
+    uint32_t sel = 0, sel_flag = 0;
+    const int sel_ok = run_selection(&s, DT_VA_SELECTION_UNIT, order, 0u,
+                                     s.source, &sel, &sel_flag);
+    const int low = wc3_dt_native_smart_is_low(sel, sel_flag);
+
+    uint32_t tgt = 0, tgt_flag = 0;
+    int tgt_called = 0;
+    if (sel_ok && low) {
+        tgt_called = run_target_oracle(&s, order, 0u, s.source,
+                                       &tgt, &tgt_flag);
+        CHECK(tgt_called, "%s target query failed", name);
+    }
+
+    const int accepts = target_accepts(sel_ok, low, sel, tgt_called,
+                                       tgt);
+    const Wc3DtSmartPriority priority = decide_from_answer(
+        sel_ok, low, sel, tgt_called, tgt);
+    const Wc3DtUnitGesturePolicy policy =
+        wc3_dt_unit_gesture_policy(1, priority);
+
+    print_row(name, 1, sel, sel_flag, tgt_called, tgt, accepts,
+              priority, policy);
+    CHECK(sel_ok, "%s selection query failed", name);
+    CHECK(sel == 0xDDu, "%s selection=%08X, want 000000DD", name, sel);
+    CHECK(sel_flag == 0u, "%s selection flag=%u, want 0", name, sel_flag);
+    CHECK(low, "%s selection unexpectedly not low", name);
+    CHECK(tgt_called, "%s target query not called", name);
+    CHECK(tgt == want_target_answer, "%s target=%08X, want %08X",
+          name, tgt, want_target_answer);
+    CHECK(tgt_flag == 0u, "%s target flag=%u, want 0", name, tgt_flag);
+    CHECK(accepts == (want_priority == WC3_DT_SMART_HIGH),
+          "%s accepts=%d, want %d", name, accepts,
+          want_priority == WC3_DT_SMART_HIGH);
+    CHECK(priority == want_priority, "%s priority=%s, want %s",
+          name, priority_name(priority), priority_name(want_priority));
+    CHECK(policy.tap == want_tap, "%s tap=%s, want %s",
+          name, intent_name(policy.tap), intent_name(want_tap));
+    CHECK(policy.long_tap == want_long, "%s long=%s, want %s",
+          name, intent_name(policy.long_tap), intent_name(want_long));
+    CHECK(dt_lifted_target_calls == 0,
+          "%s recording +0x260 calls=%d, want 0", name,
+          dt_lifted_target_calls);
+    CHECK(dt_lifted_old_calls == 0, "%s old +0x250 calls=%d, want 0",
+          name, dt_lifted_old_calls);
+    CHECK(dt_lifted_capacity_calls == (owner_check_answer ? 0u : 1u),
+          "%s capacity calls=%d, want %d", name,
+          dt_lifted_capacity_calls, owner_check_answer ? 0 : 1);
+    CHECK(dt_lifted_owner_check_calls == 1,
+          "%s order/owner check calls=%d, want 1", name,
+          dt_lifted_owner_check_calls);
+    if (!owner_check_answer) {
+        CHECK(dt_lifted_capacity_source == s.source,
+              "%s capacity source=%08X, want selected worker %08X",
+              name, dt_lifted_capacity_source, s.source);
+    }
+    CHECK(dt_lifted_owner_check_order == order,
+          "%s order/owner check arg=%08X, want order %08X",
+          name, dt_lifted_owner_check_order, order);
+    CHECK(rd32(order + 4u) == 99u,
+          "%s order refcount=%u, want 99", name, rd32(order + 4u));
+    CHECK(dt_lifted_unknown_calls == 0, "%s unknown dispatch %08X",
+          name, dt_lifted_unknown_target);
+}
+
 static void scenario_cargo_unsupported(void)
 {
     Scene s;
@@ -910,7 +1725,7 @@ static void scenario_cargo_unsupported(void)
                                          &entry_answer);
 
     uint32_t direct_answer = 0;
-    const int direct_ok = run_cargo_validator(&s, order, 0u,
+    const int direct_ok = run_cargo_validator(&s, order, s.source,
                                               &direct_answer);
 
     printf("cargo_unsupported_order       entry=%08X direct=%08X "
@@ -931,6 +1746,125 @@ static void scenario_cargo_unsupported(void)
           "cargo path used +0x260 %d times", dt_lifted_target_calls);
     CHECK(dt_lifted_unknown_calls == 0,
           "cargo unknown dispatch %08X", dt_lifted_unknown_target);
+}
+
+/*
+ * A zero-answer +0x2FC validator: L_6F43B760 falls into the alternate Cargo
+ * Hold entry tail L_6F49EF83.  The entry then returns 0 (the same code the
+ * generic entry returns for an unhandled order), and neither the capacity nor
+ * the owner-check helper may be reached.  This is a reachability edge, not a
+ * claim that zero is a production accept answer.
+ */
+static void scenario_cargo_zero_validator(void)
+{
+    Scene s;
+    if (!scene_init(&s))
+        return;
+
+    scene_cargo_hold(&s);
+    wr32(s.vtable + 0x2FCu, DT_STUB_VT_2FC_ZERO);
+    const uint32_t order = 0xD0003u;
+    dt_lifted_capacity_answer = 0u;
+    dt_lifted_owner_check_answer = 0u;
+    dt_lifted_loadable_answer = 0u;
+
+    uint32_t answer = 0;
+    const int ok = run_cargo_entry(&s, order, 0u, s.source, &answer);
+    printf("cargo_zero_validator         entry=%08X capacity_calls=%d\n",
+           answer, dt_lifted_capacity_calls);
+    CHECK(ok, "cargo_zero_validator entry call failed");
+    CHECK(answer == 0u,
+          "cargo_zero_validator answer=%08X, want 00000000", answer);
+    CHECK(dt_lifted_capacity_calls == 0,
+          "cargo_zero_validator capacity calls=%d, want 0",
+          dt_lifted_capacity_calls);
+    CHECK(dt_lifted_owner_check_calls == 0,
+          "cargo_zero_validator owner-check calls=%d, want 0",
+          dt_lifted_owner_check_calls);
+    CHECK(dt_lifted_unknown_calls == 0,
+          "cargo_zero_validator unknown dispatch %08X",
+          dt_lifted_unknown_target);
+}
+
+/*
+ * The validator's alternate accepted orders (0xD000F and 0xD0011) take the
+ * L_6F49670C continuation instead of the normal 0xD0002/0xD0003 path.  A
+ * loadable answer of zero accepts; a nonzero answer takes L_6F49679C.
+ */
+static void scenario_cargo_alternate_orders(void)
+{
+    {
+        Scene s;
+        if (scene_init(&s)) {
+            scene_cargo_hold(&s);
+            const uint32_t order = 0xD000Fu;
+            dt_lifted_capacity_answer = 0u;
+            dt_lifted_owner_check_answer = 0u;
+            dt_lifted_loadable_answer = 0u;
+
+            uint32_t entry_answer = 0;
+            uint32_t direct_answer = 0;
+            const int entry_ok = run_cargo_entry(&s, order, 0u, s.source,
+                                                 &entry_answer);
+            const int direct_ok = run_cargo_validator(&s, order, s.source,
+                                                      &direct_answer);
+            printf("cargo_alternate_order        entry=%08X direct=%08X "
+                   "capacity_calls=%d\n",
+                   entry_answer, direct_answer, dt_lifted_capacity_calls);
+            CHECK(entry_ok, "cargo_alternate_order entry call failed");
+            CHECK(direct_ok, "cargo_alternate_order validator call failed");
+            CHECK(entry_answer == 0x52u,
+                  "cargo_alternate_order entry=%08X, want 00000052",
+                  entry_answer);
+            CHECK(direct_answer == 0x52u,
+                  "cargo_alternate_order direct=%08X, want 00000052",
+                  direct_answer);
+            CHECK(dt_lifted_capacity_calls == 2,
+                  "cargo_alternate_order capacity calls=%d, want 2",
+                  dt_lifted_capacity_calls);
+            CHECK(dt_lifted_owner_check_calls == 0,
+                  "cargo_alternate_order owner-check calls=%d, want 0",
+                  dt_lifted_owner_check_calls);
+            CHECK(dt_lifted_unknown_calls == 0,
+                  "cargo_alternate_order unknown dispatch %08X",
+                  dt_lifted_unknown_target);
+        }
+    }
+
+    {
+        Scene s;
+        if (scene_init(&s)) {
+            scene_cargo_hold(&s);
+            const uint32_t order = 0xD0011u;
+            dt_lifted_capacity_answer = 0u;
+            dt_lifted_owner_check_answer = 0u;
+            dt_lifted_loadable_answer = 1u;
+
+            uint32_t entry_answer = 0;
+            uint32_t direct_answer = 0;
+            const int entry_ok = run_cargo_entry(&s, order, 0u, s.source,
+                                                 &entry_answer);
+            const int direct_ok = run_cargo_validator(&s, order, s.source,
+                                                      &direct_answer);
+            printf("cargo_alternate_refused      entry=%08X direct=%08X "
+                   "capacity_calls=%d\n",
+                   entry_answer, direct_answer, dt_lifted_capacity_calls);
+            CHECK(entry_ok, "cargo_alternate_refused entry call failed");
+            CHECK(direct_ok, "cargo_alternate_refused validator call failed");
+            CHECK(entry_answer == 0u,
+                  "cargo_alternate_refused entry=%08X, want 00000000",
+                  entry_answer);
+            CHECK(direct_answer == 0u,
+                  "cargo_alternate_refused direct=%08X, want 00000000",
+                  direct_answer);
+            CHECK(dt_lifted_capacity_calls == 2,
+                  "cargo_alternate_refused capacity calls=%d, want 2",
+                  dt_lifted_capacity_calls);
+            CHECK(dt_lifted_unknown_calls == 0,
+                  "cargo_alternate_refused unknown dispatch %08X",
+                  dt_lifted_unknown_target);
+        }
+    }
 }
 
 int main(void)
@@ -960,6 +1894,44 @@ int main(void)
                         WC3_DT_SMART_HIGH,
                         WC3_DT_INTENT_ORDER_UNIT,
                         WC3_DT_INTENT_SELECT_UNIT, 1);
+    /* Live per-unit shape: 0xDC/1 base.  An ordinary unit answers 0 and
+     * selects.  A roomy Cargo Hold/Burrow answers 0x52, or the named Cargo
+     * validator returns raw 0; both must order.  The full-Burrow device
+     * trace shows the same raw 0 from the named validator, with generic
+     * target unit/descriptor answers 0xDD.  The full row therefore stays
+     * LOW/select; it is intentionally red while the policy treats raw 0 as
+     * an unconditional roomy accept.  The descriptorless transport shape is
+     * capability evidence only and also stays LOW. */
+    scenario_live_target("ordinary_unit_live", 0u, 0u, UINT32_MAX,
+                         WC3_DT_SMART_LOW,
+                         WC3_DT_INTENT_SELECT_UNIT,
+                         WC3_DT_INTENT_ORDER_UNIT);
+    scenario_live_target("burrow_peon_empty_live", 0xDDu, 0xDDu, 0xB8u,
+                         WC3_DT_SMART_HIGH,
+                         WC3_DT_INTENT_ORDER_UNIT,
+                         WC3_DT_INTENT_SELECT_UNIT);
+    /* DIRECT_TOUCH_TARGET_ACTION_GESTURE_SYSTEM §14: roomy Burrow has the
+     * generic 0xDD pair and Cargo raw 0 on the resolved load; raw 0 is the
+     * execution accept, so tap orders. */
+    g_slot_next = 0u;
+    scenario_live_target("burrow_peon_room_live", 0xDDu, 0xDDu, 0u,
+                         WC3_DT_SMART_HIGH,
+                         WC3_DT_INTENT_ORDER_UNIT,
+                         WC3_DT_INTENT_SELECT_UNIT);
+    /* Full Burrow: the device trace shows the same raw 0 validator answer
+     * and a slot-helper out value of 0.  No captured fact separates this row
+     * from a roomy Burrow, so it stays LOW/select and is intentionally red
+     * until a real discriminator exists. */
+    g_slot_next = 0u;
+    scenario_live_target("burrow_peon_full_live", 0xDDu, 0xDDu, 0u,
+                         WC3_DT_SMART_LOW,
+                         WC3_DT_INTENT_SELECT_UNIT,
+                         WC3_DT_INTENT_ORDER_UNIT);
+    g_slot_next = 0u;
+    scenario_live_target("transport_empty_live", 0u, 0xDCu, UINT32_MAX,
+                         WC3_DT_SMART_LOW,
+                         WC3_DT_INTENT_SELECT_UNIT,
+                         WC3_DT_INTENT_ORDER_UNIT);
     /* Real CAbilityReplenish target-side validator. */
     scenario_replenish("replenish_damaged_organic", 1u, 1u, 0u, 0u,
                        WC3_DT_SMART_HIGH,
@@ -981,25 +1953,86 @@ int main(void)
                        WC3_DT_SMART_LOW,
                        WC3_DT_INTENT_SELECT_UNIT,
                        WC3_DT_INTENT_ORDER_UNIT);
-    scenario_ability_high("worker_damaged_building", 0u, 0u, 0);
-    scenario_ability_high("worker_neutral_mine", 0u, 0u, 0);
-    scenario_ability_high("ordered_unit", 0x10u, 1u, 0);
+    scenario_replenish_branches();
+    /* Ambiguous HIGH: result 0/flag 0 is the native ability path and is
+     * final HIGH.  The target validator must not run. */
+    scenario_ambiguous_high("worker_damaged_building",
+                            WC3_DT_SMART_HIGH,
+                            WC3_DT_INTENT_ORDER_UNIT,
+                            WC3_DT_INTENT_SELECT_UNIT);
+    scenario_ambiguous_high("worker_neutral_mine",
+                            WC3_DT_SMART_HIGH,
+                            WC3_DT_INTENT_ORDER_UNIT,
+                            WC3_DT_INTENT_SELECT_UNIT);
+    /* LOW selection: a generic 0 on the 0xDC unit-target marker is a
+     * building ability (Return Resources) and must select; 0x52 is the
+     * Cargo Hold accept and must order.  A generic 0 on the 0xDD ground path
+     * is the Replenish target-initiated accept and must order. */
+    scenario_low_target("building_answer_zero", 0xDCu, 1u, 0u,
+                        WC3_DT_SMART_LOW,
+                        WC3_DT_INTENT_SELECT_UNIT,
+                        WC3_DT_INTENT_ORDER_UNIT);
+    scenario_low_target("building_cargo_accept", 0xDCu, 1u, 0x52u,
+                        WC3_DT_SMART_HIGH,
+                        WC3_DT_INTENT_ORDER_UNIT,
+                        WC3_DT_INTENT_SELECT_UNIT);
+    scenario_low_target("building_reject", 0xDCu, 1u, 0xDDu,
+                        WC3_DT_SMART_LOW,
+                        WC3_DT_INTENT_SELECT_UNIT,
+                        WC3_DT_INTENT_ORDER_UNIT);
+    scenario_low_target("ground_answer_zero", 0xDDu, 0u, 0u,
+                        WC3_DT_SMART_HIGH,
+                        WC3_DT_INTENT_ORDER_UNIT,
+                        WC3_DT_INTENT_SELECT_UNIT);
+    /* Nonzero HIGH with the flag set is an unambiguous ability order and
+     * must not pay for a target query. */
+    scenario_ability_high("ordered_unit", 0x10u, 1u);
     scenario_terrain();
     scenario_uncontrolled_unit();
     scenario_old_vs_new_oracle();
+    scenario_oracle_multi_ability();
+    scenario_oracle_empty_list();
     scenario_cargo_unsupported();
     if (dt_lifted_order_page_ready()) {
         /* A hero with room is accepted like any other unit. */
         scenario_cargo_hero_room();
         /* Full transport: the native cargo capacity helper refuses. */
         scenario_cargo_reject("cargo_full", 0xDDu, 0u);
-        /* A sapper cannot be loaded: the target-side unit check refuses. */
-        scenario_cargo_reject("cargo_sapper", 0u, 1u);
+        /* The native order/owner helper refuses this order before capacity. */
+        scenario_cargo_reject("cargo_order_refused", 0u, 1u);
         /* A hero needs more room than this transport has left. */
         scenario_cargo_reject("cargo_hero_full", 0xDDu, 0u);
+        /* Alternate Cargo Hold validator orders and the zero-validator tail. */
+        scenario_cargo_zero_validator();
+        scenario_cargo_alternate_orders();
+
+        /* Orc Burrow: the same Cargo Hold entry and validator load a Peon
+         * into a friendly building.  The accepted path runs end to end; a
+         * full burrow and a refused order are native refusals. */
+        scenario_burrow("burrow_peon_load", 0u, 0u, 0x52u,
+                        WC3_DT_SMART_HIGH,
+                        WC3_DT_INTENT_ORDER_UNIT,
+                        WC3_DT_INTENT_SELECT_UNIT);
+        scenario_burrow("burrow_peon_full", 0xDDu, 0u, 0xDDu,
+                        WC3_DT_SMART_LOW,
+                        WC3_DT_INTENT_SELECT_UNIT,
+                        WC3_DT_INTENT_ORDER_UNIT);
+        scenario_burrow("burrow_order_refused", 0u, 1u, 0xDDu,
+                        WC3_DT_SMART_LOW,
+                        WC3_DT_INTENT_SELECT_UNIT,
+                        WC3_DT_INTENT_ORDER_UNIT);
     } else {
         printf("cargo_* SKIP order page unavailable\n");
     }
+
+    dt_lifted_coverage_report();
+    CHECK(dt_lifted_unique_hits == DT_LIFTED_REQUIRED_COUNT,
+          "lifted required coverage=%d/%u (plus %d unreachable entries)",
+          dt_lifted_unique_hits, (unsigned)DT_LIFTED_REQUIRED_COUNT,
+          (int)(DT_LIFTED_EXPECTED_COUNT - DT_LIFTED_REQUIRED_COUNT));
+    CHECK(dt_lifted_coverage_missing_count() == 0,
+          "lifted required coverage missing %d bodies",
+          dt_lifted_coverage_missing_count());
 
     if (g_failures) {
         printf("direct_touch_lifted: FAIL (%d checks)\n", g_failures);

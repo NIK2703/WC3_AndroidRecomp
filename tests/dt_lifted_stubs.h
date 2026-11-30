@@ -34,10 +34,12 @@
 /* Synthetic stub VAs stored in the fake ability vtable. */
 #define DT_STUB_VT_DTOR   0x6F900000u
 #define DT_STUB_VT_A0     0x6F9000A0u
+#define DT_STUB_VT_A0_REJECT 0x6F9000A1u
 #define DT_STUB_VT_B8     0x6F9000B8u
 #define DT_STUB_VT_EC     0x6F9000ECu
 #define DT_STUB_VT_114    0x6F900114u
 #define DT_STUB_VT_250    0x6F900250u
+#define DT_STUB_VT_250_SOURCE 0x6F900251u
 #define DT_STUB_VT_260    0x6F900260u
 #define DT_STUB_VT_268    0x6F900268u
 #define DT_STUB_VT_2F8    0x6F9002F8u
@@ -48,11 +50,15 @@
 #define DT_STUB_VT_30C    0x6F90030Cu
 #define DT_STUB_VT_314    0x6F900314u
 #define DT_STUB_VT_318    0x6F900318u
+#define DT_STUB_VT_31C    0x6F90031Cu
+#define DT_STUB_VT_320    0x6F900320u
+#define DT_STUB_VT_328    0x6F900328u
 #define DT_STUB_VT_348    0x6F900348u
 #define DT_STUB_VT_34C    0x6F90034Cu
 #define DT_STUB_VT_368    0x6F900368u
 #define DT_STUB_VT_3DC    0x6F9003DCu
 #define DT_STUB_VT_3EC    0x6F9003ECu
+#define DT_STUB_VT_2FC_ZERO 0x6F9002FCu
 
 /* Lifted VAs used by the scenarios. */
 #define DT_VA_TARGET_ORACLE   0x6F69DF70u
@@ -81,16 +87,43 @@ extern uint32_t dt_lifted_ability_list;
 extern uint32_t dt_lifted_iter_ability;
 extern uint32_t dt_lifted_source_ability;
 extern uint32_t dt_lifted_iter_next;
+
+/* Optional iterator sequences.  When the matching length is nonzero the
+ * corresponding list returns seq[0], seq[1], ... and then zero.  This models
+ * a real CUnit ability chain with more than one entry. */
+#define DT_LIFTED_SEQ_MAX 4
+extern uint32_t dt_lifted_target_seq[DT_LIFTED_SEQ_MAX];
+extern int dt_lifted_target_seq_len;
+extern int dt_lifted_target_seq_pos;
+extern uint32_t dt_lifted_ability_seq[DT_LIFTED_SEQ_MAX];
+extern int dt_lifted_ability_seq_len;
+extern int dt_lifted_ability_seq_pos;
+
+/* Autocast-list iterator used by L_6F41DBD0.  The real function walks the
+ * ability's +0xA0 list, which is distinct from the +0x24 list. */
+extern uint32_t dt_lifted_autocast_list;
+extern uint32_t dt_lifted_autocast_ability;
 extern uint32_t dt_lifted_target_kind;
 extern uint32_t dt_lifted_probe_target_kind;
 extern uint32_t dt_lifted_unit_answer;
 extern uint32_t dt_lifted_unit_flag;
+extern uint32_t dt_lifted_source_answer;
+extern uint32_t dt_lifted_source_flag;
+extern uint32_t dt_lifted_source_desc_answer;
+extern uint32_t dt_lifted_source_desc_flag;
+extern uint32_t dt_lifted_source_concrete_answer;
 extern uint32_t dt_lifted_desc_answer;
 extern uint32_t dt_lifted_capacity_answer;
+extern uint32_t dt_lifted_cargo_slot_answer;
+extern uint32_t dt_lifted_cargo_gate_answer;
 extern uint32_t dt_lifted_loadable_answer;
+extern uint32_t dt_lifted_result_predicate_answer;
 extern uint32_t dt_lifted_owner_check_answer;
+extern uint32_t dt_lifted_capacity_source;
+extern uint32_t dt_lifted_owner_check_order;
 extern uint32_t dt_lifted_owner_object;
 extern uint32_t dt_lifted_holder_object;
+extern uint32_t dt_lifted_holder_flags;
 
 /*
  * Replenish target-side data supplied to the real lifted +0x2FC validator.
@@ -99,18 +132,44 @@ extern uint32_t dt_lifted_holder_object;
  * accept/refuse answer.
  */
 extern uint32_t dt_lifted_replenish_arg;
+extern uint32_t dt_lifted_replenish_target;
+extern uint32_t dt_lifted_replenish_sentinel;
+/* Optional +0x308 sequence for a branch that reads the same slot twice. */
+extern uint32_t dt_lifted_replenish_sentinel_seq[DT_LIFTED_SEQ_MAX];
+extern int dt_lifted_replenish_sentinel_seq_len;
+extern int dt_lifted_replenish_sentinel_seq_pos;
+extern uint32_t dt_lifted_replenish_unit_mask;
+extern uint32_t dt_lifted_replenish_order_mask;
+extern uint32_t dt_lifted_replenish_autocast;
+extern uint32_t dt_lifted_replenish_owner;
+extern uint32_t dt_lifted_replenish_issuer;
 extern int dt_lifted_replenish_meta_calls;
 extern int dt_lifted_replenish_issue_calls;
 
+/* Test-contour coverage: every lifted body reached through dispatch() or a
+ * direct call_lifted() is recorded once.  The fixture has 54 bodies. */
+#define DT_LIFTED_EXPECTED_COUNT 54
+#define DT_LIFTED_REQUIRED_COUNT 49
+extern int dt_lifted_unique_hits;
+void dt_lifted_note_hit(uint32_t va);
+void dt_lifted_coverage_reset(void);
+int dt_lifted_coverage_missing_count(void);
+void dt_lifted_coverage_report(void);
+
 extern int dt_lifted_target_calls;
+extern int dt_lifted_source_calls;
 extern int dt_lifted_old_calls;
 extern int dt_lifted_source_iter_calls;
 extern int dt_lifted_capacity_calls;
+extern int dt_lifted_cargo_slot_calls;
+extern int dt_lifted_cargo_gate_calls;
 extern int dt_lifted_owner_check_calls;
 extern int dt_lifted_lock_calls;
 extern int dt_lifted_unlock_calls;
 extern int dt_lifted_unknown_calls;
 extern uint32_t dt_lifted_unknown_target;
+extern int dt_lifted_unit_event_calls;
+extern int dt_lifted_unit_order_calls;
 extern uint32_t dt_lifted_last_order;
 extern uint32_t dt_lifted_last_player;
 extern uint32_t dt_lifted_last_source;

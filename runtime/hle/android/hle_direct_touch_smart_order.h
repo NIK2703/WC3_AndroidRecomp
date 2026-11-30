@@ -1,11 +1,10 @@
 /*
  * hle_direct_touch_smart_order.h - pure smart-order and gesture policy.
  *
- * The guest-thread executor in hle_direct_touch.c owns the native queries;
- * the predicates and the tap/long-tap policy here are testable without a
- * guest image.  No guest addresses or platform dependencies live in this
- * header.  hle_direct_touch_intent.h includes it so existing users keep the
- * whole pure rule with one include.
+ * The guest-thread executor in hle_direct_touch.c owns the native queries.
+ * This header turns their raw answers into one selection verdict, one target
+ * verdict and one gesture decision.  It has no guest addresses or platform
+ * dependencies.
  */
 #ifndef WC3_HLE_DIRECT_TOUCH_SMART_ORDER_H
 #define WC3_HLE_DIRECT_TOUCH_SMART_ORDER_H
@@ -15,14 +14,6 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-typedef enum {
-    WC3_DT_INTENT_NONE = 0,
-    WC3_DT_INTENT_SELECT_UNIT,
-    WC3_DT_INTENT_ORDER_UNIT,
-    WC3_DT_INTENT_ORDER_GROUND,
-    WC3_DT_INTENT_CLEAR_SELECTION
-} Wc3DtTapIntent;
 
 /*
  * One resolved battlefield target class.  The executor maps the raw pick
@@ -35,6 +26,140 @@ typedef enum {
     WC3_DT_FIELD_TARGET_OBJECT_INVALID,
     WC3_DT_FIELD_TARGET_UNIT
 } Wc3DtFieldTarget;
+
+typedef enum {
+    WC3_DT_PRIORITY_NONE = 0,
+    WC3_DT_PRIORITY_LOW,
+    WC3_DT_PRIORITY_HIGH,
+    WC3_DT_PRIORITY_FALLBACK
+} Wc3DtPriority;
+
+typedef enum {
+    WC3_DT_REASON_NONE = 0,
+    WC3_DT_REASON_LOW_ORDER,
+    WC3_DT_REASON_SELECTION_HIGH,
+    WC3_DT_REASON_TARGET_ACTION,
+    WC3_DT_REASON_TARGET_CANDIDATE,
+    WC3_DT_REASON_FALLBACK
+} Wc3DtDecisionReason;
+
+typedef enum {
+    WC3_DT_SELECTION_LOW = 0,
+    WC3_DT_SELECTION_HIGH,
+    WC3_DT_SELECTION_FALLBACK
+} Wc3DtSelectionVerdict;
+
+typedef enum {
+    WC3_DT_TARGET_REFUSE = 0,
+    WC3_DT_TARGET_ACCEPT_CAPABILITY,
+    WC3_DT_TARGET_ACCEPT_EXECUTION,
+    WC3_DT_TARGET_UNKNOWN
+} Wc3DtTargetVerdict;
+
+typedef enum {
+    WC3_DT_GESTURE_TAP = 0,
+    WC3_DT_GESTURE_LONG_TAP
+} Wc3DtGesture;
+
+typedef enum {
+    WC3_DT_ACTION_NONE = 0,
+    WC3_DT_ACTION_NATIVE_LEFT,
+    WC3_DT_ACTION_NATIVE_RIGHT,
+    WC3_DT_ACTION_SMART_ORDER,
+    WC3_DT_ACTION_ATTACK_MOVE
+} Wc3DtGestureAction;
+
+typedef struct {
+    int selection_controlled;
+    Wc3DtSelectionVerdict selection_verdict;
+    Wc3DtTargetVerdict target_verdict;
+    Wc3DtPriority priority;
+    Wc3DtDecisionReason reason;
+    Wc3DtGestureAction tap_action;
+    Wc3DtGestureAction long_action;
+} Wc3DtDecision;
+
+/*
+ * The selection identity is captured at the deadline and compared again at
+ * release.  Generation is native when available; this build has no native
+ * generation source, so it stays 0 and the count/hash pair carries the
+ * equality proof.
+ */
+typedef struct {
+    uint32_t selection;
+    uint32_t primary;
+    int nonempty;
+    int controlled;
+    uint32_t count;
+    uint32_t hash;
+    uint32_t generation;
+} Wc3DtSelectionIdentity;
+
+static inline int wc3_dt_selection_equal(const Wc3DtSelectionIdentity *a,
+                                         const Wc3DtSelectionIdentity *b)
+{
+    if (!a || !b || !a->selection || !b->selection) return 0;
+    if (a->selection != b->selection) return 0;
+    if (a->primary != b->primary) return 0;
+    if (!a->nonempty || !b->nonempty) return 0;
+    if (a->controlled != b->controlled) return 0;
+    if (a->count != b->count) return 0;
+    if (a->hash != b->hash) return 0;
+    if (a->generation && b->generation &&
+        a->generation != b->generation)
+        return 0;
+    return 1;
+}
+
+typedef enum {
+    WC3_DT_CACHED_NONE = 0,
+    WC3_DT_CACHED_UNIT,
+    /* Reserved for a ghost-producing resolver.  The current left-pick
+     * resolver caches a non-unit object as its hold point instead. */
+    WC3_DT_CACHED_GHOST,
+    WC3_DT_CACHED_NONUNIT_POINT,
+    WC3_DT_CACHED_TERRAIN,
+    WC3_DT_CACHED_NO_HIT
+} Wc3DtCachedTargetKind;
+
+typedef struct {
+    Wc3DtCachedTargetKind kind;
+    uint32_t unit;      /* ref-owned by the gesture context */
+    uint32_t ghost;     /* ref-owned by the gesture context */
+    uint32_t candidate; /* stable hint only; never ref-owned */
+    uint32_t wx, wy, wz;
+} Wc3DtCachedTarget;
+
+typedef struct {
+    int active;
+    int pointer;
+    Wc3DtSelectionIdentity selection;
+    Wc3DtCachedTarget target;
+    float hold_x, hold_y;
+    Wc3DtSelectionVerdict selection_verdict;
+    Wc3DtTargetVerdict target_verdict;
+    Wc3DtDecision decision;
+} Wc3DtGestureContext;
+
+/*
+ * Release validation.  The target liveness flag is supplied by the executor
+ * because only guest memory can answer it.  A moved unit remains valid; its
+ * cached handle is still the order recipient.  A missing handle or a changed
+ * selection drops the gesture without a new resolve or a fallback click.
+ */
+static inline int wc3_dt_gesture_context_valid(
+    const Wc3DtGestureContext *context,
+    const Wc3DtSelectionIdentity *live_selection, int target_alive)
+{
+    if (!context || !context->active) return 0;
+    if (!wc3_dt_selection_equal(&context->selection, live_selection))
+        return 0;
+    if (context->target.kind == WC3_DT_CACHED_UNIT ||
+        context->target.kind == WC3_DT_CACHED_GHOST) {
+        if (!target_alive) return 0;
+    }
+    return 1;
+}
 
 /*
  * Warcraft III 1.27 has twelve playable player slots, 0..11.  Slots 12..15
@@ -59,10 +184,10 @@ static inline int wc3_dt_selection_can_order(uint32_t owner,
 }
 
 /*
- * Native unit-smart branch.  The game is the only resolver: the control
- * does not classify the target, its abilities or the order.  The native
- * handler 0x6F393058 clears 0x6FD707E8, calls the selection-wide query
- * 0x6F293FB0, then:
+ * Native unit-smart branch.  The game is the only resolver: control does
+ * not classify the target, its abilities or the order.  The native handler
+ * 0x6F393058 clears 0x6FD707E8, calls the selection-wide query 0x6F293FB0,
+ * then:
  *
  *   result == 0                          -> ability order (high)
  *   result != 0, flag == 0               -> ground path (low)
@@ -76,7 +201,7 @@ static inline int wc3_dt_selection_can_order(uint32_t owner,
  * default, so the unit path finds no ability and the fallback point order
  * issues move/patrol.  The flag only explains why the native unit path was
  * taken.  The native low-priority list is move 0xD0012, patrol 0xD0016 and
- * rally 0xD000C — the three outcomes the smart order may resolve into.
+ * rally 0xD000C.
  */
 static inline int wc3_dt_native_smart_is_low(uint32_t result, uint32_t flag)
 {
@@ -84,28 +209,19 @@ static inline int wc3_dt_native_smart_is_low(uint32_t result, uint32_t flag)
     return result < 3u || flag == 0u || result >= 0xDCu;
 }
 
-/*
- * Only branch result 0 is ambiguous between a high unit-target ability and
- * a low move/patrol/rally order.  Every nonzero result is already classified
- * by wc3_dt_native_smart_is_low(): codes 1/2, the flag-clear ground path and
- * >=0xDC are low, while 3..0xDB with the flag set is a high ability.  The
- * concrete low-list queries are therefore needed only for result 0.
- */
+/* Only branch result 0 needs the concrete low-list queries. */
 static inline int wc3_dt_smart_needs_concrete(uint32_t result)
 {
     return result == 0u;
 }
 
-/*
- * The branch result cannot tell a low concrete order apart from other
- * accepted unit-target abilities: all of them return 0.  Re-asking the game
- * with a concrete low-list order id gives a separate answer; 0 means the
- * game resolves the smart order as that order and every other code leaves
- * the branch answer unchanged.  The concrete low list is move 0xD0012,
- * patrol 0xD0016 and rally 0xD000C.  The unit-target gesture policy is the
- * only consumer: terrain keeps its own tap-order / long-tap-attack-move
- * layout.
- */
+/* Result 0 with the flag clear is the native ability path. */
+static inline int wc3_dt_native_smart_is_ambiguous_high(uint32_t result,
+                                                        uint32_t flag)
+{
+    return result == 0u && flag == 0u;
+}
+
 static inline int wc3_dt_low_order_is_low(uint32_t result)
 {
     return result == 0u;
@@ -113,12 +229,8 @@ static inline int wc3_dt_low_order_is_low(uint32_t result)
 
 /*
  * The concrete move answer is authoritative only on the unit/no-ability
- * path.  Branch result 0 with the flag clear is the native ability path:
- * the concrete move query can still accept a ground move to the same point
- * (for example a damaged Ancient with a Wisp's Renew), so it must not
- * demote the ability.  A set flag is the unit path, where the concrete move
- * answer decides.  The concrete rally and patrol answers are authoritative
- * on both paths.
+ * path.  Result 0 with the flag clear is the native ability path: a damage
+ * repair can still accept a ground move, so it must not demote the ability.
  */
 static inline int wc3_dt_concrete_move_authoritative(uint32_t result,
                                                      uint32_t flag)
@@ -126,12 +238,6 @@ static inline int wc3_dt_concrete_move_authoritative(uint32_t result,
     return result != 0u || flag != 0u;
 }
 
-/*
- * Combined low answer for branch result 0.  The native branch predicate
- * already classifies every nonzero result; the concrete move/rally/patrol
- * answers refine the ambiguous zero.  Move is consumed only when it is
- * authoritative; rally and patrol are always authoritative.
- */
 static inline int wc3_dt_concrete_low(uint32_t result, uint32_t flag,
                                       uint32_t move, uint32_t rally,
                                       uint32_t patrol)
@@ -145,257 +251,415 @@ static inline int wc3_dt_concrete_low(uint32_t result, uint32_t flag,
 }
 
 /*
- * Resolved smart-order priority for a unit target.  LOW is the game's
- * move/rally/patrol answer.  HIGH is an accepted ability order.  UNKNOWN is
- * a failed game query for a target rejected by the native 0x6F66EC60
- * predicate; it keeps the high layout, so tap orders and long tap selects.
- * A native-controllable target whose query failed uses LOW instead, so tap
- * selects and long tap orders.  The owner slot is not part of this rule; it
- * only gates the selection source.  This preserves the old
- * dt_smart_is_low() fallback without hiding a failed query behind an order.
+ * One selection-side snapshot.  The executor fills it once per gesture from
+ * the native query; the pure adapter is the only place that translates the
+ * branch and concrete answers into a verdict.  A failed concrete query is
+ * FALLBACK, never HIGH and never a silent LOW.
+ */
+typedef struct {
+    int query_ok;
+    uint32_t result;
+    uint32_t flag;
+    int concrete_queried;
+    int concrete_ok;
+    uint32_t move;
+    uint32_t rally;
+    uint32_t patrol;
+} Wc3DtNativeSelectionSnapshot;
+
+static inline Wc3DtSelectionVerdict wc3_dt_selection_verdict(
+    const Wc3DtNativeSelectionSnapshot *snapshot)
+{
+    if (!snapshot || !snapshot->query_ok)
+        return WC3_DT_SELECTION_FALLBACK;
+    if (!snapshot->concrete_queried)
+        return wc3_dt_native_smart_is_low(snapshot->result, snapshot->flag)
+                   ? WC3_DT_SELECTION_LOW
+                   : WC3_DT_SELECTION_HIGH;
+    if (!snapshot->concrete_ok)
+        return WC3_DT_SELECTION_FALLBACK;
+    return wc3_dt_concrete_low(snapshot->result, snapshot->flag,
+                               snapshot->move, snapshot->rally,
+                               snapshot->patrol)
+               ? WC3_DT_SELECTION_LOW
+               : WC3_DT_SELECTION_HIGH;
+}
+
+/*
+ * Target evidence.  Unit, descriptor and Cargo answers are separate raw
+ * fields; there is no merged `answer` that can let a descriptor accept
+ * masquerade as execution.
  */
 typedef enum {
-    WC3_DT_SMART_UNKNOWN = 0,
-    WC3_DT_SMART_LOW,
-    WC3_DT_SMART_HIGH
-} Wc3DtSmartPriority;
+    WC3_DT_ADAPTER_NOT_APPLICABLE = 0,
+    WC3_DT_ADAPTER_OK,
+    WC3_DT_ADAPTER_FAILED
+} Wc3DtAdapterStatus;
 
-static inline int wc3_dt_smart_is_low(Wc3DtSmartPriority priority)
-{
-    return priority == WC3_DT_SMART_LOW;
-}
+typedef enum {
+    WC3_DT_ADAPTER_UNIT = 0,
+    WC3_DT_ADAPTER_DESCRIPTOR,
+    WC3_DT_ADAPTER_TRANSPORT,
+    WC3_DT_ADAPTER_CARGO
+} Wc3DtTargetAdapter;
+
+typedef enum {
+    WC3_DT_AUTHORITY_GENERIC = 0,
+    WC3_DT_AUTHORITY_SPECIFIC
+} Wc3DtAdapterAuthority;
+
+typedef enum {
+    WC3_DT_EVIDENCE_EXECUTION = 0,
+    WC3_DT_EVIDENCE_CAPABILITY
+} Wc3DtEvidenceKind;
+
+typedef enum {
+    WC3_DT_EVIDENCE_ACCEPT = 0,
+    WC3_DT_EVIDENCE_REFUSE,
+    WC3_DT_EVIDENCE_UNKNOWN
+} Wc3DtEvidenceVerdict;
+
+typedef struct {
+    int present;
+    Wc3DtTargetAdapter adapter;
+    Wc3DtAdapterAuthority authority;
+    Wc3DtEvidenceKind kind;
+    Wc3DtEvidenceVerdict verdict;
+    uint32_t native_answer; /* trace only; policy never reads it */
+} Wc3DtTargetEvidence;
+
+typedef struct {
+    Wc3DtTargetEvidence unit;
+    Wc3DtTargetEvidence descriptor;
+    Wc3DtTargetEvidence transport;
+    Wc3DtTargetEvidence cargo;
+} Wc3DtTargetEvidenceSet;
 
 /*
- * Native target-side answer.  The game's unit-target validator returns 0 for
- * an ordinary accepted order and 0x52 for the Cargo Hold validator; 0xDC and
- * 0xDD are its no-ability markers.  These are answer codes, not order ids and
- * not a target classification.  A caller that gets any other code must not
- * guess: it leaves the selection-side answer authoritative.
+ * Raw Cargo-validator facts.  `raw` is the validator's return value,
+ * `slot_ret` is the cargo-slot helper's return value and `slot_out` is the
+ * value it wrote through its out argument.  A trace can omit any of them;
+ * `queried` says whether the slot helper was actually called.  The mapping
+ * below is the only place that turns these facts into the validator answer
+ * consumed by the target policy.  It is deliberately separate from the
+ * accept/refuse table so a test can feed captured device facts without
+ * re-implementing the mapping.
  */
-static inline int wc3_dt_native_target_accepted(uint32_t answer)
+typedef struct {
+    int queried;
+    uint32_t raw;
+    uint32_t slot_ret;
+    uint32_t slot_out;
+} Wc3DtCargoFacts;
+
+static inline uint32_t wc3_dt_cargo_answer_from_facts(
+    const Wc3DtCargoFacts *facts)
 {
-    return answer == 0u || answer == 0x52u;
+    if (!facts) return UINT32_MAX;
+    /* Provisional device-derived mapping: raw 0 plus an explicit no-slot
+     * answer is the only refusal this adapter can express today.  A slot
+     * value of 0 is not evidence of fullness; it is the normal roomy value
+     * in the 2026-11-30 full trace.  The `queried` flag is provenance, not a
+     * policy input: keeping the old default slot_out=0xFFFFFFFF preserves the
+     * pre-existing fallback when the helper could not be called.  Do not add
+     * a second interpretation here without a trace that separates the
+     * scenarios. */
+    if (facts->raw == 0u && facts->slot_out == 0xFFFFFFFFu)
+        return 0xDDu;
+    return facts->raw;
 }
 
-/*
- * One native target-side answer snapshot.  `attempted` is set only when the
- * caller actually asked the target; `query_ok` separates a game query
- * failure from a real rejection answer.  The pure rules below are the single
- * place that turns this snapshot into an accept boolean and a priority.
- */
 typedef struct {
     int attempted;
-    int query_ok;
-    uint32_t answer;
-} Wc3DtTargetAnswer;
+    Wc3DtAdapterStatus unit_status;
+    uint32_t unit_answer;
+    uint32_t unit_flag;
+    Wc3DtAdapterStatus descriptor_status;
+    uint32_t descriptor_answer;
+    Wc3DtAdapterStatus cargo_status;
+    uint32_t cargo_answer;
+    /* Optional.  When present, target evidence is derived from these raw
+     * facts rather than from the already-mapped cargo_answer.  Production
+     * always fills this; legacy and policy-only fixtures may leave it clear. */
+    int cargo_facts_present;
+    Wc3DtCargoFacts cargo_facts;
+} Wc3DtNativeTargetSnapshot;
 
-static inline int wc3_dt_target_accepts_for_selection(
-    int selection_ok, int selection_low, const Wc3DtTargetAnswer *target)
+static inline Wc3DtTargetEvidence wc3_dt_evidence_make(
+    Wc3DtTargetAdapter adapter, Wc3DtAdapterAuthority authority,
+    Wc3DtEvidenceKind kind, Wc3DtEvidenceVerdict verdict, uint32_t answer)
 {
-    if (!selection_ok || !selection_low || !target || !target->attempted)
-        return 0;
-    if (!target->query_ok)
-        return 0;
-    return wc3_dt_native_target_accepted(target->answer);
+    Wc3DtTargetEvidence evidence;
+    evidence.present = 1;
+    evidence.adapter = adapter;
+    evidence.authority = authority;
+    evidence.kind = kind;
+    evidence.verdict = verdict;
+    evidence.native_answer = answer;
+    return evidence;
 }
 
-/*
- * A concrete low-order answer is usable only when every required query
- * completed.  If the branch result is 0 and one of the rally/patrol
- * queries failed, the low answer is unknown, not HIGH.  The caller falls
- * back to LOW for a target accepted by the native predicate and UNKNOWN for
- * every other target.
- */
-static inline int wc3_dt_smart_answer_ok(int concrete_queried,
-                                         int concrete_ok)
+static inline Wc3DtTargetEvidence wc3_dt_evidence_unit(
+    uint32_t selection_result, Wc3DtAdapterStatus status, uint32_t answer)
 {
-    return !concrete_queried || concrete_ok != 0;
-}
-
-/*
- * Single priority rule for a unit target.  A failed selection query keeps
- * the native-controllable fallback.  The owner slot is not part of the
- * target decision; it only gates the selection source in
- * wc3_dt_selection_can_order().  `target_accepts` is only set by the caller
- * when the selection-side answer is LOW and the native unit-target validator
- * accepted the order.  It lifts LOW to HIGH and can never demote HIGH; the
- * target answer is never inferred from a rawcode or class.
- */
-static inline Wc3DtSmartPriority wc3_dt_smart_priority(
-    int query_ok, int selection_low, int target_accepts,
-    int target_controllable)
-{
-    if (!query_ok)
-        return target_controllable ? WC3_DT_SMART_LOW
-                                   : WC3_DT_SMART_UNKNOWN;
-    if (target_accepts)
-        return WC3_DT_SMART_HIGH;
-    return selection_low ? WC3_DT_SMART_LOW : WC3_DT_SMART_HIGH;
-}
-
-/*
- * Decision core shared by the guest executor and the host tests.  The caller
- * only supplies the selection answer and the native target snapshot; this
- * function decides whether the target answer may lift a LOW selection
- * answer.  A failed selection query keeps the controllable-target fallback
- * inside wc3_dt_smart_priority().
- */
-static inline Wc3DtSmartPriority wc3_dt_smart_decide_policy(
-    int selection_ok, int selection_low, const Wc3DtTargetAnswer *target,
-    int target_controllable)
-{
-    return wc3_dt_smart_priority(
-        selection_ok, selection_low,
-        wc3_dt_target_accepts_for_selection(selection_ok, selection_low,
-                                            target),
-        target_controllable);
-}
-
-/*
- * Tap/long-tap policy for a unit target.  The three-state priority is the
- * only input besides controllability:
- *
- *   controlled selection? | priority        | tap    | long tap
- *   no                    | any             | select | select
- *   yes                   | LOW             | select | order
- *   yes                   | HIGH/UNKNOWN    | order  | select
- *
- * With a controlled selection every target has exactly one selection and
- * one order gesture.  The executor consumes exactly one field; no second
- * condition is allowed there.
- */
-typedef struct {
-    Wc3DtTapIntent tap;
-    Wc3DtTapIntent long_tap;
-} Wc3DtUnitGesturePolicy;
-
-static inline Wc3DtUnitGesturePolicy wc3_dt_unit_gesture_policy(
-    int selection_controlled, Wc3DtSmartPriority priority)
-{
-    Wc3DtUnitGesturePolicy policy;
-    if (!selection_controlled) {
-        policy.tap = WC3_DT_INTENT_SELECT_UNIT;
-        policy.long_tap = WC3_DT_INTENT_SELECT_UNIT;
-    } else if (wc3_dt_smart_is_low(priority)) {
-        policy.tap = WC3_DT_INTENT_SELECT_UNIT;
-        policy.long_tap = WC3_DT_INTENT_ORDER_UNIT;
-    } else {
-        policy.tap = WC3_DT_INTENT_ORDER_UNIT;
-        policy.long_tap = WC3_DT_INTENT_SELECT_UNIT;
+    if (status == WC3_DT_ADAPTER_NOT_APPLICABLE)
+        return (Wc3DtTargetEvidence){0};
+    if (status == WC3_DT_ADAPTER_FAILED) {
+        return wc3_dt_evidence_make(
+            WC3_DT_ADAPTER_UNIT, WC3_DT_AUTHORITY_GENERIC,
+            WC3_DT_EVIDENCE_EXECUTION, WC3_DT_EVIDENCE_UNKNOWN, answer);
     }
-    return policy;
-}
-
-/* Tap leg.  Kept as the named entry point for wc3_dt_field_tap_intent(). */
-static inline Wc3DtTapIntent wc3_dt_tap_unit_intent(
-    int selection_controlled, Wc3DtSmartPriority priority)
-{
-    return wc3_dt_unit_gesture_policy(selection_controlled, priority).tap;
-}
-
-/* Long-tap leg.  The policy, not a second condition, decides whether a
- * stationary hold selects or orders. */
-static inline Wc3DtTapIntent wc3_dt_long_tap_unit_intent(
-    int selection_controlled, Wc3DtSmartPriority priority)
-{
-    return wc3_dt_unit_gesture_policy(selection_controlled,
-                                      priority).long_tap;
-}
-
-/*
- * Single decision point for a battlefield tap.  The executor and T0 call
- * only this helper, so a unit tap can never be resolved by the non-unit leg
- * and the two rules cannot drift apart.  `OBJECT_INVALID` covers every
- * non-unit object; native treats it as the right-click analogue.  With a
- * controlled selection the executor re-picks with the right button and lets
- * the native handler resolve the decoration or ground target.
- */
-static inline Wc3DtTapIntent wc3_dt_field_tap_intent(
-    Wc3DtFieldTarget target, int selection_controlled,
-    Wc3DtSmartPriority priority)
-{
-    switch (target) {
-    case WC3_DT_FIELD_TARGET_UNIT:
-        return wc3_dt_tap_unit_intent(selection_controlled, priority);
-    case WC3_DT_FIELD_TARGET_TERRAIN:
-        return selection_controlled ? WC3_DT_INTENT_ORDER_GROUND
-                                    : WC3_DT_INTENT_CLEAR_SELECTION;
-    case WC3_DT_FIELD_TARGET_OBJECT_INVALID:
-        return selection_controlled ? WC3_DT_INTENT_ORDER_UNIT
-                                    : WC3_DT_INTENT_CLEAR_SELECTION;
-    case WC3_DT_FIELD_TARGET_NONE:
-    default:
-        return WC3_DT_INTENT_NONE;
+    if (answer == 0x52u) {
+        return wc3_dt_evidence_make(
+            WC3_DT_ADAPTER_UNIT, WC3_DT_AUTHORITY_GENERIC,
+            WC3_DT_EVIDENCE_EXECUTION, WC3_DT_EVIDENCE_ACCEPT, answer);
     }
+    if (answer == 0u && selection_result == 0xDDu) {
+        return wc3_dt_evidence_make(
+            WC3_DT_ADAPTER_UNIT, WC3_DT_AUTHORITY_GENERIC,
+            WC3_DT_EVIDENCE_EXECUTION, WC3_DT_EVIDENCE_ACCEPT, answer);
+    }
+    if (answer == 0u || answer == 0xDCu || answer == 0xDDu) {
+        return wc3_dt_evidence_make(
+            WC3_DT_ADAPTER_UNIT, WC3_DT_AUTHORITY_GENERIC,
+            WC3_DT_EVIDENCE_EXECUTION, WC3_DT_EVIDENCE_REFUSE, answer);
+    }
+    return wc3_dt_evidence_make(
+        WC3_DT_ADAPTER_UNIT, WC3_DT_AUTHORITY_GENERIC,
+        WC3_DT_EVIDENCE_EXECUTION, WC3_DT_EVIDENCE_UNKNOWN, answer);
 }
 
-/*
- * Long-tap leg.  Only a validated CUnit can select; terrain, non-unit
- * objects and a failed pick use the order executor with the legacy
- * attack-move action.  ORDER_UNIT here means "run the field order executor",
- * whose right pick decides unit order, ground move or attack-move.  The
- * low-list layout switch applies only to a CUnit target.
- */
-static inline Wc3DtTapIntent wc3_dt_field_long_tap_intent(
-    Wc3DtFieldTarget target, int selection_controlled,
-    Wc3DtSmartPriority priority)
+static inline Wc3DtTargetEvidence wc3_dt_evidence_descriptor(
+    Wc3DtAdapterStatus status, uint32_t answer)
 {
-    if (target == WC3_DT_FIELD_TARGET_UNIT)
-        return wc3_dt_long_tap_unit_intent(selection_controlled, priority);
-    return WC3_DT_INTENT_ORDER_UNIT;
+    if (status == WC3_DT_ADAPTER_NOT_APPLICABLE)
+        return (Wc3DtTargetEvidence){0};
+    if (status == WC3_DT_ADAPTER_FAILED) {
+        return wc3_dt_evidence_make(
+            WC3_DT_ADAPTER_DESCRIPTOR, WC3_DT_AUTHORITY_GENERIC,
+            WC3_DT_EVIDENCE_CAPABILITY, WC3_DT_EVIDENCE_UNKNOWN, answer);
+    }
+    if (answer == 0x52u) {
+        return wc3_dt_evidence_make(
+            WC3_DT_ADAPTER_DESCRIPTOR, WC3_DT_AUTHORITY_GENERIC,
+            WC3_DT_EVIDENCE_CAPABILITY, WC3_DT_EVIDENCE_ACCEPT, answer);
+    }
+    if (answer == 0u || answer == 0xDCu || answer == 0xDDu) {
+        return wc3_dt_evidence_make(
+            WC3_DT_ADAPTER_DESCRIPTOR, WC3_DT_AUTHORITY_GENERIC,
+            WC3_DT_EVIDENCE_CAPABILITY, WC3_DT_EVIDENCE_REFUSE, answer);
+    }
+    return wc3_dt_evidence_make(
+        WC3_DT_ADAPTER_DESCRIPTOR, WC3_DT_AUTHORITY_GENERIC,
+        WC3_DT_EVIDENCE_CAPABILITY, WC3_DT_EVIDENCE_UNKNOWN, answer);
 }
 
-/*
- * Gesture action, not target type.  The executor switches on this enum and
- * never decides SELECT/ORDER/CLEAR itself.  SMART_ORDER still right-picks
- * and lets the native route choose a unit order or ground order; the target
- * enum only chose the tap/long-tap policy above.  A no-hit tap on a
- * controlled selection is an explicit native right click; a no-hit long tap
- * keeps the legacy attack-move fallback.
- */
-typedef enum {
-    WC3_DT_GESTURE_TAP = 0,
-    WC3_DT_GESTURE_LONG_TAP
-} Wc3DtGesture;
-
-typedef enum {
-    WC3_DT_ACTION_NONE = 0,
-    WC3_DT_ACTION_NATIVE_LEFT,
-    WC3_DT_ACTION_NATIVE_RIGHT,
-    WC3_DT_ACTION_SMART_ORDER,
-    WC3_DT_ACTION_ATTACK_MOVE,
-    WC3_DT_ACTION_CLEAR
-} Wc3DtGestureAction;
-
-static inline Wc3DtGestureAction wc3_dt_gesture_action(
-    Wc3DtGesture gesture, Wc3DtFieldTarget target,
-    int selection_controlled, Wc3DtSmartPriority priority)
+static inline Wc3DtTargetEvidence wc3_dt_evidence_transport(
+    uint32_t selection_result, const Wc3DtNativeTargetSnapshot *snapshot)
 {
-    if (gesture == WC3_DT_GESTURE_LONG_TAP) {
-        /* dt_long_tap_at() keeps the no-selection early exit: a native left
-         * click selects/clears even for terrain. */
-        if (!selection_controlled) return WC3_DT_ACTION_NATIVE_LEFT;
-        return wc3_dt_field_long_tap_intent(target, 1, priority) ==
-                       WC3_DT_INTENT_SELECT_UNIT
-                   ? WC3_DT_ACTION_NATIVE_LEFT
-                   : WC3_DT_ACTION_ATTACK_MOVE;
+    if (!snapshot) return (Wc3DtTargetEvidence){0};
+    if (selection_result != 0xDCu) return (Wc3DtTargetEvidence){0};
+    if (snapshot->descriptor_status != WC3_DT_ADAPTER_OK ||
+        snapshot->descriptor_answer != 0xDCu)
+        return (Wc3DtTargetEvidence){0};
+    if (snapshot->unit_status != WC3_DT_ADAPTER_OK ||
+        snapshot->unit_answer != 0u)
+        return (Wc3DtTargetEvidence){0};
+    return wc3_dt_evidence_make(
+        WC3_DT_ADAPTER_TRANSPORT, WC3_DT_AUTHORITY_GENERIC,
+        WC3_DT_EVIDENCE_CAPABILITY, WC3_DT_EVIDENCE_ACCEPT,
+        snapshot->unit_answer);
+}
+
+static inline Wc3DtTargetEvidence wc3_dt_evidence_cargo(
+    Wc3DtAdapterStatus status, uint32_t answer)
+{
+    if (status == WC3_DT_ADAPTER_NOT_APPLICABLE)
+        return (Wc3DtTargetEvidence){0};
+    if (status == WC3_DT_ADAPTER_FAILED) {
+        return wc3_dt_evidence_make(
+            WC3_DT_ADAPTER_CARGO, WC3_DT_AUTHORITY_SPECIFIC,
+            WC3_DT_EVIDENCE_EXECUTION, WC3_DT_EVIDENCE_UNKNOWN, answer);
+    }
+    if (answer == 0x52u || answer == 0u || answer == 0xB8u) {
+        /* DIRECT_TOUCH_TARGET_ACTION_GESTURE_SYSTEM §14: the named Cargo
+         * validator is asked the game-resolved load order 0xD000F.  Its
+         * raw 0 is reached on the real capacity branch after the generic
+         * validators have already answered 0xDD, so it is a specific
+         * execution accept for the target-initiated load.  0x52 is the
+         * explicit accept; 0xB8 stays accepted for the legacy entry. */
+        return wc3_dt_evidence_make(
+            WC3_DT_ADAPTER_CARGO, WC3_DT_AUTHORITY_SPECIFIC,
+            WC3_DT_EVIDENCE_EXECUTION, WC3_DT_EVIDENCE_ACCEPT, answer);
+    }
+    if (answer == 0xDDu) {
+        /* Explicit validator refusal: its capacity query returned nonzero
+         * (full) or the source/order gate refused. */
+        return wc3_dt_evidence_make(
+            WC3_DT_ADAPTER_CARGO, WC3_DT_AUTHORITY_SPECIFIC,
+            WC3_DT_EVIDENCE_EXECUTION, WC3_DT_EVIDENCE_REFUSE, answer);
+    }
+    return wc3_dt_evidence_make(
+        WC3_DT_ADAPTER_CARGO, WC3_DT_AUTHORITY_SPECIFIC,
+        WC3_DT_EVIDENCE_EXECUTION, WC3_DT_EVIDENCE_UNKNOWN, answer);
+}
+
+static inline void wc3_dt_target_evidence_build(
+    Wc3DtTargetEvidenceSet *set, uint32_t selection_result,
+    const Wc3DtNativeTargetSnapshot *snapshot)
+{
+    if (!set) return;
+    *set = (Wc3DtTargetEvidenceSet){0};
+    if (!snapshot) return;
+    set->unit = wc3_dt_evidence_unit(selection_result, snapshot->unit_status,
+                                     snapshot->unit_answer);
+    set->descriptor = wc3_dt_evidence_descriptor(
+        snapshot->descriptor_status, snapshot->descriptor_answer);
+    set->transport = wc3_dt_evidence_transport(selection_result, snapshot);
+    const uint32_t cargo_answer =
+        snapshot->cargo_facts_present
+            ? wc3_dt_cargo_answer_from_facts(&snapshot->cargo_facts)
+            : snapshot->cargo_answer;
+    set->cargo = wc3_dt_evidence_cargo(snapshot->cargo_status, cargo_answer);
+}
+
+static inline Wc3DtTargetVerdict wc3_dt_target_verdict(
+    uint32_t selection_result, const Wc3DtNativeTargetSnapshot *snapshot)
+{
+    if (!snapshot || !snapshot->attempted) return WC3_DT_TARGET_UNKNOWN;
+
+    Wc3DtTargetEvidenceSet set;
+    wc3_dt_target_evidence_build(&set, selection_result, snapshot);
+
+    /*
+     * Specific execution authority wins over generic in both directions.
+     * A specific failure is UNKNOWN, not a fallback to generic refusal.
+     * The named Cargo validator is authoritative for a target-initiated
+     * load: 0x52, raw 0 and legacy 0xB8 accept; 0xDD refuses.  Generic
+     * unit/descriptor evidence is not combined with it.
+     */
+    if (set.cargo.present) {
+        if (set.cargo.verdict == WC3_DT_EVIDENCE_ACCEPT)
+            return WC3_DT_TARGET_ACCEPT_EXECUTION;
+        if (set.cargo.verdict == WC3_DT_EVIDENCE_REFUSE)
+            return WC3_DT_TARGET_REFUSE;
+        return WC3_DT_TARGET_UNKNOWN;
     }
 
-    switch (wc3_dt_field_tap_intent(target, selection_controlled, priority)) {
-    case WC3_DT_INTENT_SELECT_UNIT:
+    int any = 0;
+    int exec_accept = 0;
+    int exec_refuse = 0;
+    int exec_unknown = 0;
+    int cap_accept = 0;
+    int cap_unknown = 0;
+
+    const Wc3DtTargetEvidence *items[2] = {&set.unit, &set.descriptor};
+    for (int i = 0; i < 2; i++) {
+        const Wc3DtTargetEvidence *e = items[i];
+        if (!e->present) continue;
+        any = 1;
+        if (e->kind == WC3_DT_EVIDENCE_EXECUTION) {
+            if (e->verdict == WC3_DT_EVIDENCE_ACCEPT) exec_accept = 1;
+            else if (e->verdict == WC3_DT_EVIDENCE_REFUSE) exec_refuse = 1;
+            else exec_unknown = 1;
+        } else {
+            if (e->verdict == WC3_DT_EVIDENCE_ACCEPT) cap_accept = 1;
+            else if (e->verdict == WC3_DT_EVIDENCE_UNKNOWN) cap_unknown = 1;
+        }
+    }
+    if (set.transport.present) {
+        any = 1;
+        if (set.transport.verdict == WC3_DT_EVIDENCE_ACCEPT) cap_accept = 1;
+        else if (set.transport.verdict == WC3_DT_EVIDENCE_UNKNOWN)
+            cap_unknown = 1;
+    }
+
+    if (exec_accept) return WC3_DT_TARGET_ACCEPT_EXECUTION;
+    if (exec_refuse) {
+        if (cap_accept) return WC3_DT_TARGET_ACCEPT_CAPABILITY;
+        if (cap_unknown) return WC3_DT_TARGET_UNKNOWN;
+        return WC3_DT_TARGET_REFUSE;
+    }
+    if (exec_unknown) {
+        if (cap_accept) return WC3_DT_TARGET_ACCEPT_CAPABILITY;
+        return WC3_DT_TARGET_UNKNOWN;
+    }
+    if (cap_accept) return WC3_DT_TARGET_ACCEPT_CAPABILITY;
+    if (any && !cap_unknown) return WC3_DT_TARGET_REFUSE;
+    return WC3_DT_TARGET_UNKNOWN;
+}
+
+/*
+ * Gesture action lookup.  This is the only tap/long-tap table.  A controlled
+ * unit FALLBACK is deliberately safe: tap selects, long orders.
+ */
+static inline Wc3DtGestureAction wc3_dt_action_for_gesture(
+    Wc3DtGesture gesture, Wc3DtFieldTarget target, int selection_controlled,
+    Wc3DtPriority priority)
+{
+    if (!selection_controlled) return WC3_DT_ACTION_NATIVE_LEFT;
+
+    if (target == WC3_DT_FIELD_TARGET_UNIT) {
+        if (gesture == WC3_DT_GESTURE_LONG_TAP) {
+            if (priority == WC3_DT_PRIORITY_HIGH)
+                return WC3_DT_ACTION_NATIVE_LEFT;
+            return WC3_DT_ACTION_SMART_ORDER;
+        }
+        if (priority == WC3_DT_PRIORITY_HIGH)
+            return WC3_DT_ACTION_SMART_ORDER;
         return WC3_DT_ACTION_NATIVE_LEFT;
-    case WC3_DT_INTENT_ORDER_UNIT:
-    case WC3_DT_INTENT_ORDER_GROUND:
-        return WC3_DT_ACTION_SMART_ORDER;
-    case WC3_DT_INTENT_CLEAR_SELECTION:
-        return WC3_DT_ACTION_CLEAR;
-    case WC3_DT_INTENT_NONE:
-    default:
-        /* A controlled no-hit tap is the native right-click fallback.  With
-         * no controlled selection there is nothing to clear or order. */
-        return selection_controlled ? WC3_DT_ACTION_NATIVE_RIGHT
-                                    : WC3_DT_ACTION_NONE;
     }
+    if (target == WC3_DT_FIELD_TARGET_TERRAIN) {
+        return gesture == WC3_DT_GESTURE_LONG_TAP
+                   ? WC3_DT_ACTION_ATTACK_MOVE
+                   : WC3_DT_ACTION_SMART_ORDER;
+    }
+    if (target == WC3_DT_FIELD_TARGET_OBJECT_INVALID)
+        return WC3_DT_ACTION_SMART_ORDER;
+    if (gesture == WC3_DT_GESTURE_LONG_TAP)
+        return WC3_DT_ACTION_ATTACK_MOVE;
+    return WC3_DT_ACTION_NATIVE_RIGHT;
+}
+
+static inline Wc3DtDecision wc3_dt_gesture_decision(
+    int selection_controlled, Wc3DtSelectionVerdict selection,
+    Wc3DtTargetVerdict target, Wc3DtFieldTarget target_kind)
+{
+    Wc3DtDecision decision;
+    decision.selection_controlled = selection_controlled;
+    decision.selection_verdict = selection;
+    decision.target_verdict = target;
+    decision.priority = WC3_DT_PRIORITY_NONE;
+    decision.reason = WC3_DT_REASON_NONE;
+
+    if (selection_controlled) {
+        if (selection == WC3_DT_SELECTION_FALLBACK) {
+            decision.priority = WC3_DT_PRIORITY_FALLBACK;
+            decision.reason = WC3_DT_REASON_FALLBACK;
+        } else if (selection == WC3_DT_SELECTION_HIGH) {
+            decision.priority = WC3_DT_PRIORITY_HIGH;
+            decision.reason = WC3_DT_REASON_SELECTION_HIGH;
+        } else {
+            if (target == WC3_DT_TARGET_ACCEPT_EXECUTION) {
+                decision.priority = WC3_DT_PRIORITY_HIGH;
+                decision.reason = WC3_DT_REASON_TARGET_ACTION;
+            } else if (target == WC3_DT_TARGET_ACCEPT_CAPABILITY) {
+                decision.priority = WC3_DT_PRIORITY_LOW;
+                decision.reason = WC3_DT_REASON_TARGET_CANDIDATE;
+            } else {
+                decision.priority = WC3_DT_PRIORITY_LOW;
+                decision.reason = WC3_DT_REASON_LOW_ORDER;
+            }
+        }
+    }
+
+    decision.tap_action = wc3_dt_action_for_gesture(
+        WC3_DT_GESTURE_TAP, target_kind, selection_controlled,
+        decision.priority);
+    decision.long_action = wc3_dt_action_for_gesture(
+        WC3_DT_GESTURE_LONG_TAP, target_kind, selection_controlled,
+        decision.priority);
+    return decision;
 }
 
 #ifdef __cplusplus

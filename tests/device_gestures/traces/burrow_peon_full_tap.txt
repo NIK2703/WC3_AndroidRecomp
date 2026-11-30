@@ -1,0 +1,12 @@
+# Direct-touch evidence excerpt for burrow_peon_full_tap.
+# source_trace=build/device_dt_trace_after_slot_20261130.txt
+# source_sha256=21d555c907ff647f945dcf6b05b482cd99c38faa79a269b45c9c4cd7accc7889
+# source_lines=1073,1094,1107,1109
+# note=The APK that produced this trace logged the cargo-slot out argument as
+# note=the single `slot` field.  `slot_ret` was not logged; the policy reads
+# note=only `raw` and `slot_out`, so that missing trace field is not required
+# note=for this decision.
+[dt] t=35798141 controlled selection=42050088 primary=63F13CC4 owner=0 native_controllable=1 can_order=1 count=5 hash=28C0491A
+[dt] t=35798142 tap target kind=unit object=63F0D4A4 unit=63F0D4A4 type=6F747262 controlled=1 r=1
+[dt] t=35798142 capacity answer ability=424D75E4 validator=6F4965D0 order=000D000F smart=000D0003 source=63F13CC4 answer=00000000 raw=00000000 slot=00000000
+[dt] t=35798142 smart decision selection=42050088 primary=63F13CC4 target=63F0D4A4 query_ok=1 result=000000DC flag=1 concrete_ok=1 low=1 ambiguous=0 selection_verdict=0 target_attempted=1 unit_status=1 unit_answer=000000DD descriptor_status=1 descriptor_answer=000000DD cargo_status=1 cargo_answer=00000000 target_verdict=2 priority=high reason=target-action tap=3 long=1

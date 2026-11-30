@@ -30,33 +30,198 @@ uint32_t dt_lifted_ability_list;
 uint32_t dt_lifted_iter_ability;
 uint32_t dt_lifted_source_ability;
 uint32_t dt_lifted_iter_next;
+uint32_t dt_lifted_target_seq[DT_LIFTED_SEQ_MAX];
+int dt_lifted_target_seq_len;
+int dt_lifted_target_seq_pos;
+uint32_t dt_lifted_ability_seq[DT_LIFTED_SEQ_MAX];
+int dt_lifted_ability_seq_len;
+int dt_lifted_ability_seq_pos;
+uint32_t dt_lifted_autocast_list;
+uint32_t dt_lifted_autocast_ability;
 uint32_t dt_lifted_target_kind;
 uint32_t dt_lifted_probe_target_kind;
 uint32_t dt_lifted_unit_answer;
 uint32_t dt_lifted_unit_flag;
+uint32_t dt_lifted_source_answer;
+uint32_t dt_lifted_source_flag;
+uint32_t dt_lifted_source_desc_answer;
+uint32_t dt_lifted_source_desc_flag;
+uint32_t dt_lifted_source_concrete_answer;
 uint32_t dt_lifted_desc_answer;
 uint32_t dt_lifted_capacity_answer;
+uint32_t dt_lifted_cargo_slot_answer;
+uint32_t dt_lifted_cargo_gate_answer;
 uint32_t dt_lifted_loadable_answer;
+uint32_t dt_lifted_result_predicate_answer;
 uint32_t dt_lifted_owner_check_answer;
+uint32_t dt_lifted_capacity_source;
+uint32_t dt_lifted_owner_check_order;
 uint32_t dt_lifted_owner_object;
 uint32_t dt_lifted_holder_object;
+uint32_t dt_lifted_holder_flags;
 uint32_t dt_lifted_replenish_arg;
+uint32_t dt_lifted_replenish_target;
+uint32_t dt_lifted_replenish_sentinel;
+uint32_t dt_lifted_replenish_sentinel_seq[DT_LIFTED_SEQ_MAX];
+int dt_lifted_replenish_sentinel_seq_len;
+int dt_lifted_replenish_sentinel_seq_pos;
+uint32_t dt_lifted_replenish_unit_mask;
+uint32_t dt_lifted_replenish_order_mask;
+uint32_t dt_lifted_replenish_autocast;
+uint32_t dt_lifted_replenish_owner;
+uint32_t dt_lifted_replenish_issuer;
 
 int dt_lifted_target_calls;
+int dt_lifted_source_calls;
 int dt_lifted_replenish_meta_calls;
 int dt_lifted_replenish_issue_calls;
 int dt_lifted_old_calls;
 int dt_lifted_source_iter_calls;
 int dt_lifted_capacity_calls;
+int dt_lifted_cargo_slot_calls;
+int dt_lifted_cargo_gate_calls;
 int dt_lifted_owner_check_calls;
 int dt_lifted_lock_calls;
 int dt_lifted_unlock_calls;
 int dt_lifted_unknown_calls;
 uint32_t dt_lifted_unknown_target;
+int dt_lifted_unit_event_calls;
+int dt_lifted_unit_order_calls;
 uint32_t dt_lifted_last_order;
 uint32_t dt_lifted_last_player;
 uint32_t dt_lifted_last_source;
 uint32_t dt_lifted_last_ability_arg;
+
+/* Unique lifted bodies reached by the current test process.  The table is
+ * intentionally larger than the 54-body fixture; overflow is a test bug. */
+#define DT_LIFTED_MAX_HITS 64
+static uint32_t g_lifted_hits[DT_LIFTED_MAX_HITS];
+int dt_lifted_unique_hits;
+
+void dt_lifted_note_hit(uint32_t va)
+{
+    for (int i = 0; i < dt_lifted_unique_hits; i++) {
+        if (g_lifted_hits[i] == va)
+            return;
+    }
+    if (dt_lifted_unique_hits < DT_LIFTED_MAX_HITS)
+        g_lifted_hits[dt_lifted_unique_hits++] = va;
+}
+
+void dt_lifted_coverage_reset(void)
+{
+    memset(g_lifted_hits, 0, sizeof(g_lifted_hits));
+    dt_lifted_unique_hits = 0;
+}
+
+/* The curated fixture is intentionally closed: every body emitted by
+ * tools/extract_lifted_dt.py is listed here.  This duplicates the extractor's
+ * GROUPS on purpose so a stale or incomplete fixture fails the test instead
+ * of silently shrinking the exercised contour. */
+static const uint32_t kLiftedAll[] = {
+    /* target oracle */
+    0x6F69DF70u, 0x6F69DFA4u, 0x6F69DFB9u, 0x6F69DFEDu,
+    0x6F69DFFAu, 0x6F69E00Bu, 0x6F69E02Cu, 0x6F69E035u,
+    /* old descriptor oracle */
+    0x6F69E040u, 0x6F69E074u, 0x6F69E089u, 0x6F69E0BDu,
+    0x6F69E0CAu, 0x6F69E0DBu, 0x6F69E0FCu, 0x6F69E105u,
+    /* selection query */
+    0x6F293F10u, 0x6F293F7Eu, 0x6F293F80u,
+    0x6F293FB0u, 0x6F29401Eu, 0x6F294020u,
+    /* cargo hold entry */
+    0x6F49EF50u, 0x6F49EF83u, 0x6F49EFBAu, 0x6F49EFF3u,
+    0x6F49F02Au, 0x6F43B760u,
+    /* cargo hold validator */
+    0x6F4965D0u, 0x6F496674u, 0x6F49667Au, 0x6F4966A9u,
+    0x6F4966BDu, 0x6F4966E1u, 0x6F49670Cu, 0x6F49679Cu,
+    /* replenish validator */
+    0x6F3FE3F0u, 0x6F3FE570u, 0x6F3FE58Du,
+    0x6F3FE597u, 0x6F3FE5C8u, 0x6F3FE620u, 0x6F3FE62Cu,
+    0x6F3FE66Du, 0x6F3FE69Cu, 0x6F3FE6A0u, 0x6F3FE6B5u,
+    0x6F3FE6B7u, 0x6F41DBD0u, 0x6F41DBFBu,
+    0x6F3FCDA0u, 0x6F3FCDD6u, 0x6F3FCDEEu, 0x6F3FCE0Au,
+};
+
+/* These entries are present in the curated fixture but cannot be reached
+ * from its Cargo Hold or Replenish roots:
+ *   6F4966BD  is the order == 0 cleanup path, but the order gate rejects 0
+ *             before that branch; its only dispatch targets are 6F496674
+ *             and 6F49667A.
+ *   6F496674  and 6F49667A are tail fragments of 6F4966BD.  The 674 body
+ *             is also duplicated inline in the live validator and runs on
+ *             the owner-check refusal path.
+ *   6F49EFF3  and 6F49F02A are tails of L_6F49EFC0, an alternate entry that
+ *             is not part of this fixture; they are duplicated inline in
+ *             L_6F49EF83 and L_6F49EFBA.
+ * They stay in kLiftedAll so a fixture change still shows up, but they are
+ * not part of the required entry-coverage count. */
+static const uint32_t kLiftedUnreachable[] = {
+    0x6F4966BDu, 0x6F496674u, 0x6F49667Au,
+    0x6F49EFF3u, 0x6F49F02Au,
+};
+
+static int is_unreachable(uint32_t va)
+{
+    for (size_t i = 0; i < sizeof(kLiftedUnreachable) /
+                           sizeof(kLiftedUnreachable[0]); i++) {
+        if (kLiftedUnreachable[i] == va)
+            return 1;
+    }
+    return 0;
+}
+
+static int hit_contains(uint32_t va)
+{
+    for (int i = 0; i < dt_lifted_unique_hits; i++) {
+        if (g_lifted_hits[i] == va)
+            return 1;
+    }
+    return 0;
+}
+
+int dt_lifted_coverage_missing_count(void)
+{
+    int missing = 0;
+    for (size_t i = 0; i < sizeof(kLiftedAll) / sizeof(kLiftedAll[0]); i++) {
+        if (is_unreachable(kLiftedAll[i]))
+            continue;
+        if (!dt_lifted_find(kLiftedAll[i]) || !hit_contains(kLiftedAll[i]))
+            missing++;
+    }
+    return missing;
+}
+
+void dt_lifted_coverage_report(void)
+{
+    int required_hits = 0;
+    for (size_t i = 0; i < sizeof(kLiftedAll) / sizeof(kLiftedAll[0]); i++) {
+        if (!is_unreachable(kLiftedAll[i]) && hit_contains(kLiftedAll[i]))
+            required_hits++;
+    }
+    printf("lifted coverage: %d/%d required bodies "
+           "(%d/%u entries total, %d unreachable)\n",
+           required_hits, DT_LIFTED_REQUIRED_COUNT,
+           dt_lifted_unique_hits, (unsigned)DT_LIFTED_EXPECTED_COUNT,
+           (int)(sizeof(kLiftedUnreachable) / sizeof(kLiftedUnreachable[0])));
+    for (int i = 0; i < dt_lifted_unique_hits; i++)
+        printf("  hit: %08X\n", g_lifted_hits[i]);
+    for (size_t i = 0; i < sizeof(kLiftedAll) / sizeof(kLiftedAll[0]); i++) {
+        if (is_unreachable(kLiftedAll[i]))
+            continue;
+        if (!dt_lifted_find(kLiftedAll[i]))
+            printf("  missing from fixture: %08X\n", kLiftedAll[i]);
+        else if (!hit_contains(kLiftedAll[i]))
+            printf("  not exercised: %08X\n", kLiftedAll[i]);
+    }
+    for (size_t i = 0; i < sizeof(kLiftedUnreachable) /
+                           sizeof(kLiftedUnreachable[0]); i++) {
+        if (!dt_lifted_find(kLiftedUnreachable[i]))
+            printf("  missing unreachable entry: %08X\n",
+                   kLiftedUnreachable[i]);
+        else
+            printf("  unreachable: %08X\n", kLiftedUnreachable[i]);
+    }
+}
 
 typedef struct {
     uint32_t va;
@@ -64,7 +229,15 @@ typedef struct {
     const char *name;
 } DtStubSpec;
 
+/* The tap unit leg builds the native 0x1A0064 event and calls the unit-order
+ * handler.  These are host stubs, not lifted bodies: their job is to return
+ * the device's zero eax after the handler dispatches. */
+#define DT_STUB_UNIT_EVENT_INIT 0x6F37C5F0u
+#define DT_STUB_UNIT_ORDER      0x6F394B90u
+
 static const DtStubSpec kStubs[] = {
+    { DT_STUB_UNIT_EVENT_INIT, 1, "native unit event init" },
+    { DT_STUB_UNIT_ORDER, 1, "native unit order handler" },
     { 0x6F061320u, 0, "ability-list iterator" },
     { 0x6F3760D0u, 0, "selection unlock" },
     { 0x6F3774E0u, 0, "selection lock" },
@@ -74,6 +247,7 @@ static const DtStubSpec kStubs[] = {
     { 0x6F1F1040u, 1, "source holder" },
     { 0x6F1EA970u, 1, "owner/result helper" },
     { 0x6F4968E0u, 3, "capacity check" },
+    { 0x6F496B80u, 2, "UNVERIFIED cargo slot check (lifted L_6F496B80 not registered)" },
     { 0x6F498460u, 2, "target helper" },
     { 0x6F498520u, 2, "target helper" },
     { 0x6F498790u, 0, "flags helper" },
@@ -84,10 +258,12 @@ static const DtStubSpec kStubs[] = {
     { 0x6F6A2CA0u, 1, "smart descriptor build" },
     { DT_STUB_VT_DTOR, 0, "vtable dtor" },
     { DT_STUB_VT_A0, 0, "vtable +0xa0" },
+    { DT_STUB_VT_A0_REJECT, 0, "vtable +0xa0 reject" },
     { DT_STUB_VT_B8, 1, "vtable +0xb8" },
     { DT_STUB_VT_EC, 1, "vtable +0xec" },
     { DT_STUB_VT_114, 0, "vtable +0x114" },
     { DT_STUB_VT_250, 4, "vtable +0x250 old oracle" },
+    { DT_STUB_VT_250_SOURCE, 4, "vtable +0x250 source oracle" },
     { DT_STUB_VT_260, 4, "vtable +0x260 unit oracle" },
     { DT_STUB_VT_268, 1, "vtable +0x268" },
     { DT_STUB_VT_2F8, 2, "vtable +0x2f8 old validator" },
@@ -95,11 +271,15 @@ static const DtStubSpec kStubs[] = {
     { DT_STUB_VT_30C, 0, "replenish order-mask getter" },
     { DT_STUB_VT_314, 0, "replenish autocast flag" },
     { DT_STUB_VT_318, 0, "replenish unit-mask getter" },
+    { DT_STUB_VT_31C, 0, "replenish alternate order-mask getter" },
+    { DT_STUB_VT_320, 0, "replenish owner getter" },
+    { DT_STUB_VT_328, 0, "replenish owner getter" },
     { DT_STUB_VT_348, 0, "replenish target getter" },
     { DT_STUB_VT_34C, 0, "replenish order-mask getter" },
     { DT_STUB_VT_368, 0, "replenish source getter" },
     { DT_STUB_VT_3DC, 2, "replenish order-id getter" },
     { DT_STUB_VT_3EC, 1, "replenish order issuer" },
+    { DT_STUB_VT_2FC_ZERO, 2, "zero-answer validator" },
 };
 
 static const DtStubSpec *stub_spec(uint32_t target)
@@ -122,16 +302,39 @@ static void record_ability_args(CPU *c)
 static void stub_call(CPU *c, uint32_t target)
 {
     switch (target) {
+    case DT_STUB_UNIT_EVENT_INIT:
+        dt_lifted_unit_event_calls++;
+        break;
+    case DT_STUB_UNIT_ORDER:
+        dt_lifted_unit_order_calls++;
+        /* The native 0x6F394B90 dispatches the order and leaves eax at the
+         * inner call's result.  The device trace for Peon -> Orc Burrow has
+         * eax == 0 after the load was issued. */
+        c->eax = 0u;
+        break;
     case 0x6F061320u:
         if (dt_lifted_target_list && c->ecx == dt_lifted_target_list) {
-            c->eax = dt_lifted_iter_ability;
+            if (dt_lifted_target_seq_len > 0) {
+                c->eax = dt_lifted_target_seq_pos < dt_lifted_target_seq_len
+                    ? dt_lifted_target_seq[dt_lifted_target_seq_pos++] : 0u;
+            } else {
+                c->eax = dt_lifted_iter_ability;
+            }
         } else if (dt_lifted_source_list &&
                    c->ecx == dt_lifted_source_list) {
             dt_lifted_source_iter_calls++;
             c->eax = dt_lifted_source_ability;
         } else if (dt_lifted_ability_list &&
                    c->ecx == dt_lifted_ability_list) {
-            c->eax = dt_lifted_iter_next;
+            if (dt_lifted_ability_seq_len > 0) {
+                c->eax = dt_lifted_ability_seq_pos < dt_lifted_ability_seq_len
+                    ? dt_lifted_ability_seq[dt_lifted_ability_seq_pos++] : 0u;
+            } else {
+                c->eax = dt_lifted_iter_next;
+            }
+        } else if (dt_lifted_autocast_list &&
+                   c->ecx == dt_lifted_autocast_list) {
+            c->eax = dt_lifted_autocast_ability;
         } else {
             dt_lifted_unknown_calls++;
             dt_lifted_unknown_target = target;
@@ -148,7 +351,7 @@ static void stub_call(CPU *c, uint32_t target)
         c->eax = dt_lifted_owner_object;
         break;
     case 0x6F05B580u:
-        c->eax = 0;
+        c->eax = dt_lifted_result_predicate_answer;
         break;
     case 0x6F1D73B0u:
         break;
@@ -161,7 +364,19 @@ static void stub_call(CPU *c, uint32_t target)
         break;
     case 0x6F4968E0u:
         dt_lifted_capacity_calls++;
+        dt_lifted_capacity_source = rd32(c->esp + 4u);
         c->eax = dt_lifted_capacity_answer;
+        break;
+    case 0x6F496B80u:
+        /* Cargo slot helper.  The real body reports the selected slot in its
+         * second (out) argument and writes 0xFFFFFFFF there when no slot is
+         * available; its return value is a separate status code.  Mirror both
+         * so the production adapter can read the out argument. */
+        dt_lifted_cargo_slot_calls++;
+        /* The second argument is an out pointer: write through it, not into
+         * the argument slot on the stack. */
+        wr32(rd32(c->esp + 8u), dt_lifted_cargo_slot_answer);
+        c->eax = dt_lifted_cargo_slot_answer == 0xFFFFFFFFu ? 0u : 0xDDu;
         break;
     case 0x6F498460u:
         c->eax = dt_lifted_owner_object;
@@ -177,6 +392,7 @@ static void stub_call(CPU *c, uint32_t target)
         break;
     case 0x6F68BFA0u:
         dt_lifted_owner_check_calls++;
+        dt_lifted_owner_check_order = rd32(c->esp + 4u);
         c->eax = dt_lifted_owner_check_answer;
         break;
     case 0x6F6528C0u:
@@ -194,6 +410,9 @@ static void stub_call(CPU *c, uint32_t target)
     case DT_STUB_VT_A0:
         c->eax = dt_lifted_target_kind;
         break;
+    case DT_STUB_VT_A0_REJECT:
+        c->eax = 1u;
+        break;
     case DT_STUB_VT_B8:
         c->eax = 1;
         break;
@@ -201,48 +420,93 @@ static void stub_call(CPU *c, uint32_t target)
         c->eax = 1;
         break;
     case DT_STUB_VT_114:
-        c->eax = 0x780u;
+        c->eax = dt_lifted_holder_flags;
         break;
     case DT_STUB_VT_250:
         dt_lifted_old_calls++;
         record_ability_args(c);
         c->eax = dt_lifted_desc_answer;
         break;
+    case DT_STUB_VT_250_SOURCE:
+        dt_lifted_old_calls++;
+        record_ability_args(c);
+        if (dt_lifted_last_order == 0xD0003u) {
+            c->eax = dt_lifted_source_desc_answer;
+            if (dt_lifted_source_desc_flag)
+                wr32(DT_SMART_FLAG_GLOBAL, dt_lifted_source_desc_flag);
+        } else {
+            c->eax = dt_lifted_source_concrete_answer;
+        }
+        break;
     case DT_STUB_VT_260:
         dt_lifted_target_calls++;
         record_ability_args(c);
-        c->eax = dt_lifted_unit_answer;
-        /* Some native abilities set the smart-order flag themselves.  The
-         * fixture models that without inventing an order code. */
-        if (dt_lifted_unit_flag)
-            wr32(DT_SMART_FLAG_GLOBAL, dt_lifted_unit_flag);
+        /* The source-side selection query and the target-side oracle use the
+         * same vtable slot.  A separate source ability lets a test model a
+         * source-side ability answer without making the target accept. */
+        if (dt_lifted_source_ability && c->ecx == dt_lifted_source_ability) {
+            dt_lifted_source_calls++;
+            c->eax = dt_lifted_source_answer;
+            if (dt_lifted_source_flag)
+                wr32(DT_SMART_FLAG_GLOBAL, dt_lifted_source_flag);
+        } else {
+            c->eax = dt_lifted_unit_answer;
+            /* Some native abilities set the smart-order flag themselves.
+             * The fixture models that without inventing an order code. */
+            if (dt_lifted_unit_flag)
+                wr32(DT_SMART_FLAG_GLOBAL, dt_lifted_unit_flag);
+        }
         break;
     case DT_STUB_VT_268:
-        c->eax = 1;
+        /* The Cargo entry treats zero as "gate clear" and nonzero as
+         * "gate blocked".  The fixture defaults to blocked so an unset
+         * zero-validator scenario stays not-handled.  Production must call
+         * the named validator directly and never reach this entry-only slot. */
+        dt_lifted_cargo_gate_calls++;
+        c->eax = dt_lifted_cargo_gate_answer;
         break;
     case DT_STUB_VT_2F8:
         c->eax = 0xDDu;
         break;
     case DT_STUB_VT_308:
         dt_lifted_replenish_meta_calls++;
-        c->eax = dt_lifted_replenish_arg;
+        if (dt_lifted_replenish_sentinel_seq_len > 0) {
+            c->eax = dt_lifted_replenish_sentinel_seq_pos <
+                             dt_lifted_replenish_sentinel_seq_len
+                ? dt_lifted_replenish_sentinel_seq[
+                      dt_lifted_replenish_sentinel_seq_pos++] : 0u;
+        } else {
+            c->eax = dt_lifted_replenish_sentinel;
+        }
         break;
     case DT_STUB_VT_30C:
     case DT_STUB_VT_34C:
-        c->eax = 0x100004u;
+        c->eax = dt_lifted_replenish_order_mask;
         break;
     case DT_STUB_VT_314:
-        c->eax = 0u;
+        c->eax = dt_lifted_replenish_autocast;
         break;
     case DT_STUB_VT_318:
+        c->eax = dt_lifted_replenish_unit_mask;
+        break;
+    case DT_STUB_VT_31C:
+        c->eax = dt_lifted_replenish_order_mask;
+        break;
+    case DT_STUB_VT_320:
+    case DT_STUB_VT_328:
+        c->eax = dt_lifted_replenish_owner;
+        break;
     case DT_STUB_VT_348:
-        c->eax = 0xD00C0u;
+        c->eax = dt_lifted_replenish_target;
         break;
     case DT_STUB_VT_368:
         c->eax = dt_lifted_replenish_arg;
         break;
     case DT_STUB_VT_3DC:
-        c->eax = 0u; /* order-id getter: zero means no error */
+        c->eax = dt_lifted_replenish_issuer;
+        break;
+    case DT_STUB_VT_2FC_ZERO:
+        c->eax = 0u;
         break;
     case DT_STUB_VT_3EC:
         /* The native validator calls this issuer only after its own
@@ -268,6 +532,7 @@ void dispatch(CPU *c, uint32_t target)
     for (;;) {
         c->disp_pending_valid = 0u;
         if (have_fn) {
+            dt_lifted_note_hit(target);
             DtLiftedFn call = fn;
             have_fn = 0;
             fn = NULL;
@@ -357,6 +622,7 @@ int dt_lifted_guest_init(void)
     g_guest_arena = p;
     (void)map_order_page();
     dt_lifted_guest_reset();
+    dt_lifted_coverage_reset();
     return 0;
 }
 
@@ -373,17 +639,47 @@ void dt_lifted_guest_reset(void)
     dt_lifted_iter_ability = 0;
     dt_lifted_source_ability = 0;
     dt_lifted_iter_next = 0;
+    memset(dt_lifted_target_seq, 0, sizeof(dt_lifted_target_seq));
+    dt_lifted_target_seq_len = 0;
+    dt_lifted_target_seq_pos = 0;
+    memset(dt_lifted_ability_seq, 0, sizeof(dt_lifted_ability_seq));
+    dt_lifted_ability_seq_len = 0;
+    dt_lifted_ability_seq_pos = 0;
+    dt_lifted_autocast_list = 0;
+    dt_lifted_autocast_ability = 0;
     dt_lifted_target_kind = 0;
     dt_lifted_probe_target_kind = 0;
     dt_lifted_unit_answer = 0;
     dt_lifted_unit_flag = 0;
+    dt_lifted_source_answer = 0xDDu;
+    dt_lifted_source_flag = 0;
+    dt_lifted_source_desc_answer = 0xDCu;
+    dt_lifted_source_desc_flag = 0;
+    dt_lifted_source_concrete_answer = 0xDDu;
     dt_lifted_desc_answer = 0xDCu;
     dt_lifted_capacity_answer = 1;
+    dt_lifted_cargo_slot_answer = 0;
+    dt_lifted_cargo_gate_answer = 1;
     dt_lifted_loadable_answer = 0;
+    dt_lifted_result_predicate_answer = 0;
     dt_lifted_owner_check_answer = 0;
+    dt_lifted_capacity_source = 0;
+    dt_lifted_owner_check_order = 0;
     dt_lifted_owner_object = 0;
     dt_lifted_holder_object = 0;
+    dt_lifted_holder_flags = 0x780u;
     dt_lifted_replenish_arg = 0;
+    dt_lifted_replenish_target = 0xD00C0u;
+    dt_lifted_replenish_sentinel = 0u;
+    memset(dt_lifted_replenish_sentinel_seq, 0,
+           sizeof(dt_lifted_replenish_sentinel_seq));
+    dt_lifted_replenish_sentinel_seq_len = 0;
+    dt_lifted_replenish_sentinel_seq_pos = 0;
+    dt_lifted_replenish_unit_mask = 0xD00C0u;
+    dt_lifted_replenish_order_mask = 0x100004u;
+    dt_lifted_replenish_autocast = 0u;
+    dt_lifted_replenish_owner = 0u;
+    dt_lifted_replenish_issuer = 0u;
 
     if (g_order_page) {
         static const uint32_t orders[] = {
@@ -398,16 +694,21 @@ void dt_lifted_guest_reset(void)
     }
 
     dt_lifted_target_calls = 0;
+    dt_lifted_source_calls = 0;
     dt_lifted_replenish_meta_calls = 0;
     dt_lifted_replenish_issue_calls = 0;
     dt_lifted_old_calls = 0;
     dt_lifted_source_iter_calls = 0;
     dt_lifted_capacity_calls = 0;
+    dt_lifted_cargo_slot_calls = 0;
+    dt_lifted_cargo_gate_calls = 0;
     dt_lifted_owner_check_calls = 0;
     dt_lifted_lock_calls = 0;
     dt_lifted_unlock_calls = 0;
     dt_lifted_unknown_calls = 0;
     dt_lifted_unknown_target = 0;
+    dt_lifted_unit_event_calls = 0;
+    dt_lifted_unit_order_calls = 0;
     dt_lifted_last_order = 0;
     dt_lifted_last_player = 0;
     dt_lifted_last_source = 0;

@@ -1,0 +1,33 @@
+{
+  "schema": "wc3.dt.action_scenario.v1",
+  "id": "policy_high_unit",
+  "expected": {
+    "priority": "HIGH",
+    "tap": "ORDER",
+    "long": "SELECT"
+  },
+  "provenance": {
+    "kind": "policy",
+    "complete": true,
+    "missing": [],
+    "required_facts": [],
+    "note": "Pure table case: HIGH selection is final; the target must not be queried."
+  },
+  "evidence": {
+    "controlled": 1,
+    "selection": "HIGH",
+    "selection_result": 220,
+    "target_kind": "UNIT",
+    "unit_status": "NOT_APPLICABLE",
+    "unit_answer": null,
+    "unit_flag": 0,
+    "descriptor_status": "NOT_APPLICABLE",
+    "descriptor_answer": null,
+    "cargo_status": "NOT_APPLICABLE",
+    "cargo_answer": null,
+    "cargo_raw": null,
+    "cargo_slot_ret": null,
+    "cargo_slot_out": null,
+    "cargo_slot_queried": 0
+  }
+}
