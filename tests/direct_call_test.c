@@ -101,6 +101,39 @@ static void leaf_caller(CPU *c) {
     WC3_DIRECT_CALL_LEAF(leaf_probe, c);
 }
 
+/* The stronger leaf proof removes even the depth counter.  The callee must
+ * observe the caller's depth unchanged and leave it unchanged on return. */
+static uint32_t g_bare_depth;
+static void bare_probe(CPU *c) {
+    g_bare_depth = c->disp_depth;
+    note(c, 16);
+}
+
+static void bare_caller(CPU *c) {
+    WC3_DIRECT_CALL_BARE(bare_probe, c);
+}
+
+static void bare_tail_caller(CPU *c) {
+    WC3_DIRECT_TAIL_BARE(bare_probe, c);
+    return;
+}
+
+/* D4e: a tail to a tail-free, transitively depth-safe non-leaf.  The callee
+ * must observe the caller's depth unchanged and may make nested direct calls
+ * without publishing a pending target. */
+static uint32_t g_tail_depth_seen;
+static void tail_depth_target(CPU *c) {
+    g_tail_depth_seen = c->disp_depth;
+    note(c, 18);
+    WC3_DIRECT_CALL(inner, c);
+    note(c, 19);
+}
+static void tail_depth_caller(CPU *c) {
+    note(c, 17);
+    WC3_DIRECT_TAIL_DEPTH(tail_depth_target, c);
+    return;
+}
+
 /* A tail-free non-leaf may contain a nested direct call; the nested frame owns
  * and drains its own tail.  The depth-only frame only has to restore depth. */
 static void depth_nested(CPU *c) {
@@ -131,6 +164,15 @@ static void leaf_ret_target(CPU *c) {
 static void leaf_ret_caller(CPU *c) {
     WC3_DIRECT_TAIL_LEAF(leaf_ret_target, c);
     return;
+}
+
+/* D4g: the shared generic helper owns the same clean frame as the direct
+ * form.  The generated helper file defines this body once; the test keeps a
+ * local copy to check the contract. */
+__attribute__((noinline)) WC3_CLEAN_HIDDEN
+void wc3_clean_call(wc3_lifted_fn fn, CPU *c)
+{
+    WC3_DIRECT_CALL_CLEAN(fn, c);
 }
 
 int main(void)
@@ -235,7 +277,54 @@ int main(void)
     CHECK(c.disp_draining == 1u);
     c.disp_draining = 0u;
 
-    printf("direct_call_test: OK (tail chain, nesting, depth/clean/leaf-tail "
-           "frames, return-address pop, 100000 hops)\n");
+    /* 12b. generic clean helper: same frame and pending-drain contract. */
+    c.n = 0;
+    c.disp_draining = 1u;
+    WC3_CLEAN_CALL_GENERIC(f_a, &c);
+    CHECK(c.n == 3);
+    CHECK(c.log[0] == 1 && c.log[1] == 2 && c.log[2] == 3);
+    CHECK(wc3_guest_depth_get(&c) == 0u);
+    CHECK(c.disp_pending_valid == 0u);
+    CHECK(c.disp_draining == 1u);
+    c.disp_draining = 0u;
+
+    /* 13. bare leaf: no depth increment at the call boundary */
+    c.n = 0;
+    g_bare_depth = 0xFFFFFFFFu;
+    WC3_DIRECT_CALL_BARE(bare_probe, &c);
+    CHECK(c.n == 1 && c.log[0] == 16);
+    CHECK(g_bare_depth == 0u);
+    CHECK(wc3_guest_depth_get(&c) == 0u);
+
+    c.n = 0;
+    g_bare_depth = 0xFFFFFFFFu;
+    WC3_DIRECT_CALL(bare_caller, &c);
+    CHECK(c.n == 1 && c.log[0] == 16);
+    CHECK(g_bare_depth == 1u);
+    CHECK(wc3_guest_depth_get(&c) == 0u);
+    CHECK(c.disp_pending_valid == 0u);
+
+    c.n = 0;
+    g_bare_depth = 0xFFFFFFFFu;
+    WC3_DIRECT_CALL(bare_tail_caller, &c);
+    CHECK(c.n == 1 && c.log[0] == 16);
+    CHECK(g_bare_depth == 1u);
+    CHECK(wc3_guest_depth_get(&c) == 0u);
+    CHECK(c.disp_pending_valid == 0u);
+
+    /* 14. depth-safe tail: no depth frame, target sees the caller's depth,
+     * and its nested direct call still drains normally. */
+    c.n = 0;
+    g_tail_depth_seen = 0xFFFFFFFFu;
+    WC3_DIRECT_CALL(tail_depth_caller, &c);
+    CHECK(c.n == 4);
+    CHECK(c.log[0] == 17 && c.log[1] == 18 && c.log[2] == 5 &&
+          c.log[3] == 19);
+    CHECK(g_tail_depth_seen == 1u);
+    CHECK(wc3_guest_depth_get(&c) == 0u);
+    CHECK(c.disp_pending_valid == 0u);
+
+    printf("direct_call_test: OK (tail chain, nesting, depth/bare/clean/leaf-tail "
+           "frames, depth-safe tail, return-address pop, 100000 hops)\n");
     return 0;
 }

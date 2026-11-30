@@ -56,8 +56,10 @@ typedef struct {
     char *source_text;
     char *repl_text;
     unsigned flags;
+    unsigned all_flags;
     unsigned field_count;
     int live;
+    int maskable;
 } WriteRecord;
 
 typedef struct {
@@ -84,6 +86,8 @@ typedef struct {
     size_t flag_writes;
     size_t dead_writes;
     size_t dead_flag_fields;
+    size_t masked_writes;
+    size_t masked_flag_fields;
     size_t changed_functions;
     StrVec change_set;
     StrVec errors;
@@ -845,6 +849,51 @@ static int make_replacement(const Call *call, char **out, unsigned *flags)
     return 0;
 }
 
+/* Rewrite a full flag helper to its exact mask variant.  The caller only
+ * reaches this when some, but not all, written fields were overwritten before
+ * any read.  The expression value and the surviving flags stay identical. */
+static char *make_mask_call(const char *source, unsigned mask)
+{
+    static const struct {
+        const char *full;
+        const char *masked;
+    } map[] = {
+        {"flags_add", "flags_add_mask"},
+        {"flags_sub", "flags_sub_mask"},
+        {"flags_adc", "flags_adc_mask"},
+        {"flags_sbb", "flags_sbb_mask"},
+        {"flags_logicz", "flags_logicz_mask"},
+        {"flags_incs", "flags_incs_mask"},
+        {"flags_decs", "flags_decs_mask"}
+    };
+    size_t i;
+    for (i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+        size_t len = strlen(map[i].full);
+        size_t open, close;
+        Buf b = {0};
+        if (strncmp(source, map[i].full, len) != 0 || source[len] != '(')
+            continue;
+        open = len;
+        close = strlen(source);
+        if (close <= open || source[close - 1] != ')') return NULL;
+        buf_str(&b, map[i].masked);
+        buf_add(&b, source + open, close - open - 1u);
+        buf_printf(&b, ", 0x%Xu)", mask);
+        return b.p;
+    }
+    return NULL;
+}
+
+static unsigned flag_count(unsigned x)
+{
+    unsigned n = 0;
+    while (x) {
+        n += x & 1u;
+        x >>= 1;
+    }
+    return n;
+}
+
 static LineVec split_lines(const char *s, size_t n)
 {
     LineVec v = {0};
@@ -1021,9 +1070,18 @@ static char *process_body(const char *body, size_t n, const char *va,
                                                     call->close - call->start);
                 records[ri].repl_text = repl;
                 records[ri].flags = wflags;
+                records[ri].all_flags = wflags;
                 records[ri].field_count = 0;
                 for (k = 0; k < 6; k++)
                     if (wflags & (1u << k)) records[ri].field_count++;
+                records[ri].maskable =
+                    strcmp(call->name, "flags_add") == 0 ||
+                    strcmp(call->name, "flags_sub") == 0 ||
+                    strcmp(call->name, "flags_adc") == 0 ||
+                    strcmp(call->name, "flags_sbb") == 0 ||
+                    strcmp(call->name, "flags_logicz") == 0 ||
+                    strcmp(call->name, "flags_incs") == 0 ||
+                    strcmp(call->name, "flags_decs") == 0;
                 records[ri].live = same_line_read;
                 for (k = 0; k < 6; k++) {
                     if (!(wflags & (1u << k))) continue;
@@ -1054,6 +1112,21 @@ static char *process_body(const char *body, size_t n, const char *va,
     }
     for (li = 0; li < 6; li++)
         if (pending[li] >= 0) records[pending[li]].live = 1;
+
+    /* A partially killed helper still has to preserve the fields that were
+     * not overwritten.  Rewrite it to the exact mask variant instead of
+     * dropping the write.  This is safe even when a barrier marked the record
+     * live: every bit outside r->flags was overwritten before any read, while
+     * every bit inside r->flags is still present at the end of the block. */
+    for (li = 0; li < nrecords; li++) {
+        WriteRecord *r = &records[li];
+        if (!r->maskable || !r->flags || r->flags == r->all_flags) continue;
+        if (ndead == dead_cap) {
+            dead_cap = dead_cap ? dead_cap * 2 : 8;
+            dead = (size_t *)xrealloc(dead, dead_cap * sizeof(*dead));
+        }
+        dead[ndead++] = li;
+    }
 
     /* True when the replaced call is a whole C statement rather than the
      * right-hand side of an assignment.  Standalone flag helpers carry the
@@ -1086,20 +1159,33 @@ static char *process_body(const char *body, size_t n, const char *va,
         {
             size_t back = r->start, fwd = r->end;
             Buf repl = {0};
+            char *mask_text = NULL;
             const char *text = r->repl_text;
-            while (back > 0 &&
-                   (line->text[back - 1] == ' ' || line->text[back - 1] == '\t'))
-                back--;
-            while (fwd < line->len &&
-                   (line->text[fwd] == ' ' || line->text[fwd] == '\t'))
-                fwd++;
-            if ((fwd >= line->len || line->text[fwd] == '\n' ||
-                 line->text[fwd] == '\r' || line->text[fwd] == ';') &&
-                (back == 0 || line->text[back - 1] == '{' ||
-                 line->text[back - 1] == '}' || line->text[back - 1] == ';') &&
-                strncmp(r->repl_text, "(void)", 6) != 0) {
-                buf_printf(&repl, "(void)(%s)", r->repl_text);
-                text = repl.p;
+            if (r->flags) {
+                mask_text = make_mask_call(r->source_text, r->flags);
+                if (!mask_text) {
+                    report_add_error(report,
+                                     "L_%s: cannot build mask call on line %zu",
+                                     va, r->line + 1);
+                    continue;
+                }
+                text = mask_text;
+            } else {
+                while (back > 0 &&
+                       (line->text[back - 1] == ' ' ||
+                        line->text[back - 1] == '\t'))
+                    back--;
+                while (fwd < line->len &&
+                       (line->text[fwd] == ' ' || line->text[fwd] == '\t'))
+                    fwd++;
+                if ((fwd >= line->len || line->text[fwd] == '\n' ||
+                     line->text[fwd] == '\r' || line->text[fwd] == ';') &&
+                    (back == 0 || line->text[back - 1] == '{' ||
+                     line->text[back - 1] == '}' || line->text[back - 1] == ';') &&
+                    strncmp(r->repl_text, "(void)", 6) != 0) {
+                    buf_printf(&repl, "(void)(%s)", r->repl_text);
+                    text = repl.p;
+                }
             }
             {
                 Buf nb = {0};
@@ -1111,9 +1197,15 @@ static char *process_body(const char *body, size_t n, const char *va,
                 line->len = nb.n;
             }
             free(repl.p);
+            free(mask_text);
         }
-        report->dead_writes++;
-        report->dead_flag_fields += r->field_count;
+        if (r->flags) {
+            report->masked_writes++;
+            report->masked_flag_fields += r->field_count - flag_count(r->flags);
+        } else {
+            report->dead_writes++;
+            report->dead_flag_fields += r->field_count;
+        }
     }
     if (ndead) report->changed_functions++;
 
@@ -1203,6 +1295,14 @@ static char *transform_text(const char *text, size_t n, FileReport *report)
     return out.p;
 }
 
+static int mask_helper_survives(const char *s)
+{
+    return strstr(s, "flags_add_mask(") || strstr(s, "flags_sub_mask(") ||
+           strstr(s, "flags_adc_mask(") || strstr(s, "flags_sbb_mask(") ||
+           strstr(s, "flags_logicz_mask(") || strstr(s, "flags_incs_mask(") ||
+           strstr(s, "flags_decs_mask(");
+}
+
 static int helper_regex(const char *s)
 {
     return strstr(s, "flags_add(") || strstr(s, "flags_sub(") ||
@@ -1274,7 +1374,7 @@ static int verify(const char *before, size_t bn, const char *after, size_t an,
                     free(a);
                     return 0;
                 }
-                if (strstr(my, "flags_")) {
+                if (strstr(my, "flags_") && !mask_helper_survives(my)) {
                     report_add_error(report,
                                      "L_%s:%zu: flag helper survived rewrite",
                                      b[i].va, k + 1);
@@ -1324,7 +1424,8 @@ static int write_report(const char *path, FileReport **reports, size_t nreports)
 {
     FILE *f;
     size_t i, j;
-    size_t funcs = 0, writes = 0, dead = 0, fields = 0, changed = 0, errors = 0;
+    size_t funcs = 0, writes = 0, dead = 0, fields = 0;
+    size_t masked = 0, masked_fields = 0, changed = 0, errors = 0;
     if (!path) return 0;
     mkdir_parent(path);
     f = fopen(path, "wb");
@@ -1334,6 +1435,8 @@ static int write_report(const char *path, FileReport **reports, size_t nreports)
         writes += reports[i]->flag_writes;
         dead += reports[i]->dead_writes;
         fields += reports[i]->dead_flag_fields;
+        masked += reports[i]->masked_writes;
+        masked_fields += reports[i]->masked_flag_fields;
         changed += reports[i]->changed_functions;
         errors += reports[i]->errors.n;
     }
@@ -1347,9 +1450,12 @@ static int write_report(const char *path, FileReport **reports, size_t nreports)
         else fputs("null", f);
         fprintf(f, ",\n      \"functions\": %zu,\n      \"flag_writes\": %zu,\n"
                    "      \"dead_writes\": %zu,\n      \"dead_flag_fields\": %zu,\n"
+                   "      \"masked_writes\": %zu,\n"
+                   "      \"masked_flag_fields\": %zu,\n"
                    "      \"changed_functions\": %zu,\n      \"change_set\": [",
                 r->functions, r->flag_writes, r->dead_writes,
-                r->dead_flag_fields, r->changed_functions);
+                r->dead_flag_fields, r->masked_writes, r->masked_flag_fields,
+                r->changed_functions);
         for (j = 0; j < r->change_set.n; j++) {
             fputs("\n        ", f);
             fputs(r->change_set.v[j], f);
@@ -1369,9 +1475,11 @@ static int write_report(const char *path, FileReport **reports, size_t nreports)
             "  ],\n  \"totals\": {\n"
             "    \"functions\": %zu,\n    \"flag_writes\": %zu,\n"
             "    \"dead_writes\": %zu,\n    \"dead_flag_fields\": %zu,\n"
+            "    \"masked_writes\": %zu,\n"
+            "    \"masked_flag_fields\": %zu,\n"
             "    \"changed_functions\": %zu,\n    \"errors\": %zu\n"
             "  }\n}\n",
-            funcs, writes, dead, fields, changed, errors);
+            funcs, writes, dead, fields, masked, masked_fields, changed, errors);
     return fclose(f) == 0 ? 0 : -1;
 }
 
@@ -1411,6 +1519,12 @@ static const char SELF_TEST[] =
     "    c->edi = flags_adc_mask(c, c->edi, 13u, 4, 0x02);  /* reads CF */\n"
     "    if (c->cf) { return; }                              /* keeps 2 */\n"
     "    return;\n"
+    "}\n"
+    "void L_00000004(CPU *c)\n"
+    "{\n"
+    "    c->eax = flags_add(c, c->eax, 1u, 4);              /* AF..PF survive */\n"
+    "    c->edx = flags_add_mask(c, c->edx, 2u, 4, 0x01);   /* kills CF only */\n"
+    "    return;\n"
     "}\n";
 
 static int self_test(void)
@@ -1419,7 +1533,7 @@ static int self_test(void)
     char *out;
     static const char *const expected[] = {
         "c->eax = (uint32_t)((c->eax) + (1u));",
-        "c->edx = flags_add(c, c->edx, 2u, 4);",
+        "c->edx = flags_add_mask(c, c->edx, 2u, 4, 0x10u);",
         "flags_logicz(c, c->ecx ^ c->edx, 4)",
         "flags_sub(c, c->edi, 5u, 4)",
         "c->ebp = (uint32_t)((c->ebp) + 1u);",
@@ -1431,6 +1545,7 @@ static int self_test(void)
         "c->esi = (uint32_t)((c->esi) + (12u));",
         "c->edx = flags_add_mask(c, c->edx, 10u, 4, 0x01);",
         "c->edi = flags_adc_mask(c, c->edi, 13u, 4, 0x02);",
+        "c->eax = flags_add_mask(c, c->eax, 1u, 4, 0x3Eu);",
     };
     size_t i;
     memset(&report, 0, sizeof(report));
@@ -1458,6 +1573,17 @@ static int self_test(void)
     if (report.dead_writes != 9) {
         fprintf(stderr, "dead_flags self-test: dead_writes=%zu, want 9\n",
                 report.dead_writes);
+        return 1;
+    }
+    if (report.masked_writes != 2) {
+        fprintf(stderr, "dead_flags self-test: masked_writes=%zu, want 2\n",
+                report.masked_writes);
+        return 1;
+    }
+    if (report.masked_flag_fields != 6) {
+        fprintf(stderr,
+                "dead_flags self-test: masked_flag_fields=%zu, want 6\n",
+                report.masked_flag_fields);
         return 1;
     }
     puts("dead_flags self-test: OK");
@@ -1553,9 +1679,10 @@ int main(int argc, char **argv)
     if (!quiet && reports[0]) {
         FileReport *r = reports[0];
         printf("dead_flags: functions=%zu writes=%zu dead=%zu fields=%zu "
-               "changed=%zu errors=%zu\n", r->functions, r->flag_writes,
-               r->dead_writes, r->dead_flag_fields, r->changed_functions,
-               r->errors.n);
+               "masked=%zu masked_fields=%zu changed=%zu errors=%zu\n",
+               r->functions, r->flag_writes, r->dead_writes,
+               r->dead_flag_fields, r->masked_writes, r->masked_flag_fields,
+               r->changed_functions, r->errors.n);
     }
     {
         size_t k;

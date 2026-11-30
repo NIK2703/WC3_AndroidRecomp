@@ -59,6 +59,7 @@ static int line_is_call(const char *s, size_t n)
            has(s, n, "WC3_DIRECT_CALL") || has(s, n, "WC3_DIRECT_TAIL") ||
            has(s, n, "WC3_CALLSITE_OUTLINE") ||
            has(s, n, "WC3_CLEAN_CALL_HELPER") ||
+           has(s, n, "WC3_CLEAN_CALL_GENERIC") ||
            has(s, n, "WC3_CALL_GS_COOKIE") ||
            has(s, n, "RECOMP_TODO") || has(s, n, "HLE_") ||
            has(s, n, "WC3_CLEAN_DRAIN") || has(s, n, "wc3_guest_drain");

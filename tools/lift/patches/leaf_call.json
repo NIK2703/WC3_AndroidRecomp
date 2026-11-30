@@ -1,8 +1,8 @@
 {
   "schema": 2,
   "id": "leaf_call",
-  "rev": 2,
-  "description": "Whole-corpus batch transform; consumes the current work tree as an input list.",
+  "rev": 6,
+  "description": "Whole-corpus batch transform; consumes the current work tree as an input list. Global clean helper + generic fallback are mandatory in the standard build (owner decision 2026-11-30); the flags remain available only for A/B and equivalence tooling.",
   "engine": "leaf_call",
   "kind": "transform",
   "mode": "batch",
@@ -13,7 +13,15 @@
   ],
   "output_layout": "flat",
   "params": {
-    "gs_cookie": "0"
+    "gs_cookie": "0",
+    "tail_depth": "1",
+    "clean_helper": "1",
+    "clean_helper_scope": "global",
+    "clean_helper_generic": "1",
+    "clean_helper_out": "",
+    "clean_helper_max": "20",
+    "clean_helper_min": "20",
+    "clean_helper_file_min": "8"
   },
   "command": {
     "args": [
@@ -24,7 +32,15 @@
       "--report",
       "{report}",
       "--quiet",
-      "--gs-cookie={gs_cookie}"
+      "--gs-cookie={gs_cookie}",
+      "--tail-depth={tail_depth}",
+      "--clean-helper={clean_helper}",
+      "--clean-helper-scope={clean_helper_scope}",
+      "--clean-helper-generic={clean_helper_generic}",
+      "--clean-helper-out={clean_helper_out}",
+      "--clean-helper-max={clean_helper_max}",
+      "--clean-helper-min={clean_helper_min}",
+      "--clean-helper-file-min={clean_helper_file_min}"
     ]
   },
   "assertions": [
@@ -47,6 +63,26 @@
       "kind": "field_equals",
       "path": "gs_cookie_enabled",
       "equals_param": "gs_cookie"
+    },
+    {
+      "kind": "field_equals",
+      "path": "tail_depth_enabled",
+      "equals_param": "tail_depth"
+    },
+    {
+      "kind": "field_equals",
+      "path": "clean_helper_enabled",
+      "equals_param": "clean_helper"
+    },
+    {
+      "kind": "field_equals",
+      "path": "clean_helper_scope",
+      "equals_param": "clean_helper_scope"
+    },
+    {
+      "kind": "field_equals",
+      "path": "clean_helper_generic",
+      "equals_param": "clean_helper_generic"
     }
   ]
 }

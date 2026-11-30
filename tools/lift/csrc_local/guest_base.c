@@ -484,7 +484,8 @@ static int transform_text(const char *text, size_t n, Buf *out, Stats *st,
         static const char *const fp_words[] = { "x87_", "VS_" };
         static const char *const call_words[] = {
             "dispatch(", "WC3_DIRECT_CALL", "WC3_DIRECT_TAIL",
-            "WC3_CLEAN_CALL_HELPER", "WC3_CALLSITE_OUTLINE"
+            "WC3_CLEAN_CALL_HELPER", "WC3_CLEAN_CALL_GENERIC",
+            "WC3_CALLSITE_OUTLINE"
         };
         static const char *const goto_words[] = { "goto " };
         int keep;

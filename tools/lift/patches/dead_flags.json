@@ -1,8 +1,8 @@
 {
   "schema": 2,
   "id": "dead_flags",
-  "rev": 1,
-  "description": "P0-2 straight-line dead flag-write elimination.",
+  "rev": 2,
+  "description": "P0-2 straight-line dead flag-write elimination and partial mask narrowing.",
   "engine": "dead_flags",
   "kind": "transform",
   "mode": "per_chunk",

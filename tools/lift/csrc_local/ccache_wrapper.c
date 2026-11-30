@@ -141,10 +141,20 @@ int main(int argc, char **argv)
     args[argc - 1] = NULL;
 
 #if defined(_WIN32)
-    rc = (int)_spawnv(_P_WAIT, ccache, (const char *const *)args);
-    if (rc == -1) {
-        perror("ccache_wrapper");
-        rc = 127;
+    {
+        intptr_t child = _spawnv(_P_NOWAIT, ccache, (const char *const *)args);
+        if (child == -1) {
+            perror("ccache_wrapper");
+            rc = 127;
+        } else {
+            int status = 0;
+            if (_cwait(&status, child, 0) == -1) {
+                perror("ccache_wrapper");
+                rc = 127;
+            } else {
+                rc = status;
+            }
+        }
     }
 #else
     execv(ccache, args);
@@ -155,8 +165,9 @@ int main(int argc, char **argv)
     free(args);
     free(compiler);
     free(ccache);
-#if defined(_WIN32)
-    if (wrapper_job) CloseHandle(wrapper_job);
-#endif
+    /* Do not close wrapper_job here: it is a kill-on-close job and the wrapper
+     * itself is a member.  Closing the last handle would terminate this
+     * process before it can return the child's exit code.  Process teardown
+     * closes it after the child has already been waited for. */
     return rc;
 }

@@ -21,7 +21,12 @@
  * one-tail body needs neither the pending slot nor the drain:
  * WC3_DIRECT_TAIL_LEAF is a direct host call followed by the generated
  * `return;`, so the leaf's guest `ret` still consumes the caller's return
- * address and the compiler can emit a sibling call.
+ * address and the compiler can emit a sibling call.  A non-ret bare leaf uses
+ * WC3_DIRECT_TAIL_BARE, the same direct call through a volatile pointer that
+ * keeps a non-trivial leaf body from being inlined into the caller.  A tail to
+ * a tail-free non-leaf whose transitive direct-call closure is depth-safe uses
+ * WC3_DIRECT_TAIL_DEPTH; the target cannot observe the skipped depth frame and
+ * cannot publish a pending target.
  *
  * State is per guest thread and lives in CPU (ABI-4).  Do not add a TLS copy
  * here: the corpus is split into translation units, and one header-level
@@ -177,7 +182,15 @@ static inline void wc3_guest_leave(CPU *c, const Wc3DispFrame *saved)
  *
  * WC3_DIRECT_CALL_LEAF is the strict subset whose callee contains no guest
  * call at all.  It is kept as a separate name so the two proofs stay
- * distinguishable in the generated C and in the pass report. */
+ * distinguishable in the generated C and in the pass report.
+ *
+ * WC3_DIRECT_CALL_BARE is the stronger leaf subset: the callee cannot read
+ * dispatcher state either.  The pass proves that by rejecting every `wc3_`
+ * runtime helper call, every debug probe and every dispatcher field in the
+ * callee body.  A leaf that passes that proof cannot observe disp_depth, so
+ * even the increment/restore pair is dead.  This is deliberately separate
+ * from WC3_DIRECT_CALL_LEAF: a future helper call can only downgrade a site
+ * to the depth frame, never silently remove accounting. */
 #define WC3_DIRECT_CALL_DEPTH(fn, c)                                         \
     do {                                                                     \
         uint32_t wc3_saved_depth_ = (c)->disp_depth;                         \
@@ -187,6 +200,8 @@ static inline void wc3_guest_leave(CPU *c, const Wc3DispFrame *saved)
     } while (0)
 
 #define WC3_DIRECT_CALL_LEAF(fn, c) WC3_DIRECT_CALL_DEPTH(fn, c)
+
+#define WC3_DIRECT_CALL_BARE(fn, c) (fn)((c))
 
 /* D4b: a tailful callee may publish a pending target, so its caller must
  * drain after the call.  The pending slot is empty at every generated direct
@@ -207,6 +222,39 @@ static inline void wc3_guest_leave(CPU *c, const Wc3DispFrame *saved)
         (c)->disp_depth = wc3_saved_depth_;                                  \
         (c)->disp_draining = wc3_saved_draining_;                            \
     } while (0)
+
+/* D4f: callee-specialized clean helper.  leaf_call may move the clean frame
+ * above into one static noinline function per direct target and translation
+ * unit.  The helper keeps the direct `L_<VA>(c)` call, so the target remains
+ * visible to the compiler, while every call site pays only the guest
+ * return-address push and one host call.
+ *
+ * The helper definition is emitted immediately before the first generated
+ * function in the same TU.  The marker makes the call visible to the corpus
+ * analysis as a dispatcher-touching barrier: a function that uses a helper
+ * must not be treated as a leaf, depth-safe, or tail-free. */
+#define WC3_CLEAN_CALL_HELPER(fn, c) wc3_clean_##fn(c)
+
+/* D4g: one generic clean helper shared by all low-site targets.  leaf_call
+ * emits this form only when the target does not justify a per-target helper.
+ * The helper body is generated as an external hidden function, so it is not
+ * duplicated per translation unit; the site passes the target function pointer
+ * instead of a target-specific symbol.
+ *
+ *    push32(ret); WC3_CLEAN_CALL_GENERIC(L_X, c);
+ *
+ * The helper owns exactly the same clean frame as WC3_DIRECT_CALL_CLEAN.  It is
+ * also a dispatcher-touching barrier for the corpus analysis, like
+ * WC3_CLEAN_CALL_HELPER: a function that uses it is not a leaf, depth-safe, or
+ * tail-free. */
+#if defined(__GNUC__) && !defined(_WIN32)
+#define WC3_CLEAN_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define WC3_CLEAN_HIDDEN
+#endif
+WC3_CLEAN_HIDDEN void wc3_clean_call(wc3_lifted_fn fn, CPU *c);
+#define WC3_CLEAN_CALL_GENERIC(fn, c) \
+    wc3_clean_call((wc3_lifted_fn)(fn), (c))
 
 /* Generated C keeps its own `return;` immediately after this macro. */
 #define WC3_DIRECT_TAIL(fn, c)                                               \
@@ -229,6 +277,32 @@ static inline void wc3_guest_leave(CPU *c, const Wc3DispFrame *saved)
  * body is exactly `{ c->esp += 4; return; }`, when the caller is the generated
  * `tail; return;` form and has passed the pending-safety check. */
 #define WC3_DIRECT_TAIL_LEAF(fn, c) (fn)((c))
+
+/* D4d: a tail to a bare leaf that is not the exact `{ esp += 4; return; }`
+ * body.  It is still a legal direct sibling call: the leaf cannot enter
+ * another guest or publish a pending target, and its guest `ret` pops the same
+ * return address as the drain path.  The call goes through a volatile function
+ * pointer on purpose: the release A/B for D4c showed that a non-trivial leaf
+ * body can inline into the caller and grow it by hundreds of bytes.  Keeping
+ * the call opaque preserves the sibling-call shape without adding a pending
+ * slot or a drain. */
+#define WC3_DIRECT_TAIL_BARE(fn, c)                                          \
+    do {                                                                     \
+        wc3_lifted_fn volatile wc3_tail_fn_ = (fn);                          \
+        wc3_tail_fn_((c));                                                   \
+    } while (0)
+
+/* D4e: a tail to a non-leaf target whose transitive direct-call closure is
+ * depth-safe and tail-free.  Depth-safe means neither the target nor any
+ * reachable direct callee reads or writes CPU.disp_*; tail-free means it
+ * cannot publish a pending target.  The pending/drain round-trip is dead, and
+ * the callee cannot observe that the caller skipped the depth frame.  The
+ * volatile pointer keeps the target opaque, exactly as in TAIL_BARE. */
+#define WC3_DIRECT_TAIL_DEPTH(fn, c)                                         \
+    do {                                                                     \
+        wc3_lifted_fn volatile wc3_tail_fn_ = (fn);                          \
+        wc3_tail_fn_((c));                                                   \
+    } while (0)
 
 /* Top-level guest entry must drain any pending target left by an indirect
  * dispatch_jmp before the guest frame is considered finished. */

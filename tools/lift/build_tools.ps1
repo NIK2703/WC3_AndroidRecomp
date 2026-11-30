@@ -129,6 +129,8 @@ $targets = @(
         (Join-Path $csrcLocal 'sha256.c'),
         (Join-Path $csrcLocal 'dirwalk.c'),
         (Join-Path $csrc 'csglue.c')) },
+    @{ out = 'elf_ab.exe'; src = @('elf_ab.c', 'dirwalk.c'); dir = $csrcLocal },
+    @{ out = 'tree_hash.exe'; src = @('tree_hash.c', 'sha256.c', 'dirwalk.c'); dir = $csrcLocal },
     @{ out = 'thunkseeds.exe'; srcfull = @((Join-Path $csrcLocal 'thunkseeds.c'), (Join-Path $csrc 'csglue.c')) },
     @{ out = 'corpusinput.exe'; src = @('corpusinput.c', 'sha256.c', 'dirwalk.c'); dir = $csrcLocal },
     @{ out = 'corpusclosure.exe'; src = @('corpusclosure.c', 'sha256.c', 'dirwalk.c'); dir = $csrcLocal },

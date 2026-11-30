@@ -923,6 +923,14 @@ if(WC3_PATCH_PIPELINE)
     else()
         list(APPEND _patch_param_args --param "gs_cookie=0")
     endif()
+    # Always on (owner decision 2026-11-30): one hidden helper TU plus the
+    # shared generic fallback.  There is no configuration that omits them.
+    set(_wc3_clean_helper_file "${_patch_out}/wc3_clean_helpers.c")
+    list(APPEND _patch_param_args
+         --param "clean_helper=1"
+         --param "clean_helper_scope=global"
+         --param "clean_helper_generic=1"
+         --param "clean_helper_out=${_wc3_clean_helper_file}")
     if(WC3_W3L_COMPAT)
         list(APPEND _patch_param_args
              --param "profile=${WC3_W3L_PROFILE}"
@@ -946,6 +954,13 @@ if(WC3_PATCH_PIPELINE)
     string(STRIP "${_patch_index_out}" _patch_index_out)
     if(_patch_index_out)
         message(STATUS "${_patch_index_out}")
+    endif()
+    # The global helper file is an extra leaf_call output, not one of the
+    # overlay chunks.  The pipeline's reuse cache cannot see it, so drop the
+    # cache marker when it is missing and let --force rebuild the overlay.
+    if(NOT EXISTS "${_wc3_clean_helper_file}" AND
+       EXISTS "${_patch_out}/overlay.json")
+        file(REMOVE "${_patch_out}/overlay.json")
     endif()
     execute_process(
         COMMAND "${WC3_PYTHON3}" "${WC3_ROOT}/tools/lift/patch_pipeline.py"
@@ -977,6 +992,12 @@ if(WC3_PATCH_PIPELINE)
                "${_patch_manifest}" chunks ${_patch_i} chunk)
         list(APPEND WC3_RELIFTED_SOURCES "${_patch_out}/${_patch_chunk}")
     endforeach()
+    if(NOT EXISTS "${_wc3_clean_helper_file}")
+        message(FATAL_ERROR
+            "leaf_call did not write the global clean helper: "
+            "${_wc3_clean_helper_file}")
+    endif()
+    list(APPEND WC3_RELIFTED_SOURCES "${_wc3_clean_helper_file}")
     message(STATUS
         "patch pipeline: ${_patch_nchunks} chunk(s) -> ${_patch_out}")
 else()
@@ -1055,13 +1076,17 @@ endif()
 if(WC3_SELECTION)
     string(APPEND _wc3_leaf_tag "-layout40")
 endif()
+# Always on: keep the helper variant in the incremental tag so a tree built
+# before the integration cannot be reused as if it had the helper.
+string(APPEND _wc3_leaf_tag "-cleanhelper-global-generic1")
 set(_wc3_leaf_dir "${CMAKE_CURRENT_BINARY_DIR}/leaf_call/${_wc3_leaf_tag}")
 set(_wc3_leaf_list "${CMAKE_CURRENT_BINARY_DIR}/leaf_call_inputs.txt")
 set(_wc3_leaf_report "${WC3_ROOT}/reports/generated/leaf_call.json")
 set(_wc3_leaf_stamp "${_wc3_leaf_dir}/.stamp")
 set(_wc3_leaf_fingerprint_file "${_wc3_leaf_dir}/.inputs")
+set(_wc3_clean_helper_file "${_wc3_leaf_dir}/wc3_clean_helpers.c")
 string(SHA256 _wc3_leaf_fingerprint
-    "${WC3_LEAF_CALL_EXE}|${WC3_RELIFTED_SOURCES}")
+    "${WC3_LEAF_CALL_EXE}|clean_helper=1|scope=global|generic=1|${WC3_RELIFTED_SOURCES}")
 set(_wc3_leaf_outputs)
 foreach(_wc3_src IN LISTS WC3_RELIFTED_SOURCES)
     get_filename_component(_wc3_base "${_wc3_src}" NAME)
@@ -1073,7 +1098,6 @@ list(LENGTH _wc3_leaf_outputs _wc3_leaf_unique)
 if(NOT _wc3_leaf_count EQUAL _wc3_leaf_unique)
     message(FATAL_ERROR "leaf_call output basenames are not unique")
 endif()
-
 set(_wc3_leaf_need 0)
 if(NOT EXISTS "${_wc3_leaf_stamp}" OR
    NOT EXISTS "${_wc3_leaf_fingerprint_file}" OR
@@ -1107,6 +1131,9 @@ if(NOT _wc3_leaf_need)
         endif()
     endforeach()
 endif()
+if(NOT _wc3_leaf_need AND NOT EXISTS "${_wc3_clean_helper_file}")
+    set(_wc3_leaf_need 1)
+endif()
 
 if(_wc3_leaf_need)
     file(REMOVE_RECURSE "${_wc3_leaf_dir}")
@@ -1118,12 +1145,19 @@ if(_wc3_leaf_need)
         string(APPEND _wc3_leaf_list_text "${_wc3_src}\n")
     endforeach()
     file(WRITE "${_wc3_leaf_list}" "${_wc3_leaf_list_text}")
+    # Always on; no conditional path can drop the helper arguments.
+    set(_wc3_leaf_args
+        --clean-helper=1
+        --clean-helper-scope=global
+        --clean-helper-generic=1
+        --clean-helper-out=${_wc3_clean_helper_file})
     string(TIMESTAMP _wc3_leaf_t0 "%s")
     execute_process(
         COMMAND "${WC3_LEAF_CALL_EXE}"
                 --inputs "${_wc3_leaf_list}"
                 --out-dir "${_wc3_leaf_dir}"
                 --report "${_wc3_leaf_report}"
+                ${_wc3_leaf_args}
                 --quiet
         RESULT_VARIABLE _wc3_leaf_rc
         OUTPUT_VARIABLE _wc3_leaf_out
@@ -1258,6 +1292,23 @@ if(WC3_PARALLEL_RAYCAST)
     set(WC3_RELIFTED_SOURCES "${_wc3_ray_outputs}")
 endif()
 
+endif()
+
+# A global clean-helper library is one shared translation unit, not a corpus
+# chunk.  Append it after the chunk passes so no chunk transform tries to
+# rewrite it, and keep its object tied to the leaf_call stamp when that stamp
+# exists (the non-pipeline path).  Mandatory in both build paths.
+if(NOT EXISTS "${_wc3_clean_helper_file}")
+    message(FATAL_ERROR
+        "leaf_call did not write the global clean helper: "
+        "${_wc3_clean_helper_file}")
+endif()
+if(NOT "${_wc3_clean_helper_file}" IN_LIST WC3_RELIFTED_SOURCES)
+    list(APPEND WC3_RELIFTED_SOURCES "${_wc3_clean_helper_file}")
+endif()
+if(DEFINED _wc3_leaf_stamp)
+    set_property(SOURCE "${_wc3_clean_helper_file}"
+        PROPERTY OBJECT_DEPENDS "${_wc3_leaf_stamp}")
 endif()
 
 add_library(wc3_corpus_relifted STATIC ${WC3_RELIFTED_SOURCES})

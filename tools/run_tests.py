@@ -1358,6 +1358,16 @@ def test_leaf_call_pass() -> int:
     return run_host_tool("leaf_call", ["--self-test"])
 
 
+def test_elf_ab() -> int:
+    """ELF A/B measurement: sections, function totals and self-test."""
+    return run_host_tool("elf_ab", ["--self-test"])
+
+
+def test_tree_hash() -> int:
+    """Deterministic tree identity: hash and changed-file detection."""
+    return run_host_tool("tree_hash", ["--self-test"])
+
+
 def test_x87_fpsr_pass() -> int:
     """FPSR source check: no guest calls, observers or dead abort bodies."""
     return run_host_tool("x87_fpsr", ["--self-test"])
@@ -5136,6 +5146,8 @@ TESTS = {
     "dead_flags_pass": test_dead_flags_pass,
     "patch_pipeline": test_patch_pipeline,
     "leaf_call_pass": test_leaf_call_pass,
+    "elf_ab": test_elf_ab,
+    "tree_hash": test_tree_hash,
     "x87_fpsr_pass": test_x87_fpsr_pass,
     "x87_invalid_outline_pass": test_x87_invalid_outline_pass,
     "lift_cond_fold": test_lift_cond_fold,

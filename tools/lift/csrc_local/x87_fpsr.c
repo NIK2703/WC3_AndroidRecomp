@@ -124,6 +124,7 @@ static int is_guest_call_line(const char *line)
            strstr(line, "WC3_DIRECT_CALL") ||
            strstr(line, "WC3_CALLSITE_OUTLINE") ||
            strstr(line, "WC3_CLEAN_CALL_HELPER") ||
+           strstr(line, "WC3_CLEAN_CALL_GENERIC") ||
            strstr(line, "WC3_CALL_GS_COOKIE");
 }
 
@@ -395,6 +396,14 @@ static int self_test(void)
         "    return;",
         "}"
     };
+    static const char *const generic_clean_call[] = {
+        "void L_00000007(CPU *restrict c)",
+        "{",
+        "    double r = x87_add(c, a, b);",
+        "    WC3_CLEAN_CALL_GENERIC(L_00000008, c);",
+        "    return;",
+        "}"
+    };
     static const char *const gs_call[] = {
         "void L_00000008(CPU *restrict c)",
         "{",
@@ -439,6 +448,9 @@ static int self_test(void)
     if (eligible(direct_call, 0, sizeof direct_call / sizeof direct_call[0] - 1)) return 0;
     if (eligible(outline_call, 0, sizeof outline_call / sizeof outline_call[0] - 1)) return 0;
     if (eligible(clean_call, 0, sizeof clean_call / sizeof clean_call[0] - 1)) return 0;
+    if (eligible(generic_clean_call, 0,
+                 sizeof generic_clean_call / sizeof generic_clean_call[0] - 1))
+        return 0;
     if (eligible(gs_call, 0, sizeof gs_call / sizeof gs_call[0] - 1)) return 0;
     if (eligible(dispatch_call, 0, sizeof dispatch_call / sizeof dispatch_call[0] - 1)) return 0;
     if (eligible(early_abort, 0, sizeof early_abort / sizeof early_abort[0] - 1)) return 0;

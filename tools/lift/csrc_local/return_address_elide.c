@@ -511,6 +511,59 @@ static int hex8_at(const char *s, size_t n, size_t p, char out[9])
     return 1;
 }
 
+/* Match a direct-call macro name, including the leaf_call variants:
+ * WC3_DIRECT_CALL, _DEPTH, _LEAF, _BARE, _CLEAN.  The suffix must be one of
+ * the known forms and must end at a non-word character; this keeps a future
+ * WC3_DIRECT_CALLSITE_* from being treated as a call here. */
+static int direct_call_name_at(const char *s, size_t n, size_t p, size_t *end)
+{
+    static const char *const suffixes[] = {
+        "_DEPTH", "_LEAF", "_BARE", "_CLEAN", NULL
+    };
+    size_t i, k;
+    if (p + 15 > n || memcmp(s + p, "WC3_DIRECT_CALL", 15) != 0) return 0;
+    if (p > 0 && is_word((unsigned char)s[p - 1])) return 0;
+    i = p + 15;
+    if (i < n && is_word((unsigned char)s[i])) {
+        for (k = 0; suffixes[k]; k++) {
+            size_t m = strlen(suffixes[k]);
+            if (i + m <= n && memcmp(s + i, suffixes[k], m) == 0 &&
+                (i + m == n || !is_word((unsigned char)s[i + m]))) {
+                *end = i + m;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    *end = i;
+    return 1;
+}
+
+/* Match a direct-tail macro name, including _LEAF, _BARE and _DEPTH. */
+static int direct_tail_name_at(const char *s, size_t n, size_t p, size_t *end)
+{
+    static const char *const suffixes[] = {
+        "_LEAF", "_BARE", "_DEPTH", NULL
+    };
+    size_t i, k;
+    if (p + 15 > n || memcmp(s + p, "WC3_DIRECT_TAIL", 15) != 0) return 0;
+    if (p > 0 && is_word((unsigned char)s[p - 1])) return 0;
+    i = p + 15;
+    if (i < n && is_word((unsigned char)s[i])) {
+        for (k = 0; suffixes[k]; k++) {
+            size_t m = strlen(suffixes[k]);
+            if (i + m <= n && memcmp(s + i, suffixes[k], m) == 0 &&
+                (i + m == n || !is_word((unsigned char)s[i + m]))) {
+                *end = i + m;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    *end = i;
+    return 1;
+}
+
 static int hex_any_at(const char *s, size_t n, size_t p, char **out,
                       size_t *end)
 {
@@ -976,6 +1029,13 @@ static int has_call(const char *s, size_t n)
                 break;
             }
         }
+        if (!hit) {
+            size_t name_end;
+            if ((direct_call_name_at(s, n, start, &name_end) ||
+                 direct_tail_name_at(s, n, start, &name_end)) &&
+                name_end == end)
+                hit = 1;
+        }
         if (!hit && end - start >= 4 &&
             memcmp(s + start, "hle_", 4) == 0) hit = 1;
         if (!hit) continue;
@@ -1005,7 +1065,7 @@ static int collect_direct_tails(const char *s, size_t n, StrVec *out)
     while (p < n) {
         size_t e, i;
         char va[9];
-        if (!word_at(s, n, p, "WC3_DIRECT_TAIL", &e)) { p++; continue; }
+        if (!direct_tail_name_at(s, n, p, &e)) { p++; continue; }
         i = skip_ws(s, n, e);
         if (i >= n || s[i] != '(') { p++; continue; }
         i = skip_ws(s, n, i + 1);
@@ -2610,24 +2670,30 @@ static int call_site_at(const char *s, size_t n, size_t from, CallSite *out)
         out->push_start = p;
         out->call_start = i;
         memcpy(out->ret, ret, 9);
-        if (word_at(s, n, i, "WC3_DIRECT_CALL", &i)) {
-            char target[9];
-            i = skip_ws(s, n, i);
-            if (i >= n || s[i] != '(') { p++; continue; }
-            i = skip_ws(s, n, i + 1);
-            if (i + 2 > n || s[i] != 'L' || s[i + 1] != '_') { p++; continue; }
-            i += 2;
-            if (!hex8_at(s, n, i, target)) { p++; continue; }
-            i += 8;
-            i = skip_ws(s, n, i);
-            if (i >= n || s[i] != ',') { p++; continue; }
-            i = skip_ws(s, n, i + 1);
-            if (i >= n || s[i] != 'c') { p++; continue; }
-            i = skip_ws(s, n, i + 1);
-            if (i >= n || s[i] != ')') { p++; continue; }
-            out->end = i + 1;
-            memcpy(out->target, target, 9);
-            return 1;
+        {
+            size_t name_end;
+            if (direct_call_name_at(s, n, i, &name_end)) {
+                char target[9];
+                i = skip_ws(s, n, name_end);
+                if (i >= n || s[i] != '(') { p++; continue; }
+                i = skip_ws(s, n, i + 1);
+                if (i + 2 > n || s[i] != 'L' || s[i + 1] != '_') {
+                    p++;
+                    continue;
+                }
+                i += 2;
+                if (!hex8_at(s, n, i, target)) { p++; continue; }
+                i += 8;
+                i = skip_ws(s, n, i);
+                if (i >= n || s[i] != ',') { p++; continue; }
+                i = skip_ws(s, n, i + 1);
+                if (i >= n || s[i] != 'c') { p++; continue; }
+                i = skip_ws(s, n, i + 1);
+                if (i >= n || s[i] != ')') { p++; continue; }
+                out->end = i + 1;
+                memcpy(out->target, target, 9);
+                return 1;
+            }
         }
         if (word_at(s, n, i, "dispatch", &i)) {
             char target[9];
@@ -2982,7 +3048,7 @@ static int verify_text(const char *text, size_t n, Report *report)
                     p++;
                     continue;
                 }
-            } else if (word_at(text, n, i, "WC3_DIRECT_CALL", &i)) {
+            } else if (direct_call_name_at(text, n, i, &i)) {
                 char va[9];
                 i = skip_ws(text, n, i);
                 if (i >= n || text[i] != '(') { p++; continue; }
@@ -3265,6 +3331,10 @@ static const char SELF_TEST[] =
     "    /* push32(c, 0x00402090u); dispatch(c, 0x00401000u); */\n"
     "    const char *s = \"push32(c, 0x004020A0u); dispatch(c, 0x00401000u);\";\n"
     "    (void)s;\n"
+    "    push32(c, 0x004020B0u); WC3_DIRECT_CALL_BARE(L_00401000, c);\n"
+    "    push32(c, 0x004020C0u); WC3_DIRECT_CALL_DEPTH(L_00401020, c);\n"
+    "    push32(c, 0x004020D0u); WC3_DIRECT_CALL_LEAF(L_00401050, c);\n"
+    "    push32(c, 0x004020E0u); WC3_DIRECT_CALL_CLEAN(L_00401020, c);\n"
     "    c->esp += 4; return;\n"
     "}\n";
 
@@ -3357,6 +3427,16 @@ static const char SELF_TEST_META[] =
     "    c->ebx = (uint32_t)(pop32(c));\n"
     "    c->esp += 4; return;\n"
     "}\n"
+    "void L_00401240(CPU *c)\n"
+    "{\n"
+    "    WC3_DIRECT_TAIL_BARE(L_00401000, c);\n"
+    "    return;\n"
+    "}\n"
+    "void L_00401250(CPU *c)\n"
+    "{\n"
+    "    push32(c, 0x00401260u); dispatch(c, 0x00401240u);\n"
+    "    c->esp += 4; return;\n"
+    "}\n"
     "void L_00401300(CPU *c)\n"
     "{\n"
     "    c->esp -= 4;\n"
@@ -3382,6 +3462,10 @@ static int self_test(void)
         "push32(c, 0x00402080u); dispatch(c, 0x7F000010u);",
         "/* push32(c, 0x00402090u); dispatch(c, 0x00401000u); */",
         "\"push32(c, 0x004020A0u); dispatch(c, 0x00401000u);\"",
+        "c->esp -= 4; WC3_DIRECT_CALL_BARE(L_00401000, c);",
+        "c->esp -= 4; WC3_DIRECT_CALL_DEPTH(L_00401020, c);",
+        "c->esp -= 4; WC3_DIRECT_CALL_LEAF(L_00401050, c);",
+        "c->esp -= 4; WC3_DIRECT_CALL_CLEAN(L_00401020, c);",
         NULL
     };
     size_t i;
@@ -3421,7 +3505,7 @@ static int self_test(void)
             return 1;
         }
     }
-    if (report.elided != 3) {
+    if (report.elided != 7) {
         fprintf(stderr, "return_address_elide self-test: FAIL elided=%zu\n",
                 report.elided);
         free(out);
@@ -3487,6 +3571,8 @@ static int self_test(void)
             { "00401200", 0, 1, 4 },
             { "00401220", 1, 0, 0 },
             { "00401230", 0, 1, 4 },
+            { "00401240", 1, 1, 4 },
+            { "00401250", 1, 1, 4 },
             { "00401300", 0, 1, 4 },
             { NULL, 0, 0, 0 }
         };
@@ -3512,8 +3598,9 @@ static int self_test(void)
             safe = sf->reads_return_address == 0;
             if (safe != expect[k].safe) {
                 fprintf(stderr, "return_address_elide self-test: FAIL "
-                                "L_%s safe=%d want %d\n",
-                        expect[k].va, safe, expect[k].safe);
+                                "L_%s safe=%d want %d cleanup=%ld known=%d\n",
+                        expect[k].va, safe, expect[k].safe,
+                        mf->cleanup, mf->cleanup_known);
                 bad = 1;
             }
             if (mf->cleanup_known != expect[k].cleanup_known ||

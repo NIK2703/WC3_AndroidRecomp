@@ -744,6 +744,29 @@ if(WC3_OUTLINE_CLEAN_DRAIN)
     add_compile_definitions(WC3_OUTLINE_CLEAN_DRAIN=1)
 endif()
 
+# Per-target clean-call helpers are part of the standard build, not an opt-in
+# experiment (owner decision 2026-11-30).  Global scope emits one hidden
+# helper body for the whole corpus and the generic fallback covers targets
+# that do not justify a dedicated body.  Full-corpus pre-link evidence:
+# docs/CLEAN_HELPER_PROGRESS_2026-11-30.md §3.9 (-6 482 688 B of
+# .text* + .eh_frame*, -7.76%, 254 improved / 9 unchanged / 0 regressed
+# chunks).  PM-19/T1/T2/device A/B runtime evidence is still outstanding and
+# is recorded as risk, not as a build switch.
+# Remove cached opt-in switches left by older configure trees: a stale
+# -DWC3_LEAF_CLEAN_HELPER=OFF must not be able to disable the pass.
+foreach(_wc3_clean_opt IN ITEMS
+        WC3_LEAF_CLEAN_HELPER
+        WC3_LEAF_CLEAN_HELPER_SCOPE
+        WC3_LEAF_CLEAN_HELPER_GENERIC)
+    unset(${_wc3_clean_opt} CACHE)
+endforeach()
+set(WC3_LEAF_CLEAN_HELPER 1)
+set(WC3_LEAF_CLEAN_HELPER_SCOPE "global")
+set(WC3_LEAF_CLEAN_HELPER_GENERIC 1)
+set(_wc3_clean_helper_generic 1)
+message(STATUS
+    "leaf_call clean helper: scope=global, generic=1 (always on, no option)")
+
 # Deferred x87 IE for eligible leaf functions.  The x87_fpsr patch stage
 # rewrites the corpus; on arm64 the hot path uses FPSR.IOC instead of per-op
 # software NaN classification.  Headless/x86 keeps the exact software path.
