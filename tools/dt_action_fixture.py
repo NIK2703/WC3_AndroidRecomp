@@ -61,6 +61,17 @@ STATUS = {
     "FAILED": "WC3_DT_ADAPTER_FAILED",
 }
 STATUS_FROM_TRACE = {str(i): name for i, name in enumerate(STATUS)}
+CARGO_CLASS = {
+    "UNKNOWN": "WC3_DT_CARGO_CLASS_UNKNOWN",
+    "HOLD": "WC3_DT_CARGO_CLASS_HOLD",
+    "OTHER": "WC3_DT_CARGO_CLASS_OTHER",
+}
+# The real Cargo Hold validator is 0x6F5823F0.  The 0x6F4965D0 address is
+# CAbilityAttack's +0x2FC body; it is validation-only but is not Cargo
+# evidence.  The class is derived from the captured ability line, not from the
+# policy's old answer mapping.
+CARGO_HOLD_VALIDATOR = "6F5823F0"
+ATTACK_VALIDATOR = "6F4965D0"
 SELECTION_FROM_TRACE = {
     "0": "LOW",
     "1": "HIGH",
@@ -82,19 +93,25 @@ TARGET_FROM_TRACE = {
 TRACE_EVIDENCE_KEYS = (
     "controlled", "selection", "selection_result", "target_kind",
     "unit_status", "unit_answer", "unit_flag", "descriptor_status",
-    "descriptor_answer", "cargo_status", "cargo_answer", "cargo_raw",
-    "cargo_slot_ret", "cargo_slot_out", "cargo_slot_queried",
+    "descriptor_answer", "cargo_status", "cargo_answer", "cargo_class",
+    "cargo_raw", "cargo_slot_ret", "cargo_slot_out", "cargo_slot_queried",
+    "replenish_status", "replenish_answer",
 )
 BASE_REQUIRED_TRACE_FACTS = (
     "controlled", "selection", "selection_result", "target_kind",
     "unit_status", "unit_answer", "descriptor_status", "descriptor_answer",
     "cargo_status", "cargo_answer",
 )
+# cargo_answer is the policy's mapped output, not a device fact.  Including
+# it would let the same raw/slot evidence look different merely because an
+# older policy mapped it differently, which hides real identifiability
+# collisions.  Compare only the facts the device reported.
 SEMANTIC_FACTS = (
     "controlled", "selection", "selection_result", "target_kind",
     "unit_status", "unit_answer", "unit_flag", "descriptor_status",
-    "descriptor_answer", "cargo_status", "cargo_answer", "cargo_raw",
-    "cargo_slot_out", "cargo_slot_queried",
+    "descriptor_answer", "cargo_status", "cargo_class", "cargo_raw",
+    "cargo_slot_ret", "cargo_slot_out", "cargo_slot_queried",
+    "replenish_status", "replenish_answer",
 )
 
 
@@ -207,6 +224,21 @@ def _parse_trace(manifest: dict) -> dict[str, object]:
                 facts["cargo_slot_queried"] = _int(fields["slot_queried"],
                                                    "slot_queried")
 
+        if "cargo ability=" in line:
+            validator = fields.get("validator", "").upper()
+            # The Moon Well's named Replenish wrapper.  The adapter only uses
+            # its presence; the +0x260 answer below is the actual decision.
+            if validator == "6F6261F0":
+                facts["replenish_status"] = "OK"
+            # Ability class, not the old policy's cargo answer.  Cargo Hold
+            # wins if both classes appear in one excerpt; an Attack line on
+            # its own is a negative class fact.
+            if validator == CARGO_HOLD_VALIDATOR:
+                facts["cargo_class"] = "HOLD"
+            elif (validator == ATTACK_VALIDATOR and
+                  facts.get("cargo_class") != "HOLD"):
+                facts["cargo_class"] = "OTHER"
+
         if "smart decision" in line:
             if "result" in fields:
                 facts["selection_result"] = _int(fields["result"], "result")
@@ -215,14 +247,15 @@ def _parse_trace(manifest: dict) -> dict[str, object]:
                 if key not in SELECTION_FROM_TRACE:
                     raise FixtureError(f"unknown selection_verdict {key}")
                 facts["selection"] = SELECTION_FROM_TRACE[key]
-            for key in ("unit_status", "descriptor_status", "cargo_status"):
+            for key in ("unit_status", "descriptor_status", "cargo_status",
+                        "replenish_status"):
                 if key in fields:
                     value = str(_int(fields[key], key))
                     if value not in STATUS_FROM_TRACE:
                         raise FixtureError(f"unknown {key} {value}")
                     facts[key] = STATUS_FROM_TRACE[value]
             for key in ("unit_answer", "unit_flag", "descriptor_answer",
-                        "cargo_answer"):
+                        "cargo_answer", "replenish_answer"):
                 if key in fields:
                     facts[key] = _int(fields[key], key)
             if "priority" in fields:
@@ -253,6 +286,16 @@ def _parse_trace(manifest: dict) -> dict[str, object]:
 
         if "controlled selection" in line:
             facts["controlled"] = 1
+
+    # The named Replenish adapter does not issue a second query: the target's
+    # +0x260 query already ran the same ability wrapper, so its captured unit
+    # answer is the adapter answer.  Derive it only when the trace proves the
+    # named validator is present.  A new trace may carry an explicit
+    # replenish_answer field; that always wins.
+    if (facts.get("replenish_status") == "OK"
+            and "replenish_answer" not in facts
+            and "unit_answer" in facts):
+        facts["replenish_answer"] = facts["unit_answer"]
     return facts
 
 
@@ -305,6 +348,44 @@ def _check_required(manifest: dict) -> None:
         raise FixtureError(
             f"{manifest['id']}: complete scenario is missing required facts: "
             + ", ".join(missing))
+    # L_6F496B80 has two zero-return shapes:
+    #
+    #   * L_6F496D0E, the default fast path, writes the loop index (0 or 1)
+    #     to the out argument.  It does not inspect the target's cargo slots.
+    #     The target-argument empty-Burrow capture and the pre-fix
+    #     full-Burrow trace both produced 0/0; that shape is ambiguous.
+    #   * L_6F496C95 -> L_6F496D36, the checked-slot path, writes -1 to the
+    #     out argument.  The real empty/roomy Burrow returns 0xDD/-1; the
+    #     full transport returns 0x36/-1 or 0xBC/-1.
+    #
+    # A raw-zero row without the queried 0xDD/-1 accept result cannot prove
+    # that the tap should order.  Such evidence may only support the safe
+    # refusal contract LOW/SELECT/ORDER.  The unchecked 0/0 fast path, the
+    # no-slot result without a queried out pointer, and the 0x36/0xBC/-1
+    # refusals are all refusal-only.
+    if evidence.get("cargo_raw") == 0:
+        ret = evidence.get("cargo_slot_ret")
+        out = evidence.get("cargo_slot_out")
+        checked_accept = (
+            bool(evidence.get("cargo_slot_queried"))
+            and ret == 0xDD
+            and out == 0xFFFFFFFF
+        )
+        if not checked_accept:
+            expected = manifest["expected"]
+            if (expected.get("priority") != "LOW"
+                    or expected.get("tap") != "SELECT"
+                    or expected.get("long") != "ORDER"):
+                raise FixtureError(
+                    f"{manifest['id']}: complete raw-zero cargo scenario has "
+                    f"no queried 0xDD/-1 accept result "
+                    f"(queried={evidence.get('cargo_slot_queried')!r}, "
+                    f"ret={ret!r}, out={out!r}); the unchecked fast path "
+                    "does not inspect the target's cargo slots, so this "
+                    "evidence can only support LOW/SELECT/ORDER, not "
+                    f"{expected.get('priority')}/{expected.get('tap')}/"
+                    f"{expected.get('long')}; capture a checked 0xDD/-1 "
+                    "result or mark the row lifted/synthetic/blocked")
 
 
 def _vector(manifest: dict) -> tuple:
@@ -411,6 +492,12 @@ def _render(manifests: list[dict]) -> str:
             f"            .cargo_status = {_enum(evidence.get('cargo_status'), STATUS, 'cargo_status')},\n")
         lines.append(
             f"            .cargo_answer = {_u32(evidence.get('cargo_answer'), 'cargo_answer')},\n")
+        lines.append(
+            f"            .cargo_class = {_enum(evidence.get('cargo_class', 'UNKNOWN'), CARGO_CLASS, 'cargo_class')},\n")
+        lines.append(
+            f"            .replenish_status = {_enum(evidence.get('replenish_status', 'NOT_APPLICABLE'), STATUS, 'replenish_status')},\n")
+        lines.append(
+            f"            .replenish_answer = {_u32(evidence.get('replenish_answer'), 'replenish_answer')},\n")
         cargo_present = any(evidence.get(key) is not None for key in
                             ("cargo_raw", "cargo_slot_ret", "cargo_slot_out"))
         lines.append(f"            .cargo_facts_present = {1 if cargo_present else 0},\n")
@@ -467,8 +554,13 @@ def build() -> tuple[str, list[dict], list[str]]:
         if prov.get("kind") == "device":
             _check_trace(item)
             _check_trace_facts(item)
-        _check_required(item)
+    # The identifiability gate is authoritative: when two complete device
+    # scenarios have different expected actions but the same device facts,
+    # that collision must be reported even if a per-scenario shape guard
+    # would also reject one of them.
     warnings = _identifiability(manifests)
+    for item in manifests:
+        _check_required(item)
     return _render(manifests), manifests, warnings
 
 

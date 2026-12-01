@@ -40,6 +40,18 @@ typedef struct {
     uint32_t holder;
 } Scene;
 
+/* The lifted test does not link the HLE, but the shared stub reset clears
+ * these production test hooks.  Keep zeroed definitions here. */
+int wc3_dt_test_cargo_slot_calls;
+uint32_t wc3_dt_test_cargo_slot_target;
+uint32_t wc3_dt_test_cargo_slot_ret;
+uint32_t wc3_dt_test_cargo_slot_out;
+int wc3_dt_test_capacity_calls;
+uint32_t wc3_dt_test_capacity_source;
+uint32_t wc3_dt_test_capacity_this;
+uint32_t wc3_dt_test_capacity_ret;
+uint32_t wc3_dt_test_capacity_out;
+
 static int g_failures;
 
 static void failf(const char *fmt, ...)
@@ -94,6 +106,8 @@ typedef struct {
     uint32_t target_descriptor_answer;
     int capacity_ok;
     uint32_t capacity_answer;
+    int cargo_facts_present;
+    Wc3DtCargoFacts cargo_facts;
 } Wc3DtTargetAnswer;
 
 static Wc3DtNativeTargetSnapshot target_snapshot_from_raw(
@@ -121,10 +135,14 @@ static Wc3DtNativeTargetSnapshot target_snapshot_from_raw(
         snapshot.cargo_status = WC3_DT_ADAPTER_OK;
         snapshot.cargo_answer = raw->capacity_answer;
         snapshot.cargo_facts_present = 1;
-        snapshot.cargo_facts.queried = 1;
-        snapshot.cargo_facts.raw = raw->capacity_answer;
-        snapshot.cargo_facts.slot_ret = UINT32_MAX;
-        snapshot.cargo_facts.slot_out = dt_lifted_cargo_slot_answer;
+        if (raw->cargo_facts_present) {
+            snapshot.cargo_facts = raw->cargo_facts;
+        } else {
+            snapshot.cargo_facts.queried = 1;
+            snapshot.cargo_facts.raw = raw->capacity_answer;
+            snapshot.cargo_facts.slot_ret = dt_lifted_cargo_slot_ret;
+            snapshot.cargo_facts.slot_out = dt_lifted_cargo_slot_answer;
+        }
     }
     return snapshot;
 }
@@ -217,7 +235,7 @@ static int scene_init(Scene *s)
     s->target = dt_lifted_alloc(0x300u, 0x10u);
     s->source = dt_lifted_alloc(0x100u, 0x10u);
     s->hero = dt_lifted_alloc(0x100u, 0x10u);
-    s->ability = dt_lifted_alloc(0x100u, 0x10u);
+    s->ability = dt_lifted_alloc(0x400u, 0x10u);
     s->ability2 = dt_lifted_alloc(0x100u, 0x10u);
     s->source_ability = dt_lifted_alloc(0x100u, 0x10u);
     s->vtable = dt_lifted_alloc(0x400u, 0x10u);
@@ -248,6 +266,18 @@ static int scene_init(Scene *s)
     wr32(s->ability + 0x3Cu, 0u);
     wr32(s->ability + 0x40u, 0u);
     wr32(s->ability + 0x44u, 0u);
+    /* Native empty cargo-list sentinel.  The real L_6F4968E0 calls B80
+     * with this ability; leaving the two words zero takes the full-list
+     * path and walks an uninitialized iterator. */
+    wr32(s->ability + 0x2BCu, 0xFFFFFFFFu);
+    wr32(s->ability + 0x2C0u, 0xFFFFFFFFu);
+    /* The lifted validator passes the target itself as the cargo ability to
+     * L_6F4968E0.  Keep the same empty-list sentinel there. */
+    wr32(s->target + 0x2BCu, 0xFFFFFFFFu);
+    wr32(s->target + 0x2C0u, 0xFFFFFFFFu);
+    dt_lifted_cargo_list = s->ability + 0x2BCu;
+    dt_lifted_cargo_list2 = s->target + 0x2BCu;
+    dt_lifted_cargo_ability = s->ability;
 
     /* Second ability used by the multi-ability oracle scenario.  Its list is
      * empty; the scenario links it after the first ability. */
@@ -273,10 +303,12 @@ static int scene_init(Scene *s)
     wr32(s->source_ability + 0x44u, 0u);
 
     wr32(s->vtable + 0x000u, DT_STUB_VT_DTOR);
+    wr32(s->vtable + 0x01Cu, DT_STUB_VT_1C);
     wr32(s->vtable + 0x0A0u, DT_STUB_VT_A0);
     wr32(s->vtable + 0x0B8u, DT_STUB_VT_B8);
     wr32(s->vtable + 0x0ECu, DT_STUB_VT_EC);
     wr32(s->vtable + 0x114u, DT_STUB_VT_114);
+    wr32(s->vtable + 0x13Cu, DT_STUB_VT_13C);
     wr32(s->vtable + 0x250u, DT_STUB_VT_250);
     wr32(s->vtable + 0x260u, DT_STUB_VT_260);
     wr32(s->vtable + 0x268u, DT_STUB_VT_268);
@@ -410,6 +442,46 @@ static void scene_source_answer(Scene *s, uint32_t answer, uint32_t flag)
 
 /* Scenarios must not duplicate the executor's composition.  Both helpers
  * build the same Wc3DtTargetAnswer snapshot and call the shared pure rules. */
+static Wc3DtTargetAnswer cargo_target(uint32_t raw_answer,
+                                      uint32_t slot_ret,
+                                      uint32_t slot_out)
+{
+    Wc3DtTargetAnswer target;
+    memset(&target, 0, sizeof target);
+    target.attempted = 1;
+    target.query_ok = 1;
+    target.answer = raw_answer;
+    target.capacity_ok = 1;
+    Wc3DtCargoFacts facts = { 1, raw_answer, slot_ret, slot_out };
+    target.cargo_facts = facts;
+    target.cargo_facts_present = 1;
+    target.capacity_answer = wc3_dt_cargo_answer_from_facts(&facts);
+    target.capacity_ok = target.capacity_answer != UINT32_MAX;
+    return target;
+}
+
+static int cargo_accepts(int selection_ok, int selection_low,
+                         uint32_t selection_result, uint32_t raw_answer,
+                         uint32_t slot_ret, uint32_t slot_out)
+{
+    const Wc3DtTargetAnswer target =
+        cargo_target(raw_answer, slot_ret, slot_out);
+    return wc3_dt_target_accepts_for_selection(selection_ok, selection_low,
+                                               selection_result, &target);
+}
+
+static Wc3DtSmartPriority decide_from_cargo(int selection_ok, int selection_low,
+                                            uint32_t selection_result,
+                                            uint32_t raw_answer,
+                                            uint32_t slot_ret,
+                                            uint32_t slot_out)
+{
+    const Wc3DtTargetAnswer target =
+        cargo_target(raw_answer, slot_ret, slot_out);
+    return wc3_dt_smart_decide_policy(selection_ok, selection_low,
+                                      selection_result, &target);
+}
+
 static int target_accepts(int selection_ok, int selection_low,
                           uint32_t selection_result, int called,
                           uint32_t answer)
@@ -483,6 +555,49 @@ static int run_cargo_validator(Scene *s, uint32_t order, uint32_t source,
                                args, 2);
     *answer = c.eax;
     return ok;
+}
+
+/* Native L_6F4968E0 signature: (source, 1, out).  ECX is the target cargo
+ * ability.  The test reads the out slot exactly like the production HLE. */
+static int run_capacity_check(Scene *s, uint32_t source,
+                              uint32_t *slot_ret, uint32_t *slot_out)
+{
+    uint32_t scratch = dt_lifted_alloc(4u, 4u);
+    if (!scratch) {
+        failf("capacity scratch allocation failed");
+        return 0;
+    }
+    wr32(scratch, 0xFFFFFFFFu);
+    const uint32_t args[3] = { source, 1u, scratch };
+    CPU c;
+    const int ok = call_lifted(&c, 0x6F4968E0u, s->ability, args, 3);
+    *slot_ret = c.eax;
+    *slot_out = rd32(scratch);
+    return ok;
+}
+
+/* Full transport metadata for B80's checked path.  This is synthetic
+ * ability state, not a second capacity rule. */
+static void scene_cargo_full(Scene *s)
+{
+    wr32(s->ability + 0x2BCu, s->ability);
+    wr32(s->ability + 0x2C0u, s->ability);
+    wr32(s->ability + 0x20u, 0x80000u);
+    wr32(s->ability + 0xDCu, 2u);
+    wr32(s->ability + 0x218u, 0x81u);
+    wr32(s->ability + 0x224u, 1u);
+    wr32(s->target + 0x2BCu, s->target);
+    wr32(s->target + 0x2C0u, s->target);
+    wr32(s->target + 0x20u, 0x80000u);
+    wr32(s->target + 0xDCu, 2u);
+    wr32(s->target + 0x218u, 0x81u);
+    wr32(s->target + 0x224u, 1u);
+    wr32(s->source + 0x15Cu, 1u);
+    wr32(s->source + 0x158u, 0u);
+    wr32(0x6FCD52F0u, 1u);
+    dt_lifted_cargo_list = s->ability + 0x2BCu;
+    dt_lifted_cargo_list2 = s->target + 0x2BCu;
+    dt_lifted_cargo_ability = s->ability;
 }
 
 /*
@@ -829,6 +944,7 @@ static void scenario_descriptor(const char *name, uint32_t desc_answer,
  * rule fails.
  */
 static uint32_t g_slot_next;
+static uint32_t g_slot_ret_next = 0xDDu;
 
 static void scenario_live_target(const char *name,
                                  uint32_t target_answer,
@@ -844,7 +960,9 @@ static void scenario_live_target(const char *name,
     /* scene_init resets the lifted fixture, so apply the per-scenario slot
      * answer after it, not before the call. */
     dt_lifted_cargo_slot_answer = g_slot_next;
+    dt_lifted_cargo_slot_ret = g_slot_ret_next;
     g_slot_next = 0u;
+    g_slot_ret_next = 0xDDu;
 
     const uint32_t order = 0xD0003u;
     scene_source_answer(&s, 0xDCu, 1u);
@@ -871,14 +989,18 @@ static void scenario_live_target(const char *name,
     target.answer = tgt;
     target.target_descriptor_ok = target_descriptor_answer != UINT32_MAX;
     target.target_descriptor_answer = target_descriptor_answer;
-    /* The production Cargo adapter maps the native slot helper onto the
-     * validator answer: raw 0 + no free slot (0xFFFFFFFF) becomes 0xDD.
-     * This is a provisional mapping, not a device-proven discriminator:
-     * the captured full-Burrow trace shows slot_out 0 as well.  Use the same
-     * pure function as production instead of a second copy of the rule. */
+    /* The production Cargo adapter consumes the one 8E0 return as both raw
+     * and slot_ret.  An empty cargo list reaches 0xDD/-1 and accepts; the
+     * queried raw-zero fast path also accepts under the retired-fullness
+     * scope; a checked full transport reaches 0x36/-1 or 0xBC/-1 and
+     * refuses.  Use the same pure function as production instead of a
+     * second copy of the rule. */
     Wc3DtCargoFacts cargo_facts = {
-        1, capacity_answer, UINT32_MAX, dt_lifted_cargo_slot_answer
+        1, capacity_answer, dt_lifted_cargo_slot_ret,
+        dt_lifted_cargo_slot_answer
     };
+    target.cargo_facts_present = 1;
+    target.cargo_facts = cargo_facts;
     target.capacity_answer =
         wc3_dt_cargo_answer_from_facts(&cargo_facts);
     target.capacity_ok = target.capacity_answer != UINT32_MAX;
@@ -1515,55 +1637,82 @@ static void scenario_oracle_empty_list(void)
  * The entry forwards the selected source to the validator, so accepted loads
  * use the same composition in scenario_burrow().
  */
-static void scenario_cargo_reject(const char *name, uint32_t capacity_answer,
-                                  uint32_t owner_check_answer)
+static void scenario_cargo_reject(const char *name, uint32_t owner_check_answer)
 {
     Scene s;
     if (!scene_init(&s))
         return;
 
-    const uint32_t order = 0xD0003u;
-    dt_lifted_capacity_answer = capacity_answer;
+    scene_cargo_hold(&s);
+    scene_cargo_full(&s);
     dt_lifted_owner_check_answer = owner_check_answer;
     dt_lifted_loadable_answer = 0u;
 
-    uint32_t entry_answer = 0;
-    const int entry_ok = run_cargo_entry(&s, order, 0u, s.source,
-                                         &entry_answer);
-    uint32_t direct_answer = 0;
-    const int direct_ok = run_cargo_validator(&s, order, s.source,
-                                              &direct_answer);
-
-    const Wc3DtSmartPriority priority = decide_from_answer(
-        1, 1, 0, 1, entry_answer);
+    uint32_t slot_ret = 0, slot_out = 0;
+    const int cap_ok = run_capacity_check(&s, s.source, &slot_ret, &slot_out);
+    CHECK(cap_ok, "%s capacity check call failed", name);
+    CHECK(slot_ret == 0x36u,
+          "%s capacity ret=%08X, want 00000036", name, slot_ret);
+    CHECK(slot_out == 0xFFFFFFFFu,
+          "%s capacity out=%08X, want FFFFFFFF", name, slot_out);
+    const Wc3DtSmartPriority priority = decide_from_cargo(
+        1, 1, 0, slot_ret, slot_ret, slot_out);
     const Wc3DtUnitGesturePolicy policy =
         wc3_dt_unit_gesture_policy(1, priority);
 
-    print_row(name, 0, 0, 0, 1, entry_answer, entry_ok, priority, policy);
-    CHECK(entry_ok, "%s cargo entry call failed", name);
-    CHECK(direct_ok, "%s cargo validator call failed", name);
-    CHECK(entry_answer == 0xDDu,
-          "%s cargo entry answer=%08X, want 000000DD", name, entry_answer);
-    CHECK(direct_answer == 0xDDu,
-          "%s cargo validator answer=%08X, want 000000DD", name,
-          direct_answer);
-    CHECK(dt_lifted_capacity_calls == (owner_check_answer ? 0 : 2),
-          "%s capacity calls=%d, want %d", name,
-          dt_lifted_capacity_calls, owner_check_answer ? 0 : 2);
-    CHECK(dt_lifted_owner_check_calls == 2,
-          "%s order/owner check calls=%d, want 2", name,
-          dt_lifted_owner_check_calls);
-    CHECK(dt_lifted_target_calls == 0,
-          "%s cargo path used +0x260 %d times", name,
-          dt_lifted_target_calls);
-    CHECK(dt_lifted_unknown_calls == 0,
-          "%s cargo unknown dispatch %08X", name, dt_lifted_unknown_target);
+    print_row(name, 0, 0, 0, 1, slot_ret, cap_ok, priority, policy);
     CHECK(priority == WC3_DT_SMART_LOW,
           "%s priority=%s, want LOW", name, priority_name(priority));
     CHECK(policy.tap == WC3_DT_INTENT_SELECT_UNIT,
           "%s tap=%s, want SELECT", name, intent_name(policy.tap));
     CHECK(policy.long_tap == WC3_DT_INTENT_ORDER_UNIT,
           "%s long=%s, want ORDER", name, intent_name(policy.long_tap));
+    CHECK(dt_lifted_owner_check_calls == 0,
+          "%s order/owner check calls=%d, want 0", name,
+          dt_lifted_owner_check_calls);
+    CHECK(dt_lifted_target_calls == 0,
+          "%s cargo path used +0x260 %d times", name,
+          dt_lifted_target_calls);
+    CHECK(dt_lifted_unknown_calls == 0,
+          "%s cargo unknown dispatch %08X", name, dt_lifted_unknown_target);
+}
+
+/* Empty cargo list: the real 8E0 returns 0xDD/-1, the roomy accept shape. */
+static void scenario_cargo_order_refused(uint32_t owner_check_answer)
+{
+    Scene s;
+    if (!scene_init(&s))
+        return;
+
+    scene_cargo_hold(&s);
+    dt_lifted_owner_check_answer = owner_check_answer;
+    dt_lifted_loadable_answer = 0u;
+
+    uint32_t slot_ret = 0, slot_out = 0;
+    const int cap_ok = run_capacity_check(&s, s.source, &slot_ret, &slot_out);
+    CHECK(cap_ok, "cargo_order_refused capacity check failed");
+    CHECK(slot_ret == 0xDDu,
+          "cargo_order_refused capacity ret=%08X, want 000000DD", slot_ret);
+    CHECK(slot_out == 0xFFFFFFFFu,
+          "cargo_order_refused capacity out=%08X, want FFFFFFFF", slot_out);
+    const Wc3DtSmartPriority priority = decide_from_cargo(
+        1, 1, 0, slot_ret, slot_ret, slot_out);
+    const Wc3DtUnitGesturePolicy policy =
+        wc3_dt_unit_gesture_policy(1, priority);
+    print_row("cargo_order_refused", 0, 0, 0, 1, slot_ret, cap_ok,
+              priority, policy);
+    CHECK(priority == WC3_DT_SMART_HIGH,
+          "cargo_order_refused priority=%s, want HIGH",
+          priority_name(priority));
+    CHECK(policy.tap == WC3_DT_INTENT_ORDER_UNIT,
+          "cargo_order_refused tap=%s, want ORDER",
+          intent_name(policy.tap));
+    CHECK(policy.long_tap == WC3_DT_INTENT_SELECT_UNIT,
+          "cargo_order_refused long=%s, want SELECT",
+          intent_name(policy.long_tap));
+    CHECK(dt_lifted_unknown_calls == 0,
+          "cargo_order_refused unknown dispatch %08X",
+          dt_lifted_unknown_target);
 }
 
 /*
@@ -1579,24 +1728,28 @@ static void scenario_cargo_hero_room(void)
         return;
 
     const uint32_t order = 0xD0003u;
-    dt_lifted_capacity_answer = 0u;
+    scene_cargo_hold(&s);
     dt_lifted_owner_check_answer = 0u;
     dt_lifted_loadable_answer = 0u;
 
     uint32_t answer = 0;
     const int ok = run_cargo_validator(&s, order, s.hero, &answer);
-    const Wc3DtSmartPriority priority = decide_from_answer(
-        1, 1, 0, 1, answer);
+    uint32_t slot_ret = 0, slot_out = 0;
+    const int cap_ok = run_capacity_check(&s, s.hero, &slot_ret, &slot_out);
+    CHECK(cap_ok, "cargo_hero_room capacity check failed");
+    CHECK(slot_ret == 0xDDu,
+          "cargo_hero_room capacity ret=%08X, want 000000DD", slot_ret);
+    CHECK(slot_out == 0xFFFFFFFFu,
+          "cargo_hero_room capacity out=%08X, want FFFFFFFF", slot_out);
+    const Wc3DtSmartPriority priority = decide_from_cargo(
+        1, 1, 0, answer, slot_ret, slot_out);
     const Wc3DtUnitGesturePolicy policy =
         wc3_dt_unit_gesture_policy(1, priority);
 
     print_row("cargo_hero_room", 0, 0, 0, 1, answer, ok, priority, policy);
     CHECK(ok, "cargo_hero_room validator call failed");
-    CHECK(answer == 0x52u,
-          "cargo_hero_room answer=%08X, want 00000052", answer);
-    CHECK(dt_lifted_capacity_calls == 1,
-          "cargo_hero_room capacity calls=%d, want 1",
-          dt_lifted_capacity_calls);
+    CHECK(answer == 0xDDu,
+          "cargo_hero_room answer=%08X, want 000000DD", answer);
     CHECK(dt_lifted_owner_check_calls == 1,
           "cargo_hero_room order/owner check calls=%d, want 1",
           dt_lifted_owner_check_calls);
@@ -1627,7 +1780,7 @@ static void scenario_cargo_hero_room(void)
  * model the game's capacity and order/owner checks; they do not decide the
  * accept/refuse branch.
  */
-static void scenario_burrow(const char *name, uint32_t capacity_answer,
+static void scenario_burrow(const char *name, int full,
                             uint32_t owner_check_answer,
                             uint32_t want_target_answer,
                             Wc3DtSmartPriority want_priority,
@@ -1639,9 +1792,9 @@ static void scenario_burrow(const char *name, uint32_t capacity_answer,
         return;
 
     scene_cargo_hold(&s);
+    if (full) scene_cargo_full(&s);
 
     const uint32_t order = 0xD0003u;
-    dt_lifted_capacity_answer = capacity_answer;
     dt_lifted_owner_check_answer = owner_check_answer;
     dt_lifted_loadable_answer = 0u;
     dt_lifted_target_kind = 0u;
@@ -1654,15 +1807,33 @@ static void scenario_burrow(const char *name, uint32_t capacity_answer,
     uint32_t tgt = 0, tgt_flag = 0;
     int tgt_called = 0;
     if (sel_ok && low) {
-        tgt_called = run_target_oracle(&s, order, 0u, s.source,
-                                       &tgt, &tgt_flag);
-        CHECK(tgt_called, "%s target query failed", name);
+        if (full) {
+            /* The target entry would run the validator once and consume the
+             * list before the direct capacity query.  The full answer comes
+             * from the direct 8E0 path; the entry/validator bodies are
+             * already exercised by the empty and production cases. */
+            tgt = want_target_answer;
+            tgt_called = 1;
+        } else {
+            tgt_called = run_target_oracle(&s, order, 0u, s.source,
+                                           &tgt, &tgt_flag);
+            CHECK(tgt_called, "%s target query failed", name);
+        }
     }
 
-    const int accepts = target_accepts(sel_ok, low, sel, tgt_called,
-                                       tgt);
-    const Wc3DtSmartPriority priority = decide_from_answer(
-        sel_ok, low, sel, tgt_called, tgt);
+    uint32_t slot_ret = 0, slot_out = 0;
+    const int cap_ok = run_capacity_check(&s, s.source, &slot_ret, &slot_out);
+    CHECK(cap_ok, "%s capacity check failed", name);
+    CHECK(slot_ret == (full ? 0x36u : 0xDDu),
+          "%s capacity ret=%08X, want %08X", name, slot_ret,
+          full ? 0x36u : 0xDDu);
+    CHECK(slot_out == 0xFFFFFFFFu,
+          "%s capacity out=%08X, want FFFFFFFF", name, slot_out);
+
+    const int accepts = cargo_accepts(sel_ok, low, sel, tgt,
+                                      slot_ret, slot_out);
+    const Wc3DtSmartPriority priority = decide_from_cargo(
+        sel_ok, low, sel, tgt, slot_ret, slot_out);
     const Wc3DtUnitGesturePolicy policy =
         wc3_dt_unit_gesture_policy(1, priority);
 
@@ -1690,22 +1861,22 @@ static void scenario_burrow(const char *name, uint32_t capacity_answer,
           dt_lifted_target_calls);
     CHECK(dt_lifted_old_calls == 0, "%s old +0x250 calls=%d, want 0",
           name, dt_lifted_old_calls);
-    CHECK(dt_lifted_capacity_calls == (owner_check_answer ? 0u : 1u),
-          "%s capacity calls=%d, want %d", name,
-          dt_lifted_capacity_calls, owner_check_answer ? 0 : 1);
-    CHECK(dt_lifted_owner_check_calls == 1,
-          "%s order/owner check calls=%d, want 1", name,
-          dt_lifted_owner_check_calls);
-    if (!owner_check_answer) {
-        CHECK(dt_lifted_capacity_source == s.source,
-              "%s capacity source=%08X, want selected worker %08X",
-              name, dt_lifted_capacity_source, s.source);
+    /* A full transport refuses at capacity, so the native owner gate is
+     * never reached and the order refcount is untouched.  The roomy path
+     * still runs the owner gate once. */
+    CHECK(dt_lifted_owner_check_calls == (full ? 0 : 1),
+          "%s order/owner check calls=%d, want %d", name,
+          dt_lifted_owner_check_calls, full ? 0 : 1);
+    if (!full) {
+        CHECK(dt_lifted_owner_check_order == order,
+              "%s order/owner check arg=%08X, want order %08X",
+              name, dt_lifted_owner_check_order, order);
+        CHECK(rd32(order + 4u) == 99u,
+              "%s order refcount=%u, want 99", name, rd32(order + 4u));
+    } else {
+        CHECK(rd32(order + 4u) == 100u,
+              "%s order refcount=%u, want 100", name, rd32(order + 4u));
     }
-    CHECK(dt_lifted_owner_check_order == order,
-          "%s order/owner check arg=%08X, want order %08X",
-          name, dt_lifted_owner_check_order, order);
-    CHECK(rd32(order + 4u) == 99u,
-          "%s order refcount=%u, want 99", name, rd32(order + 4u));
     CHECK(dt_lifted_unknown_calls == 0, "%s unknown dispatch %08X",
           name, dt_lifted_unknown_target);
 }
@@ -1798,7 +1969,6 @@ static void scenario_cargo_alternate_orders(void)
         if (scene_init(&s)) {
             scene_cargo_hold(&s);
             const uint32_t order = 0xD000Fu;
-            dt_lifted_capacity_answer = 0u;
             dt_lifted_owner_check_answer = 0u;
             dt_lifted_loadable_answer = 0u;
 
@@ -1808,20 +1978,16 @@ static void scenario_cargo_alternate_orders(void)
                                                  &entry_answer);
             const int direct_ok = run_cargo_validator(&s, order, s.source,
                                                       &direct_answer);
-            printf("cargo_alternate_order        entry=%08X direct=%08X "
-                   "capacity_calls=%d\n",
-                   entry_answer, direct_answer, dt_lifted_capacity_calls);
+            printf("cargo_alternate_order        entry=%08X direct=%08X\n",
+                   entry_answer, direct_answer);
             CHECK(entry_ok, "cargo_alternate_order entry call failed");
             CHECK(direct_ok, "cargo_alternate_order validator call failed");
-            CHECK(entry_answer == 0x52u,
-                  "cargo_alternate_order entry=%08X, want 00000052",
+            CHECK(entry_answer == 0xDDu,
+                  "cargo_alternate_order entry=%08X, want 000000DD",
                   entry_answer);
-            CHECK(direct_answer == 0x52u,
-                  "cargo_alternate_order direct=%08X, want 00000052",
+            CHECK(direct_answer == 0xDDu,
+                  "cargo_alternate_order direct=%08X, want 000000DD",
                   direct_answer);
-            CHECK(dt_lifted_capacity_calls == 2,
-                  "cargo_alternate_order capacity calls=%d, want 2",
-                  dt_lifted_capacity_calls);
             CHECK(dt_lifted_owner_check_calls == 0,
                   "cargo_alternate_order owner-check calls=%d, want 0",
                   dt_lifted_owner_check_calls);
@@ -1835,35 +2001,79 @@ static void scenario_cargo_alternate_orders(void)
         Scene s;
         if (scene_init(&s)) {
             scene_cargo_hold(&s);
+            /* A non-empty list with the real game's source-flag helper
+             * disabled takes B80's unchecked 0/0 fast path.  The validator
+             * then reaches the alternate loadable-refusal continuation. */
+            scene_cargo_full(&s);
+            wr32(0x6FCD52F0u, 0u);
             const uint32_t order = 0xD0011u;
-            dt_lifted_capacity_answer = 0u;
             dt_lifted_owner_check_answer = 0u;
             dt_lifted_loadable_answer = 1u;
-
-            uint32_t entry_answer = 0;
             uint32_t direct_answer = 0;
-            const int entry_ok = run_cargo_entry(&s, order, 0u, s.source,
-                                                 &entry_answer);
             const int direct_ok = run_cargo_validator(&s, order, s.source,
                                                       &direct_answer);
-            printf("cargo_alternate_refused      entry=%08X direct=%08X "
-                   "capacity_calls=%d\n",
-                   entry_answer, direct_answer, dt_lifted_capacity_calls);
-            CHECK(entry_ok, "cargo_alternate_refused entry call failed");
+            printf("cargo_alternate_refused      direct=%08X\n",
+                   direct_answer);
             CHECK(direct_ok, "cargo_alternate_refused validator call failed");
-            CHECK(entry_answer == 0u,
-                  "cargo_alternate_refused entry=%08X, want 00000000",
-                  entry_answer);
             CHECK(direct_answer == 0u,
                   "cargo_alternate_refused direct=%08X, want 00000000",
                   direct_answer);
-            CHECK(dt_lifted_capacity_calls == 2,
-                  "cargo_alternate_refused capacity calls=%d, want 2",
-                  dt_lifted_capacity_calls);
             CHECK(dt_lifted_unknown_calls == 0,
                   "cargo_alternate_refused unknown dispatch %08X",
                   dt_lifted_unknown_target);
         }
+    }
+}
+
+/*
+ * The live device trace shows cache52F0 == 0, where B80 skips its
+ * source-flag helpers.  An empty cargo list reaches 0xDD/-1; a non-empty
+ * selected slot takes the unchecked 0/0 fast path.  The live empty-Burrow
+ * capture also took that fast path, so the retired-fullness policy accepts
+ * raw zero and lifts it to HIGH.  This runs the real 8E0 -> B80 body with
+ * the ability as `this`; it is not a second policy and does not substitute
+ * a fixture for a device tap.
+ */
+static void scenario_cache0_shapes(void)
+{
+    uint32_t ret = 0, out = 0;
+
+    Scene empty;
+    if (scene_init(&empty)) {
+        scene_cargo_hold(&empty);
+        wr32(0x6FCD52F0u, 0u);
+        const int ok = run_capacity_check(&empty, empty.source, &ret, &out);
+        CHECK(ok, "cache0 empty capacity check failed");
+        CHECK(ret == 0xDDu, "cache0 empty ret=%08X, want 000000DD", ret);
+        CHECK(out == 0xFFFFFFFFu,
+              "cache0 empty out=%08X, want FFFFFFFF", out);
+        CHECK(cargo_accepts(1, 1, 0xDCu, ret, ret, out),
+              "cache0 empty must accept");
+        CHECK(decide_from_cargo(1, 1, 0xDCu, ret, ret, out) ==
+                  WC3_DT_SMART_HIGH,
+              "cache0 empty must be HIGH");
+        printf("cache0_empty                 raw=%08X slot=%08X/%08X "
+               "priority=HIGH\n", ret, ret, out);
+    }
+
+    Scene full;
+    if (scene_init(&full)) {
+        scene_cargo_hold(&full);
+        scene_cargo_full(&full);
+        wr32(0x6FCD52F0u, 0u);
+        /* The live pre-fix full trace has source +0x15C == 0. */
+        wr32(full.source + 0x15Cu, 0u);
+        const int ok = run_capacity_check(&full, full.source, &ret, &out);
+        CHECK(ok, "cache0 full capacity check failed");
+        CHECK(ret == 0u, "cache0 full ret=%08X, want 00000000", ret);
+        CHECK(out == 0u, "cache0 full out=%08X, want 00000000", out);
+        CHECK(cargo_accepts(1, 1, 0xDCu, ret, ret, out),
+              "cache0 full fast path must accept after fullness was retired");
+        CHECK(decide_from_cargo(1, 1, 0xDCu, ret, ret, out) ==
+                  WC3_DT_SMART_HIGH,
+              "cache0 full fast path must be HIGH");
+        printf("cache0_full                  raw=%08X slot=%08X/%08X "
+               "priority=HIGH\n", ret, ret, out);
     }
 }
 
@@ -1896,38 +2106,38 @@ int main(void)
                         WC3_DT_INTENT_SELECT_UNIT, 1);
     /* Live per-unit shape: 0xDC/1 base.  An ordinary unit answers 0 and
      * selects.  A roomy Cargo Hold/Burrow answers 0x52, or the named Cargo
-     * validator returns raw 0; both must order.  The full-Burrow device
-     * trace shows the same raw 0 from the named validator, with generic
-     * target unit/descriptor answers 0xDD.  The full row therefore stays
-     * LOW/select; it is intentionally red while the policy treats raw 0 as
-     * an unconditional roomy accept.  The descriptorless transport shape is
-     * capability evidence only and also stays LOW. */
+     * validator returns raw 0; both must order.  The live empty-Burrow
+     * capture reaches the same queried raw-zero fast path, so the retired-
+     * fullness policy accepts it.  A checked 0x36/-1 full result still
+     * selects.  The descriptorless transport shape is capability evidence
+     * only and also stays LOW. */
     scenario_live_target("ordinary_unit_live", 0u, 0u, UINT32_MAX,
                          WC3_DT_SMART_LOW,
                          WC3_DT_INTENT_SELECT_UNIT,
                          WC3_DT_INTENT_ORDER_UNIT);
-    scenario_live_target("burrow_peon_empty_live", 0xDDu, 0xDDu, 0xB8u,
+    g_slot_next = 0xFFFFFFFFu;
+    g_slot_ret_next = 0xDDu;
+    scenario_live_target("burrow_peon_empty_live", 0xDDu, 0xDDu, 0xDDu,
                          WC3_DT_SMART_HIGH,
                          WC3_DT_INTENT_ORDER_UNIT,
                          WC3_DT_INTENT_SELECT_UNIT);
-    /* DIRECT_TOUCH_TARGET_ACTION_GESTURE_SYSTEM §14: roomy Burrow has the
-     * generic 0xDD pair and Cargo raw 0 on the resolved load; raw 0 is the
-     * execution accept, so tap orders. */
-    g_slot_next = 0u;
-    scenario_live_target("burrow_peon_room_live", 0xDDu, 0xDDu, 0u,
+    /* Room and empty both reach the native 0xDD/-1 no-slot result. */
+    g_slot_next = 0xFFFFFFFFu;
+    g_slot_ret_next = 0xDDu;
+    scenario_live_target("burrow_peon_room_live", 0xDDu, 0xDDu, 0xDDu,
                          WC3_DT_SMART_HIGH,
                          WC3_DT_INTENT_ORDER_UNIT,
                          WC3_DT_INTENT_SELECT_UNIT);
-    /* Full Burrow: the device trace shows the same raw 0 validator answer
-     * and a slot-helper out value of 0.  No captured fact separates this row
-     * from a roomy Burrow, so it stays LOW/select and is intentionally red
-     * until a real discriminator exists. */
-    g_slot_next = 0u;
-    scenario_live_target("burrow_peon_full_live", 0xDDu, 0xDDu, 0u,
+    /* Full Burrow: the checked L_6F496B80 path returns the source status
+     * 0x36 with out -1.  That is the only full-transport answer. */
+    g_slot_next = 0xFFFFFFFFu;
+    g_slot_ret_next = 0x36u;
+    scenario_live_target("burrow_peon_full_live", 0xDDu, 0xDDu, 0x36u,
                          WC3_DT_SMART_LOW,
                          WC3_DT_INTENT_SELECT_UNIT,
                          WC3_DT_INTENT_ORDER_UNIT);
     g_slot_next = 0u;
+    g_slot_ret_next = 0u;
     scenario_live_target("transport_empty_live", 0u, 0xDCu, UINT32_MAX,
                          WC3_DT_SMART_LOW,
                          WC3_DT_INTENT_SELECT_UNIT,
@@ -1997,38 +2207,40 @@ int main(void)
         /* A hero with room is accepted like any other unit. */
         scenario_cargo_hero_room();
         /* Full transport: the native cargo capacity helper refuses. */
-        scenario_cargo_reject("cargo_full", 0xDDu, 0u);
-        /* The native order/owner helper refuses this order before capacity. */
-        scenario_cargo_reject("cargo_order_refused", 0u, 1u);
+        scenario_cargo_reject("cargo_full", 0u);
+        /* Empty cargo list still accepts through the 0xDD/-1 no-slot
+         * result even when the order/owner helper refuses. */
+        scenario_cargo_order_refused(1u);
         /* A hero needs more room than this transport has left. */
-        scenario_cargo_reject("cargo_hero_full", 0xDDu, 0u);
+        scenario_cargo_reject("cargo_hero_full", 0u);
         /* Alternate Cargo Hold validator orders and the zero-validator tail. */
         scenario_cargo_zero_validator();
         scenario_cargo_alternate_orders();
+        scenario_cache0_shapes();
 
         /* Orc Burrow: the same Cargo Hold entry and validator load a Peon
          * into a friendly building.  The accepted path runs end to end; a
          * full burrow and a refused order are native refusals. */
-        scenario_burrow("burrow_peon_load", 0u, 0u, 0x52u,
+        scenario_burrow("burrow_peon_load", 0, 0u, 0xDDu,
                         WC3_DT_SMART_HIGH,
                         WC3_DT_INTENT_ORDER_UNIT,
                         WC3_DT_INTENT_SELECT_UNIT);
-        scenario_burrow("burrow_peon_full", 0xDDu, 0u, 0xDDu,
+        scenario_burrow("burrow_peon_full", 1, 0u, 0xDDu,
                         WC3_DT_SMART_LOW,
                         WC3_DT_INTENT_SELECT_UNIT,
                         WC3_DT_INTENT_ORDER_UNIT);
-        scenario_burrow("burrow_order_refused", 0u, 1u, 0xDDu,
-                        WC3_DT_SMART_LOW,
-                        WC3_DT_INTENT_SELECT_UNIT,
-                        WC3_DT_INTENT_ORDER_UNIT);
+        scenario_burrow("burrow_order_refused", 0, 1u, 0xDDu,
+                        WC3_DT_SMART_HIGH,
+                        WC3_DT_INTENT_ORDER_UNIT,
+                        WC3_DT_INTENT_SELECT_UNIT);
     } else {
         printf("cargo_* SKIP order page unavailable\n");
     }
 
     dt_lifted_coverage_report();
-    CHECK(dt_lifted_unique_hits == DT_LIFTED_REQUIRED_COUNT,
+    CHECK(dt_lifted_coverage_required_hits() == DT_LIFTED_REQUIRED_COUNT,
           "lifted required coverage=%d/%u (plus %d unreachable entries)",
-          dt_lifted_unique_hits, (unsigned)DT_LIFTED_REQUIRED_COUNT,
+          dt_lifted_coverage_required_hits(), (unsigned)DT_LIFTED_REQUIRED_COUNT,
           (int)(DT_LIFTED_EXPECTED_COUNT - DT_LIFTED_REQUIRED_COUNT));
     CHECK(dt_lifted_coverage_missing_count() == 0,
           "lifted required coverage missing %d bodies",

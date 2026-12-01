@@ -51,12 +51,24 @@ GROUPS = {
     ),
     "cargo hold validator": (
         0x6F4965D0, 0x6F496674, 0x6F49667A, 0x6F4966A9, 0x6F4966BD,
-        0x6F4966E1, 0x6F49670C, 0x6F49679C,
+        0x6F4966E1, 0x6F49670C, 0x6F49679C, 0x6F4968E0,
+        0x6F4968D5, 0x6F4968D7, 0x6F4969BF, 0x6F4969EB, 0x6F496A15,
+        0x6F496A3E, 0x6F496A4C, 0x6F496AAB, 0x6F496AAE, 0x6F496AB0,
+        0x6F496ADC, 0x6F496B00, 0x6F496B4B, 0x6F496B4F,
+    ),
+    "cargo slot helper": (
+        0x6F496B80, 0x6F496BA7, 0x6F496BAF, 0x6F496C12, 0x6F496C51,
+        0x6F496C57, 0x6F496C59, 0x6F496C95, 0x6F496C98, 0x6F496CCB,
+        0x6F496CF0,
+        0x6F496D0E, 0x6F496D1E, 0x6F496D36, 0x6F496D38, 0x6F496D50,
+        0x6F496D77, 0x6F496D7F, 0x6F496DA0, 0x6F496DDE, 0x6F496DE3,
+        0x6F496DE5, 0x6F496E1E, 0x6F496E4B, 0x6F496E5B, 0x6F496E73,
     ),
     # Real CAbilityReplenish target-side validator.  Ability metadata slots
     # are supplied by recording stubs; the branch that accepts or refuses the
     # unit-target smart order is native lifted code.
     "replenish validator": (
+        0x6F6261F0,
         0x6F3FE3F0, 0x6F3FE570, 0x6F3FE58D,
         0x6F3FE597, 0x6F3FE5C8, 0x6F3FE620, 0x6F3FE62C, 0x6F3FE66D,
         0x6F3FE69C, 0x6F3FE6A0, 0x6F3FE6B5, 0x6F3FE6B7,
@@ -77,12 +89,17 @@ STUBS = {
     0x6F1D73B0: "source prep",
     0x6F1F1040: "source holder",
     0x6F1EA970: "owner/result helper",
-    0x6F4968E0: "capacity check",
+    0x6F05B440: "capacity owner gate",
     0x6F498460: "target helper",
     0x6F498520: "target helper",
+    0x6F498570: "capacity source helper",
     0x6F498790: "flags helper",
     0x6F66F030: "loadable check",
     0x6F68BFA0: "unit-target owner check",
+    # Tail-call epilogue shared by the Replenish wrapper's accept path.  The
+    # wrapper jumps here with its own frame still on the guest stack; the stub
+    # must pop that frame and return, not consume a return address as a call.
+    0x6F62622F: "replenish wrapper accept epilogue",
 }
 
 CALL_RE = re.compile(

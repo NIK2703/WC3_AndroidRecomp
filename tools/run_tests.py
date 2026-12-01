@@ -3724,6 +3724,7 @@ def test_direct_touch_production() -> int:
                   "worker_damaged_full_burrow",
                   "scenario_burrow_descriptor(",
                   "scenario_ordinary_unit_live(",
+                  "scenario_eaom_attack_not_cargo(",
                   "scenario_owner_gate(",
                   "scenario_burrow_capacity_live(",
                   "transport_live_empty", "burrow_peon_empty_live",
@@ -3782,6 +3783,177 @@ def test_direct_touch_production() -> int:
         "-Wl,--gc-sections",
         "-lpthread",
         "-lm",
+        "-o",
+        str(exe),
+    ])
+    if rc != 0:
+        return rc
+    return run([str(exe)])
+
+
+def test_direct_touch_live_empty_burrow() -> int:
+    """T0: live empty-Burrow trace must demand ORDER, not SELECT.
+
+    This is intentionally separate from direct_touch_action_contract.  The
+    action-contract guard correctly refuses to certify the captured raw=0/0
+    evidence as roomy; this regression keeps the user-visible contract red
+    until the production path produces a real capacity answer for the empty
+    case.
+    """
+    cc = gcc()
+    if not cc:
+        print("direct_touch_live_empty_burrow: unavailable "
+              "(no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    generator = ROOT / "tools" / "dt_live_empty_burrow_fixture.py"
+    rc = run([sys.executable, str(generator)])
+    if rc != 0:
+        return rc
+    fixture = BUILD / "dt_live_empty_burrow_fixture.h"
+    if not fixture.is_file():
+        print("direct_touch_live_empty_burrow: fixture was not generated",
+              file=sys.stderr)
+        return 1
+    test_src = (ROOT / "tests" /
+                "direct_touch_live_empty_burrow_test.c").read_text(
+                    encoding="utf-8", errors="replace")
+    for token in ("dt_live_empty_burrow_fixture.h",
+                  "wc3_dt_target_verdict(",
+                  "wc3_dt_gesture_decision(",
+                  "cargo_facts.raw",
+                  "ACCEPT_EXECUTION"):
+        if token not in test_src:
+            print(f"direct_touch_live_empty_burrow: test lost {token}",
+                  file=sys.stderr)
+            return 1
+    exe = BUILD / "direct_touch_live_empty_burrow_test.exe"
+    rc = run([
+        cc,
+        "-std=gnu11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-I" + str(ROOT / "runtime" / "hle" / "android"),
+        "-I" + str(BUILD),
+        str(ROOT / "tests" / "direct_touch_live_empty_burrow_test.c"),
+        "-o",
+        str(exe),
+    ])
+    if rc != 0:
+        return rc
+    return run([str(exe)])
+
+
+def test_direct_touch_live_eaom() -> int:
+    """T0: live Tree-of-War tap must not treat Attack as Cargo Hold.
+
+    The 2026-12-01 post-install trace at t=115885535 has a controlled wisp
+    selection and an `eaom` target.  The target's generic unit and descriptor
+    validators answer 0; the cargo walker finds an ability with vtable
+    6FADB5A4 (CAbilityAttack) and validator 6F4965D0, asks the capacity
+    helper, gets raw=0/0/0, and the installed build orders on a short tap.
+    The required behavior is LOW/SELECT/ORDER.  This gate is intentionally
+    separate from the action-contract generator because it is a live
+    user-visible failure, not a certified cargo row.
+    """
+    cc = gcc()
+    if not cc:
+        print("direct_touch_live_eaom: unavailable "
+              "(no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    generator = ROOT / "tools" / "dt_live_eaom_fixture.py"
+    rc = run([sys.executable, str(generator)])
+    if rc != 0:
+        return rc
+    fixture = BUILD / "dt_live_eaom_fixture.h"
+    if not fixture.is_file():
+        print("direct_touch_live_eaom: fixture was not generated",
+              file=sys.stderr)
+        return 1
+    test_src = (ROOT / "tests" /
+                "direct_touch_live_eaom_test.c").read_text(
+                    encoding="utf-8", errors="replace")
+    for token in ("dt_live_eaom_fixture.h",
+                  "wc3_dt_target_verdict(",
+                  "wc3_dt_gesture_decision(",
+                  "cargo_facts.raw",
+                  "WC3_DT_TARGET_REFUSE"):
+        if token not in test_src:
+            print(f"direct_touch_live_eaom: test lost {token}",
+                  file=sys.stderr)
+            return 1
+    exe = BUILD / "direct_touch_live_eaom_test.exe"
+    rc = run([
+        cc,
+        "-std=gnu11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-I" + str(ROOT / "runtime" / "hle" / "android"),
+        "-I" + str(BUILD),
+        str(ROOT / "tests" / "direct_touch_live_eaom_test.c"),
+        "-o",
+        str(exe),
+    ])
+    if rc != 0:
+        return rc
+    return run([str(exe)])
+
+
+def test_direct_touch_live_moonwell() -> int:
+    """T0: live Moon Well tap must order the selected archer to the well.
+
+    The 2026-12-01 post-install trace shows a controlled archer selection and
+    a Moon Well target whose unit and descriptor validators both answer 0.
+    The installed build observed LOW/SELECT/ORDER, but the user-visible
+    contract is HIGH/ORDER/SELECT.  The Moon Well exposes the named Replenish
+    wrapper 0x6F6261F0 on its +0x2FC slot; the policy honors that named
+    evidence while the generic 0/0 shape alone remains a refusal.  This
+    regression pins the live user-visible contract.
+    """
+    cc = gcc()
+    if not cc:
+        print("direct_touch_live_moonwell: unavailable "
+              "(no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    generator = ROOT / "tools" / "dt_live_moonwell_fixture.py"
+    rc = run([sys.executable, str(generator)])
+    if rc != 0:
+        return rc
+    fixture = BUILD / "dt_live_moonwell_fixture.h"
+    if not fixture.is_file():
+        print("direct_touch_live_moonwell: fixture was not generated",
+              file=sys.stderr)
+        return 1
+    test_src = (ROOT / "tests" /
+                "direct_touch_live_moonwell_test.c").read_text(
+                    encoding="utf-8", errors="replace")
+    for token in ("dt_live_moonwell_fixture.h",
+                  "wc3_dt_target_verdict(",
+                  "wc3_dt_gesture_decision(",
+                  "unit_answer",
+                  "descriptor_answer",
+                  "ACCEPT_EXECUTION"):
+        if token not in test_src:
+            print(f"direct_touch_live_moonwell: test lost {token}",
+                  file=sys.stderr)
+            return 1
+    exe = BUILD / "direct_touch_live_moonwell_test.exe"
+    rc = run([
+        cc,
+        "-std=gnu11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-I" + str(ROOT / "runtime" / "hle" / "android"),
+        "-I" + str(BUILD),
+        str(ROOT / "tests" / "direct_touch_live_moonwell_test.c"),
         "-o",
         str(exe),
     ])
@@ -4538,7 +4710,8 @@ def test_direct_touch_wiring() -> int:
         for token in ("DT_FN_SMART_TARGET_DESC", "DT_FN_SMART_DESC_BUILD_UNIT",
                       "dt_scratch_alloc()", "descriptor_status",
                       "descriptor_answer", "unit_status", "unit_answer",
-                      "cargo_status", "cargo_answer"):
+                      "cargo_status", "cargo_answer", "replenish_status",
+                      "replenish_answer"):
             if token not in oracle:
                 errors.append(f"target evidence slot missing: {token}")
         for token in ("0x58u", "wc3_rd16g(target_unit", "dt_unit_authority(",
@@ -4590,15 +4763,20 @@ def test_direct_touch_wiring() -> int:
                       "DT_SMART_FLAG_GLOBAL"):
             if token not in guarded_query:
                 errors.append(f"query guard lost: {token}")
-    cargo = function_body("static int dt_native_target_cargo_answer(")
-    if not cargo:
-        errors.append("dt_native_target_cargo_answer definition missing")
+    specific = function_body("static int dt_native_target_specific_answers(")
+    if not specific:
+        errors.append("dt_native_target_specific_answers definition missing")
     else:
         for token in ("WC3_DT_ADAPTER_NOT_APPLICABLE",
                       "WC3_DT_ADAPTER_FAILED", "WC3_DT_ADAPTER_OK",
-                      "dt_cargo_validator_known("):
-            if token not in cargo:
-                errors.append(f"Cargo applicability status missing: {token}")
+                      "dt_cargo_validator_known(",
+                      "dt_replenish_validator_known("):
+            if token not in specific:
+                errors.append(
+                    f"target specific applicability status missing: {token}")
+    if ("DT_FN_REPLENISH_WRAPPER" not in dt
+            or "0x6F6261F0u" not in dt):
+        errors.append("named Replenish wrapper allowlist missing")
     if "typedef Wc3DtGestureContext DtDeferredHold;" not in dt:
         errors.append("DtDeferredHold must be the rev3 gesture context")
     context = re.search(r"typedef struct \{([^}]*)\} Wc3DtGestureContext\s*;",
@@ -5080,6 +5258,9 @@ TESTS = {
     "direct_touch": test_direct_touch,
     "direct_touch_lifted": test_direct_touch_lifted,
     "direct_touch_production": test_direct_touch_production,
+    "direct_touch_live_empty_burrow": test_direct_touch_live_empty_burrow,
+    "direct_touch_live_eaom": test_direct_touch_live_eaom,
+    "direct_touch_live_moonwell": test_direct_touch_live_moonwell,
     "direct_touch_action_contract": test_direct_touch_action_contract,
     "direct_touch_wiring": test_direct_touch_wiring,
     "gesture_lifetime": test_gesture_lifetime,

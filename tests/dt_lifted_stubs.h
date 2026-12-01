@@ -33,11 +33,13 @@
 
 /* Synthetic stub VAs stored in the fake ability vtable. */
 #define DT_STUB_VT_DTOR   0x6F900000u
+#define DT_STUB_VT_1C     0x6F90001Cu
 #define DT_STUB_VT_A0     0x6F9000A0u
 #define DT_STUB_VT_A0_REJECT 0x6F9000A1u
 #define DT_STUB_VT_B8     0x6F9000B8u
 #define DT_STUB_VT_EC     0x6F9000ECu
 #define DT_STUB_VT_114    0x6F900114u
+#define DT_STUB_VT_13C    0x6F90013Cu
 #define DT_STUB_VT_250    0x6F900250u
 #define DT_STUB_VT_250_SOURCE 0x6F900251u
 #define DT_STUB_VT_260    0x6F900260u
@@ -65,10 +67,18 @@
 #define DT_VA_OLD_ORACLE      0x6F69E040u
 #define DT_VA_SELECTION_UNIT  0x6F293F10u
 #define DT_VA_SELECTION_DESC  0x6F293FB0u
+/* The curated lifted fixture contains the CAbilityAttack +0x260/+0x2FC
+ * bodies, not the real Cargo Hold validator.  Keep those names for the
+ * lifted-body test; production Cargo scenarios use the real Cargo Hold
+ * marker below. */
 #define DT_VA_CARGO_ENTRY     0x6F49EF50u
 #define DT_VA_CARGO_VALIDATOR 0x6F4965D0u
+#define DT_VA_ATTACK_ENTRY    0x6F49EF50u
+#define DT_VA_ATTACK_VALIDATOR 0x6F4965D0u
+#define DT_VA_CARGO_HOLD_VALIDATOR 0x6F5823F0u
 #define DT_VA_ABILITY_ENTRY  0x6F43B760u
 #define DT_VA_REPLENISH_VALIDATOR 0x6F3FE3F0u
+#define DT_VA_REPLENISH_WRAPPER 0x6F6261F0u
 
 /*
  * Guest setup.  Returns 0 on success and 2 when the fixed guest window is not
@@ -82,6 +92,9 @@ void dt_lifted_cpu_init(CPU *c);
 
 /* Recording state consumed by the stubs. */
 extern uint32_t dt_lifted_target_list;
+extern uint32_t dt_lifted_cargo_list;
+extern uint32_t dt_lifted_cargo_list2;
+extern uint32_t dt_lifted_cargo_ability;
 extern uint32_t dt_lifted_source_list;
 extern uint32_t dt_lifted_ability_list;
 extern uint32_t dt_lifted_iter_ability;
@@ -107,14 +120,31 @@ extern uint32_t dt_lifted_target_kind;
 extern uint32_t dt_lifted_probe_target_kind;
 extern uint32_t dt_lifted_unit_answer;
 extern uint32_t dt_lifted_unit_flag;
+/* Target life/max-life values returned by the native state helper stub.
+ * The production path compares the two floats; bits keep the fixture exact. */
+extern uint32_t dt_lifted_unit_life_bits;
+extern uint32_t dt_lifted_unit_max_life_bits;
+extern int dt_lifted_unit_state_calls;
 extern uint32_t dt_lifted_source_answer;
 extern uint32_t dt_lifted_source_flag;
 extern uint32_t dt_lifted_source_desc_answer;
 extern uint32_t dt_lifted_source_desc_flag;
 extern uint32_t dt_lifted_source_concrete_answer;
+extern uint32_t dt_lifted_source_move_answer;
 extern uint32_t dt_lifted_desc_answer;
 extern uint32_t dt_lifted_capacity_answer;
 extern uint32_t dt_lifted_cargo_slot_answer;
+extern uint32_t dt_lifted_cargo_slot_ret;
+extern uint32_t dt_lifted_cargo_slot_target;
+extern int wc3_dt_test_cargo_slot_calls;
+extern uint32_t wc3_dt_test_cargo_slot_target;
+extern uint32_t wc3_dt_test_cargo_slot_ret;
+extern uint32_t wc3_dt_test_cargo_slot_out;
+extern int wc3_dt_test_capacity_calls;
+extern uint32_t wc3_dt_test_capacity_source;
+extern uint32_t wc3_dt_test_capacity_this;
+extern uint32_t wc3_dt_test_capacity_ret;
+extern uint32_t wc3_dt_test_capacity_out;
 extern uint32_t dt_lifted_cargo_gate_answer;
 extern uint32_t dt_lifted_loadable_answer;
 extern uint32_t dt_lifted_result_predicate_answer;
@@ -154,6 +184,7 @@ extern int dt_lifted_unique_hits;
 void dt_lifted_note_hit(uint32_t va);
 void dt_lifted_coverage_reset(void);
 int dt_lifted_coverage_missing_count(void);
+int dt_lifted_coverage_required_hits(void);
 void dt_lifted_coverage_report(void);
 
 extern int dt_lifted_target_calls;

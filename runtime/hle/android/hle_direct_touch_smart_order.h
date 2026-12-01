@@ -251,6 +251,25 @@ static inline int wc3_dt_concrete_low(uint32_t result, uint32_t flag,
 }
 
 /*
+ * Result 0/flag 0 is shared by an accepted unit-target ability and an
+ * ordinary move.  The concrete move answer alone cannot separate them: a
+ * damaged building also accepts a ground move while its Wisp Renew/repair
+ * path is the ability that must stay HIGH.  A repairable target (building or
+ * mechanical unit) with known health gives the missing discriminator: if it
+ * is already at full life, the only accepted result-0 path is the move, so
+ * the tap must select.  Unknown health and non-repairable targets keep the
+ * old conservative HIGH; this protects heals and abilities that do not use
+ * the life bar.
+ */
+static inline int wc3_dt_ambiguous_result_is_move(
+    uint32_t result, uint32_t flag, uint32_t move, int target_repairable,
+    int target_damage_known, int target_damaged)
+{
+    return result == 0u && flag == 0u && move == 0u &&
+           target_repairable && target_damage_known && !target_damaged;
+}
+
+/*
  * One selection-side snapshot.  The executor fills it once per gesture from
  * the native query; the pure adapter is the only place that translates the
  * branch and concrete answers into a verdict.  A failed concrete query is
@@ -267,8 +286,9 @@ typedef struct {
     uint32_t patrol;
 } Wc3DtNativeSelectionSnapshot;
 
-static inline Wc3DtSelectionVerdict wc3_dt_selection_verdict(
-    const Wc3DtNativeSelectionSnapshot *snapshot)
+static inline Wc3DtSelectionVerdict wc3_dt_selection_verdict_with_target(
+    const Wc3DtNativeSelectionSnapshot *snapshot, int target_repairable,
+    int target_damage_known, int target_damaged)
 {
     if (!snapshot || !snapshot->query_ok)
         return WC3_DT_SELECTION_FALLBACK;
@@ -278,11 +298,23 @@ static inline Wc3DtSelectionVerdict wc3_dt_selection_verdict(
                    : WC3_DT_SELECTION_HIGH;
     if (!snapshot->concrete_ok)
         return WC3_DT_SELECTION_FALLBACK;
+    if (wc3_dt_ambiguous_result_is_move(
+            snapshot->result, snapshot->flag, snapshot->move,
+            target_repairable, target_damage_known, target_damaged))
+        return WC3_DT_SELECTION_LOW;
     return wc3_dt_concrete_low(snapshot->result, snapshot->flag,
                                snapshot->move, snapshot->rally,
                                snapshot->patrol)
                ? WC3_DT_SELECTION_LOW
                : WC3_DT_SELECTION_HIGH;
+}
+
+/* Legacy/fixture entry point: no target-health fact, so the ambiguous result
+ * 0 path keeps the conservative HIGH behavior. */
+static inline Wc3DtSelectionVerdict wc3_dt_selection_verdict(
+    const Wc3DtNativeSelectionSnapshot *snapshot)
+{
+    return wc3_dt_selection_verdict_with_target(snapshot, 0, 0, 0);
 }
 
 /*
@@ -296,11 +328,26 @@ typedef enum {
     WC3_DT_ADAPTER_FAILED
 } Wc3DtAdapterStatus;
 
+/*
+ * The +0x2FC slot is shared by several unrelated ability classes.  The
+ * address alone is not a Cargo Hold proof: CAbilityAttack also exposes a
+ * validation-only body there.  Production records the class it found; policy
+ * uses OTHER to ignore a Cargo answer that came from a non-Cargo ability.
+ * UNKNOWN keeps legacy policy-only fixtures working; production always fills
+ * a known class when it installs the Cargo adapter.
+ */
+typedef enum {
+    WC3_DT_CARGO_CLASS_UNKNOWN = 0,
+    WC3_DT_CARGO_CLASS_HOLD,
+    WC3_DT_CARGO_CLASS_OTHER
+} Wc3DtCargoClass;
+
 typedef enum {
     WC3_DT_ADAPTER_UNIT = 0,
     WC3_DT_ADAPTER_DESCRIPTOR,
     WC3_DT_ADAPTER_TRANSPORT,
-    WC3_DT_ADAPTER_CARGO
+    WC3_DT_ADAPTER_CARGO,
+    WC3_DT_ADAPTER_REPLENISH
 } Wc3DtTargetAdapter;
 
 typedef enum {
@@ -333,12 +380,14 @@ typedef struct {
     Wc3DtTargetEvidence descriptor;
     Wc3DtTargetEvidence transport;
     Wc3DtTargetEvidence cargo;
+    Wc3DtTargetEvidence replenish;
 } Wc3DtTargetEvidenceSet;
 
 /*
- * Raw Cargo-validator facts.  `raw` is the validator's return value,
- * `slot_ret` is the cargo-slot helper's return value and `slot_out` is the
- * value it wrote through its out argument.  A trace can omit any of them;
+ * Raw Cargo-capacity facts.  `raw` is the real L_6F4968E0 return value,
+ * `slot_ret` is that same one-call return (kept as a separate trace field
+ * for evidence), and `slot_out` is the value L_6F496B80 wrote through the
+ * query's out argument.  A trace can omit any of them;
  * `queried` says whether the slot helper was actually called.  The mapping
  * below is the only place that turns these facts into the validator answer
  * consumed by the target policy.  It is deliberately separate from the
@@ -356,16 +405,29 @@ static inline uint32_t wc3_dt_cargo_answer_from_facts(
     const Wc3DtCargoFacts *facts)
 {
     if (!facts) return UINT32_MAX;
-    /* Provisional device-derived mapping: raw 0 plus an explicit no-slot
-     * answer is the only refusal this adapter can express today.  A slot
-     * value of 0 is not evidence of fullness; it is the normal roomy value
-     * in the 2026-11-30 full trace.  The `queried` flag is provenance, not a
-     * policy input: keeping the old default slot_out=0xFFFFFFFF preserves the
-     * pre-existing fallback when the helper could not be called.  Do not add
-     * a second interpretation here without a trace that separates the
-     * scenarios. */
-    if (facts->raw == 0u && facts->slot_out == 0xFFFFFFFFu)
-        return 0xDDu;
+    /* Device-derived mapping for the real capacity check L_6F4968E0,
+     * which calls L_6F496B80 with the selected source and an out pointer.
+     * With an empty cargo list the checked path ends at the 0xDD/-1
+     * no-slot result; that is the roomy Burrow and it accepts the
+     * target-initiated load.  A full transport reaches a checked nonzero
+     * status with out -1 (0x36 or 0xBC are known shapes); every checked
+     * result other than 0xDD is a refusal.
+     *
+     * B80 also has an unchecked raw-zero fast path that writes the slot
+     * index instead of -1.  The live empty-Burrow capture reaches it, and
+     * the user retired the separate fullness requirement.  Accepting that
+     * ambiguous raw-zero result lets an empty Burrow order on a tap; a
+     * checked 0/-1 result stays a refusal because it is not a real B80
+     * shape.  Unqueried or incomplete facts, mismatched raw/slot returns,
+     * and the caller refusals 0x8F/0x90/0x92/0x96 also stay refusals. */
+    if (facts->queried && facts->slot_out == 0xFFFFFFFFu) {
+        if (facts->raw != facts->slot_ret) return 0xDDu;
+        return facts->slot_ret == 0xDDu ? 0u : 0xDDu;
+    }
+    if (facts->queried && facts->raw == 0u && facts->slot_ret == 0u &&
+        facts->slot_out <= 1u)
+        return 0u;
+    if (facts->raw == 0u) return 0xDDu;
     return facts->raw;
 }
 
@@ -378,6 +440,18 @@ typedef struct {
     uint32_t descriptor_answer;
     Wc3DtAdapterStatus cargo_status;
     uint32_t cargo_answer;
+    /* Ability class that owns the +0x2FC Cargo answer.  OTHER means the
+     * answer came from a non-Cargo ability (the device trace exposes
+     * CAbilityAttack here); policy ignores it instead of letting it lift the
+     * target to an execution accept. */
+    Wc3DtCargoClass cargo_class;
+    /* Named Replenish validator applicability.  The answer is the target's
+     * generic +0x260 answer, because that native entry already dispatches to
+     * the same ability +0x2FC validator.  The walk only proves that the
+     * target actually has a named Replenish validator; it does not issue a
+     * second query. */
+    Wc3DtAdapterStatus replenish_status;
+    uint32_t replenish_answer;
     /* Optional.  When present, target evidence is derived from these raw
      * facts rather than from the already-mapped cargo_answer.  Production
      * always fills this; legacy and policy-only fixtures may leave it clear. */
@@ -471,6 +545,36 @@ static inline Wc3DtTargetEvidence wc3_dt_evidence_transport(
         snapshot->unit_answer);
 }
 
+static inline Wc3DtTargetEvidence wc3_dt_evidence_replenish(
+    Wc3DtAdapterStatus status, uint32_t answer)
+{
+    if (status == WC3_DT_ADAPTER_NOT_APPLICABLE)
+        return (Wc3DtTargetEvidence){0};
+    if (status == WC3_DT_ADAPTER_FAILED) {
+        return wc3_dt_evidence_make(
+            WC3_DT_ADAPTER_REPLENISH, WC3_DT_AUTHORITY_SPECIFIC,
+            WC3_DT_EVIDENCE_EXECUTION, WC3_DT_EVIDENCE_UNKNOWN, answer);
+    }
+    if (answer == 0x52u || answer == 0u) {
+        /* The named Replenish ability accepted the smart order.  The answer
+         * is the same +0x260 value the game used to select the ability; the
+         * ability walk only proves that a known Replenish validator is
+         * present.  A healthy/full or non-organic target reaches 0xDD and is
+         * a refusal, not a capability candidate. */
+        return wc3_dt_evidence_make(
+            WC3_DT_ADAPTER_REPLENISH, WC3_DT_AUTHORITY_SPECIFIC,
+            WC3_DT_EVIDENCE_EXECUTION, WC3_DT_EVIDENCE_ACCEPT, answer);
+    }
+    if (answer == 0xDDu) {
+        return wc3_dt_evidence_make(
+            WC3_DT_ADAPTER_REPLENISH, WC3_DT_AUTHORITY_SPECIFIC,
+            WC3_DT_EVIDENCE_EXECUTION, WC3_DT_EVIDENCE_REFUSE, answer);
+    }
+    return wc3_dt_evidence_make(
+        WC3_DT_ADAPTER_REPLENISH, WC3_DT_AUTHORITY_SPECIFIC,
+        WC3_DT_EVIDENCE_EXECUTION, WC3_DT_EVIDENCE_UNKNOWN, answer);
+}
+
 static inline Wc3DtTargetEvidence wc3_dt_evidence_cargo(
     Wc3DtAdapterStatus status, uint32_t answer)
 {
@@ -520,7 +624,15 @@ static inline void wc3_dt_target_evidence_build(
         snapshot->cargo_facts_present
             ? wc3_dt_cargo_answer_from_facts(&snapshot->cargo_facts)
             : snapshot->cargo_answer;
-    set->cargo = wc3_dt_evidence_cargo(snapshot->cargo_status, cargo_answer);
+    /* A +0x2FC body is not Cargo evidence by itself.  When the executor
+     * identified a different ability class, drop the Cargo answer entirely;
+     * the generic unit/descriptor evidence still decides the target.  An
+     * UNKNOWN class is the legacy policy-only path and keeps the old table. */
+    if (snapshot->cargo_class != WC3_DT_CARGO_CLASS_OTHER)
+        set->cargo = wc3_dt_evidence_cargo(snapshot->cargo_status,
+                                           cargo_answer);
+    set->replenish = wc3_dt_evidence_replenish(
+        snapshot->replenish_status, snapshot->replenish_answer);
 }
 
 static inline Wc3DtTargetVerdict wc3_dt_target_verdict(
@@ -535,13 +647,28 @@ static inline Wc3DtTargetVerdict wc3_dt_target_verdict(
      * Specific execution authority wins over generic in both directions.
      * A specific failure is UNKNOWN, not a fallback to generic refusal.
      * The named Cargo validator is authoritative for a target-initiated
-     * load: 0x52, raw 0 and legacy 0xB8 accept; 0xDD refuses.  Generic
-     * unit/descriptor evidence is not combined with it.
+     * load: 0x52, raw 0 and legacy 0xB8 accept; 0xDD refuses.  The named
+     * Replenish validator is authoritative for a target-initiated heal:
+     * 0/0x52 accept, 0xDD refuses.  Generic unit/descriptor evidence is
+     * not combined with either specific adapter.
      */
     if (set.cargo.present) {
         if (set.cargo.verdict == WC3_DT_EVIDENCE_ACCEPT)
             return WC3_DT_TARGET_ACCEPT_EXECUTION;
         if (set.cargo.verdict == WC3_DT_EVIDENCE_REFUSE)
+            return WC3_DT_TARGET_REFUSE;
+        return WC3_DT_TARGET_UNKNOWN;
+    }
+
+    /* The named Replenish validator is the second specific execution
+     * adapter.  It is authoritative only when the target actually has that
+     * validator; the generic unit 0/0 shape alone stays a refusal.  Cargo is
+     * checked first so the existing target-initiated transport contract is
+     * unchanged if a future target ever exposes both. */
+    if (set.replenish.present) {
+        if (set.replenish.verdict == WC3_DT_EVIDENCE_ACCEPT)
+            return WC3_DT_TARGET_ACCEPT_EXECUTION;
+        if (set.replenish.verdict == WC3_DT_EVIDENCE_REFUSE)
             return WC3_DT_TARGET_REFUSE;
         return WC3_DT_TARGET_UNKNOWN;
     }

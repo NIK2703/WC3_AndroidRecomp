@@ -283,6 +283,14 @@
  * order path calls it with the primary selected CUnit, never with the
  * selection object. */
 #define DT_FN_UNIT_CONTROLLABLE 0x6F66EC60u
+/* Native CUnit state helper.  thiscall: ecx = CUnit*, stack args are
+ * (out_ptr, state), and eax returns out_ptr.  State 0 is life, state 1 is
+ * max life; both are written to out_ptr as a float.  0x6F204050 is the JASS
+ * wrapper and expects a handle, so the smart path calls this inner helper
+ * with the already-validated CUnit pointer instead. */
+#define DT_FN_UNIT_STATE 0x6F687270u
+#define DT_UNIT_STRUCTURE_FLAG 0x00010000u
+#define DT_UNIT_MECHANICAL_FLAG 0x00000010u
 #define DT_FN_GHOST_INIT       0x6F37C550u
 #define DT_FN_CLICK_DISPATCH   0x6F392FA0u
 /* Native click on a picked CUnit builds 0x1A0064 (CSpriteClickEvent): the
@@ -394,13 +402,21 @@
 #define DT_FN_SMART_TARGET_UNIT 0x6F69DF70u
 #define DT_FN_SMART_TARGET_DESC 0x6F69E040u
 #define DT_FN_ABILITY_ITER      0x6F061320u
-/* Validation-only cargo and replenish bodies that are lifted in the runtime.
- * The live ability list also contains abilities whose +0x2FC slot is an
- * unrelated function; calling those reaches an unknown dispatch target and
- * aborts.  Only these two callees are safe to ask. */
-#define DT_FN_CAPACITY_CARGO     0x6F4965D0u
-#define DT_FN_CARGO_SLOT         0x6F496B80u
+/* Validation-only cargo and replenish bodies.  The live ability list also
+ * contains abilities whose +0x2FC slot is an unrelated function; calling
+ * those reaches an unknown dispatch target and aborts.  The Cargo adapter
+ * calls its named capacity body; the Replenish adapter only uses the named
+ * wrapper's presence because the generic +0x260 answer already carries the
+ * wrapper's decision. */
+/* The real CAbilityCargoHold validator is 0x6F5823F0.  The old adapter used
+ * 0x6F4965D0, which is CAbilityAttack's +0x2FC body; on a Tree of War that
+ * made an Attack ability look like Cargo Hold and produced a false order.
+ * Keep the Attack address only as a documented negative marker. */
+#define DT_FN_CAPACITY_CARGO     0x6F5823F0u
+#define DT_FN_CAPACITY_ATTACK    0x6F4965D0u
+#define DT_FN_CAPACITY_CHECK     0x6F4968E0u
 #define DT_FN_CAPACITY_REPLENISH 0x6F3FE3F0u
+#define DT_FN_REPLENISH_WRAPPER  0x6F6261F0u
 #define DT_FN_SMART_LOCK        0x6F3774E0u
 #define DT_FN_SMART_UNLOCK      0x6F3760D0u
 #define DT_SMART_FLAG_GLOBAL    0x6FD707E8u
@@ -4385,6 +4401,66 @@ static uint32_t dt_unit_type_id(uint32_t unit)
     return wc3_rd32g(unit + 0x30u);
 }
 
+/* Target-side health fact for the one ambiguous smart-order answer.  The
+ * structure and mechanical bits are the documented CUnit flags used by the
+ * native repair branch; they decide whether life/max-life can distinguish
+ * repair from a plain move. */
+typedef struct {
+    int repairable;
+    int damage_known;
+    int damaged;
+    uint32_t life_bits;
+    uint32_t max_life_bits;
+} DtTargetHealth;
+
+static int dt_unit_state_value(CPU *c, uint32_t unit, uint32_t state,
+                               uint32_t *out_bits)
+{
+    if (!c || !unit || !out_bits) return 0;
+    const uint32_t out = dt_scratch_alloc();
+    if (!out) return 0;
+    const uint32_t args[2] = { out, state };
+    const uint32_t ret =
+        dt_call_thiscall(c, unit, DT_FN_UNIT_STATE, 2, args);
+    int ok = 0;
+    if (ret && dt_guest_readable(ret, 4u)) {
+        *out_bits = wc3_rd32g(ret);
+        ok = 1;
+    }
+    dt_scratch_free(out);
+    return ok;
+}
+
+static void dt_target_health(CPU *c, uint32_t unit, DtTargetHealth *out)
+{
+    if (out) memset(out, 0, sizeof *out);
+    if (!c || !unit || !out || !dt_guest_readable(unit, 0x24Cu)) return;
+
+    out->repairable =
+        (wc3_rd32g(unit + 0x5Cu) & DT_UNIT_STRUCTURE_FLAG) != 0u ||
+        (wc3_rd32g(unit + 0x248u) & DT_UNIT_MECHANICAL_FLAG) != 0u;
+    if (!out->repairable) return;
+
+    uint32_t life_bits = 0u;
+    uint32_t max_life_bits = 0u;
+    if (!dt_unit_state_value(c, unit, 0u, &life_bits) ||
+        !dt_unit_state_value(c, unit, 1u, &max_life_bits))
+        return;
+
+    union {
+        uint32_t u;
+        float f;
+    } life, max_life;
+    life.u = life_bits;
+    max_life.u = max_life_bits;
+    if (!(max_life.f > 0.0f) || !(life.f >= 0.0f)) return;
+
+    out->life_bits = life_bits;
+    out->max_life_bits = max_life_bits;
+    out->damage_known = 1;
+    out->damaged = life.f + 0.5f < max_life.f;
+}
+
 /* Smart-order probe context.  The target descriptor and the two globals are
  * read once per gesture and shared by the native branch query and the
  * ability walk.  The descriptor is guest memory owned by the scratch arena;
@@ -4652,33 +4728,64 @@ static int dt_native_smart_is_low(CPU *c, uint32_t selection,
     return 1;
 }
 
-/* Safety allowlist for the +0x2FC callee.  This does not classify the target:
- * it only refuses to call a slot whose body is not the lifted, validation-only
- * Cargo validator.  The decision still comes from the answer. */
+/* Safety allowlist for the +0x2FC callee.  This is a class check, not a
+ * target classification: 0x6F5823F0 belongs to CAbilityCargoHold, while
+ * 0x6F4965D0 belongs to CAbilityAttack.  The Attack body is validation-only
+ * too, but its capacity answer is not Cargo evidence.  The decision still
+ * comes from the answer after this class gate. */
 static int dt_cargo_validator_known(uint32_t validator)
 {
     return validator == DT_FN_CAPACITY_CARGO;
 }
 
+/* Safety allowlist for the Replenish ability's +0x2FC slot.  The Moon Well
+ * trace exposes 0x6F6261F0, a thin wrapper that resolves the smart order and
+ * calls the lifted C0/C1 Replenish validator.  The adapter does not call the
+ * wrapper a second time: the target's +0x260 query already ran it, and its
+ * answer is the generic unit answer.  This check only proves that the target
+ * really has the named Replenish adapter instead of an arbitrary ability. */
+static int dt_replenish_validator_known(uint32_t validator)
+{
+    return validator == DT_FN_REPLENISH_WRAPPER;
+}
+
 /*
- * Run one Cargo Hold query through the named validation-only +0x2FC body,
- * with the same lock/flag guard as the other native probes.  The body walks
- * its own capacity check before it can return raw 0; a sound source reaches
- * raw 0 even when the later order-context predicate rejects outside the
- * native dispatch.  A full/refused source returns 0xDD, and an explicit
- * accept returns 0x52.  The separate +0x268 order gate belongs to the
- * execution wrapper and is not a roomy/full signal: the device trace shows
- * it blocking on a roomy Burrow.
+ * Run one Cargo Hold capacity query through the validation-only cargo-list
+ * helper L_6F4968E0, guarded by the named +0x2FC Cargo Hold validator, with
+ * the same lock/flag guard as the other native probes.  The validator itself
+ * is not called: it is the class proof, and its execution wrapper can issue
+ * an order.  We call the list helper directly with the Cargo Hold ability as
+ * `this` and a scratch third argument so the real B80 out value is
+ * observable.  One call is enough; a second call would consume the cargo list
+ * and can change order refcounts.
  *
- * The Cargo Hold validator's early owner/order gate is reached only for the
- * smart order 0xD0003.  The native handler resolves the smart load to the
- * concrete load order 0xD000F (0x6F5FC5D5), and that branch skips the
- * smart-order gate and reaches the cargo path.  Ask the validator for that
- * resolved order.  No order is issued by this query.
+ * The returned value is the real 8E0 status.  An empty cargo list reaches
+ * 0xDD with out -1 (roomy); a full/refused source reaches 0x36 or 0xBC
+ * with out -1, and the unchecked fast path returns 0 with the selected slot
+ * value.  The validator's own 0x52/0xDD mapping is not used here because it
+ * collapses every nonzero capacity return to 0xDD.  The separate +0x268
+ * order gate belongs to the execution wrapper and is not a roomy/full
+ * signal: the device trace shows it blocking on a roomy Burrow.
+ *
+ * The validator entry is the allowlist for the ability slot.  No order is
+ * issued by this query; the resolved order is only diagnostic here.
  */
+#ifdef WC3_DT_TEST_HOOKS
+int wc3_dt_test_cargo_slot_calls;
+uint32_t wc3_dt_test_cargo_slot_target;
+uint32_t wc3_dt_test_cargo_slot_ret;
+uint32_t wc3_dt_test_cargo_slot_out;
+int wc3_dt_test_capacity_calls;
+uint32_t wc3_dt_test_capacity_source;
+uint32_t wc3_dt_test_capacity_this;
+uint32_t wc3_dt_test_capacity_ret;
+uint32_t wc3_dt_test_capacity_out;
+#endif
+
 static int dt_capacity_query_run(CPU *c, uint32_t ability,
                                  uint32_t validator, uint32_t order,
-                                 uint32_t source, uint32_t *result_out,
+                                 uint32_t source, uint32_t target,
+                                 uint32_t *result_out,
                                  Wc3DtCargoFacts *facts_out)
 {
     if (result_out) *result_out = UINT32_MAX;
@@ -4692,32 +4799,83 @@ static int dt_capacity_query_run(CPU *c, uint32_t ability,
     const uint32_t old_flag = wc3_rd32g(DT_SMART_FLAG_GLOBAL);
     wc3_wr32g(DT_SMART_FLAG_GLOBAL, 0u);
     (void)dt_call_thiscall(c, ability, DT_FN_SMART_LOCK, 0, NULL);
-    /* L_6F4965D0 signature: (order, source); ret 8 consumes two args. */
-    const uint32_t args[2] = { query_order, source };
-    const uint32_t raw_result =
-        dt_call_thiscall(c, ability, validator, 2, args);
-    uint32_t result = raw_result;
-
-    /* The named validator answers raw 0 for both a roomy and a full Burrow.
-     * Its own cargo-slot helper L_6F496B80 reports the selected free slot in
-     * its second (out) argument; 0xFFFFFFFF means no slot can be found.  A
-     * provisional adapter maps that out value onto the validator answer, but
-     * the captured full-Burrow device trace shows slot_out 0, so this is not
-     * a proven roomy/full discriminator.  Keep the mapping isolated here
-     * until a trace separates the two states. */
+    /* Run the validation-only cargo-list helper once.  The Cargo Hold
+     * ability is the query object; B80 walks its +0x2BC list.  Pass a
+     * scratch out pointer so the real slot result is observable without a
+     * second call.  Repeated calls would consume the cargo list and can
+     * change the order refcounts.
+     *
+     * B80 has an unchecked 0/0 fast path when the game's source-flag gate
+     * 0x6FCD52F0 is clear.  That path is not a capacity answer: both a
+     * roomy and a full non-empty cargo list can reach it.  The native order
+     * path runs the checked branch, so force the same branch for this one
+     * read-only query and restore the game's value immediately.  This is a
+     * guard around the single call, not a second query or a fallback. */
     uint32_t slot_ret = UINT32_MAX;
     uint32_t slot_out = UINT32_MAX;
     int slot_queried = 0;
+    const int cache_readable = dt_guest_readable(0x6FCD52F0u, 4u);
+    const uint32_t pre_cache = cache_readable ? wc3_rd32g(0x6FCD52F0u)
+                                              : 0xFFFFFFFFu;
+    const uint32_t pre_ability_lo =
+        dt_guest_readable(ability + 0x2BCu, 8u) ? wc3_rd32g(ability + 0x2BCu)
+                                                : 0xFFFFFFFFu;
+    const uint32_t pre_ability_hi =
+        dt_guest_readable(ability + 0x2BCu, 8u) ? wc3_rd32g(ability + 0x2C0u)
+                                                : 0xFFFFFFFFu;
+    const uint32_t pre_ability_mask =
+        dt_guest_readable(ability + 0x20u, 4u) ? wc3_rd32g(ability + 0x20u)
+                                               : 0xFFFFFFFFu;
+    const uint32_t pre_target_lo =
+        dt_guest_readable(target + 0x2BCu, 8u) ? wc3_rd32g(target + 0x2BCu)
+                                               : 0xFFFFFFFFu;
+    const uint32_t pre_target_hi =
+        dt_guest_readable(target + 0x2BCu, 8u) ? wc3_rd32g(target + 0x2C0u)
+                                               : 0xFFFFFFFFu;
+    const uint32_t pre_source_15c =
+        dt_guest_readable(source + 0x15Cu, 4u) ? wc3_rd32g(source + 0x15Cu)
+                                               : 0xFFFFFFFFu;
+    const uint32_t pre_source_158 =
+        dt_guest_readable(source + 0x158u, 4u) ? wc3_rd32g(source + 0x158u)
+                                               : 0xFFFFFFFFu;
+    const uint32_t pre_source_mask =
+        dt_guest_readable(source + 0x20u, 4u) ? wc3_rd32g(source + 0x20u)
+                                              : 0xFFFFFFFFu;
+    if (cache_readable) wc3_wr32g(0x6FCD52F0u, 1u);
     uint32_t scratch = dt_scratch_alloc();
-    if (scratch && hle_android_guest_ok(DT_FN_CARGO_SLOT, 4u)) {
-        wc3_wr32g(scratch, 0u);
-        uint32_t slot_args[2] = { source, scratch };
-        slot_ret = dt_call_thiscall(c, ability, DT_FN_CARGO_SLOT, 2,
-                                     slot_args);
+    if (scratch && hle_android_guest_ok(DT_FN_CAPACITY_CHECK, 4u)) {
+        wc3_wr32g(scratch, 0xFFFFFFFFu);
+        uint32_t slot_args[3] = { source, 1u, scratch };
+        /* The Cargo Hold ability is the query object; the target unit is
+         * never the query object.  The ability's +0x2BC list is the cargo
+         * list B80 walks. */
+        slot_ret = dt_call_thiscall(c, ability, DT_FN_CAPACITY_CHECK, 3,
+                                    slot_args);
         slot_out = wc3_rd32g(scratch);
         slot_queried = 1;
         dt_scratch_free(scratch);
     }
+    if (cache_readable) wc3_wr32g(0x6FCD52F0u, pre_cache);
+#ifdef WC3_DT_TEST_HOOKS
+    if (slot_queried) {
+        wc3_dt_test_cargo_slot_calls++;
+        wc3_dt_test_cargo_slot_target = source;
+        wc3_dt_test_cargo_slot_ret = slot_ret;
+        wc3_dt_test_cargo_slot_out = slot_out;
+        wc3_dt_test_capacity_calls++;
+        wc3_dt_test_capacity_source = source;
+        wc3_dt_test_capacity_this = ability;
+        wc3_dt_test_capacity_ret = slot_ret;
+        wc3_dt_test_capacity_out = slot_out;
+    }
+#endif
+
+    /* This is the actual L_6F4968E0 return.  Keep the real return instead of
+     * the validator's 0x52/0xDD mapping; that preserves the checked 0xDD/-1
+     * roomy shape and the full 0x36 or 0xBC shapes without inventing a
+     * second policy input. */
+    const uint32_t raw_result = slot_queried ? slot_ret : 0xDDu;
+    uint32_t result = raw_result;
 
     Wc3DtCargoFacts facts;
     memset(&facts, 0, sizeof facts);
@@ -4729,10 +4887,17 @@ static int dt_capacity_query_run(CPU *c, uint32_t ability,
     if (facts_out) *facts_out = facts;
 
     dt_log("capacity answer ability=%08X validator=%08X "
-           "order=%08X smart=%08X source=%08X answer=%08X "
-           "raw=%08X slot_ret=%08X slot_out=%08X slot_queried=%d",
-           ability, validator, query_order, order, source, result,
-           raw_result, slot_ret, slot_out, slot_queried);
+           "order=%08X smart=%08X source=%08X target=%08X answer=%08X "
+           "raw=%08X slot_ret=%08X slot_out=%08X slot_queried=%d "
+           "cache52F0=%08X cache_forced=%d ability_list=%08X/%08X "
+           "ability_mask=%08X target_list=%08X/%08X source_flags=%08X/%08X "
+           "source_mask=%08X",
+           ability, validator, query_order, order, source, target, result,
+           raw_result, slot_ret, slot_out, slot_queried,
+           pre_cache, cache_readable ? 1 : 0,
+           pre_ability_lo, pre_ability_hi, pre_ability_mask,
+           pre_target_lo, pre_target_hi, pre_source_15c, pre_source_158,
+           pre_source_mask);
 
     (void)dt_call_thiscall(c, ability, DT_FN_SMART_UNLOCK, 0, NULL);
     wc3_wr32g(DT_SMART_FLAG_GLOBAL, old_flag);
@@ -4741,32 +4906,35 @@ static int dt_capacity_query_run(CPU *c, uint32_t ability,
 }
 
 /*
- * Ask the target's own Cargo validator whether the selected source can be
- * loaded.  The generic +0x250/+0x260 validators answer 0xDD for a
+ * Walk the target's ability list once for both named execution adapters.
+ *
+ * Cargo: the generic +0x250/+0x260 validators answer 0xDD for a
  * target-initiated transport (an Orc Burrow) whether or not it has room; the
- * Cargo answer lives on ability vtable +0x2FC.  Walk the target's ability
- * list with the same native iterator the game uses and ask only the named
- * Cargo validator.  The ability list also contains unrelated +0x2FC slots;
- * calling those aborts.  No ability is selected by rawcode, class, vtable id
- * or building-vs-other: the allowlist is a callee safety check, and only the
+ * Cargo answer lives on ability vtable +0x2FC.  The adapter accepts only the
+ * real CAbilityCargoHold validator 0x6F5823F0 and asks the validation-only
+ * capacity helper.  CAbilityAttack's 0x6F4965D0 is not Cargo evidence.
+ *
+ * Replenish: the Moon Well exposes the named wrapper 0x6F6261F0 on its
+ * Replenish ability's +0x2FC slot.  The generic +0x260 query already ran that
+ * wrapper, so its answer is the target's unit answer.  This walk only proves
+ * that the target actually has the named adapter; it does not issue a second
+ * query and cannot change the unit answer.
+ *
+ * The ability list also contains unrelated +0x2FC slots; calling those
+ * aborts.  No ability is selected by rawcode, class, vtable id or
+ * building-vs-other: the allowlists are callee safety checks, and only the
  * native answer codes decide.
  *
  * The status is part of the contract:
- *   NOT_APPLICABLE - no named Cargo validator on this target;
- *   OK             - validator found and answered;
+ *   NOT_APPLICABLE - no named validator on this target;
+ *   OK             - validator found and its answer is available;
  *   FAILED         - validator found, but the query could not run.
  */
-static int dt_native_target_cargo_answer(CPU *c, uint32_t target_unit,
-                                         uint32_t source_unit,
-                                         uint32_t order,
-                                         uint32_t *answer_out,
-                                         Wc3DtAdapterStatus *status_out,
-                                         Wc3DtCargoFacts *facts_out)
+static int dt_native_target_specific_answers(
+    CPU *c, uint32_t target_unit, uint32_t source_unit, uint32_t order,
+    Wc3DtNativeTargetSnapshot *out)
 {
-    if (answer_out) *answer_out = UINT32_MAX;
-    if (facts_out) memset(facts_out, 0, sizeof *facts_out);
-    if (status_out) *status_out = WC3_DT_ADAPTER_NOT_APPLICABLE;
-    if (!c || !target_unit || !source_unit) return 0;
+    if (!c || !target_unit || !source_unit || !out) return 0;
     if (!dt_guest_readable(target_unit + 0x1DCu, 8u)) return 0;
 
     /* Same empty-list guard as the native target oracle: the two list words
@@ -4775,6 +4943,7 @@ static int dt_native_target_cargo_answer(CPU *c, uint32_t target_unit,
          wc3_rd32g(target_unit + 0x1E0u)) == 0xFFFFFFFFu)
         return 0;
 
+    int found = 0;
     uint32_t ability = dt_call_thiscall(c, target_unit + 0x1DCu,
                                         DT_FN_ABILITY_ITER, 0, NULL);
     for (int guard = 0; ability && guard < 64; guard++) {
@@ -4783,49 +4952,74 @@ static int dt_native_target_cargo_answer(CPU *c, uint32_t target_unit,
         if (dt_guest_readable(vt, 0x300u)) {
             const uint32_t target_type_fn = wc3_rd32g(vt + 0xA0u);
             const uint32_t validator = wc3_rd32g(vt + 0x2FCu);
-            const int known_validator = dt_cargo_validator_known(validator);
+            const int cargo_known = dt_cargo_validator_known(validator);
+            const int replenish_known = dt_replenish_validator_known(validator);
             uint32_t target_type = UINT32_MAX;
             if (target_type_fn && hle_android_guest_ok(target_type_fn, 4u))
                 target_type = dt_call_thiscall(c, ability, target_type_fn,
                                                0, NULL);
             if (target_type == 0u && validator) {
                 dt_log("cargo ability=%08X vt=%08X validator=%08X "
-                       "known=%d smart=%08X source=%08X",
-                       ability, vt, validator, known_validator, order,
-                       source_unit);
-                if (known_validator) {
+                       "known=%d replenish=%d smart=%08X source=%08X",
+                       ability, vt, validator, cargo_known, replenish_known,
+                       order, source_unit);
+                if (!cargo_known && validator == DT_FN_CAPACITY_ATTACK &&
+                    out->cargo_class == WC3_DT_CARGO_CLASS_UNKNOWN) {
+                    /* Trace the negative class; the policy never sees a
+                     * Cargo answer because cargo_status stays NOT_APPLICABLE. */
+                    out->cargo_class = WC3_DT_CARGO_CLASS_OTHER;
+                }
+                if (cargo_known &&
+                    out->cargo_status == WC3_DT_ADAPTER_NOT_APPLICABLE) {
                     if (!hle_android_guest_ok(validator, 4u)) {
-                        if (status_out)
-                            *status_out = WC3_DT_ADAPTER_FAILED;
-                        return 0;
+                        out->cargo_status = WC3_DT_ADAPTER_FAILED;
+                        return 1;
                     }
                     uint32_t answer = UINT32_MAX;
                     Wc3DtCargoFacts facts;
                     if (!dt_capacity_query_run(c, ability, validator, order,
-                                               source_unit, &answer,
-                                               &facts)) {
-                        if (status_out)
-                            *status_out = WC3_DT_ADAPTER_FAILED;
-                        return 0;
+                                               source_unit, target_unit,
+                                               &answer, &facts)) {
+                        out->cargo_status = WC3_DT_ADAPTER_FAILED;
+                        return 1;
                     }
-                    if (answer_out) *answer_out = answer;
-                    if (facts_out) *facts_out = facts;
-                    if (status_out) *status_out = WC3_DT_ADAPTER_OK;
-                    return 1;
+                    out->cargo_answer = answer;
+                    out->cargo_facts = facts;
+                    if (facts.queried) out->cargo_facts_present = 1;
+                    out->cargo_status = WC3_DT_ADAPTER_OK;
+                    out->cargo_class = WC3_DT_CARGO_CLASS_HOLD;
+                    found = 1;
+                } else if (replenish_known &&
+                           out->replenish_status ==
+                               WC3_DT_ADAPTER_NOT_APPLICABLE) {
+                    /* The target's +0x260 query already ran this ability's
+                     * +0x2FC wrapper.  Use that answer; do not call the
+                     * wrapper again.  A failed unit query stays UNKNOWN. */
+                    out->replenish_answer = out->unit_answer;
+                    out->replenish_status =
+                        out->unit_status == WC3_DT_ADAPTER_OK
+                            ? WC3_DT_ADAPTER_OK
+                            : WC3_DT_ADAPTER_FAILED;
+                    dt_log("replenish adapter ability=%08X validator=%08X "
+                           "unit_answer=%08X status=%d",
+                           ability, validator, out->unit_answer,
+                           (int)out->replenish_status);
+                    found = 1;
                 }
             }
         }
         ability = dt_call_thiscall(c, ability + 0x24u,
                                    DT_FN_ABILITY_ITER, 0, NULL);
     }
-    return 0;
+    return found;
 }
 
 /*
- * Fill one raw target snapshot.  Unit, descriptor and Cargo answers are kept
- * in separate fields.  The function never merges an accepted descriptor into
- * the unit answer: descriptor is capability evidence, Cargo is the named
- * specific execution adapter, and only Cargo/unit execution can lift LOW.
+ * Fill one raw target snapshot.  Unit, descriptor, Cargo and Replenish answers
+ * are kept in separate fields.  The function never merges an accepted
+ * descriptor into the unit answer: descriptor is capability evidence, Cargo
+ * and Replenish are named specific execution adapters, and only their
+ * execution answers (or a generic unit execution accept) can lift LOW.
  */
 static int dt_native_target_snapshot(
     CPU *c, uint32_t target_unit, uint32_t source_unit, uint32_t player_id,
@@ -4837,9 +5031,11 @@ static int dt_native_target_snapshot(
         out->unit_status = WC3_DT_ADAPTER_NOT_APPLICABLE;
         out->descriptor_status = WC3_DT_ADAPTER_NOT_APPLICABLE;
         out->cargo_status = WC3_DT_ADAPTER_NOT_APPLICABLE;
+        out->replenish_status = WC3_DT_ADAPTER_NOT_APPLICABLE;
         out->unit_answer = UINT32_MAX;
         out->descriptor_answer = UINT32_MAX;
         out->cargo_answer = UINT32_MAX;
+        out->replenish_answer = UINT32_MAX;
     }
     if (!c || !target_unit || !source_unit || !out) return 0;
     if (!dt_guest_readable(source_unit, 0x60u)) return 0;
@@ -4881,33 +5077,25 @@ static int dt_native_target_snapshot(
     out->unit_answer = unit_answer;
     out->unit_flag = unit_flag;
 
-    /* Cargo (+0x2FC): specific execution evidence.  Applicability is the
-     * presence of the named validator, not a pair of generic answers and not
-     * capacity_ok. */
-    uint32_t cargo_answer = UINT32_MAX;
-    Wc3DtAdapterStatus cargo_status = WC3_DT_ADAPTER_NOT_APPLICABLE;
-    Wc3DtCargoFacts cargo_facts;
-    memset(&cargo_facts, 0, sizeof cargo_facts);
-    const int cargo_ok = dt_native_target_cargo_answer(
-        c, target_unit, source_unit, order, &cargo_answer, &cargo_status,
-        &cargo_facts);
-    out->cargo_status = cargo_status;
-    out->cargo_answer = cargo_answer;
-    if (cargo_ok) out->cargo_facts = cargo_facts;
-    if (cargo_ok && cargo_facts.queried)
-        out->cargo_facts_present = 1;
+    /* Cargo and Replenish (+0x2FC): specific execution evidence.
+     * Applicability is the presence of the named validator, not a pair of
+     * generic answers and not capacity_ok. */
+    (void)dt_native_target_specific_answers(
+        c, target_unit, source_unit, order, out);
 
     dt_log("target-native target=%08X source=%08X order=%08X player=%u "
            "selection_result=%08X unit_status=%d unit_answer=%08X "
            "unit_flag=%u descriptor_status=%d descriptor_answer=%08X "
            "cargo_status=%d cargo_answer=%08X cargo_raw=%08X "
-           "cargo_slot_ret=%08X cargo_slot_out=%08X cargo_slot_queried=%d",
+           "cargo_slot_ret=%08X cargo_slot_out=%08X cargo_slot_queried=%d "
+           "replenish_status=%d replenish_answer=%08X",
            target_unit, source_unit, order, player_id, selection_result,
            (int)out->unit_status, out->unit_answer, out->unit_flag,
            (int)out->descriptor_status, out->descriptor_answer,
            (int)out->cargo_status, out->cargo_answer,
            out->cargo_facts.raw, out->cargo_facts.slot_ret,
-           out->cargo_facts.slot_out, out->cargo_facts.queried);
+           out->cargo_facts.slot_out, out->cargo_facts.queried,
+           (int)out->replenish_status, out->replenish_answer);
     return 1;
 }
 
@@ -4971,8 +5159,28 @@ static Wc3DtDecision dt_smart_decide(
     selection_snapshot.move = answer.move;
     selection_snapshot.rally = answer.rally;
     selection_snapshot.patrol = answer.patrol;
+
+    /* Ask for target health only on the shared 0/0 + move-0 answer.  Other
+     * answers are already unambiguous and must not pay for two guest vtable
+     * calls. */
+    DtTargetHealth target_health;
+    memset(&target_health, 0, sizeof target_health);
+    const int health_needed =
+        ok && answer.result == 0u && answer.flag == 0u &&
+        answer.concrete_queried && answer.concrete_ok &&
+        answer.move == 0u;
+    if (health_needed) {
+        dt_target_health(c, target_unit, &target_health);
+        dt_log("smart target health repairable=%d damage_known=%d "
+               "damaged=%d life=%08X max_life=%08X",
+               target_health.repairable, target_health.damage_known,
+               target_health.damaged, target_health.life_bits,
+               target_health.max_life_bits);
+    }
     const Wc3DtSelectionVerdict selection_verdict =
-        wc3_dt_selection_verdict(&selection_snapshot);
+        wc3_dt_selection_verdict_with_target(
+            &selection_snapshot, target_health.repairable,
+            target_health.damage_known, target_health.damaged);
 
     const int ambiguous_high =
         ok && wc3_dt_native_smart_is_ambiguous_high(answer.result,
@@ -5004,7 +5212,8 @@ static Wc3DtDecision dt_smart_decide(
 
     dt_log("smart decision selection=%08X primary=%08X target=%08X "
            "query_ok=%d result=%08X flag=%u concrete_ok=%d low=%d "
-           "ambiguous=%d selection_verdict=%d target_attempted=%d "
+           "ambiguous=%d target_repairable=%d target_damage_known=%d "
+           "target_damaged=%d selection_verdict=%d target_attempted=%d "
            "unit_status=%d unit_answer=%08X descriptor_status=%d "
            "descriptor_answer=%08X cargo_status=%d cargo_answer=%08X "
            "cargo_raw=%08X cargo_slot_ret=%08X cargo_slot_out=%08X "
@@ -5012,13 +5221,14 @@ static Wc3DtDecision dt_smart_decide(
            "tap=%d long=%d",
            selection_id, selection->primary, target_unit, ok, answer.result,
            answer.flag, answer.concrete_ok, answer.low, ambiguous_high,
-           (int)selection_verdict, target.attempted, (int)target.unit_status,
-           target.unit_answer, (int)target.descriptor_status,
-           target.descriptor_answer, (int)target.cargo_status,
-           target.cargo_answer, target.cargo_facts.raw,
-           target.cargo_facts.slot_ret, target.cargo_facts.slot_out,
-           target.cargo_facts.queried, (int)target_verdict,
-           dt_priority_name(decision.priority),
+           target_health.repairable, target_health.damage_known,
+           target_health.damaged, (int)selection_verdict, target.attempted,
+           (int)target.unit_status, target.unit_answer,
+           (int)target.descriptor_status, target.descriptor_answer,
+           (int)target.cargo_status, target.cargo_answer,
+           target.cargo_facts.raw, target.cargo_facts.slot_ret,
+           target.cargo_facts.slot_out, target.cargo_facts.queried,
+           (int)target_verdict, dt_priority_name(decision.priority),
            dt_reason_name(decision.reason), (int)decision.tap_action,
            (int)decision.long_action);
     dt_smart_probe_end(&probe);

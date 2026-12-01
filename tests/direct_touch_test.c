@@ -835,6 +835,18 @@ static void test_smart_selection_verdict(void)
     snapshot.patrol = 0xDDu;
     assert(wc3_dt_selection_verdict(&snapshot) == WC3_DT_SELECTION_HIGH);
 
+    /* A healthy repairable target cannot need repair; the same 0/0 + move-0
+     * answer is the ordinary move and must select.  Damaged, unknown-health
+     * and non-repairable targets stay on the conservative ability path. */
+    assert(wc3_dt_selection_verdict_with_target(
+               &snapshot, 1, 1, 0) == WC3_DT_SELECTION_LOW);
+    assert(wc3_dt_selection_verdict_with_target(
+               &snapshot, 1, 1, 1) == WC3_DT_SELECTION_HIGH);
+    assert(wc3_dt_selection_verdict_with_target(
+               &snapshot, 1, 0, 0) == WC3_DT_SELECTION_HIGH);
+    assert(wc3_dt_selection_verdict_with_target(
+               &snapshot, 0, 1, 0) == WC3_DT_SELECTION_HIGH);
+
     /* On the unit path the concrete accept is authoritative LOW. */
     snapshot.flag = 1u;
     assert(wc3_dt_selection_verdict(&snapshot) == WC3_DT_SELECTION_LOW);
@@ -1389,18 +1401,56 @@ static void test_burrow_full_and_validated_empty(void)
                    WC3_DT_ACTION_SMART_ORDER,
                    WC3_DT_ACTION_NATIVE_LEFT);
 
-    /* Roomy Burrow per DIRECT_TOUCH_TARGET_ACTION_GESTURE_SYSTEM §14: the
-     * named validator answers raw 0 on the resolved load branch even though
-     * unit/descriptor are 0xDD.  That is the execution accept: tap orders. */
+    /* Roomy Burrow: the real L_6F4968E0 capacity check returns 0xDD and
+     * writes -1 to its out argument; raw and slot_ret are the same one-call
+     * return, and that is the execution accept. */
+    snapshot.cargo_status = WC3_DT_ADAPTER_OK;
     snapshot.cargo_answer = 0u;
+    snapshot.cargo_facts_present = 1;
+    snapshot.cargo_facts.queried = 1;
+    snapshot.cargo_facts.raw = 0xDDu;
+    snapshot.cargo_facts.slot_ret = 0xDDu;
+    snapshot.cargo_facts.slot_out = 0xFFFFFFFFu;
     verdict = wc3_dt_target_verdict(0xDCu, &snapshot);
     assert(verdict == WC3_DT_TARGET_ACCEPT_EXECUTION);
     decision = wc3_dt_gesture_decision(
         1, WC3_DT_SELECTION_LOW, verdict, WC3_DT_FIELD_TARGET_UNIT);
-    check_decision("burrow-cargo-raw-zero-room", decision,
+    check_decision("burrow-cargo-raw-dd-room", decision,
                    WC3_DT_PRIORITY_HIGH, WC3_DT_REASON_TARGET_ACTION,
                    WC3_DT_ACTION_SMART_ORDER,
                    WC3_DT_ACTION_NATIVE_LEFT);
+
+    /* Full Burrow: the checked capacity path returns 0x36/-1 and must
+     * select, matching the real full-transport shape. */
+    snapshot.cargo_facts.raw = 0x36u;
+    snapshot.cargo_facts.slot_ret = 0x36u;
+    verdict = wc3_dt_target_verdict(0xDCu, &snapshot);
+    assert(verdict == WC3_DT_TARGET_REFUSE);
+    decision = wc3_dt_gesture_decision(
+        1, WC3_DT_SELECTION_LOW, verdict, WC3_DT_FIELD_TARGET_UNIT);
+    check_decision("burrow-cargo-raw-36-full", decision,
+                   WC3_DT_PRIORITY_LOW, WC3_DT_REASON_LOW_ORDER,
+                   WC3_DT_ACTION_NATIVE_LEFT,
+                   WC3_DT_ACTION_SMART_ORDER);
+
+    /* 0xBC/-1 is the other full-transport refusal. */
+    snapshot.cargo_facts.raw = 0xBCu;
+    snapshot.cargo_facts.slot_ret = 0xBCu;
+    verdict = wc3_dt_target_verdict(0xDCu, &snapshot);
+    assert(verdict == WC3_DT_TARGET_REFUSE);
+
+    /* The live empty Burrow takes the queried fast path L_6F496D0E and
+     * returns 0/0.  With the fullness requirement retired, that ambiguous
+     * result is accepted so the tap can order the load.  A checked 0/-1
+     * row is not a real B80 shape and stays a refusal. */
+    snapshot.cargo_facts.raw = 0u;
+    snapshot.cargo_facts.slot_ret = 0u;
+    snapshot.cargo_facts.slot_out = 0u;
+    verdict = wc3_dt_target_verdict(0xDCu, &snapshot);
+    assert(verdict == WC3_DT_TARGET_ACCEPT_EXECUTION);
+    snapshot.cargo_facts.slot_out = 0xFFFFFFFFu;
+    verdict = wc3_dt_target_verdict(0xDCu, &snapshot);
+    assert(verdict == WC3_DT_TARGET_REFUSE);
 }
 
 static void test_selection_can_order(void)

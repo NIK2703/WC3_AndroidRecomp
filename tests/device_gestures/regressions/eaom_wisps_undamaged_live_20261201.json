@@ -1,0 +1,51 @@
+{
+  "schema": "wc3.dt.action_scenario.v1",
+  "id": "eaom_wisps_undamaged_live_20261201",
+  "expected": {
+    "priority": "LOW",
+    "tap": "SELECT",
+    "long": "ORDER"
+  },
+  "observed": {
+    "priority": "HIGH",
+    "tap": "ORDER",
+    "long": "SELECT"
+  },
+  "provenance": {
+    "kind": "device",
+    "complete": true,
+    "missing": [],
+    "required_facts": [
+      "cargo_raw",
+      "cargo_slot_ret",
+      "cargo_slot_out",
+      "cargo_slot_queried"
+    ],
+    "trace_excerpt": "traces/eaom_wisps_undamaged_live_20261201.txt",
+    "trace_excerpt_sha256": "30a1e638b49afae0caa64b7bd84946a6ba8ce0b50cf5f0a36bc0f68167a124ef",
+    "source_trace": "build/device_dt_trace_eaom_health_20261201.txt",
+    "source_sha256": "326fd343423de433eeb1027a8c3033c28ea22fed45cb62904e9478a088abc183",
+    "source_lines": [2868, 2871, 2872, 2878, 2879, 2882, 2883, 2884],
+    "app_sha256": "3aa1197b5bc68e3b09e35fe308070b2b0584182ddcfed1f697b5a14cef998f14"
+  },
+  "evidence": {
+    "controlled": 1,
+    "selection": "LOW",
+    "selection_result": 220,
+    "target_kind": "UNIT",
+    "unit_status": "OK",
+    "unit_answer": 0,
+    "unit_flag": 0,
+    "descriptor_status": "OK",
+    "descriptor_answer": 0,
+    "cargo_status": "OK",
+    "cargo_answer": 0,
+    "cargo_class": "OTHER",
+    "cargo_raw": 0,
+    "cargo_slot_ret": 0,
+    "cargo_slot_out": 0,
+    "cargo_slot_queried": 1,
+    "replenish_status": "NOT_APPLICABLE",
+    "replenish_answer": 4294967295
+  }
+}

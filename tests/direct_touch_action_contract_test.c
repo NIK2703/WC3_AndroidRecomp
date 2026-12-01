@@ -70,15 +70,38 @@ static void test_cargo_fact_mapping(void)
 {
     Wc3DtCargoFacts facts = {1, 0u, 0u, 0u};
     CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0u,
-          "raw 0 with slot 0 must remain raw 0");
+          "the queried raw-zero fast path must accept without a fullness "
+          "discriminator");
     facts.slot_out = 0xFFFFFFFFu;
     CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0xDDu,
-          "raw 0 with explicit no-slot must map to 0xDD");
-    /* The provenance flag does not change the legacy fallback; it only says
-     * whether the slot helper actually ran. */
+          "raw 0 with the checked 0/-1 result is not a real B80 shape "
+          "and must refuse");
+    facts.raw = 0u;
+    facts.slot_ret = 0xDDu;
+    CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0xDDu,
+          "raw and slot_ret must be the same one-call return; a checked "
+          "0xDD out cannot excuse a raw 0");
+    facts.raw = 0xDDu;
+    facts.slot_ret = 0xDDu;
+    CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0u,
+          "the real 0xDD/-1 roomy result must accept");
+    facts.raw = 0x36u;
+    facts.slot_ret = 0x36u;
+    CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0xDDu,
+          "the checked 0x36/-1 full result must refuse");
+    facts.raw = 0xBCu;
+    facts.slot_ret = 0xBCu;
+    CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0xDDu,
+          "the checked 0xBC/-1 full result must refuse");
+    facts.raw = 1u;
+    facts.slot_ret = 1u;
+    CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0xDDu,
+          "an unexpected checked result must refuse");
+    facts.raw = 0u;
+    facts.slot_ret = 0u;
     facts.queried = 0;
     CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0xDDu,
-          "legacy unqueried fallback must remain 0xDD for raw 0");
+          "unqueried raw 0 cannot prove a checked slot");
     facts.queried = 1;
     facts.raw = 0x52u;
     facts.slot_out = 0u;
@@ -86,7 +109,9 @@ static void test_cargo_fact_mapping(void)
           "explicit accept must pass through");
 
     /* A mapped cargo_answer is trace output, not policy input, when raw
-     * facts are present.  Raw 0/slot 0 must override a stale 0xDD answer. */
+     * facts are present.  The queried 0/0 fast path is accepted under the
+     * retired-fullness scope; the real 0xDD/-1 roomy result also accepts,
+     * and the checked full results must refuse. */
     Wc3DtNativeTargetSnapshot snapshot;
     memset(&snapshot, 0, sizeof snapshot);
     snapshot.attempted = 1;
@@ -95,10 +120,28 @@ static void test_cargo_fact_mapping(void)
     snapshot.cargo_facts_present = 1;
     snapshot.cargo_facts.queried = 1;
     snapshot.cargo_facts.raw = 0u;
+    snapshot.cargo_facts.slot_ret = 0u;
     snapshot.cargo_facts.slot_out = 0u;
     CHECK(wc3_dt_target_verdict(0xDCu, &snapshot) ==
               WC3_DT_TARGET_ACCEPT_EXECUTION,
-          "raw cargo facts must override a stale mapped cargo_answer");
+          "queried raw-zero cargo facts must be accepted and ignore the "
+          "stale mapped answer");
+    snapshot.cargo_facts.raw = 0xDDu;
+    snapshot.cargo_facts.slot_ret = 0xDDu;
+    snapshot.cargo_facts.slot_out = 0xFFFFFFFFu;
+    CHECK(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+              WC3_DT_TARGET_ACCEPT_EXECUTION,
+          "checked 0xDD/-1 roomy cargo facts must override a stale refusal");
+    snapshot.cargo_facts.raw = 0x36u;
+    snapshot.cargo_facts.slot_ret = 0x36u;
+    CHECK(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+              WC3_DT_TARGET_REFUSE,
+          "checked 0x36/-1 full cargo facts must refuse");
+    snapshot.cargo_facts.raw = 0xBCu;
+    snapshot.cargo_facts.slot_ret = 0xBCu;
+    CHECK(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+              WC3_DT_TARGET_REFUSE,
+          "checked 0xBC/-1 full cargo facts must refuse");
 }
 
 typedef struct {
@@ -240,10 +283,13 @@ static int same_evidence(const DtActionScenario *a,
            a->target.descriptor_status == b->target.descriptor_status &&
            a->target.descriptor_answer == b->target.descriptor_answer &&
            a->target.cargo_status == b->target.cargo_status &&
-           a->target.cargo_answer == b->target.cargo_answer &&
+           /* cargo_answer is derived policy output, not device evidence;
+            * comparing it would hide collisions in the raw/slot facts. */
            a->target.cargo_facts_present == b->target.cargo_facts_present &&
            a->target.cargo_facts.queried == b->target.cargo_facts.queried &&
            a->target.cargo_facts.raw == b->target.cargo_facts.raw &&
+           a->target.cargo_facts.slot_ret ==
+               b->target.cargo_facts.slot_ret &&
            a->target.cargo_facts.slot_out ==
                b->target.cargo_facts.slot_out;
 }
