@@ -442,22 +442,34 @@ static void scene_source_answer(Scene *s, uint32_t answer, uint32_t flag)
 
 /* Scenarios must not duplicate the executor's composition.  Both helpers
  * build the same Wc3DtTargetAnswer snapshot and call the shared pure rules. */
-static Wc3DtTargetAnswer cargo_target(uint32_t raw_answer,
-                                      uint32_t slot_ret,
-                                      uint32_t slot_out)
+static Wc3DtTargetAnswer cargo_target_split(uint32_t target_answer,
+                                            uint32_t raw_answer,
+                                            uint32_t slot_ret,
+                                            uint32_t slot_out)
 {
     Wc3DtTargetAnswer target;
     memset(&target, 0, sizeof target);
     target.attempted = 1;
     target.query_ok = 1;
-    target.answer = raw_answer;
-    target.capacity_ok = 1;
-    Wc3DtCargoFacts facts = { 1, raw_answer, slot_ret, slot_out };
+    target.answer = target_answer;
+    Wc3DtCargoFacts facts = {
+        .queried = 1,
+        .raw = raw_answer,
+        .slot_ret = slot_ret,
+        .slot_out = slot_out,
+    };
     target.cargo_facts = facts;
     target.cargo_facts_present = 1;
     target.capacity_answer = wc3_dt_cargo_answer_from_facts(&facts);
     target.capacity_ok = target.capacity_answer != UINT32_MAX;
     return target;
+}
+
+static Wc3DtTargetAnswer cargo_target(uint32_t raw_answer,
+                                      uint32_t slot_ret,
+                                      uint32_t slot_out)
+{
+    return cargo_target_split(raw_answer, raw_answer, slot_ret, slot_out);
 }
 
 static int cargo_accepts(int selection_ok, int selection_low,
@@ -620,6 +632,18 @@ static void scene_cargo_hold(Scene *s)
     dt_lifted_source_list = s->source + 0x1DCu;
     dt_lifted_source_ability = 0u;
     dt_lifted_ability_list = s->ability + 0x24u;
+
+    /* Native accept metadata from the live empty-Burrow trace: the Cargo
+     * ability mask contains 0x80000, the selected source has no full or
+     * alternate flag, and the source-flag gate is forced checked.  With the
+     * empty-list sentinel from scene_init this reaches B80's C59 -> D0E
+     * path, producing raw=0, slot_ret=0, slot_out=0.  That is the only
+     * accepted L_6F4968E0 shape; 0xDD/-1 is a refusal. */
+    wr32(s->ability + 0x20u, 0x80090u);
+    wr32(s->target + 0x20u, 0x80090u);
+    wr32(s->source + 0x15Cu, 0u);
+    wr32(s->source + 0x158u, 0u);
+    wr32(0x6FCD52F0u, 1u);
 }
 
 /*
@@ -990,14 +1014,16 @@ static void scenario_live_target(const char *name,
     target.target_descriptor_ok = target_descriptor_answer != UINT32_MAX;
     target.target_descriptor_answer = target_descriptor_answer;
     /* The production Cargo adapter consumes the one 8E0 return as both raw
-     * and slot_ret.  An empty cargo list reaches 0xDD/-1 and accepts; the
-     * queried raw-zero fast path also accepts under the retired-fullness
-     * scope; a checked full transport reaches 0x36/-1 or 0xBC/-1 and
-     * refuses.  Use the same pure function as production instead of a
-     * second copy of the rule. */
+     * and slot_ret.  The live empty-Burrow accept is raw=0, slot_ret=0,
+     * slot_out=0.  The checked 0xDD/-1 shape is a native refusal (including
+     * the airship tap), and a full transport reaches 0x36/-1 or 0xBC/-1.
+     * Use the same pure function as production instead of a second copy of
+     * the rule. */
     Wc3DtCargoFacts cargo_facts = {
-        1, capacity_answer, dt_lifted_cargo_slot_ret,
-        dt_lifted_cargo_slot_answer
+        .queried = 1,
+        .raw = capacity_answer,
+        .slot_ret = dt_lifted_cargo_slot_ret,
+        .slot_out = dt_lifted_cargo_slot_answer,
     };
     target.cargo_facts_present = 1;
     target.cargo_facts = cargo_facts;
@@ -1677,7 +1703,8 @@ static void scenario_cargo_reject(const char *name, uint32_t owner_check_answer)
           "%s cargo unknown dispatch %08X", name, dt_lifted_unknown_target);
 }
 
-/* Empty cargo list: the real 8E0 returns 0xDD/-1, the roomy accept shape. */
+/* Empty cargo list: the real 8E0 returns the raw-zero selected-slot accept.
+ * The owner-check answer is not consumed by the direct capacity call. */
 static void scenario_cargo_order_refused(uint32_t owner_check_answer)
 {
     Scene s;
@@ -1691,10 +1718,10 @@ static void scenario_cargo_order_refused(uint32_t owner_check_answer)
     uint32_t slot_ret = 0, slot_out = 0;
     const int cap_ok = run_capacity_check(&s, s.source, &slot_ret, &slot_out);
     CHECK(cap_ok, "cargo_order_refused capacity check failed");
-    CHECK(slot_ret == 0xDDu,
-          "cargo_order_refused capacity ret=%08X, want 000000DD", slot_ret);
-    CHECK(slot_out == 0xFFFFFFFFu,
-          "cargo_order_refused capacity out=%08X, want FFFFFFFF", slot_out);
+    CHECK(slot_ret == 0u,
+          "cargo_order_refused capacity ret=%08X, want 00000000", slot_ret);
+    CHECK(slot_out == 0u,
+          "cargo_order_refused capacity out=%08X, want 00000000", slot_out);
     const Wc3DtSmartPriority priority = decide_from_cargo(
         1, 1, 0, slot_ret, slot_ret, slot_out);
     const Wc3DtUnitGesturePolicy policy =
@@ -1737,19 +1764,24 @@ static void scenario_cargo_hero_room(void)
     uint32_t slot_ret = 0, slot_out = 0;
     const int cap_ok = run_capacity_check(&s, s.hero, &slot_ret, &slot_out);
     CHECK(cap_ok, "cargo_hero_room capacity check failed");
-    CHECK(slot_ret == 0xDDu,
-          "cargo_hero_room capacity ret=%08X, want 000000DD", slot_ret);
-    CHECK(slot_out == 0xFFFFFFFFu,
-          "cargo_hero_room capacity out=%08X, want FFFFFFFF", slot_out);
-    const Wc3DtSmartPriority priority = decide_from_cargo(
-        1, 1, 0, answer, slot_ret, slot_out);
+    CHECK(slot_ret == 0u,
+          "cargo_hero_room capacity ret=%08X, want 00000000", slot_ret);
+    CHECK(slot_out == 0u,
+          "cargo_hero_room capacity out=%08X, want 00000000", slot_out);
+    /* The validator maps the real 8E0 raw-zero accept to 0x52.  Keep that
+     * target answer separate from the raw capacity facts: passing 0x52 as a
+     * fake L_6F4968E0 return would not model the native path. */
+    const Wc3DtTargetAnswer target =
+        cargo_target_split(answer, slot_ret, slot_ret, slot_out);
+    const Wc3DtSmartPriority priority = wc3_dt_smart_decide_policy(
+        1, 1, 0, &target);
     const Wc3DtUnitGesturePolicy policy =
         wc3_dt_unit_gesture_policy(1, priority);
 
     print_row("cargo_hero_room", 0, 0, 0, 1, answer, ok, priority, policy);
     CHECK(ok, "cargo_hero_room validator call failed");
-    CHECK(answer == 0xDDu,
-          "cargo_hero_room answer=%08X, want 000000DD", answer);
+    CHECK(answer == 0x52u,
+          "cargo_hero_room answer=%08X, want 00000052", answer);
     CHECK(dt_lifted_owner_check_calls == 1,
           "cargo_hero_room order/owner check calls=%d, want 1",
           dt_lifted_owner_check_calls);
@@ -1824,16 +1856,20 @@ static void scenario_burrow(const char *name, int full,
     uint32_t slot_ret = 0, slot_out = 0;
     const int cap_ok = run_capacity_check(&s, s.source, &slot_ret, &slot_out);
     CHECK(cap_ok, "%s capacity check failed", name);
-    CHECK(slot_ret == (full ? 0x36u : 0xDDu),
+    CHECK(slot_ret == (full ? 0x36u : 0u),
           "%s capacity ret=%08X, want %08X", name, slot_ret,
-          full ? 0x36u : 0xDDu);
-    CHECK(slot_out == 0xFFFFFFFFu,
-          "%s capacity out=%08X, want FFFFFFFF", name, slot_out);
+          full ? 0x36u : 0u);
+    CHECK(slot_out == (full ? 0xFFFFFFFFu : 0u),
+          "%s capacity out=%08X, want %08X", name, slot_out,
+          full ? 0xFFFFFFFFu : 0u);
 
-    const int accepts = cargo_accepts(sel_ok, low, sel, tgt,
-                                      slot_ret, slot_out);
+    /* The target-oracle answer is the validator's 0x52/0xDD result; the
+     * capacity facts are the separate 8E0 return.  Do not feed the validator
+     * answer back in as if it were the raw capacity result. */
+    const int accepts = cargo_accepts(sel_ok, low, sel,
+                                      slot_ret, slot_ret, slot_out);
     const Wc3DtSmartPriority priority = decide_from_cargo(
-        sel_ok, low, sel, tgt, slot_ret, slot_out);
+        sel_ok, low, sel, slot_ret, slot_ret, slot_out);
     const Wc3DtUnitGesturePolicy policy =
         wc3_dt_unit_gesture_policy(1, priority);
 
@@ -1968,6 +2004,12 @@ static void scenario_cargo_alternate_orders(void)
         Scene s;
         if (scene_init(&s)) {
             scene_cargo_hold(&s);
+            /* This probe asserts the alternate order's refusal return.  Keep
+             * the Cargo ability mask clear so the real 8E0 returns 0xDD/-1;
+             * the live accept mask would turn the entry answer into 0x52 and
+             * walk an order-page path this fixture does not curate. */
+            wr32(s.ability + 0x20u, 0u);
+            wr32(s.target + 0x20u, 0u);
             const uint32_t order = 0xD000Fu;
             dt_lifted_owner_check_answer = 0u;
             dt_lifted_loadable_answer = 0u;
@@ -2027,12 +2069,12 @@ static void scenario_cargo_alternate_orders(void)
 
 /*
  * The live device trace shows cache52F0 == 0, where B80 skips its
- * source-flag helpers.  An empty cargo list reaches 0xDD/-1; a non-empty
- * selected slot takes the unchecked 0/0 fast path.  The live empty-Burrow
- * capture also took that fast path, so the retired-fullness policy accepts
- * raw zero and lifts it to HIGH.  This runs the real 8E0 -> B80 body with
- * the ability as `this`; it is not a second policy and does not substitute
- * a fixture for a device tap.
+ * source-flag helpers.  With the live ability mask 0x80090 and the empty
+ * list sentinel, both the empty and selected-slot unchecked paths write
+ * raw=0 and slot_out=0.  That is the only accepted shape; 0xDD/-1 is a
+ * native refusal.  This runs the real 8E0 -> B80 body with the ability as
+ * `this`; it is not a second policy and does not substitute a fixture for a
+ * device tap.
  */
 static void scenario_cache0_shapes(void)
 {
@@ -2044,9 +2086,8 @@ static void scenario_cache0_shapes(void)
         wr32(0x6FCD52F0u, 0u);
         const int ok = run_capacity_check(&empty, empty.source, &ret, &out);
         CHECK(ok, "cache0 empty capacity check failed");
-        CHECK(ret == 0xDDu, "cache0 empty ret=%08X, want 000000DD", ret);
-        CHECK(out == 0xFFFFFFFFu,
-              "cache0 empty out=%08X, want FFFFFFFF", out);
+        CHECK(ret == 0u, "cache0 empty ret=%08X, want 00000000", ret);
+        CHECK(out == 0u, "cache0 empty out=%08X, want 00000000", out);
         CHECK(cargo_accepts(1, 1, 0xDCu, ret, ret, out),
               "cache0 empty must accept");
         CHECK(decide_from_cargo(1, 1, 0xDCu, ret, ret, out) ==
@@ -2115,16 +2156,16 @@ int main(void)
                          WC3_DT_SMART_LOW,
                          WC3_DT_INTENT_SELECT_UNIT,
                          WC3_DT_INTENT_ORDER_UNIT);
-    g_slot_next = 0xFFFFFFFFu;
-    g_slot_ret_next = 0xDDu;
-    scenario_live_target("burrow_peon_empty_live", 0xDDu, 0xDDu, 0xDDu,
+    g_slot_next = 0u;
+    g_slot_ret_next = 0u;
+    scenario_live_target("burrow_peon_empty_live", 0xDDu, 0xDDu, 0u,
                          WC3_DT_SMART_HIGH,
                          WC3_DT_INTENT_ORDER_UNIT,
                          WC3_DT_INTENT_SELECT_UNIT);
-    /* Room and empty both reach the native 0xDD/-1 no-slot result. */
-    g_slot_next = 0xFFFFFFFFu;
-    g_slot_ret_next = 0xDDu;
-    scenario_live_target("burrow_peon_room_live", 0xDDu, 0xDDu, 0xDDu,
+    /* Room and empty both reach the live raw-zero selected-slot accept. */
+    g_slot_next = 0u;
+    g_slot_ret_next = 0u;
+    scenario_live_target("burrow_peon_room_live", 0xDDu, 0xDDu, 0u,
                          WC3_DT_SMART_HIGH,
                          WC3_DT_INTENT_ORDER_UNIT,
                          WC3_DT_INTENT_SELECT_UNIT);
@@ -2221,7 +2262,7 @@ int main(void)
         /* Orc Burrow: the same Cargo Hold entry and validator load a Peon
          * into a friendly building.  The accepted path runs end to end; a
          * full burrow and a refused order are native refusals. */
-        scenario_burrow("burrow_peon_load", 0, 0u, 0xDDu,
+        scenario_burrow("burrow_peon_load", 0, 0u, 0x52u,
                         WC3_DT_SMART_HIGH,
                         WC3_DT_INTENT_ORDER_UNIT,
                         WC3_DT_INTENT_SELECT_UNIT);

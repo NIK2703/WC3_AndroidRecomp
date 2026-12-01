@@ -68,7 +68,12 @@ static void failf(const char *fmt, ...)
 
 static void test_cargo_fact_mapping(void)
 {
-    Wc3DtCargoFacts facts = {1, 0u, 0u, 0u};
+    Wc3DtCargoFacts facts = {
+        .queried = 1,
+        .raw = 0u,
+        .slot_ret = 0u,
+        .slot_out = 0u,
+    };
     CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0u,
           "the queried raw-zero fast path must accept without a fullness "
           "discriminator");
@@ -83,8 +88,17 @@ static void test_cargo_fact_mapping(void)
           "0xDD out cannot excuse a raw 0");
     facts.raw = 0xDDu;
     facts.slot_ret = 0xDDu;
+    facts.slot_out = 0xFFFFFFFFu;
+    CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0xDDu,
+          "an empty 0xDD/-1 hold without a captured source gate must refuse");
+    facts.source_gate_known = 1;
+    facts.source_gate_answer = 1u;
+    CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0xDDu,
+          "a nonzero source gate must refuse even with 0xDD/-1");
+    facts.source_gate_answer = 0u;
     CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0u,
-          "the real 0xDD/-1 roomy result must accept");
+          "a queried zero source gate must accept the empty 0xDD/-1 hold");
+    facts.source_gate_known = 0;
     facts.raw = 0x36u;
     facts.slot_ret = 0x36u;
     CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0xDDu,
@@ -104,14 +118,16 @@ static void test_cargo_fact_mapping(void)
           "unqueried raw 0 cannot prove a checked slot");
     facts.queried = 1;
     facts.raw = 0x52u;
+    facts.slot_ret = 0x52u;
     facts.slot_out = 0u;
-    CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0x52u,
-          "explicit accept must pass through");
+    CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0xDDu,
+          "a nonzero L_6F4968E0 return must refuse; 0x52 is validator "
+          "output, not a raw capacity result");
 
     /* A mapped cargo_answer is trace output, not policy input, when raw
-     * facts are present.  The queried 0/0 fast path is accepted under the
-     * retired-fullness scope; the real 0xDD/-1 roomy result also accepts,
-     * and the checked full results must refuse. */
+     * facts are present.  The queried raw-zero selected-slot result and the
+     * queried zero-gated empty 0xDD/-1 hold are accepted; unknown/nonzero
+     * gates and the checked full results must refuse. */
     Wc3DtNativeTargetSnapshot snapshot;
     memset(&snapshot, 0, sizeof snapshot);
     snapshot.attempted = 1;
@@ -130,8 +146,43 @@ static void test_cargo_fact_mapping(void)
     snapshot.cargo_facts.slot_ret = 0xDDu;
     snapshot.cargo_facts.slot_out = 0xFFFFFFFFu;
     CHECK(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+              WC3_DT_TARGET_REFUSE,
+          "checked 0xDD/-1 cargo facts without a captured source gate must "
+          "refuse");
+    snapshot.cargo_facts.source_gate_known = 1;
+    snapshot.cargo_facts.source_gate_answer = 1u;
+    CHECK(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+              WC3_DT_TARGET_REFUSE,
+          "a rejected source must refuse");
+    snapshot.cargo_facts.source_gate_answer = 0u;
+    CHECK(wc3_dt_target_verdict(0xDCu, &snapshot) ==
               WC3_DT_TARGET_ACCEPT_EXECUTION,
-          "checked 0xDD/-1 roomy cargo facts must override a stale refusal");
+          "a queried zero source gate must accept the empty 0xDD/-1 hold");
+
+    snapshot.unit_status = WC3_DT_ADAPTER_OK;
+    snapshot.unit_answer = 0u;
+    CHECK(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+              WC3_DT_TARGET_ACCEPT_EXECUTION,
+          "the airship empty hold must accept a source whose native unit "
+          "query answered 0");
+    snapshot.unit_answer = 0xDCu;
+    CHECK(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+              WC3_DT_TARGET_REFUSE,
+          "the airship empty hold must refuse a source whose native unit "
+          "query answered the 0xDC marker");
+    snapshot.unit_answer = 0xDDu;
+    CHECK(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+              WC3_DT_TARGET_REFUSE,
+          "the airship empty hold must refuse any nonzero source answer");
+    snapshot.unit_answer = 0u;
+    snapshot.unit_status = WC3_DT_ADAPTER_FAILED;
+    CHECK(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+              WC3_DT_TARGET_REFUSE,
+          "a failed native unit query must refuse the airship empty hold "
+          "even when the raw result was left at 0");
+    snapshot.unit_status = WC3_DT_ADAPTER_OK;
+
+    snapshot.cargo_facts.source_gate_known = 0;
     snapshot.cargo_facts.raw = 0x36u;
     snapshot.cargo_facts.slot_ret = 0x36u;
     CHECK(wc3_dt_target_verdict(0xDCu, &snapshot) ==
@@ -291,7 +342,11 @@ static int same_evidence(const DtActionScenario *a,
            a->target.cargo_facts.slot_ret ==
                b->target.cargo_facts.slot_ret &&
            a->target.cargo_facts.slot_out ==
-               b->target.cargo_facts.slot_out;
+               b->target.cargo_facts.slot_out &&
+           a->target.cargo_facts.source_gate_known ==
+               b->target.cargo_facts.source_gate_known &&
+           a->target.cargo_facts.source_gate_answer ==
+               b->target.cargo_facts.source_gate_answer;
 }
 
 static void test_identifiability(void)

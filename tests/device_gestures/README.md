@@ -117,6 +117,57 @@ Run it separately:
 python3 tools/run_tests.py --test direct_touch_live_eaom
 ```
 
+## Live airship boarding regression
+
+The 2026-12-01 over-permissive trace at
+`build/device_dt_trace_airship_invalid_20261201.txt` captures four
+controlled, LOW-selection taps on the same `nzep` airship.  The sources are
+`64DC3394` (A), `64DC1804` (B), `64DC70D4` (C) and `64DB6354` (D).  A and C
+answer the target's `+0x260` unit query with `unit_answer=0` and
+`unit_flag=0`; B and D answer `0xDC` and `unit_flag=1`.  The selected unit
+flags are pinned too: A `0x1240`, B `0x1001`, C `0x0201`, D `0x11201`.
+
+In every row the named Cargo Hold validator `0x6F5823F0` was asked once and
+`L_6F4968E0` returned the empty-candidate B80 shape `raw=0xDD`,
+`slot_ret=0xDD`, `slot_out=-1` with `queried=1`, `source_gate=1/0` and a
+distinct source mask.  The installed build ignored the unit answer and
+observed HIGH/ORDER/SELECT for all four, so invalid units and buildings also
+ordered boarding.  The required contract is per row:
+
+- valid A/C: HIGH/ORDER/SELECT (tap orders boarding, long tap selects);
+- invalid B/D: LOW/SELECT/ORDER (tap selects, long tap orders).
+
+`L_6F4968E0` returns the same `0xDD/-1` shape from its source-gate early
+refusal, before B80 runs.  The empty-hold accept is therefore conditional:
+it requires a queried `raw=0xDD`, `slot_ret=0xDD`, `slot_out=-1` result, a
+captured source gate that is known zero, and a target unit answer that
+accepts the selected source (`unit_answer=0`).  An unknown or nonzero gate
+stays a refusal, and so does a refused source.  A failed native unit query
+also refuses: the raw query wrapper leaves its result at 0 on failure, so
+the adapter's FAILED status, not the zero answer, is authoritative there.
+The separate raw-zero accept
+remains the queried `raw=0`, `slot_ret=0`, `slot_out=0` or `1` result, which
+keeps the empty-Burrow boarding path working; the raw-zero shape is not
+gated by the airship's ambiguous empty-hold rule.
+
+`tools/dt_live_airship_fixture.py` verifies all four excerpts, their source
+trace hashes, the selected source rawcodes/classes/flags/masks, the airship
+rawcode, the Cargo facts and the captured over-permissive action, then emits
+a four-row fixture.  `tests/direct_touch_live_airship_test.c` asserts the
+per-row behavior: A/C must be an execution accept with HIGH/ORDER/SELECT,
+B/D must be REFUSE with LOW/SELECT/ORDER, and the observed HIGH/ORDER/SELECT
+bug stays visible.  D's captured `selection_result=0` is accepted alongside
+the `0xDC` marker used by the other rows.
+
+It stays separate from the action-contract generator because it is a live
+user failure, not a certified policy row.
+
+Run it separately:
+
+```sh
+python3 tools/run_tests.py --test direct_touch_live_airship
+```
+
 ## Scenario rules
 
 Each `scenarios/*.json` file is either `device` or `policy` provenance.
@@ -147,13 +198,15 @@ requirement, not another hand-written answer.
 
 The old full/roomy Burrow pair is retired under `retired/` because the user
 removed the fullness requirement from this gate.  No complete device scenario
-is currently loaded by the action-contract generator; the live empty-Burrow
-and Moon Well regressions are separate.  The empty-Burrow regression passes
-with the accepted raw-zero fast path; the Moon Well regression passes via the
-named Replenish adapter.  Neither regression changes the generic
-`0xDC + unit 0 + descriptor 0` policy rows.  If a future device Burrow
-requirement is added back, it must come with a fresh checked trace and a real
-semantic discriminator.
+is currently loaded by the action-contract generator; the live empty-Burrow,
+Moon Well, Tree of War and airship regressions are separate gates.  The
+empty-Burrow regression passes with the accepted raw-zero fast path; the Moon
+Well regression passes via the named Replenish adapter; the Tree of War
+regression passes by ignoring an Attack ability that is not Cargo Hold; the
+airship regression passes by accepting a zero-gated empty Cargo hold.  These
+regressions do not change the generic `0xDC + unit 0 + descriptor 0` policy
+rows.  If a future device Burrow requirement is added back, it must come with
+a fresh checked trace and a real semantic discriminator.
 
 ## Commands
 

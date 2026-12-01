@@ -399,36 +399,48 @@ typedef struct {
     uint32_t raw;
     uint32_t slot_ret;
     uint32_t slot_out;
+    /* Native source-side gate called by L_6F4968E0 before B80.  A known
+     * nonzero answer is the wrapper's own refusal, not a roomy transport:
+     * it returns the refusal shape raw=0xDD with the out slot untouched. */
+    int source_gate_known;
+    uint32_t source_gate_answer;
 } Wc3DtCargoFacts;
 
 static inline uint32_t wc3_dt_cargo_answer_from_facts(
     const Wc3DtCargoFacts *facts)
 {
     if (!facts) return UINT32_MAX;
+    /* L_6F4968E0 refuses the source before it calls B80 when the source
+     * vtable +0x13C query answers nonzero.  That refusal is 0xDD with the
+     * out slot untouched (-1), which is indistinguishable from the checked
+     * no-slot roomy result unless the source gate is kept as its own fact.
+     * An ineligible selected source must not inherit the roomy accept. */
+    if (facts->source_gate_known && facts->source_gate_answer != 0u)
+        return 0xDDu;
     /* Device-derived mapping for the real capacity check L_6F4968E0,
      * which calls L_6F496B80 with the selected source and an out pointer.
-     * With an empty cargo list the checked path ends at the 0xDD/-1
-     * no-slot result; that is the roomy Burrow and it accepts the
-     * target-initiated load.  A full transport reaches a checked nonzero
-     * status with out -1 (0x36 or 0xBC are known shapes); every checked
-     * result other than 0xDD is a refusal.
+     * B80 has two accept shapes.  A real selected slot returns raw=0,
+     * slot_ret=0 and writes 0 or 1 through the out pointer; the live
+     * empty-Burrow capture is raw=0, slot_ret=0, slot_out=0 with queried=1.
+     * An empty cargo candidate list returns raw=0xDD, slot_ret=0xDD and
+     * leaves the out pointer untouched at -1.  The empty airship hold has
+     * exactly that shape, so a tap must be allowed to start boarding.
      *
-     * B80 also has an unchecked raw-zero fast path that writes the slot
-     * index instead of -1.  The live empty-Burrow capture reaches it, and
-     * the user retired the separate fullness requirement.  Accepting that
-     * ambiguous raw-zero result lets an empty Burrow order on a tap; a
-     * checked 0/-1 result stays a refusal because it is not a real B80
-     * shape.  Unqueried or incomplete facts, mismatched raw/slot returns,
-     * and the caller refusals 0x8F/0x90/0x92/0x96 also stay refusals. */
-    if (facts->queried && facts->slot_out == 0xFFFFFFFFu) {
-        if (facts->raw != facts->slot_ret) return 0xDDu;
-        return facts->slot_ret == 0xDDu ? 0u : 0xDDu;
-    }
+     * L_6F4968E0 also returns 0xDD/-1 from its source-gate early refusal,
+     * before B80 runs.  The two are distinguishable only by the captured
+     * source-gate fact, which is why the empty-list accept below requires
+     * a known zero gate.  Unknown gates and nonzero gates stay refusals.
+     * Full transports return checked 0x36/-1 or 0xBC/-1 and are refusals;
+     * unqueried or incomplete facts, mismatched raw/slot returns, and raw
+     * values without a real selected slot also stay refusals. */
     if (facts->queried && facts->raw == 0u && facts->slot_ret == 0u &&
         facts->slot_out <= 1u)
         return 0u;
-    if (facts->raw == 0u) return 0xDDu;
-    return facts->raw;
+    if (facts->queried && facts->raw == 0xDDu &&
+        facts->slot_ret == 0xDDu && facts->slot_out == 0xFFFFFFFFu &&
+        facts->source_gate_known && facts->source_gate_answer == 0u)
+        return 0u;
+    return 0xDDu;
 }
 
 typedef struct {
@@ -608,6 +620,28 @@ static inline Wc3DtTargetEvidence wc3_dt_evidence_cargo(
         WC3_DT_EVIDENCE_EXECUTION, WC3_DT_EVIDENCE_UNKNOWN, answer);
 }
 
+/*
+ * The zero-gated empty-hold accept is only as good as the selected source.
+ * The target's +0x260 unit query is the native answer for that source: a
+ * valid airship boarder answers 0, while a refused unit or building answers
+ * 0xDC.  The source gate alone does not prove the source can take the
+ * order, so the ambiguous 0xDD/-1 empty hold needs this second fact.  A
+ * failed query is not an accept even though dt_smart_query_run_raw() leaves
+ * result_out at 0 on failure; the FAILED status is the authority there.
+ * The real selected-slot raw=0 accept is a different shape and stays
+ * available to the empty-Burrow boarding path.
+ */
+static inline uint32_t wc3_dt_cargo_answer_for_selection(
+    const Wc3DtNativeTargetSnapshot *snapshot)
+{
+    uint32_t answer = wc3_dt_cargo_answer_from_facts(&snapshot->cargo_facts);
+    if (answer == 0u && snapshot->cargo_facts.raw == 0xDDu &&
+        (snapshot->unit_status == WC3_DT_ADAPTER_FAILED ||
+         snapshot->unit_answer != 0u))
+        return 0xDDu;
+    return answer;
+}
+
 static inline void wc3_dt_target_evidence_build(
     Wc3DtTargetEvidenceSet *set, uint32_t selection_result,
     const Wc3DtNativeTargetSnapshot *snapshot)
@@ -622,7 +656,7 @@ static inline void wc3_dt_target_evidence_build(
     set->transport = wc3_dt_evidence_transport(selection_result, snapshot);
     const uint32_t cargo_answer =
         snapshot->cargo_facts_present
-            ? wc3_dt_cargo_answer_from_facts(&snapshot->cargo_facts)
+            ? wc3_dt_cargo_answer_for_selection(snapshot)
             : snapshot->cargo_answer;
     /* A +0x2FC body is not Cargo evidence by itself.  When the executor
      * identified a different ability class, drop the Cargo answer entirely;

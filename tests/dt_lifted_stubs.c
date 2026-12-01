@@ -50,6 +50,7 @@ uint32_t dt_lifted_unit_max_life_bits;
 int dt_lifted_unit_state_calls;
 uint32_t dt_lifted_source_answer;
 uint32_t dt_lifted_source_flag;
+uint32_t dt_lifted_source_gate_answer;
 uint32_t dt_lifted_source_desc_answer;
 uint32_t dt_lifted_source_desc_flag;
 uint32_t dt_lifted_source_concrete_answer;
@@ -502,7 +503,7 @@ static void stub_call(CPU *c, uint32_t target)
         c->eax = dt_lifted_holder_flags;
         break;
     case DT_STUB_VT_13C:
-        c->eax = 0u;
+        c->eax = dt_lifted_source_gate_answer;
         break;
     case DT_STUB_VT_250:
         dt_lifted_old_calls++;
@@ -745,6 +746,7 @@ void dt_lifted_guest_reset(void)
     dt_lifted_unit_state_calls = 0;
     dt_lifted_source_answer = 0xDDu;
     dt_lifted_source_flag = 0;
+    dt_lifted_source_gate_answer = 0u;
     dt_lifted_source_desc_answer = 0xDCu;
     dt_lifted_source_desc_flag = 0;
     dt_lifted_source_concrete_answer = 0xDDu;

@@ -92,10 +92,11 @@ TARGET_FROM_TRACE = {
 }
 TRACE_EVIDENCE_KEYS = (
     "controlled", "selection", "selection_result", "target_kind",
-    "unit_status", "unit_answer", "unit_flag", "descriptor_status",
-    "descriptor_answer", "cargo_status", "cargo_answer", "cargo_class",
-    "cargo_raw", "cargo_slot_ret", "cargo_slot_out", "cargo_slot_queried",
-    "replenish_status", "replenish_answer",
+    "target_type", "unit_status", "unit_answer", "unit_flag",
+    "descriptor_status", "descriptor_answer", "cargo_status",
+    "cargo_answer", "cargo_class", "cargo_raw", "cargo_slot_ret",
+    "cargo_slot_out", "cargo_slot_queried", "cargo_source_gate_known",
+    "cargo_source_gate_answer", "replenish_status", "replenish_answer",
 )
 BASE_REQUIRED_TRACE_FACTS = (
     "controlled", "selection", "selection_result", "target_kind",
@@ -108,10 +109,11 @@ BASE_REQUIRED_TRACE_FACTS = (
 # collisions.  Compare only the facts the device reported.
 SEMANTIC_FACTS = (
     "controlled", "selection", "selection_result", "target_kind",
-    "unit_status", "unit_answer", "unit_flag", "descriptor_status",
-    "descriptor_answer", "cargo_status", "cargo_class", "cargo_raw",
-    "cargo_slot_ret", "cargo_slot_out", "cargo_slot_queried",
-    "replenish_status", "replenish_answer",
+    "target_type", "unit_status", "unit_answer", "unit_flag",
+    "descriptor_status", "descriptor_answer", "cargo_status",
+    "cargo_class", "cargo_raw", "cargo_slot_ret", "cargo_slot_out",
+    "cargo_slot_queried", "cargo_source_gate_known",
+    "cargo_source_gate_answer", "replenish_status", "replenish_answer",
 )
 
 
@@ -197,6 +199,22 @@ def _int(value: str, field: str) -> int:
         raise FixtureError(f"trace field {field}: invalid integer {value!r}") from exc
 
 
+def _parse_source_gate(value: str, facts: dict[str, object]) -> None:
+    """Parse the ``known/answer`` source-gate field from the device log."""
+    try:
+        known_text, answer_text = value.split("/", 1)
+        known = int(known_text, 10)
+        answer = int(answer_text, 16)
+    except ValueError as exc:
+        raise FixtureError(
+            f"trace field source_gate: invalid known/answer {value!r}") from exc
+    if known not in (0, 1):
+        raise FixtureError(
+            f"trace field source_gate: known must be 0 or 1, got {known}")
+    facts["cargo_source_gate_known"] = known
+    facts["cargo_source_gate_answer"] = answer
+
+
 def _parse_trace(manifest: dict) -> dict[str, object]:
     prov = manifest["provenance"]
     trace = TRACE_DIR / prov["trace_excerpt"]
@@ -223,6 +241,15 @@ def _parse_trace(manifest: dict) -> dict[str, object]:
             if "slot_queried" in fields:
                 facts["cargo_slot_queried"] = _int(fields["slot_queried"],
                                                    "slot_queried")
+            if "source_gate" in fields:
+                _parse_source_gate(fields["source_gate"], facts)
+
+        # The smart-decision line repeats the target answers but not the
+        # selected unit flag.  The target-native line is the only captured
+        # place that records it, so keep that fact for the source-validity
+        # checks that distinguish a real boarding source from a refusal.
+        if "target-native" in line and "unit_flag" in fields:
+            facts["unit_flag"] = _int(fields["unit_flag"], "unit_flag")
 
         if "cargo ability=" in line:
             validator = fields.get("validator", "").upper()
@@ -258,6 +285,8 @@ def _parse_trace(manifest: dict) -> dict[str, object]:
                         "cargo_answer", "replenish_answer"):
                 if key in fields:
                     facts[key] = _int(fields[key], key)
+            if "cargo_source_gate" in fields:
+                _parse_source_gate(fields["cargo_source_gate"], facts)
             if "priority" in fields:
                 facts["observed_priority"] = fields["priority"].upper()
             for trace_key, action_key in (("tap", "observed_tap"),
@@ -268,19 +297,23 @@ def _parse_trace(manifest: dict) -> dict[str, object]:
                         raise FixtureError(f"unknown {trace_key} action {value}")
                     facts[action_key] = ACTION_FROM_TRACE[value]
 
-        if "tap target kind=" in line:
+        if "tap target kind=" in line or "long-tap-ready target kind=" in line:
             match = re.search(r"kind=([A-Za-z_]+)", line)
             if match:
                 raw_kind = match.group(1).lower()
                 if raw_kind not in TARGET_FROM_TRACE:
                     raise FixtureError(f"unknown target kind {raw_kind!r}")
                 facts["target_kind"] = TARGET_FROM_TRACE[raw_kind]
+            if "type" in fields:
+                facts["target_type"] = _int(fields["type"], "type")
             if "controlled" in fields:
                 facts["controlled"] = _int(fields["controlled"], "controlled")
 
         if "tap target object=" in line:
             if fields.get("is_unit") == "1":
                 facts["target_kind"] = "UNIT"
+            if "target_type" in fields:
+                facts["target_type"] = _int(fields["target_type"], "target_type")
             if "controlled" in fields:
                 facts["controlled"] = _int(fields["controlled"], "controlled")
 
@@ -348,28 +381,20 @@ def _check_required(manifest: dict) -> None:
         raise FixtureError(
             f"{manifest['id']}: complete scenario is missing required facts: "
             + ", ".join(missing))
-    # L_6F496B80 has two zero-return shapes:
-    #
-    #   * L_6F496D0E, the default fast path, writes the loop index (0 or 1)
-    #     to the out argument.  It does not inspect the target's cargo slots.
-    #     The target-argument empty-Burrow capture and the pre-fix
-    #     full-Burrow trace both produced 0/0; that shape is ambiguous.
-    #   * L_6F496C95 -> L_6F496D36, the checked-slot path, writes -1 to the
-    #     out argument.  The real empty/roomy Burrow returns 0xDD/-1; the
-    #     full transport returns 0x36/-1 or 0xBC/-1.
-    #
-    # A raw-zero row without the queried 0xDD/-1 accept result cannot prove
-    # that the tap should order.  Such evidence may only support the safe
-    # refusal contract LOW/SELECT/ORDER.  The unchecked 0/0 fast path, the
-    # no-slot result without a queried out pointer, and the 0x36/0xBC/-1
-    # refusals are all refusal-only.
+    # L_6F496B80 has two accept shapes.  A real selected slot returns raw=0,
+    # slot_ret=0 and writes 0 or 1 through the out pointer.  An empty cargo
+    # list returns raw=0xDD with the out pointer untouched at -1; the same
+    # 0xDD/-1 shape is also produced by L_6F4968E0's source-gate early
+    # refusal, so the empty-list accept is provable only when the source gate
+    # was queried and answered zero.  Full transports return 0x36/-1 or
+    # 0xBC/-1 and are refusals.
     if evidence.get("cargo_raw") == 0:
         ret = evidence.get("cargo_slot_ret")
         out = evidence.get("cargo_slot_out")
         checked_accept = (
             bool(evidence.get("cargo_slot_queried"))
-            and ret == 0xDD
-            and out == 0xFFFFFFFF
+            and ret == 0
+            and out in (0, 1)
         )
         if not checked_accept:
             expected = manifest["expected"]
@@ -378,14 +403,42 @@ def _check_required(manifest: dict) -> None:
                     or expected.get("long") != "ORDER"):
                 raise FixtureError(
                     f"{manifest['id']}: complete raw-zero cargo scenario has "
-                    f"no queried 0xDD/-1 accept result "
+                    f"no queried selected-slot accept "
                     f"(queried={evidence.get('cargo_slot_queried')!r}, "
-                    f"ret={ret!r}, out={out!r}); the unchecked fast path "
-                    "does not inspect the target's cargo slots, so this "
-                    "evidence can only support LOW/SELECT/ORDER, not "
+                    f"ret={ret!r}, out={out!r}); only raw=0, slot_ret=0, "
+                    "slot_out=0-or-1 is accepted, so this evidence can only "
+                    "support LOW/SELECT/ORDER, not "
                     f"{expected.get('priority')}/{expected.get('tap')}/"
-                    f"{expected.get('long')}; capture a checked 0xDD/-1 "
+                    f"{expected.get('long')}; capture a live selected-slot "
                     "result or mark the row lifted/synthetic/blocked")
+
+    if evidence.get("cargo_raw") == 0xDD:
+        ret = evidence.get("cargo_slot_ret")
+        out = evidence.get("cargo_slot_out")
+        empty_accept = (
+            bool(evidence.get("cargo_slot_queried"))
+            and ret == 0xDD
+            and out == 0xFFFFFFFF
+            and evidence.get("cargo_source_gate_known") == 1
+            and evidence.get("cargo_source_gate_answer") == 0
+        )
+        if not empty_accept:
+            expected = manifest["expected"]
+            if (expected.get("priority") != "LOW"
+                    or expected.get("tap") != "SELECT"
+                    or expected.get("long") != "ORDER"):
+                raise FixtureError(
+                    f"{manifest['id']}: complete 0xDD/-1 cargo scenario has "
+                    f"no queried zero source gate "
+                    f"(queried={evidence.get('cargo_slot_queried')!r}, "
+                    f"ret={ret!r}, out={out!r}, "
+                    f"gate={evidence.get('cargo_source_gate_known')!r}/"
+                    f"{evidence.get('cargo_source_gate_answer')!r}); the "
+                    "empty-hold accept is provable only with a zero source "
+                    "gate, so this evidence can only support "
+                    "LOW/SELECT/ORDER, not "
+                    f"{expected.get('priority')}/{expected.get('tap')}/"
+                    f"{expected.get('long')}")
 
 
 def _vector(manifest: dict) -> tuple:
@@ -437,6 +490,7 @@ def _render(manifests: list[dict]) -> str:
         "    Wc3DtSelectionVerdict selection;\n",
         "    uint32_t selection_result;\n",
         "    Wc3DtFieldTarget target_kind;\n",
+        "    uint32_t target_type;\n",
         "    Wc3DtNativeTargetSnapshot target;\n",
         "    Wc3DtPriority expected_priority;\n",
         "    Wc3DtGestureAction expected_tap;\n",
@@ -475,6 +529,8 @@ def _render(manifests: list[dict]) -> str:
             f"        .selection_result = {_u32(evidence.get('selection_result'), 'selection_result')},\n")
         lines.append(
             f"        .target_kind = {_enum(evidence.get('target_kind'), TARGET, 'target_kind')},\n")
+        lines.append(
+            f"        .target_type = {_u32(evidence.get('target_type'), 'target_type')},\n")
         attempted = 1 if evidence.get("selection") == "LOW" else 0
         lines.append("        .target = {\n")
         lines.append(f"            .attempted = {attempted},\n")
@@ -510,6 +566,10 @@ def _render(manifests: list[dict]) -> str:
             f"                .slot_ret = {_u32(evidence.get('cargo_slot_ret'), 'cargo_slot_ret')},\n")
         lines.append(
             f"                .slot_out = {_u32(evidence.get('cargo_slot_out'), 'cargo_slot_out')},\n")
+        lines.append(
+            f"                .source_gate_known = {1 if evidence.get('cargo_source_gate_known') else 0},\n")
+        lines.append(
+            f"                .source_gate_answer = {_u32(evidence.get('cargo_source_gate_answer'), 'cargo_source_gate_answer')},\n")
         lines.append("            },\n")
         lines.append("        },\n")
         lines.append(

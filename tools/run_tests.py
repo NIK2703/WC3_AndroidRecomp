@@ -3727,6 +3727,8 @@ def test_direct_touch_production() -> int:
                   "scenario_eaom_attack_not_cargo(",
                   "scenario_owner_gate(",
                   "scenario_burrow_capacity_live(",
+                  "scenario_cargo_source_gate_reject(",
+                  "dt_lifted_source_gate_answer",
                   "transport_live_empty", "burrow_peon_empty_live",
                   "burrow_peon_full_live", "burrow_peon_room_live",
                   "burrow_peon_full", "burrow_descriptor_capability",
@@ -3838,6 +3840,69 @@ def test_direct_touch_live_empty_burrow() -> int:
         "-I" + str(ROOT / "runtime" / "hle" / "android"),
         "-I" + str(BUILD),
         str(ROOT / "tests" / "direct_touch_live_empty_burrow_test.c"),
+        "-o",
+        str(exe),
+    ])
+    if rc != 0:
+        return rc
+    return run([str(exe)])
+
+
+def test_direct_touch_live_airship() -> int:
+    """T0: only a valid source may order boarding on an empty airship hold.
+
+    The 2026-12-01 over-permissive trace has four controlled, LOW selections
+    and the same `nzep` target.  Its named Cargo Hold validator asks
+    L_6F4968E0 once; every source gets the empty-candidate B80 shape
+    raw=0xDD, slot_ret=0xDD, slot_out=-1 with source_gate=1/0.  Two selected
+    sources answer the target's +0x260 unit query with 0 and must board
+    (HIGH/ORDER/SELECT).  Two answer 0xDC and must refuse (LOW/SELECT/ORDER).
+    The installed build ignored that answer and observed HIGH/ORDER/SELECT
+    for all four, so invalid units/buildings also ordered boarding.  This
+    gate is separate from the action-contract generator because it is a live
+    user failure, not a certified policy row.
+    """
+    cc = gcc()
+    if not cc:
+        print("direct_touch_live_airship: unavailable "
+              "(no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    generator = ROOT / "tools" / "dt_live_airship_fixture.py"
+    rc = run([sys.executable, str(generator)])
+    if rc != 0:
+        return rc
+    fixture = BUILD / "dt_live_airship_fixture.h"
+    if not fixture.is_file():
+        print("direct_touch_live_airship: fixture was not generated",
+              file=sys.stderr)
+        return 1
+    test_src = (ROOT / "tests" /
+                "direct_touch_live_airship_test.c").read_text(
+                    encoding="utf-8", errors="replace")
+    for token in ("dt_live_airship_fixture.h",
+                  "wc3_dt_target_verdict(",
+                  "wc3_dt_gesture_decision(",
+                  "cargo_facts.raw",
+                  "cargo_facts.source_gate_known",
+                  "ACCEPT_EXECUTION",
+                  "WC3_DT_TARGET_REFUSE",
+                  "WC3_DT_ACTION_SMART_ORDER"):
+        if token not in test_src:
+            print(f"direct_touch_live_airship: test lost {token}",
+                  file=sys.stderr)
+            return 1
+    exe = BUILD / "direct_touch_live_airship_test.exe"
+    rc = run([
+        cc,
+        "-std=gnu11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-I" + str(ROOT / "runtime" / "hle" / "android"),
+        "-I" + str(BUILD),
+        str(ROOT / "tests" / "direct_touch_live_airship_test.c"),
         "-o",
         str(exe),
     ])
@@ -5259,6 +5324,7 @@ TESTS = {
     "direct_touch_lifted": test_direct_touch_lifted,
     "direct_touch_production": test_direct_touch_production,
     "direct_touch_live_empty_burrow": test_direct_touch_live_empty_burrow,
+    "direct_touch_live_airship": test_direct_touch_live_airship,
     "direct_touch_live_eaom": test_direct_touch_live_eaom,
     "direct_touch_live_moonwell": test_direct_touch_live_moonwell,
     "direct_touch_action_contract": test_direct_touch_action_contract,

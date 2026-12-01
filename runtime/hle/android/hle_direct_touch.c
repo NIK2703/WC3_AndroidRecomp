@@ -4782,6 +4782,26 @@ uint32_t wc3_dt_test_capacity_ret;
 uint32_t wc3_dt_test_capacity_out;
 #endif
 
+/*
+ * Read the source-side gate L_6F4968E0 calls before B80.  The real CUnit
+ * implementation is the vtable +0x13C getter (game VA 0x6F68F6F0), which
+ * returns bit 8 of CUnit+0x5C.  Query the virtual slot rather than that
+ * field so subclass behavior stays native.  The wrapper still makes the
+ * actual call; this read is only the fact that separates its early 0xDD
+ * refusal from the checked 0xDD/-1 no-slot result.
+ */
+static int dt_source_cargo_gate(CPU *c, uint32_t source, uint32_t *answer)
+{
+    if (!c || !source || !answer) return 0;
+    if (!dt_guest_readable(source, 4u)) return 0;
+    const uint32_t vt = wc3_rd32g(source);
+    if (!dt_guest_readable(vt, 0x140u)) return 0;
+    const uint32_t fn = wc3_rd32g(vt + 0x13Cu);
+    if (!fn || !hle_android_guest_ok(fn, 4u)) return 0;
+    *answer = dt_call_thiscall(c, source, fn, 0, NULL);
+    return 1;
+}
+
 static int dt_capacity_query_run(CPU *c, uint32_t ability,
                                  uint32_t validator, uint32_t order,
                                  uint32_t source, uint32_t target,
@@ -4841,6 +4861,12 @@ static int dt_capacity_query_run(CPU *c, uint32_t ability,
     const uint32_t pre_source_mask =
         dt_guest_readable(source + 0x20u, 4u) ? wc3_rd32g(source + 0x20u)
                                               : 0xFFFFFFFFu;
+    /* Capture the source gate before B80.  The wrapper calls the same slot
+     * again and collapses this refusal into 0xDD, so the extra read is the
+     * only way to keep it distinct from the checked no-slot result. */
+    uint32_t source_gate_answer = 0u;
+    const int source_gate_known =
+        dt_source_cargo_gate(c, source, &source_gate_answer);
     if (cache_readable) wc3_wr32g(0x6FCD52F0u, 1u);
     uint32_t scratch = dt_scratch_alloc();
     if (scratch && hle_android_guest_ok(DT_FN_CAPACITY_CHECK, 4u)) {
@@ -4883,6 +4909,8 @@ static int dt_capacity_query_run(CPU *c, uint32_t ability,
     facts.raw = raw_result;
     facts.slot_ret = slot_ret;
     facts.slot_out = slot_out;
+    facts.source_gate_known = source_gate_known;
+    facts.source_gate_answer = source_gate_answer;
     result = wc3_dt_cargo_answer_from_facts(&facts);
     if (facts_out) *facts_out = facts;
 
@@ -4891,13 +4919,13 @@ static int dt_capacity_query_run(CPU *c, uint32_t ability,
            "raw=%08X slot_ret=%08X slot_out=%08X slot_queried=%d "
            "cache52F0=%08X cache_forced=%d ability_list=%08X/%08X "
            "ability_mask=%08X target_list=%08X/%08X source_flags=%08X/%08X "
-           "source_mask=%08X",
+           "source_mask=%08X source_gate=%d/%08X",
            ability, validator, query_order, order, source, target, result,
            raw_result, slot_ret, slot_out, slot_queried,
            pre_cache, cache_readable ? 1 : 0,
            pre_ability_lo, pre_ability_hi, pre_ability_mask,
            pre_target_lo, pre_target_hi, pre_source_15c, pre_source_158,
-           pre_source_mask);
+           pre_source_mask, source_gate_known, source_gate_answer);
 
     (void)dt_call_thiscall(c, ability, DT_FN_SMART_UNLOCK, 0, NULL);
     wc3_wr32g(DT_SMART_FLAG_GLOBAL, old_flag);
@@ -5088,6 +5116,7 @@ static int dt_native_target_snapshot(
            "unit_flag=%u descriptor_status=%d descriptor_answer=%08X "
            "cargo_status=%d cargo_answer=%08X cargo_raw=%08X "
            "cargo_slot_ret=%08X cargo_slot_out=%08X cargo_slot_queried=%d "
+           "cargo_source_gate=%d/%08X "
            "replenish_status=%d replenish_answer=%08X",
            target_unit, source_unit, order, player_id, selection_result,
            (int)out->unit_status, out->unit_answer, out->unit_flag,
@@ -5095,6 +5124,8 @@ static int dt_native_target_snapshot(
            (int)out->cargo_status, out->cargo_answer,
            out->cargo_facts.raw, out->cargo_facts.slot_ret,
            out->cargo_facts.slot_out, out->cargo_facts.queried,
+           out->cargo_facts.source_gate_known,
+           out->cargo_facts.source_gate_answer,
            (int)out->replenish_status, out->replenish_answer);
     return 1;
 }
@@ -5217,7 +5248,8 @@ static Wc3DtDecision dt_smart_decide(
            "unit_status=%d unit_answer=%08X descriptor_status=%d "
            "descriptor_answer=%08X cargo_status=%d cargo_answer=%08X "
            "cargo_raw=%08X cargo_slot_ret=%08X cargo_slot_out=%08X "
-           "cargo_slot_queried=%d target_verdict=%d priority=%s reason=%s "
+           "cargo_slot_queried=%d cargo_source_gate=%d/%08X "
+           "target_verdict=%d priority=%s reason=%s "
            "tap=%d long=%d",
            selection_id, selection->primary, target_unit, ok, answer.result,
            answer.flag, answer.concrete_ok, answer.low, ambiguous_high,
@@ -5228,6 +5260,8 @@ static Wc3DtDecision dt_smart_decide(
            (int)target.cargo_status, target.cargo_answer,
            target.cargo_facts.raw, target.cargo_facts.slot_ret,
            target.cargo_facts.slot_out, target.cargo_facts.queried,
+           target.cargo_facts.source_gate_known,
+           target.cargo_facts.source_gate_answer,
            (int)target_verdict, dt_priority_name(decision.priority),
            dt_reason_name(decision.reason), (int)decision.tap_action,
            (int)decision.long_action);

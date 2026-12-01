@@ -1,0 +1,68 @@
+{
+  "schema": "wc3.dt.action_scenario.v1",
+  "id": "airship_nzep_boarding_source_c_valid_tap_20261201",
+  "expected": {
+    "priority": "HIGH",
+    "tap": "ORDER",
+    "long": "SELECT"
+  },
+  "observed": {
+    "priority": "HIGH",
+    "tap": "ORDER",
+    "long": "SELECT"
+  },
+  "provenance": {
+    "kind": "device",
+    "complete": true,
+    "missing": [],
+    "row": "C",
+    "required_facts": [
+      "target_type",
+      "unit_flag",
+      "cargo_raw",
+      "cargo_slot_ret",
+      "cargo_slot_out",
+      "cargo_slot_queried",
+      "cargo_source_gate_known",
+      "cargo_source_gate_answer"
+    ],
+    "trace_excerpt": "traces/airship_nzep_boarding_source_c_valid_tap_20261201.txt",
+    "trace_excerpt_sha256": "af71c585ab6a65b6559d6fec25600d36ac23a2e032f3cbb52fb2cbaf13840bea",
+    "source_trace": "build/device_dt_trace_airship_invalid_20261201.txt",
+    "source_sha256": "83468fa3784c9f12742a7d2e51ac8fe10705152cee2e16e56afd247c73bfd262",
+    "source_lines": [
+      4622, 4623, 4624, 4625, 4626, 4627, 4628, 4629, 4630, 4631,
+      4632, 4633, 4634, 4635, 4636, 4637, 4638, 4639, 4640, 4641,
+      4642, 4643, 4644, 4645, 4646, 4647, 4648, 4649, 4650, 4651,
+      4652, 4653, 4654, 4655, 4656, 4657, 4658, 4659
+    ],
+    "app_sha256": "c3381131c03fc68e2f45ff392bb1244ded9791102ed56657448c44dd1022d540",
+    "selected_source": "64DC70D4",
+    "selected_unit_cls": "0000A417",
+    "selected_unit_flags": "00000201",
+    "source_mask": "00149646"
+  },
+  "evidence": {
+    "controlled": 1,
+    "selection": "LOW",
+    "selection_result": 220,
+    "target_kind": "UNIT",
+    "target_type": 1853515120,
+    "unit_status": "OK",
+    "unit_answer": 0,
+    "unit_flag": 0,
+    "descriptor_status": "OK",
+    "descriptor_answer": 220,
+    "cargo_status": "OK",
+    "cargo_answer": 0,
+    "cargo_class": "HOLD",
+    "cargo_raw": 221,
+    "cargo_slot_ret": 221,
+    "cargo_slot_out": 4294967295,
+    "cargo_slot_queried": 1,
+    "cargo_source_gate_known": 1,
+    "cargo_source_gate_answer": 0,
+    "replenish_status": "NOT_APPLICABLE",
+    "replenish_answer": 4294967295
+  }
+}

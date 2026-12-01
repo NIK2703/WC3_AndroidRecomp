@@ -651,10 +651,16 @@ static void scenario_cargo_native(const char *name, uint32_t capacity_answer,
         dt_lifted_cargo_list2 = s.target + 0x2BCu;
         dt_lifted_cargo_ability = s.target_ability;
     } else {
+        /* Live empty-Burrow accept metadata: the Cargo ability mask holds
+         * 0x80000, the source has no full/alternate flag, and the checked
+         * branch is forced.  With the empty-list sentinel B80 returns
+         * raw=0/slot_out=0, which is the only accepted 8E0 shape. */
         wr32(s.target_ability + 0x2BCu, 0xFFFFFFFFu);
         wr32(s.target_ability + 0x2C0u, 0xFFFFFFFFu);
+        wr32(s.target_ability + 0x20u, 0x80090u);
         wr32(s.source + 0x15Cu, 0u);
         wr32(s.source + 0x158u, 0u);
+        wr32(0x6FCD52F0u, 1u);
         dt_lifted_cargo_list = 0;
         dt_lifted_cargo_list2 = 0;
         dt_lifted_cargo_ability = 0;
@@ -1061,9 +1067,13 @@ static void scenario_burrow_capacity_live(const char *name,
     if (!full_slot) {
         wr32(s.target_ability + 0x2BCu, 0xFFFFFFFFu);
         wr32(s.target_ability + 0x2C0u, 0xFFFFFFFFu);
+        /* Live empty-Burrow accept metadata.  The old 0xDD/-1 shape is a
+         * native refusal; only the checked raw-zero selected-slot result
+         * orders the load. */
+        wr32(s.target_ability + 0x20u, 0x80090u);
         wr32(s.source + 0x15Cu, 0u);
         wr32(s.source + 0x158u, 0u);
-        wr32(0x6FCD52F0u, 0u);
+        wr32(0x6FCD52F0u, 1u);
         dt_lifted_cargo_list = 0;
         dt_lifted_cargo_list2 = 0;
         dt_lifted_cargo_ability = 0;
@@ -1169,14 +1179,105 @@ static void scenario_burrow_capacity_live(const char *name,
     CHECK(rd32(DT_SMART_FLAG_GLOBAL) == old_flag,
           "%s flag=%08X, want %08X", name,
           rd32(DT_SMART_FLAG_GLOBAL), old_flag);
-    CHECK(rd32(0x6FCD52F0u) == 0u,
-          "%s source-flag gate=%08X, want 0 after the query",
-          name, rd32(0x6FCD52F0u));
+    CHECK(rd32(0x6FCD52F0u) == (full_slot ? 0u : 1u),
+          "%s source-flag gate=%08X, want %u after the query",
+          name, rd32(0x6FCD52F0u), full_slot ? 0u : 1u);
     if (want_tap == WC3_DT_ACTION_SMART_ORDER) {
         check_common(name, &s, priority, want_tap, want_long, 1, 0xD0003u);
     } else {
         check_common(name, &s, priority, want_tap, want_long, 0, 0u);
     }
+}
+
+/*
+ * Source-gate regression for the airship report.
+ *
+ * The real capacity entry L_6F4968E0 rejects a source before it calls B80
+ * when source->vtable+0x13C answers nonzero, and returns 0xDD with the
+ * scratch value still -1.  That is the same Cargo fact shape as the roomy
+ * empty-Burrow path.  Before the source-gate fact the policy mapped every
+ * checked 0xDD/-1 to an execution accept, so a selected source the native
+ * wrapper rejects still got HIGH/ORDER/SELECT.
+ *
+ * The scene mirrors `burrow_peon_empty_live` except for the source gate.  It
+ * is a host regression over the lifted 8E0 body, not a device capture: no
+ * airship trace or rawcode is claimed here.  Required behavior is
+ * LOW/SELECT/ORDER.  The existing empty-Burrow scenario is the positive
+ * control with the same Cargo return and a zero source gate.
+ */
+static void scenario_cargo_source_gate_reject(void)
+{
+    Scene s;
+    if (!scene_init(&s))
+        return;
+
+    if (!scene_source_vtable(&s))
+        return;
+
+    wr32(s.vtable + 0x2FCu, DT_VA_CARGO_HOLD_VALIDATOR);
+    wr32(DT_SMART_ORDER_GLOBAL, 0xD0003u);
+    wr32(s.target_ability + 0x2BCu, 0xFFFFFFFFu);
+    wr32(s.target_ability + 0x2C0u, 0xFFFFFFFFu);
+    wr32(s.source + 0x15Cu, 0u);
+    wr32(s.source + 0x158u, 0u);
+    wr32(0x6FCD52F0u, 0u);
+    dt_lifted_cargo_list = 0;
+    dt_lifted_cargo_list2 = 0;
+    dt_lifted_cargo_ability = 0;
+
+    dt_lifted_source_gate_answer = 1u;
+    dt_lifted_probe_target_kind = 0u;
+    dt_lifted_source_answer = 0xDCu;
+    dt_lifted_source_flag = 1u;
+    dt_lifted_source_concrete_answer = 0xDDu;
+    dt_lifted_unit_answer = 0xDDu;
+    dt_lifted_unit_flag = 0u;
+    dt_lifted_desc_answer = 0xDDu;
+    dt_lifted_capacity_answer = 0u;
+    dt_lifted_cargo_gate_answer = 1u;
+    dt_lifted_owner_check_answer = 0u;
+    dt_lifted_loadable_answer = 0u;
+    dt_lifted_result_predicate_answer = 0u;
+
+    const uint32_t old_flag = 0x77u;
+    wr32(DT_SMART_FLAG_GLOBAL, old_flag);
+
+    CPU c;
+    dt_lifted_cpu_init(&c);
+    const Wc3DtSmartPriority priority = test_decide(
+        &c, s.selection, s.source, 1, 1, s.target);
+
+    CHECK(priority == WC3_DT_SMART_LOW,
+          "cargo_source_gate_reject priority=%d, want LOW", (int)priority);
+    CHECK(wc3_dt_test_capacity_calls == 1,
+          "cargo_source_gate_reject capacity calls=%d, want 1",
+          wc3_dt_test_capacity_calls);
+    CHECK(wc3_dt_test_capacity_source == s.source,
+          "cargo_source_gate_reject capacity source=%08X, want %08X",
+          wc3_dt_test_capacity_source, s.source);
+    CHECK(wc3_dt_test_capacity_this == s.target_ability,
+          "cargo_source_gate_reject capacity this=%08X, want %08X",
+          wc3_dt_test_capacity_this, s.target_ability);
+    CHECK(wc3_dt_test_capacity_ret == 0xDDu,
+          "cargo_source_gate_reject capacity ret=%08X, want 000000DD",
+          wc3_dt_test_capacity_ret);
+    CHECK(wc3_dt_test_capacity_out == 0xFFFFFFFFu,
+          "cargo_source_gate_reject capacity out=%08X, want FFFFFFFF",
+          wc3_dt_test_capacity_out);
+    CHECK(dt_lifted_cargo_gate_calls == 0,
+          "cargo_source_gate_reject cargo entry +0x268 calls=%d, want 0",
+          dt_lifted_cargo_gate_calls);
+    CHECK(dt_lifted_unknown_calls == 0,
+          "cargo_source_gate_reject unknown dispatch %08X",
+          dt_lifted_unknown_target);
+    CHECK(rd32(DT_SMART_FLAG_GLOBAL) == old_flag,
+          "cargo_source_gate_reject flag=%08X, want %08X",
+          rd32(DT_SMART_FLAG_GLOBAL), old_flag);
+    CHECK(rd32(0x6FCD52F0u) == 0u,
+          "cargo_source_gate_reject source-flag gate=%08X, want 0",
+          rd32(0x6FCD52F0u));
+    check_gestures("cargo_source_gate_reject", priority,
+                   WC3_DT_ACTION_NATIVE_LEFT, WC3_DT_ACTION_SMART_ORDER);
 }
 
 /*
@@ -1281,6 +1382,12 @@ static void scenario_burrow_peon_room_live(void)
      * raw 0 from the resolved load order is the target-execution accept. */
     wr32(s.vtable + 0x2FCu, DT_VA_CARGO_HOLD_VALIDATOR);
     wr32(DT_SMART_ORDER_GLOBAL, 0xD0003u);
+    /* Live empty-Burrow accept metadata.  The old synthetic 0xDD/-1 shape
+     * is a native refusal; the accepted shape writes raw=0 and slot_out=0. */
+    wr32(s.target_ability + 0x20u, 0x80090u);
+    wr32(s.source + 0x15Cu, 0u);
+    wr32(s.source + 0x158u, 0u);
+    wr32(0x6FCD52F0u, 1u);
     dt_lifted_probe_target_kind = 0u;
     dt_lifted_source_answer = 0xDCu;
     dt_lifted_source_flag = 1u;
@@ -1296,7 +1403,7 @@ static void scenario_burrow_peon_room_live(void)
     dt_lifted_owner_check_answer = 0u;
     dt_lifted_loadable_answer = 0u;
     dt_lifted_result_predicate_answer = 0u;
-    dt_lifted_cargo_slot_answer = 0xFFFFFFFFu;
+    dt_lifted_cargo_slot_answer = 0u;
     dt_lifted_cargo_slot_ret = 0u;
 
     const uint32_t old_flag = 0x77u;
@@ -1333,11 +1440,11 @@ static void scenario_burrow_peon_room_live(void)
     CHECK(wc3_dt_test_capacity_this != s.target,
           "burrow_peon_room_live capacity this=%08X must not be target %08X",
           wc3_dt_test_capacity_this, s.target);
-    CHECK(wc3_dt_test_capacity_ret == 0xDDu,
-          "burrow_peon_room_live capacity ret=%08X, want 000000DD",
+    CHECK(wc3_dt_test_capacity_ret == 0u,
+          "burrow_peon_room_live capacity ret=%08X, want 00000000",
           wc3_dt_test_capacity_ret);
-    CHECK(wc3_dt_test_capacity_out == 0xFFFFFFFFu,
-          "burrow_peon_room_live capacity out=%08X, want FFFFFFFF",
+    CHECK(wc3_dt_test_capacity_out == 0u,
+          "burrow_peon_room_live capacity out=%08X, want 00000000",
           wc3_dt_test_capacity_out);
     CHECK(dt_lifted_cargo_gate_calls == 0,
           "burrow_peon_room_live cargo entry +0x268 calls=%d, want 0 "
@@ -1656,12 +1763,14 @@ int main(void)
                                WC3_DT_ACTION_NATIVE_LEFT,
                                WC3_DT_ACTION_SMART_ORDER);
 
-    /* Empty Burrow: the real capacity check reaches the no-slot 0xDD/-1
-     * result, so the load orders on a short tap and selects on a long tap. */
+    /* Empty Burrow: the real capacity check reaches the live raw-zero
+     * selected-slot accept, so the load orders on a short tap and selects
+     * on a long tap. */
     scenario_burrow_capacity_live("burrow_peon_empty_live", 0u, 0u, 0u, 0u, 0u,
-                                  0xFFFFFFFFu, 0xDDu, WC3_DT_SMART_HIGH,
+                                  0u, 0u, WC3_DT_SMART_HIGH,
                                   WC3_DT_ACTION_SMART_ORDER,
                                   WC3_DT_ACTION_NATIVE_LEFT);
+    scenario_cargo_source_gate_reject();
     /* Full Burrow: the checked B80 path returns 0x36 with out -1, which is
      * the full-transport answer; a short tap selects and a long tap orders.
      * The source-flag gate is deliberately zero here, matching the captured

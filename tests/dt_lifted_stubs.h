@@ -127,6 +127,9 @@ extern uint32_t dt_lifted_unit_max_life_bits;
 extern int dt_lifted_unit_state_calls;
 extern uint32_t dt_lifted_source_answer;
 extern uint32_t dt_lifted_source_flag;
+/* Answer of the native CUnit source gate at vtable +0x13C.  The real
+ * L_6F4968E0 calls it before B80 and returns 0xDD when it is nonzero. */
+extern uint32_t dt_lifted_source_gate_answer;
 extern uint32_t dt_lifted_source_desc_answer;
 extern uint32_t dt_lifted_source_desc_flag;
 extern uint32_t dt_lifted_source_concrete_answer;

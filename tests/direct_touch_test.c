@@ -1401,21 +1401,20 @@ static void test_burrow_full_and_validated_empty(void)
                    WC3_DT_ACTION_SMART_ORDER,
                    WC3_DT_ACTION_NATIVE_LEFT);
 
-    /* Roomy Burrow: the real L_6F4968E0 capacity check returns 0xDD and
-     * writes -1 to its out argument; raw and slot_ret are the same one-call
-     * return, and that is the execution accept. */
+    /* Queried capacity accept: the real L_6F4968E0 fast path returns 0 in
+     * raw and slot_ret and writes a nonzero slot to the out argument. */
     snapshot.cargo_status = WC3_DT_ADAPTER_OK;
     snapshot.cargo_answer = 0u;
     snapshot.cargo_facts_present = 1;
     snapshot.cargo_facts.queried = 1;
-    snapshot.cargo_facts.raw = 0xDDu;
-    snapshot.cargo_facts.slot_ret = 0xDDu;
-    snapshot.cargo_facts.slot_out = 0xFFFFFFFFu;
+    snapshot.cargo_facts.raw = 0u;
+    snapshot.cargo_facts.slot_ret = 0u;
+    snapshot.cargo_facts.slot_out = 1u;
     verdict = wc3_dt_target_verdict(0xDCu, &snapshot);
     assert(verdict == WC3_DT_TARGET_ACCEPT_EXECUTION);
     decision = wc3_dt_gesture_decision(
         1, WC3_DT_SELECTION_LOW, verdict, WC3_DT_FIELD_TARGET_UNIT);
-    check_decision("burrow-cargo-raw-dd-room", decision,
+    check_decision("burrow-cargo-raw-zero-slot1", decision,
                    WC3_DT_PRIORITY_HIGH, WC3_DT_REASON_TARGET_ACTION,
                    WC3_DT_ACTION_SMART_ORDER,
                    WC3_DT_ACTION_NATIVE_LEFT);
