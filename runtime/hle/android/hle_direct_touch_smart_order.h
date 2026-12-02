@@ -394,6 +394,12 @@ typedef struct {
      * it returns the refusal shape raw=0xDD with the out slot untouched. */
     int source_gate_known;
     uint32_t source_gate_answer;
+    /* Native cargo-slot mask read from the query object's +0x20.  B80 tests
+     * 0x80000 << slot for slots 0 and 1; neither bit set means no cargo
+     * slot was examined.  Legacy policy-only snapshots taken from the old
+     * ability query do not carry this field. */
+    int target_cargo_mask_known;
+    uint32_t target_cargo_mask;
 } Wc3DtCargoFacts;
 
 /*
@@ -440,8 +446,19 @@ static inline uint32_t wc3_dt_cargo_answer_from_facts(
         return 0u;
     if (facts->queried && facts->raw == 0xDDu &&
         facts->slot_ret == 0xDDu && facts->slot_out == 0xFFFFFFFFu &&
-        facts->source_gate_known && facts->source_gate_answer == 0u)
+        facts->source_gate_known && facts->source_gate_answer == 0u) {
+        /* The zero-gated 0xDD/-1 shape used to mean an empty candidate list
+         * on the ability query.  B80's slot probe now runs on the native
+         * [target+8] cargo object.  If that object's +0x20 mask has neither
+         * free-slot bit (0x80000 for slot 0, 0x100000 for slot 1), B80 never
+         * examined a cargo slot: this is the full container, not a roomy
+         * empty list.  Only facts without the native mask keep the legacy
+         * empty-hold accept. */
+        if (facts->target_cargo_mask_known &&
+            (facts->target_cargo_mask & 0x00180000u) == 0u)
+            return 0xDDu;
         return 0u;
+    }
     return 0xDDu;
 }
 
@@ -454,9 +471,19 @@ static inline Wc3DtCargoCapacityState wc3_dt_cargo_capacity_state(
     if (facts->raw == facts->slot_ret &&
         (facts->raw == 0x36u || facts->raw == 0xBCu))
         return WC3_DT_CARGO_CAPACITY_FULL;
+    /* The native target-cargo object reaches 0xDD/-1 when its +0x20 mask
+     * has no free-slot bit: B80 never examined a slot.  With a known zero
+     * source gate this is the full-container shape, not the legacy
+     * empty-candidate-list accept. */
+    if (facts->target_cargo_mask_known &&
+        (facts->target_cargo_mask & 0x00180000u) == 0u &&
+        facts->raw == facts->slot_ret && facts->raw == 0xDDu &&
+        facts->slot_out == 0xFFFFFFFFu &&
+        facts->source_gate_known && facts->source_gate_answer == 0u)
+        return WC3_DT_CARGO_CAPACITY_FULL;
     /* The accepted shapes are a real selected slot (raw 0) and the
-     * zero-gated empty candidate list (0xDD/-1).  Both mean the selected
-     * source can board. */
+     * zero-gated legacy empty candidate list (0xDD/-1 without the native
+     * target-cargo mask).  Both mean the selected source can board. */
     if (wc3_dt_cargo_answer_from_facts(facts) == 0u)
         return WC3_DT_CARGO_CAPACITY_ROOMY;
     return WC3_DT_CARGO_CAPACITY_UNKNOWN;

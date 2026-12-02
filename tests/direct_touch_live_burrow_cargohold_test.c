@@ -1,4 +1,14 @@
 /*
+ * LEGACY-FACT REGRESSION, NOT A DEVICE PROOF.
+ *
+ * This test feeds the captured 0xDD/-1 facts through the old ability-only
+ * mapping; its snapshot deliberately has no target_cargo_mask.  Production
+ * now queries [target+8], so this row staying green does not mean the live
+ * empty Burrow is accepted.  The device regression is
+ * scenario_burrow_peon_empty_device_shape() in
+ * tests/direct_touch_production_test.c, which uses the live +0x10400 mask
+ * and currently fails with LOW/SELECT/ORDER.
+ *
  * Live Cargo-Hold Orc-Burrow regression.
  *
  * The 2026-12-02 debug trace at
@@ -192,6 +202,7 @@ int main(void)
                 g_failures);
         return 1;
     }
-    printf("live Cargo Hold Burrow: PASS\n");
+    printf("legacy unmasked Cargo Hold Burrow: PASS "
+           "(not a device proof; see direct_touch_production)\n");
     return 0;
 }

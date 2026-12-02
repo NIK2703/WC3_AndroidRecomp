@@ -110,6 +110,24 @@ static void test_cargo_fact_mapping(void)
     CHECK(wc3_dt_cargo_capacity_state(&facts) ==
               WC3_DT_CARGO_CAPACITY_ROOMY,
           "the zero-gated empty 0xDD/-1 hold is trace-roomy");
+    /* The native [target+8] mask is the full/roomy discriminator.  B80
+     * probes 0x80000<<slot; neither free-slot bit means no slot was
+     * examined, so the same 0xDD/-1 return is a full container. */
+    facts.target_cargo_mask_known = 1;
+    facts.target_cargo_mask = 0x00010400u;
+    CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0xDDu,
+          "a target-cargo 0xDD/-1 with no free-slot bit must refuse as full");
+    CHECK(wc3_dt_cargo_capacity_state(&facts) ==
+              WC3_DT_CARGO_CAPACITY_FULL,
+          "the no-free-slot target-cargo shape must be trace-full");
+    facts.target_cargo_mask = 0x00080000u;
+    CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0u,
+          "a target-cargo 0xDD/-1 with a free slot bit must keep the "
+          "empty-hold accept");
+    CHECK(wc3_dt_cargo_capacity_state(&facts) ==
+              WC3_DT_CARGO_CAPACITY_ROOMY,
+          "the free-slot target-cargo shape must be trace-roomy");
+    facts.target_cargo_mask_known = 0;
     facts.source_gate_known = 0;
     facts.raw = 0x36u;
     facts.slot_ret = 0x36u;
@@ -419,7 +437,11 @@ static int same_evidence(const DtActionScenario *a,
            a->target.cargo_facts.source_gate_known ==
                b->target.cargo_facts.source_gate_known &&
            a->target.cargo_facts.source_gate_answer ==
-               b->target.cargo_facts.source_gate_answer;
+               b->target.cargo_facts.source_gate_answer &&
+           a->target.cargo_facts.target_cargo_mask_known ==
+               b->target.cargo_facts.target_cargo_mask_known &&
+           a->target.cargo_facts.target_cargo_mask ==
+               b->target.cargo_facts.target_cargo_mask;
 }
 
 static void test_identifiability(void)

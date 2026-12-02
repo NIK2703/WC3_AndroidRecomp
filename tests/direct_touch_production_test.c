@@ -255,9 +255,12 @@ static int scene_init(Scene *s)
 
     init_ability(s->target_ability, s->vtable, s->owner);
     init_ability(s->source_ability, s->vtable, s->owner);
-    /* The native validator queries L_6F4968E0 with its own cargo ability
-     * as `this`.  Give the target unit the same native empty cargo-list
-     * sentinel; it is not the query object. */
+    /* The native order wrapper L_6F4978B0 queries [target+8], not the
+     * Cargo Hold ability.  These synthetic scenes model that component as
+     * the target ability; the live full-Burrow scene replaces it with the
+     * distinct component observed on the device.  The unit's own
+     * +0x2BC/+0x2C0 sentinel is not the query object. */
+    wr32(s->target + 8u, s->target_ability);
     wr32(s->target + 0x2BCu, 0xFFFFFFFFu);
     wr32(s->target + 0x2C0u, 0xFFFFFFFFu);
 
@@ -963,6 +966,9 @@ static void scenario_cargo_middle_ability(void)
     wr32(vtable3 + 0x308u, 0u);
     init_ability(ability2, vtable2, s.owner);
     init_ability(ability3, vtable3, s.owner);
+    /* The native capacity wrapper queries [target+8]; point it at the
+     * middle Cargo Hold ability that the adapter's list walk finds. */
+    wr32(s.target + 8u, ability2);
 
     /* Each ability owns its own +0x24 list object.  The chain is
      * CargoLoad -> CargoHold -> Couple -> native empty terminator. */
@@ -986,7 +992,10 @@ static void scenario_cargo_middle_ability(void)
     dt_lifted_capacity_answer = 0u;
     dt_lifted_owner_check_answer = 0u;
     dt_lifted_loadable_answer = 0u;
-    wr32(s.target_ability + 0x20u, 0x80090u);
+    /* The middle Cargo Hold ability is the target's cargo component, so its
+     * +0x20 mask must carry the roomy free-slot bit.  Without it B80 would
+     * see no slot and the target-cargo mask would mark the hold full. */
+    wr32(ability2 + 0x20u, 0x80090u);
     wr32(s.source + 0x15Cu, 0u);
     wr32(s.source + 0x158u, 0u);
     wr32(0x6FCD52F0u, 1u);
@@ -1740,6 +1749,252 @@ static void scenario_burrow_capacity_live(const char *name,
 }
 
 /*
+ * Live full-Burrow shape from the 2026-12-02 device capture
+ * (build/device_dt_trace_current_20261202.txt, t=14653089; selection count
+ * 4, primary 63D93CC4; target 63D8D4A4).
+ *
+ * The selected peons tap a full Orc Burrow.  The native order wrapper
+ * L_6F4978B0 loads ECX from [target+8], not from the Cargo Hold ability.
+ * On the live target that component has +0x20=0x00010400, +0x2BC=
+ * 0x42A4C1AC and +0x2C0=0x00401000.  B80's slot probe tests
+ * 0x80000<<slot; with neither 0x80000 nor 0x100000 set, B80 never examines
+ * a cargo slot and returns raw=0xDD with out=-1.  The source gate answers
+ * zero, so a bare 0xDD/-1 shape used to be accepted as the empty-hold
+ * path.
+ *
+ * The user contract is the opposite: a tap on a full Burrow selects it and
+ * a long tap orders.  The adapter must query [target+8] and use its native
+ * +0x20 slot mask: no free-slot bit is the full-container discriminator,
+ * not another 0xDD heuristic.  Legacy ability facts without that mask
+ * retain the documented empty-hold 0xDD accept.
+ */
+static void scenario_burrow_peon_full_device_shape(void)
+{
+    Scene s;
+    if (!scene_init(&s))
+        return;
+    if (!scene_source_vtable(&s))
+        return;
+
+    wr32(s.vtable + 0x2FCu, DT_VA_CARGO_HOLD_VALIDATOR);
+    wr32(s.vtable + 0x308u, DT_VA_CARGO_KIND_HOLD);
+    wr32(s.source + 0x30u, 0x68706561u);
+    wr32(s.target + 0x30u, 0x6F747262u);
+
+    /* Exact fields printed by the live capacity answer line. */
+    wr32(s.target_ability + 0x2BCu, 0x00000000u);
+    wr32(s.target_ability + 0x2C0u, 0x00000010u);
+    wr32(s.target_ability + 0x20u, 0x00000010u);
+    wr32(s.target + 0x2BCu, 0x00000000u);
+    wr32(s.target + 0x2C0u, 0x00000000u);
+    wr32(s.source + 0x15Cu, 0x00000000u);
+    wr32(s.source + 0x158u, 0x00000000u);
+    wr32(s.source + 0x20u, 0x00149646u);
+    wr32(0x6FCD52F0u, 1u);
+
+    /* The native order wrapper L_6F4978B0 loads ECX from [target+8] before
+     * calling L_6F4968E0.  Give the unit the distinct cargo component
+     * captured on the device so the adapter must use that object, not the
+     * Cargo Hold ability. */
+    const uint32_t target_cargo = dt_lifted_alloc(0x400u, 0x10u);
+    if (!target_cargo) {
+        failf("target cargo allocation failed");
+        return;
+    }
+    init_ability(target_cargo, s.vtable, s.owner);
+    /* Live [target+8] dump from the full-Burrow capture:
+     *   +0x20=00010400 +0x2BC=42A4C1AC +0x2C0=00401000
+     *   +0xDC=42A4BF1C +0x218=003C1000
+     * B80's slot probe reads only +0x20, so 0x00010400 proves that neither
+     * 0x80000 nor 0x100000 was set on the full object. */
+    wr32(target_cargo + 0x20u, 0x00010400u);
+    wr32(target_cargo + 0x2BCu, 0x42A4C1ACu);
+    wr32(target_cargo + 0x2C0u, 0x00401000u);
+    wr32(target_cargo + 0xDCu, 0x42A4BF1Cu);
+    wr32(target_cargo + 0x218u, 0x003C1000u);
+    wr32(s.target + 8u, target_cargo);
+    /* B80's entry AND is not -1, so its +0x2BC iterator is called.  Point
+     * that iterator at the same cargo component; the slot probe then reads
+     * target_cargo+0x20 and sees the live 0x00010400 full mask. */
+    dt_lifted_cargo_list = target_cargo + 0x2BCu;
+    dt_lifted_cargo_ability = target_cargo;
+
+    wr32(DT_SMART_ORDER_GLOBAL, 0xD0003u);
+    dt_lifted_probe_target_kind = 0u;
+    dt_lifted_source_answer = 0xDCu;
+    dt_lifted_source_flag = 1u;
+    dt_lifted_source_desc_answer = 0xDDu;
+    dt_lifted_source_desc_flag = 0u;
+    dt_lifted_source_concrete_answer = 0xDDu;
+    dt_lifted_unit_answer = 0xDDu;
+    dt_lifted_unit_flag = 0u;
+    dt_lifted_desc_answer = 0xDDu;
+    dt_lifted_source_gate_answer = 0u;
+    dt_lifted_capacity_answer = 0u;
+    dt_lifted_cargo_gate_answer = 0u;
+    dt_lifted_owner_check_answer = 0u;
+    dt_lifted_loadable_answer = 0u;
+    dt_lifted_result_predicate_answer = 0u;
+
+    const uint32_t old_flag = 0x77u;
+    wr32(DT_SMART_FLAG_GLOBAL, old_flag);
+
+    CPU c;
+    dt_lifted_cpu_init(&c);
+    const Wc3DtSmartPriority priority = test_decide(
+        &c, s.selection, s.source, 1, 1, s.target);
+
+    CHECK(wc3_dt_test_capacity_calls == 1,
+          "full Burrow capacity calls=%d, want 1",
+          wc3_dt_test_capacity_calls);
+    CHECK(wc3_dt_test_capacity_ret == 0xDDu,
+          "full Burrow capacity ret=%08X, want captured 000000DD",
+          wc3_dt_test_capacity_ret);
+    CHECK(wc3_dt_test_capacity_out == 0xFFFFFFFFu,
+          "full Burrow capacity out=%08X, want captured FFFFFFFF",
+          wc3_dt_test_capacity_out);
+    CHECK(wc3_dt_test_capacity_this == target_cargo,
+          "full Burrow capacity this=%08X, want native [target+8]=%08X "
+          "(Cargo Hold ability is %08X)",
+          wc3_dt_test_capacity_this, target_cargo, s.target_ability);
+    CHECK((rd32(target_cargo + 0x20u) & 0x00180000u) == 0u,
+          "full Burrow target-cargo mask=%08X; B80 must not have examined "
+          "a free slot, so 0xDD/-1 is the full-container shape",
+          rd32(target_cargo + 0x20u));
+    CHECK(priority == WC3_DT_SMART_LOW,
+          "full Burrow priority=%s, want LOW; raw=%08X out=%08X with no "
+          "free target-cargo slot (mask=%08X)",
+          priority == WC3_DT_SMART_HIGH ? "HIGH" : "other",
+          wc3_dt_test_capacity_ret, wc3_dt_test_capacity_out,
+          rd32(target_cargo + 0x20u));
+    check_gestures("burrow_peon_full_device_shape", priority,
+                   WC3_DT_ACTION_NATIVE_LEFT,
+                   WC3_DT_ACTION_SMART_ORDER);
+    CHECK(rd32(DT_SMART_FLAG_GLOBAL) == old_flag,
+          "full Burrow flag=%08X, want %08X",
+          rd32(DT_SMART_FLAG_GLOBAL), old_flag);
+}
+
+/*
+ * Live empty-Burrow shape from the 2026-12-02 device capture at
+ * t=21611975 (build/device_dt_trace_empty_burrow_20261202.txt):
+ * target=64B2D4A4, source=64B33CC4, five selected peons, Cargo Hold
+ * ability=63980094.  The native capacity query returns raw=0xDD with
+ * out=-1 and the target-cargo +0x20 mask is 0x00010400.
+ *
+ * This is exactly the same capacity evidence as the full-Burrow scene
+ * above: both target objects have +0x20=0x00010400 and both B80 calls
+ * return 0xDD/-1.  The live difference in the dumped fields is only in
+ * the target-cargo +0x2BC/+0xDC timestamp-looking words, not in a cargo
+ * count.  Therefore the current capacity facts cannot distinguish full
+ * from empty.
+ *
+ * The user contract for the empty Burrow is HIGH: tap sends the selected
+ * peons into the Burrow and long tap selects.  Today the adapter reports
+ * the live empty shape as full, so it emits LOW/SELECT/ORDER.  This
+ * regression is intentionally red until a real cargo-count/order fact is
+ * added; the full scene must stay strict at the same time.
+ */
+static void scenario_burrow_peon_empty_device_shape(void)
+{
+    Scene s;
+    if (!scene_init(&s))
+        return;
+    if (!scene_source_vtable(&s))
+        return;
+
+    wr32(s.vtable + 0x2FCu, DT_VA_CARGO_HOLD_VALIDATOR);
+    wr32(s.vtable + 0x308u, DT_VA_CARGO_KIND_HOLD);
+    wr32(s.source + 0x30u, 0x68706561u);
+    wr32(s.target + 0x30u, 0x6F747262u);
+
+    /* Exact fields printed by the live empty-Burrow capacity line. */
+    wr32(s.target_ability + 0x2BCu, 0x00000000u);
+    wr32(s.target_ability + 0x2C0u, 0x00000010u);
+    wr32(s.target_ability + 0x20u, 0x00000010u);
+    wr32(s.target + 0x2BCu, 0x00000000u);
+    wr32(s.target + 0x2C0u, 0x00000000u);
+    wr32(s.source + 0x15Cu, 0x00000000u);
+    wr32(s.source + 0x158u, 0x00000000u);
+    wr32(s.source + 0x20u, 0x00149646u);
+    wr32(0x6FCD52F0u, 1u);
+
+    const uint32_t target_cargo = dt_lifted_alloc(0x400u, 0x10u);
+    if (!target_cargo) {
+        failf("empty target cargo allocation failed");
+        return;
+    }
+    init_ability(target_cargo, s.vtable, s.owner);
+    /* Live empty [target+8] dump:
+     *   +0x20=00010400 +0x2BC=4296C1AC +0x2C0=00401000
+     *   +0xDC=4296BF1C +0x218=003C1000
+     * The mask is identical to the full-Burrow capture above. */
+    wr32(target_cargo + 0x20u, 0x00010400u);
+    wr32(target_cargo + 0x2BCu, 0x4296C1ACu);
+    wr32(target_cargo + 0x2C0u, 0x00401000u);
+    wr32(target_cargo + 0xDCu, 0x4296BF1Cu);
+    wr32(target_cargo + 0x218u, 0x003C1000u);
+    wr32(s.target + 8u, target_cargo);
+    dt_lifted_cargo_list = target_cargo + 0x2BCu;
+    dt_lifted_cargo_ability = target_cargo;
+
+    wr32(DT_SMART_ORDER_GLOBAL, 0xD0003u);
+    dt_lifted_probe_target_kind = 0u;
+    dt_lifted_source_answer = 0xDCu;
+    dt_lifted_source_flag = 1u;
+    dt_lifted_source_desc_answer = 0xDDu;
+    dt_lifted_source_desc_flag = 0u;
+    dt_lifted_source_concrete_answer = 0xDDu;
+    dt_lifted_unit_answer = 0xDDu;
+    dt_lifted_unit_flag = 0u;
+    dt_lifted_desc_answer = 0xDDu;
+    dt_lifted_source_gate_answer = 0u;
+    dt_lifted_capacity_answer = 0u;
+    dt_lifted_cargo_gate_answer = 0u;
+    dt_lifted_owner_check_answer = 0u;
+    dt_lifted_loadable_answer = 0u;
+    dt_lifted_result_predicate_answer = 0u;
+
+    const uint32_t old_flag = 0x77u;
+    wr32(DT_SMART_FLAG_GLOBAL, old_flag);
+
+    CPU c;
+    dt_lifted_cpu_init(&c);
+    const Wc3DtSmartPriority priority = test_decide(
+        &c, s.selection, s.source, 1, 1, s.target);
+
+    CHECK(wc3_dt_test_capacity_calls == 1,
+          "empty Burrow capacity calls=%d, want 1",
+          wc3_dt_test_capacity_calls);
+    CHECK(wc3_dt_test_capacity_ret == 0xDDu,
+          "empty Burrow capacity ret=%08X, want captured 000000DD",
+          wc3_dt_test_capacity_ret);
+    CHECK(wc3_dt_test_capacity_out == 0xFFFFFFFFu,
+          "empty Burrow capacity out=%08X, want captured FFFFFFFF",
+          wc3_dt_test_capacity_out);
+    CHECK(wc3_dt_test_capacity_this == target_cargo,
+          "empty Burrow capacity this=%08X, want native [target+8]=%08X",
+          wc3_dt_test_capacity_this, target_cargo);
+    CHECK((rd32(target_cargo + 0x20u) & 0x00180000u) == 0u,
+          "empty Burrow target-cargo mask=%08X; the captured full and "
+          "empty masks are identical, so the current mask cannot "
+          "discriminate",
+          rd32(target_cargo + 0x20u));
+    CHECK(priority == WC3_DT_SMART_HIGH,
+          "empty Burrow priority=%s, want HIGH; raw=%08X out=%08X "
+          "mask=%08X must send selected peons into an empty Burrow",
+          priority == WC3_DT_SMART_HIGH ? "HIGH" : "other",
+          wc3_dt_test_capacity_ret, wc3_dt_test_capacity_out,
+          rd32(target_cargo + 0x20u));
+    check_gestures("burrow_peon_empty_device_shape", priority,
+                   WC3_DT_ACTION_SMART_ORDER,
+                   WC3_DT_ACTION_NATIVE_LEFT);
+    CHECK(rd32(DT_SMART_FLAG_GLOBAL) == old_flag,
+          "empty Burrow flag=%08X, want %08X",
+          rd32(DT_SMART_FLAG_GLOBAL), old_flag);
+}
+
+/*
  * Source-gate regression for the airship report.
  *
  * The real capacity entry L_6F4968E0 rejects a source before it calls B80
@@ -2471,6 +2726,15 @@ int main(void)
                                   WC3_DT_SMART_LOW,
                                   WC3_DT_ACTION_NATIVE_LEFT,
                                   WC3_DT_ACTION_SMART_ORDER);
+    /* The 2026-12-02 live full-Burrow capture returns 0xDD/-1 from the
+     * native [target+8] query.  Its +0x20 mask has no free-slot bit, which
+     * is the real full-container discriminator. */
+    scenario_burrow_peon_full_device_shape();
+    /* The 2026-12-02 live empty-Burrow capture has the same 0xDD/-1 and
+     * the same +0x20 mask as the full capture, but the contract is HIGH:
+     * the selected peons must go in.  This test is red under the current
+     * mask-only mapping and stays as the discriminator regression. */
+    scenario_burrow_peon_empty_device_shape();
     scenario_burrow_peon_room_live();
 
     scenario_ordinary_unit_live();

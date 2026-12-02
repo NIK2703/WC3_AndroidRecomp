@@ -4717,13 +4717,16 @@ static int dt_replenish_validator_known(uint32_t validator)
  * observable.  One call is enough; a second call would consume the cargo list
  * and can change order refcounts.
  *
- * The returned value is the real 8E0 status.  An empty cargo list reaches
- * 0xDD with out -1 (roomy); a full/refused source reaches 0x36 or 0xBC
- * with out -1, and the unchecked fast path returns 0 with the selected slot
- * value.  The validator's own 0x52/0xDD mapping is not used here because it
- * collapses every nonzero capacity return to 0xDD.  The separate +0x268
- * order gate belongs to the execution wrapper and is not a roomy/full
- * signal: the device trace shows it blocking on a roomy Burrow.
+ * The returned value is the real 8E0 status.  On the native [target+8]
+ * cargo object, a free selected slot reaches 0, a full/no-slot object
+ * reaches 0xDD with out -1, and the checked full branch reaches 0x36 or
+ * 0xBC with out -1.  The legacy ability query also produced 0xDD for an
+ * empty candidate list; the target-cargo +0x20 slot mask distinguishes
+ * that old shape from a full [target+8] object.  The validator's own
+ * 0x52/0xDD mapping is not used here because it collapses every nonzero
+ * capacity return to 0xDD.  The separate +0x268 order gate belongs to the
+ * execution wrapper and is not a roomy/full signal: the device trace shows
+ * it blocking on a roomy Burrow.
  *
  * The validator entry is the allowlist for the ability slot.  No order is
  * issued by this query; the resolved order is only diagnostic here.
@@ -4760,6 +4763,17 @@ static int dt_source_cargo_gate(CPU *c, uint32_t source, uint32_t *answer)
     *answer = dt_call_thiscall(c, source, fn, 0, NULL);
     return 1;
 }
+
+#if WC3_DEBUG
+/* Trace-only read for the live empty/full cargo comparison.  This is not a
+ * policy input; it just records candidate native fields so the next device
+ * tap can distinguish the two states without guessing. */
+static uint32_t dt_trace_u32(uint32_t addr)
+{
+    return addr && dt_guest_readable(addr, 4u) ? wc3_rd32g(addr)
+                                               : 0xFFFFFFFFu;
+}
+#endif
 
 static int dt_capacity_query_run(CPU *c, uint32_t ability,
                                  uint32_t validator, uint32_t order,
@@ -4811,6 +4825,30 @@ static int dt_capacity_query_run(CPU *c, uint32_t ability,
     const uint32_t pre_target_hi =
         dt_guest_readable(target + 0x2BCu, 8u) ? wc3_rd32g(target + 0x2C0u)
                                                : 0xFFFFFFFFu;
+    /* The native order wrapper passes [target+8] as the cargo query object
+     * to L_6F4968E0, not the ability.  Read its native +0x20 slot mask (the
+     * real full/roomy discriminator) and dump the surrounding fields for
+     * device trace comparison. */
+    const uint32_t target_cargo =
+        dt_guest_readable(target + 8u, 4u) ? wc3_rd32g(target + 8u) : 0u;
+    const uint32_t target_cargo_vt =
+        target_cargo && dt_guest_readable(target_cargo, 4u)
+            ? wc3_rd32g(target_cargo) : 0u;
+    const uint32_t target_cargo_mask =
+        target_cargo && dt_guest_readable(target_cargo + 0x20u, 4u)
+            ? wc3_rd32g(target_cargo + 0x20u) : 0xFFFFFFFFu;
+    const uint32_t target_cargo_lo =
+        target_cargo && dt_guest_readable(target_cargo + 0x2BCu, 8u)
+            ? wc3_rd32g(target_cargo + 0x2BCu) : 0xFFFFFFFFu;
+    const uint32_t target_cargo_hi =
+        target_cargo && dt_guest_readable(target_cargo + 0x2BCu, 8u)
+            ? wc3_rd32g(target_cargo + 0x2C0u) : 0xFFFFFFFFu;
+    const uint32_t target_cargo_dc =
+        target_cargo && dt_guest_readable(target_cargo + 0xDCu, 8u)
+            ? wc3_rd32g(target_cargo + 0xDCu) : 0xFFFFFFFFu;
+    const uint32_t target_cargo_218 =
+        target_cargo && dt_guest_readable(target_cargo + 0x218u, 8u)
+            ? wc3_rd32g(target_cargo + 0x218u) : 0xFFFFFFFFu;
     const uint32_t pre_source_15c =
         dt_guest_readable(source + 0x15Cu, 4u) ? wc3_rd32g(source + 0x15Cu)
                                                : 0xFFFFFFFFu;
@@ -4828,13 +4866,18 @@ static int dt_capacity_query_run(CPU *c, uint32_t ability,
         dt_source_cargo_gate(c, source, &source_gate_answer);
     if (cache_readable) wc3_wr32g(0x6FCD52F0u, 1u);
     uint32_t scratch = dt_scratch_alloc();
-    if (scratch && hle_android_guest_ok(DT_FN_CAPACITY_CHECK, 4u)) {
+    /* The native order wrapper L_6F4978B0 loads ECX from [target+8], not
+     * from the Cargo Hold ability.  B80 then walks that object's +0x2BC
+     * list and probes its +0x20 slot mask.  The ability remains the source
+     * of the validator/kind check and the lock/unlock calls. */
+    if (scratch && target_cargo &&
+        dt_guest_readable(target_cargo, 4u) &&
+        dt_guest_readable(target_cargo + 0x20u, 4u) &&
+        dt_guest_readable(target_cargo + 0x2BCu, 8u) &&
+        hle_android_guest_ok(DT_FN_CAPACITY_CHECK, 4u)) {
         wc3_wr32g(scratch, 0xFFFFFFFFu);
         uint32_t slot_args[3] = { source, 1u, scratch };
-        /* The Cargo Hold ability is the query object; the target unit is
-         * never the query object.  The ability's +0x2BC list is the cargo
-         * list B80 walks. */
-        slot_ret = dt_call_thiscall(c, ability, DT_FN_CAPACITY_CHECK, 3,
+        slot_ret = dt_call_thiscall(c, target_cargo, DT_FN_CAPACITY_CHECK, 3,
                                     slot_args);
         slot_out = wc3_rd32g(scratch);
         slot_queried = 1;
@@ -4850,7 +4893,7 @@ static int dt_capacity_query_run(CPU *c, uint32_t ability,
         wc3_dt_test_capacity_calls++;
         wc3_dt_test_capacity_order = query_order;
         wc3_dt_test_capacity_source = source;
-        wc3_dt_test_capacity_this = ability;
+        wc3_dt_test_capacity_this = target_cargo;
         wc3_dt_test_capacity_ret = slot_ret;
         wc3_dt_test_capacity_out = slot_out;
     }
@@ -4871,6 +4914,9 @@ static int dt_capacity_query_run(CPU *c, uint32_t ability,
     facts.slot_out = slot_out;
     facts.source_gate_known = source_gate_known;
     facts.source_gate_answer = source_gate_answer;
+    facts.target_cargo_mask_known =
+        target_cargo != 0u && dt_guest_readable(target_cargo + 0x20u, 4u);
+    facts.target_cargo_mask = target_cargo_mask;
     result = wc3_dt_cargo_answer_from_facts(&facts);
     if (facts_out) *facts_out = facts;
 
@@ -4879,13 +4925,59 @@ static int dt_capacity_query_run(CPU *c, uint32_t ability,
            "raw=%08X slot_ret=%08X slot_out=%08X slot_queried=%d "
            "cache52F0=%08X cache_forced=%d ability_list=%08X/%08X "
            "ability_mask=%08X target_list=%08X/%08X source_flags=%08X/%08X "
-           "source_mask=%08X source_gate=%d/%08X",
+           "source_mask=%08X source_gate=%d/%08X "
+           "target_cargo=%08X/%08X/%08X/%08X/%08X/%08X/%08X",
            ability, validator, query_order, order, source, target, result,
            raw_result, slot_ret, slot_out, slot_queried,
            pre_cache, cache_readable ? 1 : 0,
            pre_ability_lo, pre_ability_hi, pre_ability_mask,
            pre_target_lo, pre_target_hi, pre_source_15c, pre_source_158,
-           pre_source_mask, source_gate_known, source_gate_answer);
+           pre_source_mask, source_gate_known, source_gate_answer,
+           target_cargo, target_cargo_vt, target_cargo_mask,
+           target_cargo_lo, target_cargo_hi, target_cargo_dc,
+           target_cargo_218);
+
+#if WC3_DEBUG
+    /* Candidate cargo-count/order fields.  The live full and empty Burrow
+     * captures currently match on target+0x20 and on B80's 0xDD/-1 result;
+     * these fields cover the native Cargo Hold order path so the next
+     * empty/full pair can identify the real discriminator.  Trace-only. */
+    dt_log("capacity extra target=%08X source=%08X ability=%08X "
+           "cargo=%08X target20=%08X target5C=%08X target164=%08X "
+           "target194=%08X target1E8=%08X target2A0=%08X target2A4=%08X "
+           "target2A8=%08X target2AC=%08X target2B0=%08X target2B4=%08X "
+           "target2B8=%08X target2BC=%08X target2C0=%08X "
+           "ability20=%08X ability3C=%08X ability40=%08X ability248=%08X "
+           "ability24C=%08X ability2A0=%08X ability2A4=%08X ability2A8=%08X "
+           "ability2AC=%08X ability2B0=%08X ability2B4=%08X ability2B8=%08X "
+           "ability2BC=%08X ability2C0=%08X ability2FC=%08X ability308=%08X "
+           "cargoDC=%08X cargoE0=%08X cargoE4=%08X cargoE8=%08X "
+           "cargo218=%08X cargo21C=%08X cargo220=%08X cargo224=%08X",
+           target, source, ability, target_cargo,
+           dt_trace_u32(target + 0x20u), dt_trace_u32(target + 0x5Cu),
+           dt_trace_u32(target + 0x164u), dt_trace_u32(target + 0x194u),
+           dt_trace_u32(target + 0x1E8u), dt_trace_u32(target + 0x2A0u),
+           dt_trace_u32(target + 0x2A4u), dt_trace_u32(target + 0x2A8u),
+           dt_trace_u32(target + 0x2ACu), dt_trace_u32(target + 0x2B0u),
+           dt_trace_u32(target + 0x2B4u), dt_trace_u32(target + 0x2B8u),
+           dt_trace_u32(target + 0x2BCu), dt_trace_u32(target + 0x2C0u),
+           dt_trace_u32(ability + 0x20u), dt_trace_u32(ability + 0x3Cu),
+           dt_trace_u32(ability + 0x40u), dt_trace_u32(ability + 0x248u),
+           dt_trace_u32(ability + 0x24Cu), dt_trace_u32(ability + 0x2A0u),
+           dt_trace_u32(ability + 0x2A4u), dt_trace_u32(ability + 0x2A8u),
+           dt_trace_u32(ability + 0x2ACu), dt_trace_u32(ability + 0x2B0u),
+           dt_trace_u32(ability + 0x2B4u), dt_trace_u32(ability + 0x2B8u),
+           dt_trace_u32(ability + 0x2BCu), dt_trace_u32(ability + 0x2C0u),
+           dt_trace_u32(ability + 0x2FCu), dt_trace_u32(ability + 0x308u),
+           dt_trace_u32(target_cargo + 0xDCu),
+           dt_trace_u32(target_cargo + 0xE0u),
+           dt_trace_u32(target_cargo + 0xE4u),
+           dt_trace_u32(target_cargo + 0xE8u),
+           dt_trace_u32(target_cargo + 0x218u),
+           dt_trace_u32(target_cargo + 0x21Cu),
+           dt_trace_u32(target_cargo + 0x220u),
+           dt_trace_u32(target_cargo + 0x224u));
+#endif
 
     (void)dt_call_thiscall(c, ability, DT_FN_SMART_UNLOCK, 0, NULL);
     wc3_wr32g(DT_SMART_FLAG_GLOBAL, old_flag);

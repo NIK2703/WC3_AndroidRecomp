@@ -1,4 +1,12 @@
 /*
+ * LEGACY RAW-ZERO REGRESSION, NOT A DEVICE PROOF.
+ *
+ * This fixture predates the production [target+8] query and feeds the old
+ * raw=0 fast path.  It cannot represent the live empty-Burrow shape, which
+ * returns 0xDD/-1 with target-cargo mask 0x00010400.  The device regression
+ * is scenario_burrow_peon_empty_device_shape() in
+ * tests/direct_touch_production_test.c; that test currently fails.
+ *
  * Live empty-Burrow regression for the selected-workers tap.
  *
  * The trace captured after the 2026-12-01 debug install is
