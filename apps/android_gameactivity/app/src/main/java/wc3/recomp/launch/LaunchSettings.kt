@@ -74,6 +74,10 @@ data class LaunchSettings(
      * minimum (0..2). */
     val presentMode: String = LaunchContract.DEFAULT_PRESENT_MODE,
     val presentBuffers: Int = LaunchContract.DEFAULT_PRESENT_BUFFERS,
+    /* Direct guest uploads.  On (the product default) is the placed-mapping
+     * path; off copies through the staging arena.  Applied on the next game
+     * launch. */
+    val directUpload: Boolean = LaunchContract.DEFAULT_DIRECT_UPLOAD,
     /* Presentation scaling is not a setting.  The grid needs the exact-2x
      * half-surface path; every other case stays on the compositor. */
 ) {
@@ -177,6 +181,7 @@ data class LaunchSettings(
         putInt(LaunchContract.KEY_GRID_CYCLE_SECONDS, gridCycleSeconds)
         putString(LaunchContract.KEY_PRESENT_MODE, presentMode)
         putInt(LaunchContract.KEY_PRESENT_BUFFERS, presentBuffers)
+        putBoolean(LaunchContract.KEY_DIRECT_UPLOAD, directUpload)
         putString(
             LaunchContract.KEY_PRESENT_SCALE,
             if (gridEnabled) {

@@ -150,6 +150,11 @@ class LaunchSettingsStore(context: Context) {
             ).coerceIn(
                 LaunchContract.MIN_PRESENT_BUFFERS,
                 LaunchContract.MAX_PRESENT_BUFFERS
+            ),
+            /* An absent preference keeps the placement path, the product
+             * default; the staging fallback is an explicit opt-out. */
+            directUpload = prefs.getBoolean(
+                KEY_DIRECT_UPLOAD, LaunchContract.DEFAULT_DIRECT_UPLOAD
             )
         )
     }
@@ -228,6 +233,7 @@ class LaunchSettingsStore(context: Context) {
                     LaunchContract.MAX_PRESENT_BUFFERS
                 )
             )
+            .putBoolean(KEY_DIRECT_UPLOAD, settings.directUpload)
             .putInt(
                 KEY_OVERLAY_OPACITY_PERCENT,
                 settings.overlayOpacityPercent.coerceIn(
@@ -263,6 +269,7 @@ class LaunchSettingsStore(context: Context) {
         const val KEY_GRID_CYCLE_SECONDS = "grid_cycle_seconds"
         const val KEY_PRESENT_MODE = "present_mode"
         const val KEY_PRESENT_BUFFERS = "present_buffers"
+        const val KEY_DIRECT_UPLOAD = "direct_upload"
 
         private fun parseWorkerCpus(raw: String?): List<Int> =
             normalizedWorkerCpus(

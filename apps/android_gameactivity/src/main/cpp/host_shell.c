@@ -1539,7 +1539,7 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
     jint overlay_opacity_percent, jboolean grid_enabled,
     jint grid_darken_percent, jint grid_cycle_seconds, jstring present_scale,
     jstring present_mode, jint present_buffers, jstring worker_cpus,
-    jint main_cpu)
+    jint main_cpu, jboolean direct_upload)
 {
     /* JNI has no type checking between two jstring parameters.  Keep this
      * order identical to Wc3GameActivity.nativeApplyLaunchSettings: id before
@@ -1549,8 +1549,8 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
      * then
      * the grid toggle, darken percent and cycle seconds, the presentation
      * scale string, the screen present mode string plus buffering count, the
-     * comma-separated worker CPU list, and the main-thread CPU last, or
-     * values are copied into the wrong slot. */
+     * comma-separated worker CPU list, the main-thread CPU, and the direct
+     * upload toggle last, or values are copied into the wrong slot. */
     (void)clazz;
     /* Enable the logcat tee before the first GPU/present log of this process.
      * Those lines arrive before android_main opens the boot log, so the tee
@@ -1755,17 +1755,23 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
     snprintf(screen_buffers_value, sizeof screen_buffers_value, "%d",
              screen_buffers);
     setenv("WC3_PRESENT_BUFFERS", screen_buffers_value, 1);
+    /* Direct guest uploads place DXVK's host-visible memory inside the guest
+     * window and let the thin bridge hand the guest the driver pointer.  Off
+     * keeps the ordinary high mapping and the staging copy path, matching the
+     * behavior before guest-window placement. */
+    setenv("WC3_THIN_DIRECT", direct_upload ? "1" : "0", 1);
     /* The swap-chain wrapper applies these to DXVK's final real-window swap
      * chain when the pass is dormant.  Do not force a 1:1 presentation pass:
      * that would add a full-frame copy just to configure the mode. */
     unsetenv("WC3_PRESENT_FORCE_TARGET");
 
     SCALE_LOG("launch: grid=%d present_scale='%s' env='%s' saved=%dx%d "
-              "screen_mode='%s' screen_buffers=%d",
+              "screen_mode='%s' screen_buffers=%d direct_upload=%d",
               grid_enabled ? 1 : 0, present ? present : "(null)",
               getenv("WC3_PRESENT_SCALE") ? getenv("WC3_PRESENT_SCALE")
                                           : "(unset)",
-              (int)width, (int)height, screen_mode, screen_buffers);
+              (int)width, (int)height, screen_mode, screen_buffers,
+              direct_upload ? 1 : 0);
 
     if (wc3_android_vulkan_driver_configure(g_vulkan_driver_root,
                                             g_vulkan_driver_id,

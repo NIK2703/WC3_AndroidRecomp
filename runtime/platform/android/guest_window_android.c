@@ -67,6 +67,10 @@ static int g_coarse_page_warned;
 /* Bump allocator for VK_EXT_map_memory_placed ranges.  Protected by g_lock;
  * the DXVK shim calls wc3_guest_window_place() during device memory init. */
 static uintptr_t g_lowmem_next = WC3_LOWMEM_BEGIN;
+/* Latched product switch for direct guest uploads; see
+ * wc3_direct_upload_enabled(). */
+static pthread_once_t g_direct_once = PTHREAD_ONCE_INIT;
+static int g_direct_enabled = 1;
 #if WC3_DEBUG && WC3_DEBUG_MEMORY
 static unsigned long long g_place_calls, g_place_ok, g_place_fail;
 #endif
@@ -402,6 +406,18 @@ int wc3_guest_window_protect(uint32_t gva, uint32_t size, int host_prot)
 static uintptr_t lowmem_align_up(uintptr_t value, uintptr_t alignment)
 {
     return (value + alignment - 1u) & ~(alignment - 1u);
+}
+
+static void direct_policy_init(void)
+{
+    const char *value = getenv("WC3_THIN_DIRECT");
+    g_direct_enabled = !(value && value[0] == '0' && value[1] == '\0');
+}
+
+int wc3_direct_upload_enabled(void)
+{
+    pthread_once(&g_direct_once, direct_policy_init);
+    return g_direct_enabled;
 }
 
 int wc3_guest_window_place(uint64_t size, uint64_t alignment, uint32_t *gva)

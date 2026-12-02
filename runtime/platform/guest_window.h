@@ -38,6 +38,16 @@ int wc3_guest_window_contains(uint32_t gva, uint32_t size);
  * window-mode counterpart of the shim's low host probe. */
 int wc3_guest_window_place(uint64_t size, uint64_t alignment, uint32_t *gva);
 
+/* Product switch for direct guest uploads.  When enabled, DXVK places its
+ * host-visible memory inside the guest window and the thin D3D9 bridge hands
+ * the guest the driver pointer instead of copying through staging.  Off keeps
+ * the ordinary high mapping and forces every lock through the staging arena,
+ * which is the pre-placement behavior.  Latched once from WC3_THIN_DIRECT
+ * ("0" disables; unset keeps the product default of direct uploads); the
+ * environment is set before android_main starts, and a mid-session change
+ * could not remap existing allocations anyway. */
+int wc3_direct_upload_enabled(void);
+
 /* Reserve/commit guest ranges inside the window.  In identity mode these
  * return -1; callers use the historical mmap path there. */
 int wc3_guest_window_reserve(uint32_t gva, uint32_t size);

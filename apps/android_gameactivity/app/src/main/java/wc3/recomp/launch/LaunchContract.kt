@@ -145,6 +145,15 @@ object LaunchContract {
     const val MIN_PRESENT_BUFFERS = 0
     const val MAX_PRESENT_BUFFERS = 2
 
+    /* Direct guest uploads.  On places DXVK's host-visible memory inside the
+     * guest window and hands the guest the driver pointer, so a lock writes
+     * straight into the buffer DXVK reads.  Off keeps the ordinary high
+     * mapping and copies through the staging arena, the pre-placement
+     * behavior.  On is the product default; staging is an explicit opt-out.
+     * Applied on the next game launch. */
+    const val KEY_DIRECT_UPLOAD = "direct_upload"
+    const val DEFAULT_DIRECT_UPLOAD = true
+
     /* Parallel guest gameplay loops are derived from the CPU-core table, not
      * a separate switch: two or more selected cores enable the deterministic
      * multi-core paths for the next launch; one core keeps every wrapper on
