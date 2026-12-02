@@ -4893,6 +4893,15 @@ static int dt_capacity_query_run(CPU *c, uint32_t ability,
     return 1;
 }
 
+static const char *dt_cargo_capacity_name(Wc3DtCargoCapacityState state)
+{
+    switch (state) {
+    case WC3_DT_CARGO_CAPACITY_ROOMY: return "roomy";
+    case WC3_DT_CARGO_CAPACITY_FULL: return "full";
+    default: return "unknown";
+    }
+}
+
 /*
  * Walk the target's ability list once for both named execution adapters.
  *
@@ -5083,12 +5092,14 @@ static int dt_native_target_snapshot(
     (void)dt_native_target_specific_answers(
         c, target_unit, source_unit, order, out);
 
+    const Wc3DtCargoCapacityState cargo_capacity =
+        wc3_dt_cargo_capacity_state(&out->cargo_facts);
     dt_log("target-native target=%08X source=%08X order=%08X player=%u "
            "selection_result=%08X unit_status=%d unit_answer=%08X "
            "unit_flag=%u descriptor_status=%d descriptor_answer=%08X "
            "cargo_status=%d cargo_answer=%08X cargo_raw=%08X "
            "cargo_slot_ret=%08X cargo_slot_out=%08X cargo_slot_queried=%d "
-           "cargo_source_gate=%d/%08X "
+           "cargo_source_gate=%d/%08X cargo_capacity=%s "
            "replenish_status=%d replenish_answer=%08X",
            target_unit, source_unit, order, player_id, selection_result,
            (int)out->unit_status, out->unit_answer, out->unit_flag,
@@ -5098,6 +5109,7 @@ static int dt_native_target_snapshot(
            out->cargo_facts.slot_out, out->cargo_facts.queried,
            out->cargo_facts.source_gate_known,
            out->cargo_facts.source_gate_answer,
+           dt_cargo_capacity_name(cargo_capacity),
            (int)out->replenish_status, out->replenish_answer);
     return 1;
 }
@@ -5197,6 +5209,8 @@ static Wc3DtDecision dt_smart_decide(
             : WC3_DT_TARGET_UNKNOWN;
     const Wc3DtDecision decision = wc3_dt_gesture_decision(
         1, selection_verdict, target_verdict, WC3_DT_FIELD_TARGET_UNIT);
+    const Wc3DtCargoCapacityState cargo_capacity =
+        wc3_dt_cargo_capacity_state(&target.cargo_facts);
 
     dt_log("smart decision selection=%08X primary=%08X target=%08X "
            "query_ok=%d result=%08X flag=%u concrete_ok=%d low=%d "
@@ -5205,7 +5219,7 @@ static Wc3DtDecision dt_smart_decide(
            "descriptor_answer=%08X cargo_status=%d cargo_answer=%08X "
            "cargo_raw=%08X cargo_slot_ret=%08X cargo_slot_out=%08X "
            "cargo_slot_queried=%d cargo_source_gate=%d/%08X "
-           "target_verdict=%d priority=%s reason=%s "
+           "cargo_capacity=%s target_verdict=%d priority=%s reason=%s "
            "tap=%d long=%d",
            selection_id, selection->primary, target_unit, ok, answer.result,
            answer.flag, answer.concrete_ok, answer.low, ambiguous_high,
@@ -5217,6 +5231,7 @@ static Wc3DtDecision dt_smart_decide(
            target.cargo_facts.slot_out, target.cargo_facts.queried,
            target.cargo_facts.source_gate_known,
            target.cargo_facts.source_gate_answer,
+           dt_cargo_capacity_name(cargo_capacity),
            (int)target_verdict, dt_priority_name(decision.priority),
            dt_reason_name(decision.reason), (int)decision.tap_action,
            (int)decision.long_action);

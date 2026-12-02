@@ -1397,6 +1397,8 @@ static void test_burrow_full_and_validated_empty(void)
     snapshot.cargo_facts.slot_out = 1u;
     verdict = wc3_dt_target_verdict(0xDCu, &snapshot);
     assert(verdict == WC3_DT_TARGET_ACCEPT_EXECUTION);
+    assert(wc3_dt_cargo_capacity_state(&snapshot.cargo_facts) ==
+           WC3_DT_CARGO_CAPACITY_ROOMY);
     decision = wc3_dt_gesture_decision(
         1, WC3_DT_SELECTION_LOW, verdict, WC3_DT_FIELD_TARGET_UNIT);
     check_decision("burrow-cargo-raw-zero-slot1", decision,
@@ -1410,6 +1412,8 @@ static void test_burrow_full_and_validated_empty(void)
     snapshot.cargo_facts.slot_ret = 0x36u;
     verdict = wc3_dt_target_verdict(0xDCu, &snapshot);
     assert(verdict == WC3_DT_TARGET_REFUSE);
+    assert(wc3_dt_cargo_capacity_state(&snapshot.cargo_facts) ==
+           WC3_DT_CARGO_CAPACITY_FULL);
     decision = wc3_dt_gesture_decision(
         1, WC3_DT_SELECTION_LOW, verdict, WC3_DT_FIELD_TARGET_UNIT);
     check_decision("burrow-cargo-raw-36-full", decision,
@@ -1422,6 +1426,8 @@ static void test_burrow_full_and_validated_empty(void)
     snapshot.cargo_facts.slot_ret = 0xBCu;
     verdict = wc3_dt_target_verdict(0xDCu, &snapshot);
     assert(verdict == WC3_DT_TARGET_REFUSE);
+    assert(wc3_dt_cargo_capacity_state(&snapshot.cargo_facts) ==
+           WC3_DT_CARGO_CAPACITY_FULL);
 
     /* The live empty Burrow takes the queried fast path L_6F496D0E and
      * returns 0/0.  With the fullness requirement retired, that ambiguous
@@ -1432,9 +1438,13 @@ static void test_burrow_full_and_validated_empty(void)
     snapshot.cargo_facts.slot_out = 0u;
     verdict = wc3_dt_target_verdict(0xDCu, &snapshot);
     assert(verdict == WC3_DT_TARGET_ACCEPT_EXECUTION);
+    assert(wc3_dt_cargo_capacity_state(&snapshot.cargo_facts) ==
+           WC3_DT_CARGO_CAPACITY_ROOMY);
     snapshot.cargo_facts.slot_out = 0xFFFFFFFFu;
     verdict = wc3_dt_target_verdict(0xDCu, &snapshot);
     assert(verdict == WC3_DT_TARGET_REFUSE);
+    assert(wc3_dt_cargo_capacity_state(&snapshot.cargo_facts) ==
+           WC3_DT_CARGO_CAPACITY_UNKNOWN);
 }
 
 static void test_selection_can_order(void)

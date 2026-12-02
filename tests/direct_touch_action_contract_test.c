@@ -68,6 +68,9 @@ static void failf(const char *fmt, ...)
 
 static void test_cargo_fact_mapping(void)
 {
+    CHECK(wc3_dt_cargo_capacity_state(NULL) ==
+              WC3_DT_CARGO_CAPACITY_UNKNOWN,
+          "missing cargo facts must be trace-unknown");
     Wc3DtCargoFacts facts = {
         .queried = 1,
         .raw = 0u,
@@ -77,10 +80,16 @@ static void test_cargo_fact_mapping(void)
     CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0u,
           "the queried raw-zero fast path must accept without a fullness "
           "discriminator");
+    CHECK(wc3_dt_cargo_capacity_state(&facts) ==
+              WC3_DT_CARGO_CAPACITY_ROOMY,
+          "the queried raw-zero selected-slot result is trace-roomy");
     facts.slot_out = 0xFFFFFFFFu;
     CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0xDDu,
           "raw 0 with the checked 0/-1 result is not a real B80 shape "
           "and must refuse");
+    CHECK(wc3_dt_cargo_capacity_state(&facts) ==
+              WC3_DT_CARGO_CAPACITY_UNKNOWN,
+          "raw 0 with out -1 is not a traceable roomy or full shape");
     facts.raw = 0u;
     facts.slot_ret = 0xDDu;
     CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0xDDu,
@@ -98,24 +107,44 @@ static void test_cargo_fact_mapping(void)
     facts.source_gate_answer = 0u;
     CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0u,
           "a queried zero source gate must accept the empty 0xDD/-1 hold");
+    CHECK(wc3_dt_cargo_capacity_state(&facts) ==
+              WC3_DT_CARGO_CAPACITY_ROOMY,
+          "the zero-gated empty 0xDD/-1 hold is trace-roomy");
     facts.source_gate_known = 0;
     facts.raw = 0x36u;
     facts.slot_ret = 0x36u;
     CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0xDDu,
           "the checked 0x36/-1 full result must refuse");
+    CHECK(wc3_dt_cargo_capacity_state(&facts) ==
+              WC3_DT_CARGO_CAPACITY_FULL,
+          "the checked 0x36/-1 result must be trace-full");
     facts.raw = 0xBCu;
     facts.slot_ret = 0xBCu;
     CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0xDDu,
           "the checked 0xBC/-1 full result must refuse");
+    CHECK(wc3_dt_cargo_capacity_state(&facts) ==
+              WC3_DT_CARGO_CAPACITY_FULL,
+          "the checked 0xBC/-1 result must be trace-full");
+    facts.raw = 0x36u;
+    facts.slot_ret = 0xDDu;
+    CHECK(wc3_dt_cargo_capacity_state(&facts) ==
+              WC3_DT_CARGO_CAPACITY_UNKNOWN,
+          "a mismatched raw/slot_ret pair is not a traceable full shape");
     facts.raw = 1u;
     facts.slot_ret = 1u;
     CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0xDDu,
           "an unexpected checked result must refuse");
+    CHECK(wc3_dt_cargo_capacity_state(&facts) ==
+              WC3_DT_CARGO_CAPACITY_UNKNOWN,
+          "an unexpected checked result must not be trace-full");
     facts.raw = 0u;
     facts.slot_ret = 0u;
     facts.queried = 0;
     CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0xDDu,
           "unqueried raw 0 cannot prove a checked slot");
+    CHECK(wc3_dt_cargo_capacity_state(&facts) ==
+              WC3_DT_CARGO_CAPACITY_UNKNOWN,
+          "an unqueried capacity fact must be trace-unknown");
     facts.queried = 1;
     facts.raw = 0x52u;
     facts.slot_ret = 0x52u;
@@ -123,6 +152,9 @@ static void test_cargo_fact_mapping(void)
     CHECK(wc3_dt_cargo_answer_from_facts(&facts) == 0xDDu,
           "a nonzero L_6F4968E0 return must refuse; 0x52 is validator "
           "output, not a raw capacity result");
+    CHECK(wc3_dt_cargo_capacity_state(&facts) ==
+              WC3_DT_CARGO_CAPACITY_UNKNOWN,
+          "the validator 0x52 answer is not a raw capacity result");
 
     /* A mapped cargo_answer is trace output, not policy input, when raw
      * facts are present.  The queried raw-zero selected-slot result and the
@@ -207,6 +239,23 @@ static void test_cargo_fact_mapping(void)
     CHECK(wc3_dt_target_verdict(0xDCu, &snapshot) ==
               WC3_DT_TARGET_REFUSE,
           "checked 0xBC/-1 full cargo facts must refuse");
+
+    Wc3DtNativeTargetSnapshot failed;
+    memset(&failed, 0, sizeof failed);
+    failed.attempted = 1;
+    failed.cargo_status = WC3_DT_ADAPTER_FAILED;
+    failed.cargo_answer = UINT32_MAX;
+    CHECK(wc3_dt_target_verdict(0xDCu, &failed) ==
+              WC3_DT_TARGET_UNKNOWN,
+          "a failed cargo query must stay UNKNOWN, not accept or refuse");
+    const Wc3DtDecision failed_decision = wc3_dt_gesture_decision(
+        1, WC3_DT_SELECTION_LOW, WC3_DT_TARGET_UNKNOWN,
+        WC3_DT_FIELD_TARGET_UNIT);
+    CHECK(failed_decision.priority == WC3_DT_PRIORITY_LOW,
+          "a failed cargo query must leave the selection LOW");
+    CHECK(failed_decision.tap_action == WC3_DT_ACTION_NATIVE_LEFT &&
+              failed_decision.long_action == WC3_DT_ACTION_SMART_ORDER,
+          "a failed cargo query must keep select/order");
 }
 
 typedef struct {

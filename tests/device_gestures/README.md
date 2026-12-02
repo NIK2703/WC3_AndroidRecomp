@@ -19,6 +19,15 @@ native Cargo fact mapping.  The separate production and lifted tests still
 exercise the capacity path as a best-effort implementation; that path is not
 a prerequisite for this contract.
 
+## Trace-only capacity state
+
+New traces also print `cargo_capacity=full|roomy|unknown` on the
+`target-native` and `smart decision` lines.  It is a diagnostic classification
+of the raw Cargo facts, not a policy input: `full` means the checked `0x36`
+or `0xBC` shape, `roomy` means an accepted selected-slot or zero-gated
+`0xDD/-1` shape, and everything else is `unknown`.  The action decision still
+comes only from the mapped `cargo_answer`.
+
 ## Live empty-Burrow regression
 
 The 2026-12-01 post-install trace at

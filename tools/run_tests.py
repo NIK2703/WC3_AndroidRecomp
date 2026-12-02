@@ -3645,7 +3645,7 @@ def test_direct_touch_lifted() -> int:
                   "scenario_target_order_inventory(",
                   "scenario_cargo_kind_inventory(",
                   "burrow_peon_empty_live", "burrow_peon_full_live",
-                  "capacity_answer"):
+                  "burrow_peon_full_bc_live", "capacity_answer"):
         if token not in test_src:
             print(f"direct_touch_lifted: test lost {token}", file=sys.stderr)
             return 1
@@ -3752,6 +3752,7 @@ def test_direct_touch_production() -> int:
                   "cargo_garbage_source_type",
                   "scenario_cargo_foreign_validator(",
                   "scenario_cargo_shared_validator_matrix(",
+                  "scenario_cargo_full_families(",
                   "dt_lifted_source_gate_answer",
                   "transport_live_empty", "burrow_peon_empty_live",
                   "burrow_peon_full_live", "burrow_peon_room_live",
@@ -4172,6 +4173,7 @@ def test_direct_touch_action_contract() -> int:
     test_src = (ROOT / "tests" / "direct_touch_action_contract_test.c"
                 ).read_text(encoding="utf-8", errors="replace")
     for token in ("dt_action_fixture.h", "wc3_dt_cargo_answer_from_facts(",
+                  "wc3_dt_cargo_capacity_state(",
                   "wc3_dt_action_for_gesture", "action_fn(",
                   "kDtActionScenarios", "test_action_table(",
                   "test_identifiability(", "BLOCKED"):

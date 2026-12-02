@@ -683,8 +683,12 @@ static void scenario_cargo_native_owned_impl(const char *name,
         wr32(s.target + 0xDCu, 2u);
         wr32(s.target + 0x218u, 0x81u);
         wr32(s.target + 0x224u, 1u);
-        wr32(s.source + 0x15Cu, 1u);
-        wr32(s.source + 0x158u, 0u);
+        /* 0x36 and 0xBC are the two checked full answers.  B80 picks 0x36
+         * from source+0x15C and 0xBC from source+0x158; both are synthetic
+         * native facts, not rawcode or owner classifiers. */
+        const int alternate_full = capacity_answer == 0xBCu;
+        wr32(s.source + 0x15Cu, alternate_full ? 0u : 1u);
+        wr32(s.source + 0x158u, alternate_full ? 1u : 0u);
         wr32(0x6FCD52F0u, 1u);
         dt_lifted_cargo_list = s.target_ability + 0x2BCu;
         dt_lifted_cargo_list2 = s.target + 0x2BCu;
@@ -727,6 +731,15 @@ static void scenario_cargo_native_owned_impl(const char *name,
     CHECK(wc3_dt_test_capacity_calls == 1,
           "%s capacity calls=%d, want 1", name,
           wc3_dt_test_capacity_calls);
+    if (full) {
+        const uint32_t want_ret = capacity_answer == 0xBCu ? 0xBCu : 0x36u;
+        CHECK(wc3_dt_test_capacity_ret == want_ret,
+              "%s capacity ret=%08X, want checked full %08X",
+              name, wc3_dt_test_capacity_ret, want_ret);
+        CHECK(wc3_dt_test_capacity_out == 0xFFFFFFFFu,
+              "%s capacity out=%08X, want full out FFFFFFFF",
+              name, wc3_dt_test_capacity_out);
+    }
     CHECK(dt_lifted_cargo_kind_real_calls == 1,
           "%s real cargo kind calls=%d, want 1", name,
           dt_lifted_cargo_kind_real_calls);
@@ -1097,6 +1110,71 @@ static void scenario_cargo_shared_validator_matrix(void)
         DT_VA_CARGO_HOLD_VALIDATOR, 0u, 0u, 0,
         WC3_DT_SMART_HIGH, WC3_DT_ACTION_SMART_ORDER,
         WC3_DT_ACTION_NATIVE_LEFT);
+    scenario_cargo_native_owned(
+        "airship_roomy", 0u, 0x6E7A6570u,
+        DT_VA_CARGO_HOLD_VALIDATOR, 0u, 0u, 0,
+        WC3_DT_SMART_HIGH, WC3_DT_ACTION_SMART_ORDER,
+        WC3_DT_ACTION_NATIVE_LEFT);
+}
+
+/*
+ * Full coverage for every target-initiated unit-cargo family that uses the
+ * shared Cargo Hold validator.  Rawcodes are trace-only here: production
+ * never reads them, and the same checked full result (0x36 or 0xBC) must
+ * select on tap and order on long tap for a transport, Burrow, Bunker,
+ * EntangleCargo and an airship.  The roomy side of these families is covered
+ * by the matrix above and by the accepted transport/Burrow cases.
+ */
+static void scenario_cargo_full_families(void)
+{
+    scenario_cargo_native("transport_full_36", 0x36u, 0u, 1,
+                          WC3_DT_SMART_LOW,
+                          WC3_DT_ACTION_NATIVE_LEFT,
+                          WC3_DT_ACTION_SMART_ORDER);
+    scenario_cargo_native("transport_full_bc", 0xBCu, 0u, 1,
+                          WC3_DT_SMART_LOW,
+                          WC3_DT_ACTION_NATIVE_LEFT,
+                          WC3_DT_ACTION_SMART_ORDER);
+    scenario_cargo_native_owned(
+        "entangle_cargo_full_36", 0u, 0x65676F6Cu,
+        DT_VA_CARGO_HOLD_VALIDATOR, 0x36u, 0u, 1,
+        WC3_DT_SMART_LOW, WC3_DT_ACTION_NATIVE_LEFT,
+        WC3_DT_ACTION_SMART_ORDER);
+    scenario_cargo_native_owned(
+        "entangle_cargo_full_bc", 0u, 0x65676F6Cu,
+        DT_VA_CARGO_HOLD_VALIDATOR, 0xBCu, 0u, 1,
+        WC3_DT_SMART_LOW, WC3_DT_ACTION_NATIVE_LEFT,
+        WC3_DT_ACTION_SMART_ORDER);
+    scenario_cargo_native_owned(
+        "bunker_full_36", 0u, 0x6F747262u,
+        DT_VA_CARGO_HOLD_VALIDATOR, 0x36u, 0u, 1,
+        WC3_DT_SMART_LOW, WC3_DT_ACTION_NATIVE_LEFT,
+        WC3_DT_ACTION_SMART_ORDER);
+    scenario_cargo_native_owned(
+        "bunker_full_bc", 0u, 0x6F747262u,
+        DT_VA_CARGO_HOLD_VALIDATOR, 0xBCu, 0u, 1,
+        WC3_DT_SMART_LOW, WC3_DT_ACTION_NATIVE_LEFT,
+        WC3_DT_ACTION_SMART_ORDER);
+    scenario_cargo_native_owned(
+        "chaos_burrow_full_36", 0u, 0x6F636277u,
+        DT_VA_CARGO_HOLD_VALIDATOR, 0x36u, 0u, 1,
+        WC3_DT_SMART_LOW, WC3_DT_ACTION_NATIVE_LEFT,
+        WC3_DT_ACTION_SMART_ORDER);
+    scenario_cargo_native_owned(
+        "chaos_burrow_full_bc", 0u, 0x6F636277u,
+        DT_VA_CARGO_HOLD_VALIDATOR, 0xBCu, 0u, 1,
+        WC3_DT_SMART_LOW, WC3_DT_ACTION_NATIVE_LEFT,
+        WC3_DT_ACTION_SMART_ORDER);
+    scenario_cargo_native_owned(
+        "airship_full_36", 0u, 0x6E7A6570u,
+        DT_VA_CARGO_HOLD_VALIDATOR, 0x36u, 0u, 1,
+        WC3_DT_SMART_LOW, WC3_DT_ACTION_NATIVE_LEFT,
+        WC3_DT_ACTION_SMART_ORDER);
+    scenario_cargo_native_owned(
+        "airship_full_bc", 0u, 0x6E7A6570u,
+        DT_VA_CARGO_HOLD_VALIDATOR, 0xBCu, 0u, 1,
+        WC3_DT_SMART_LOW, WC3_DT_ACTION_NATIVE_LEFT,
+        WC3_DT_ACTION_SMART_ORDER);
 }
 
 /*
@@ -2435,6 +2513,7 @@ int main(void)
 
         /* Remaining target-initiated unit-cargo families. */
         scenario_cargo_shared_validator_matrix();
+        scenario_cargo_full_families();
         /* The target rawcode is diagnostic only.  A garbage value must not
          * change the CargoHold decision. */
         scenario_cargo_native_owned(

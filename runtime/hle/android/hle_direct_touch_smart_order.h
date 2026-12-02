@@ -396,6 +396,18 @@ typedef struct {
     uint32_t source_gate_answer;
 } Wc3DtCargoFacts;
 
+/*
+ * Trace-only classification of the raw capacity facts.  The action policy
+ * never reads this: a full result already maps to the 0xDD refusal below, and
+ * there is no separate FULL priority.  Keeping the classification explicit
+ * lets a device trace say "full" without adding another policy input.
+ */
+typedef enum {
+    WC3_DT_CARGO_CAPACITY_UNKNOWN = 0,
+    WC3_DT_CARGO_CAPACITY_ROOMY,
+    WC3_DT_CARGO_CAPACITY_FULL
+} Wc3DtCargoCapacityState;
+
 static inline uint32_t wc3_dt_cargo_answer_from_facts(
     const Wc3DtCargoFacts *facts)
 {
@@ -431,6 +443,23 @@ static inline uint32_t wc3_dt_cargo_answer_from_facts(
         facts->source_gate_known && facts->source_gate_answer == 0u)
         return 0u;
     return 0xDDu;
+}
+
+static inline Wc3DtCargoCapacityState wc3_dt_cargo_capacity_state(
+    const Wc3DtCargoFacts *facts)
+{
+    if (!facts || !facts->queried) return WC3_DT_CARGO_CAPACITY_UNKNOWN;
+    /* raw and slot_ret are the same one-call return.  The two checked full
+     * return values are 0x36 and 0xBC. */
+    if (facts->raw == facts->slot_ret &&
+        (facts->raw == 0x36u || facts->raw == 0xBCu))
+        return WC3_DT_CARGO_CAPACITY_FULL;
+    /* The accepted shapes are a real selected slot (raw 0) and the
+     * zero-gated empty candidate list (0xDD/-1).  Both mean the selected
+     * source can board. */
+    if (wc3_dt_cargo_answer_from_facts(facts) == 0u)
+        return WC3_DT_CARGO_CAPACITY_ROOMY;
+    return WC3_DT_CARGO_CAPACITY_UNKNOWN;
 }
 
 typedef struct {

@@ -2297,11 +2297,18 @@ int main(void)
                          WC3_DT_SMART_HIGH,
                          WC3_DT_INTENT_ORDER_UNIT,
                          WC3_DT_INTENT_SELECT_UNIT);
-    /* Full Burrow: the checked L_6F496B80 path returns the source status
-     * 0x36 with out -1.  That is the only full-transport answer. */
+    /* Full Burrow: the checked L_6F496B80 path returns one of the two
+     * full-transport statuses, 0x36 or 0xBC, with out -1.  Both must select
+     * on tap and order on long tap. */
     g_slot_next = 0xFFFFFFFFu;
     g_slot_ret_next = 0x36u;
     scenario_live_target("burrow_peon_full_live", 0xDDu, 0xDDu, 0x36u,
+                         WC3_DT_SMART_LOW,
+                         WC3_DT_INTENT_SELECT_UNIT,
+                         WC3_DT_INTENT_ORDER_UNIT);
+    g_slot_next = 0xFFFFFFFFu;
+    g_slot_ret_next = 0xBCu;
+    scenario_live_target("burrow_peon_full_bc_live", 0xDDu, 0xDDu, 0xBCu,
                          WC3_DT_SMART_LOW,
                          WC3_DT_INTENT_SELECT_UNIT,
                          WC3_DT_INTENT_ORDER_UNIT);
