@@ -114,6 +114,26 @@ uint32_t dt_lifted_unit_order_button;
 int dt_lifted_point_order_calls;
 uint32_t dt_lifted_point_order_this;
 uint32_t dt_lifted_point_order_args[7];
+int dt_lifted_pick_calls;
+uint32_t dt_lifted_pick_result;
+uint32_t dt_lifted_pick_object;
+uint32_t dt_lifted_pick_wx;
+uint32_t dt_lifted_pick_wy;
+uint32_t dt_lifted_pick_wz;
+uint32_t dt_lifted_pick_flags;
+uint32_t dt_lifted_input_x;
+uint32_t dt_lifted_input_y;
+int dt_lifted_ground_order_calls;
+uint32_t dt_lifted_ground_order_this;
+uint32_t dt_lifted_ground_order_args[2];
+int dt_lifted_marker_calls;
+uint32_t dt_lifted_marker_this;
+uint32_t dt_lifted_marker_point;
+uint32_t dt_lifted_marker_order;
+uint32_t dt_lifted_marker_point_xyz[3];
+int dt_lifted_call_seq;
+int dt_lifted_point_order_seq;
+int dt_lifted_marker_seq;
 uint32_t dt_lifted_player_object;
 uint32_t dt_lifted_selection_count;
 uint32_t dt_lifted_selection_primary;
@@ -288,6 +308,14 @@ static const DtStubSpec kStubs[] = {
     { DT_STUB_UNIT_EVENT_INIT, 1, "native unit event init" },
     { DT_STUB_UNIT_ORDER, 1, "native unit order handler" },
     { 0x6F3CBD70u, 7, "native point-order wrapper" },
+    { 0x6F380FD0u, 2, "native order marker" },
+    { 0x6F394680u, 2, "native ground order" },
+    { 0x6F3840E0u, 5, "native world pick" },
+    { 0x6F8B38A0u, 2, "native input coordinates" },
+    { 0x6F32C110u, 0, "native paused predicate" },
+    { 0x6F36E1F0u, 0, "native in-game predicate" },
+    { 0x6F36E330u, 1, "native mode-active predicate" },
+    { 0x6F072190u, 1, "native event gate" },
     { 0x6F1E0EA0u, 1, "local player by id" },
     { 0x6F290270u, 0, "selection count" },
     { 0x6F290240u, 0, "selection primary unit" },
@@ -391,9 +419,60 @@ static void stub_call(CPU *c, uint32_t target)
     case 0x6F3CBD70u:
         dt_lifted_point_order_calls++;
         dt_lifted_point_order_this = c->ecx;
+        dt_lifted_point_order_seq = ++dt_lifted_call_seq;
         for (int i = 0; i < 7; i++)
             dt_lifted_point_order_args[i] = rd32(c->esp + 4u +
                                                  (uint32_t)i * 4u);
+        c->eax = 0u;
+        break;
+    case 0x6F380FD0u:
+        dt_lifted_marker_calls++;
+        dt_lifted_marker_this = c->ecx;
+        dt_lifted_marker_point = rd32(c->esp + 4u);
+        dt_lifted_marker_order = rd32(c->esp + 8u);
+        dt_lifted_marker_seq = ++dt_lifted_call_seq;
+        if (dt_lifted_marker_point) {
+            for (int i = 0; i < 3; i++)
+                dt_lifted_marker_point_xyz[i] =
+                    rd32(dt_lifted_marker_point + (uint32_t)i * 4u);
+        }
+        c->eax = 0u;
+        break;
+    case 0x6F394680u:
+        dt_lifted_ground_order_calls++;
+        dt_lifted_ground_order_this = c->ecx;
+        dt_lifted_ground_order_args[0] = rd32(c->esp + 4u);
+        dt_lifted_ground_order_args[1] = rd32(c->esp + 8u);
+        c->eax = 1u;
+        break;
+    case 0x6F3840E0u: {
+        const uint32_t pick = rd32(c->esp + 4u + 2u * 4u);
+        dt_lifted_pick_calls++;
+        dt_lifted_pick_flags = pick ? rd32(pick + 4u) : 0u;
+        if (pick) {
+            wr32(pick + 0x0Cu, dt_lifted_pick_object);
+            wr32(pick + 0x10u, dt_lifted_pick_wx);
+            wr32(pick + 0x14u, dt_lifted_pick_wy);
+            wr32(pick + 0x18u, dt_lifted_pick_wz);
+        }
+        c->eax = dt_lifted_pick_result;
+        break;
+    }
+    case 0x6F8B38A0u:
+        wr32(c->ecx, dt_lifted_input_x);
+        wr32(c->edx, dt_lifted_input_y);
+        c->eax = 0u;
+        break;
+    case 0x6F32C110u:
+        c->eax = 0u;
+        break;
+    case 0x6F36E1F0u:
+        c->eax = 0u;
+        break;
+    case 0x6F36E330u:
+        c->eax = 0u;
+        break;
+    case 0x6F072190u:
         c->eax = 0u;
         break;
     case 0x6F1E0EA0u:
@@ -931,6 +1010,26 @@ void dt_lifted_guest_reset(void)
     dt_lifted_point_order_calls = 0;
     dt_lifted_point_order_this = 0;
     memset(dt_lifted_point_order_args, 0, sizeof(dt_lifted_point_order_args));
+    dt_lifted_pick_calls = 0;
+    dt_lifted_pick_result = 0;
+    dt_lifted_pick_object = 0;
+    dt_lifted_pick_wx = 0;
+    dt_lifted_pick_wy = 0;
+    dt_lifted_pick_wz = 0;
+    dt_lifted_pick_flags = 0;
+    dt_lifted_input_x = 0;
+    dt_lifted_input_y = 0;
+    dt_lifted_ground_order_calls = 0;
+    dt_lifted_ground_order_this = 0;
+    memset(dt_lifted_ground_order_args, 0, sizeof(dt_lifted_ground_order_args));
+    dt_lifted_marker_calls = 0;
+    dt_lifted_marker_this = 0;
+    dt_lifted_marker_point = 0;
+    dt_lifted_marker_order = 0;
+    memset(dt_lifted_marker_point_xyz, 0, sizeof(dt_lifted_marker_point_xyz));
+    dt_lifted_call_seq = 0;
+    dt_lifted_point_order_seq = 0;
+    dt_lifted_marker_seq = 0;
     dt_lifted_player_object = 0;
     dt_lifted_selection_count = 0;
     dt_lifted_selection_primary = 0;

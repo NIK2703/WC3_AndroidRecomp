@@ -3714,7 +3714,8 @@ def test_direct_touch_production() -> int:
         encoding="utf-8", errors="replace")
     for token in ("WC3_DT_TEST_HOOKS", "wc3_dt_test_smart_decide(",
                   "dt_cargo_is_unit_cargo", "dt_order_attack_point(",
-                  "dt_attack_selection_allowed("):
+                  "dt_attack_selection_allowed(", "dt_execute_terrain_smart(",
+                  "dt_order_attack_marker(", "DT_FN_ORDER_MARKER"):
         if token not in prod_src:
             print(f"direct_touch_production: production lost {token}",
                   file=sys.stderr)
@@ -3726,6 +3727,14 @@ def test_direct_touch_production() -> int:
                   "wc3_dt_test_attack_selection_allowed(",
                   "scenario_attack_point_order(",
                   "scenario_attack_selection_guard(",
+                  "scenario_tap_tree_right_pick_fallback(",
+                  "scenario_tap_terrain_right_pick_terrain(",
+                  "scenario_tap_terrain_right_pick_no_hit(",
+                  "scenario_attack_marker_after_point_order(",
+                  "scenario_attack_marker_not_called_for_smart_ground(",
+                  "wc3_dt_test_execute_plan(",
+                  "dt_lifted_marker_calls", "dt_lifted_pick_calls",
+                  "dt_lifted_ground_order_calls",
                   "dt_lifted_point_order_args",
                   "wc3_dt_gesture_decision(",
                   "DT_SMART_ORDER_GLOBAL", "scenario_ambiguous_high(",

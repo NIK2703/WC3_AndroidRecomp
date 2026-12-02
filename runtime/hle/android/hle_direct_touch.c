@@ -300,6 +300,11 @@
  * (0x6F3C3D62) both use this wrapper.  It does not validate pause, selection
  * or HUD; the caller owns those guards. */
 #define DT_FN_POINT_ORDER      0x6F3CBD70u
+/* 0x6F380FD0 is the native order marker/preview.  The target-mode point
+ * branch (L_6F3A9120) and the ground smart path (L_6F39479F) call it after the
+ * point order.  It builds the three offset marker points from the supplied
+ * world point and the order id; DT_ORDER_ATTACK selects the red marker. */
+#define DT_FN_ORDER_MARKER     0x6F380FD0u
 #define DT_ORDER_ATTACK        0xD000Fu
 #define DT_POINT_TARGET        6u
 #define DT_FN_UNIT_POSITION    0x6F058900u
@@ -3472,11 +3477,12 @@ static DtPickAtStatus dt_pick_at_prepare(CPU *c,
     return DT_PICK_AT_OK;
 }
 
-static int dt_pick_at_execute(CPU *c, const DtContext *ctx, DtPickAt *at)
+static int dt_pick_at_execute(CPU *c, const DtContext *ctx, DtPickAt *at,
+                              uint32_t button)
 {
     if (!at || !at->scratch) return 0;
     at->result = dt_pick(c, ctx, wc3_rd32g(at->point),
-                         wc3_rd32g(at->point + 4u), at->pick, 1u,
+                         wc3_rd32g(at->point + 4u), at->pick, button,
                          &at->object, &at->wx, &at->wy, &at->wz);
     return at->result;
 }
@@ -5294,7 +5300,7 @@ static DtPickAtStatus dt_resolve_target_at(
 
     /* Always left pick.  Only a left-button pick returns a CUnit; a right
      * pick returns a CGhostImage and cannot feed the selection/order policy. */
-    const int r = dt_pick_at_execute(c, ctx, &at);
+    const int r = dt_pick_at_execute(c, ctx, &at, 1u);
     out->object = at.object;
     out->wx = at.wx;
     out->wy = at.wy;
@@ -6072,6 +6078,28 @@ static void dt_order_attack_point(CPU *c, const DtContext *ctx,
     (void)dt_call_thiscall(c, ctx->mode, DT_FN_POINT_ORDER, 7, args);
 }
 
+/* The point-order wrapper issues the order but does not draw the target-mode
+ * marker.  The native point branch calls 0x6F380FD0 afterwards with the same
+ * world point and order id.  Keep that feedback separate from the order so a
+ * missing scratch allocation cannot suppress the attack itself. */
+static void dt_order_attack_marker(CPU *c, const DtContext *ctx,
+                                   uint32_t wx_bits, uint32_t wy_bits)
+{
+    if (!c || !ctx || !ctx->world) return;
+    const uint32_t point = dt_scratch_alloc();
+    if (!point) return;
+
+    wc3_wr32g(point + 0u, wx_bits);
+    wc3_wr32g(point + 4u, wy_bits);
+    wc3_wr32g(point + 8u, 0u);
+
+    const uint32_t args[2] = { point, DT_ORDER_ATTACK };
+    (void)dt_call_thiscall(c, ctx->world, DT_FN_ORDER_MARKER, 2, args);
+    dt_log("order-attack-marker world=%08X point=%08X order=%08X",
+           ctx->world, point, DT_ORDER_ATTACK);
+    dt_scratch_free(point);
+}
+
 
 /*
  * Build the same click event OnSelect builds for a picked unit, then let the
@@ -6208,6 +6236,54 @@ static DtOrderResult dt_unit_order_result(uint32_t accepted)
     return accepted ? DT_ORDER_UNIT : DT_ORDER_NONE;
 }
 
+/* The left pick decides the action.  For a terrain smart order it cannot see
+ * a destructible/tree under the same point, so replay the old execution-time
+ * right pick.  An object keeps the native right-click route; real terrain
+ * keeps the ground smart order.  The plan's action is never re-decided. */
+static DtOrderResult dt_execute_terrain_smart(
+    CPU *c, const DtContext *ctx, const Wc3DtActionPlan *plan,
+    const Wc3DirectTouchEvent *release, uint32_t width, uint32_t height)
+{
+    Wc3DirectTouchEvent at = *release;
+    at.x = plan->x;
+    at.y = plan->y;
+
+    DtPickAt pick;
+    const DtPickAtStatus status =
+        dt_pick_at_prepare(c, &at, width, height, &pick);
+    if (status != DT_PICK_AT_OK) {
+        dt_log("order right-pick %s",
+               status == DT_PICK_AT_NO_SCRATCH ? "no-scratch" : "no-point");
+        return dt_order_ground(c, ctx, plan->target.wx, plan->target.wy)
+                   ? DT_ORDER_GROUND
+                   : DT_ORDER_NONE;
+    }
+
+    const int r = dt_pick_at_execute(c, ctx, &pick, 4u);
+    dt_log("order right-pick r=%d object=%08X world=%08X,%08X,%08X", r,
+           pick.object, pick.wx, pick.wy, pick.wz);
+
+    DtOrderResult result;
+    if (r == WC3_DT_PICK_OBJECT) {
+        /* A tree/decoration is a pick object, not a terrain point.  Let the
+         * native right click resolve the exact smart order (harvest). */
+        result = dt_native_right_fallback(c, ctx, &at) ? DT_ORDER_FALLBACK
+                                                       : DT_ORDER_NONE;
+    } else if (r == WC3_DT_PICK_TERRAIN) {
+        result = dt_order_ground(c, ctx, pick.wx, pick.wy) ? DT_ORDER_GROUND
+                                                           : DT_ORDER_NONE;
+    } else {
+        /* A failed right pick keeps the current move behavior instead of
+         * posting an empty native click. */
+        result = dt_order_ground(c, ctx, plan->target.wx, plan->target.wy)
+                     ? DT_ORDER_GROUND
+                     : DT_ORDER_NONE;
+    }
+
+    dt_pick_at_free(&pick);
+    return result;
+}
+
 /* The release validator can only ask whether a cached ref-owned target is
  * still readable.  A moved unit stays valid; its handle, not the release
  * point, remains the order recipient. */
@@ -6245,7 +6321,7 @@ static DtOrderResult dt_cached_unit_order(
  */
 static DtOrderResult dt_execute_plan(
     CPU *c, const DtContext *ctx, const Wc3DtActionPlan *plan,
-    const Wc3DirectTouchEvent *release)
+    const Wc3DirectTouchEvent *release, uint32_t width, uint32_t height)
 {
     if (!c || !ctx || !plan || !release) return DT_ORDER_NONE;
 
@@ -6270,9 +6346,8 @@ static DtOrderResult dt_execute_plan(
             if (target->kind == WC3_DT_CACHED_GHOST)
                 return dt_cached_unit_order(c, ctx, target, target->ghost,
                                             target->ghost);
-            return dt_order_ground(c, ctx, target->wx, target->wy)
-                       ? DT_ORDER_GROUND
-                       : DT_ORDER_NONE;
+            return dt_execute_terrain_smart(c, ctx, plan, release,
+                                            width, height);
         case WC3_DT_CACHED_NONUNIT_POINT:
         case WC3_DT_CACHED_NO_HIT:
             return dt_native_right_fallback(c, ctx, &at) ? DT_ORDER_FALLBACK
@@ -6298,6 +6373,8 @@ static DtOrderResult dt_execute_plan(
         dt_log("order attack point order=%08X wx=%08X wy=%08X mode=%08X",
                DT_ORDER_ATTACK, target->wx, target->wy, ctx->mode);
         dt_order_attack_point(c, ctx, target->wx, target->wy);
+        dt_order_attack_marker(c, ctx, target->wx, target->wy);
+        dt_trace("order-attack-marker", target->wx, target->wy);
         dt_trace("order-attack-point", target->wx, target->wy);
         return DT_ORDER_ATTACK_MOVE;
     case WC3_DT_ACTION_NATIVE_RIGHT:
@@ -6314,7 +6391,7 @@ static DtOrderResult dt_execute_plan(
  * executor, which owns the world-order guard. */
 static DtOrderResult dt_execute_tap_plan(
     CPU *c, const DtContext *ctx, const Wc3DirectTouchEvent *ev,
-    const Wc3DtActionPlan *plan)
+    const Wc3DtActionPlan *plan, uint32_t width, uint32_t height)
 {
     if (!plan) return DT_ORDER_NONE;
     switch (plan->action) {
@@ -6325,7 +6402,7 @@ static DtOrderResult dt_execute_tap_plan(
         return DT_ORDER_NONE;
     case WC3_DT_ACTION_SMART_ORDER:
     case WC3_DT_ACTION_NATIVE_RIGHT:
-        return dt_execute_plan(c, ctx, plan, ev);
+        return dt_execute_plan(c, ctx, plan, ev, width, height);
     case WC3_DT_ACTION_NONE:
     default:
         return DT_ORDER_NONE;
@@ -6390,7 +6467,8 @@ static void dt_tap(CPU *c, const DtContext *ctx, const Wc3DirectTouchEvent *ev,
      * time here, which could resolve a different target after the decision. */
     Wc3DtActionPlan plan;
     dt_action_plan_from_resolution(&plan, action, &target, ev->x, ev->y);
-    const DtOrderResult order = dt_execute_tap_plan(c, ctx, ev, &plan);
+    const DtOrderResult order =
+        dt_execute_tap_plan(c, ctx, ev, &plan, width, height);
     dt_log("tap action result=%d", order);
 
     switch (action) {
@@ -8175,8 +8253,6 @@ static void dt_field_select_end(CPU *c, const DtContext *ctx,
                                 const Wc3DirectTouchEvent *ev,
                                 uint32_t width, uint32_t height)
 {
-    (void)width;
-    (void)height;
     dt_log("field-select-end ptr=%u n=%.4f,%.4f active=%d deferred=%d "
            "owner=%d hold=%.4f,%.4f",
            ev->pointer_id, ev->x, ev->y, g_field_drag.select_active,
@@ -8229,7 +8305,7 @@ static void dt_field_select_end(CPU *c, const DtContext *ctx,
         }
 
         const DtOrderResult order =
-            dt_execute_plan(c, ctx, &deferred.plan, ev);
+            dt_execute_plan(c, ctx, &deferred.plan, ev, width, height);
         dt_cached_target_release(c, &deferred.plan.target);
         dt_log("field-order ptr=%u result=%d target_kind=%d action=%d",
                ev->pointer_id, order, (int)deferred.plan.target.kind,
@@ -10568,5 +10644,42 @@ int wc3_dt_test_attack_selection_allowed(CPU *c, uint32_t manager)
     memset(&ctx, 0, sizeof ctx);
     ctx.manager = manager;
     return dt_attack_selection_allowed(c, &ctx);
+}
+
+/*
+ * Host-test entry point for the shared plan executor.  The caller supplies a
+ * live UI/world scene and the plan fields; the native pick, order and marker
+ * calls are supplied by the host stubs.  This is the same dt_execute_plan()
+ * used by tap and long tap, including the execution-time right pick for a
+ * terrain smart order.
+ */
+int wc3_dt_test_execute_plan(
+    CPU *c, uint32_t ui, uint32_t world, uint32_t manager, uint32_t mode,
+    int action, int target_kind, uint32_t target_wx, uint32_t target_wy,
+    float x, float y, uint32_t width, uint32_t height)
+{
+    dt_scratch_invalidate();
+    DtContext ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.ui = ui;
+    ctx.world = world;
+    ctx.manager = manager;
+    ctx.mode = mode;
+
+    Wc3DtActionPlan plan;
+    memset(&plan, 0, sizeof plan);
+    plan.action = (Wc3DtGestureAction)action;
+    plan.target.kind = (Wc3DtCachedTargetKind)target_kind;
+    plan.target.wx = target_wx;
+    plan.target.wy = target_wy;
+    plan.x = x;
+    plan.y = y;
+
+    Wc3DirectTouchEvent release;
+    memset(&release, 0, sizeof release);
+    release.pointer_id = 1;
+    release.x = x;
+    release.y = y;
+    return (int)dt_execute_plan(c, &ctx, &plan, &release, width, height);
 }
 #endif

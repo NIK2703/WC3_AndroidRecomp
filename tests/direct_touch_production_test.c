@@ -54,6 +54,10 @@ int wc3_dt_test_tap_unit_uses_native_fallback(uint32_t accepted);
 void wc3_dt_test_order_attack_point(CPU *c, uint32_t mode,
                                     uint32_t wx_bits, uint32_t wy_bits);
 int wc3_dt_test_attack_selection_allowed(CPU *c, uint32_t manager);
+int wc3_dt_test_execute_plan(
+    CPU *c, uint32_t ui, uint32_t world, uint32_t manager, uint32_t mode,
+    int action, int target_kind, uint32_t target_wx, uint32_t target_wy,
+    float x, float y, uint32_t width, uint32_t height);
 
 typedef Wc3DtPriority Wc3DtSmartPriority;
 #define WC3_DT_SMART_UNKNOWN WC3_DT_PRIORITY_NONE
@@ -94,6 +98,17 @@ static void failf(const char *fmt, ...)
             failf(__VA_ARGS__);                                              \
     } while (0)
 
+/* DtOrderResult is private to hle_direct_touch.c; pin its public test values
+ * so a new enum member cannot silently change what the executor reports. */
+enum {
+    DT_TEST_ORDER_NONE = 0,
+    DT_TEST_ORDER_SELECT = 1,
+    DT_TEST_ORDER_UNIT = 2,
+    DT_TEST_ORDER_GROUND = 3,
+    DT_TEST_ORDER_ATTACK_MOVE = 4,
+    DT_TEST_ORDER_FALLBACK = 5
+};
+
 static int guest_range(uint32_t addr, uint32_t size)
 {
     if (addr < DT_GUEST_BASE)
@@ -115,6 +130,35 @@ int hle_android_guest_committed(uint32_t addr, uint32_t size)
 uint32_t hle_guest_alloc(uint32_t size)
 {
     return dt_lifted_alloc(size, 16u);
+}
+
+/* The shared executor pulls the native right-click fallback into the host
+ * link.  Record the replay instead of touching the host input gateway. */
+static int g_native_right_clicks;
+static float g_native_right_x;
+static float g_native_right_y;
+static int g_native_right_button;
+
+void hle_android_mouse_press_replay(float nx, float ny, int button)
+{
+    g_native_right_clicks++;
+    g_native_right_x = nx;
+    g_native_right_y = ny;
+    g_native_right_button = button;
+}
+
+int hle_android_mouse_is_down(int button)
+{
+    (void)button;
+    return 0;
+}
+
+static void reset_native_right_clicks(void)
+{
+    g_native_right_clicks = 0;
+    g_native_right_x = 0.0f;
+    g_native_right_y = 0.0f;
+    g_native_right_button = 0;
 }
 
 uint8_t wc3_rd8g(uint32_t addr)
@@ -2334,6 +2378,267 @@ static void scenario_attack_selection_guard(void)
           "attack_selection_guard accepted a missing primary");
 }
 
+static int executor_scene(uint32_t *ui, uint32_t *world, uint32_t *mode)
+{
+    dt_lifted_guest_reset();
+    *ui = dt_lifted_alloc(0x1000u, 4u);
+    *world = dt_lifted_alloc(0x1000u, 4u);
+    *mode = dt_lifted_alloc(0x100u, 4u);
+    if (!*ui || !*world || !*mode) {
+        failf("executor_scene allocation failed");
+        return 0;
+    }
+    /* The right-button pick needs the select gate; the alt gate stays off so
+     * dt_init_pick cannot add the terrain-only pick bit. */
+    wr32(*world + 0x1A4u, 4u);
+    wr32(*world + 0x1A8u, 0u);
+    return 1;
+}
+
+/*
+ * The left pick saw terrain and chose SMART_ORDER.  The execution-time right
+ * pick sees the tree as an object, so the old native right-click route must
+ * run instead of a ground move.  The 0x212 pick flags prove button=4 (no
+ * left-only 0x20/0x04 bits).
+ */
+static void scenario_tap_tree_right_pick_fallback(void)
+{
+    uint32_t ui = 0u;
+    uint32_t world = 0u;
+    uint32_t mode = 0u;
+    if (!executor_scene(&ui, &world, &mode)) return;
+    reset_native_right_clicks();
+
+    const uint32_t plan_wx = 0x41200000u; /* 10.0f */
+    const uint32_t plan_wy = 0x41A00000u; /* 20.0f */
+    const uint32_t tree_wx = 0x41C00000u; /* 24.0f */
+    const uint32_t tree_wy = 0x42000000u; /* 32.0f */
+    dt_lifted_input_x = plan_wx;
+    dt_lifted_input_y = plan_wy;
+    dt_lifted_pick_result = 1u;
+    dt_lifted_pick_object = 0x12345678u;
+    dt_lifted_pick_wx = tree_wx;
+    dt_lifted_pick_wy = tree_wy;
+    dt_lifted_pick_wz = 0u;
+
+    CPU c;
+    dt_lifted_cpu_init(&c);
+    const int result = wc3_dt_test_execute_plan(
+        &c, ui, world, 0u, mode, WC3_DT_ACTION_SMART_ORDER,
+        WC3_DT_CACHED_TERRAIN, plan_wx, plan_wy, 0.5f, 0.5f, 1024u, 768u);
+
+    CHECK(result == DT_TEST_ORDER_FALLBACK,
+          "tree_right_pick result=%d, want fallback", result);
+    CHECK(dt_lifted_pick_calls == 1,
+          "tree_right_pick pick calls=%d, want 1",
+          dt_lifted_pick_calls);
+    CHECK(dt_lifted_pick_flags == 0x212u,
+          "tree_right_pick pick flags=%08X, want right-button 00000212",
+          dt_lifted_pick_flags);
+    CHECK(dt_lifted_ground_order_calls == 0,
+          "tree_right_pick ground calls=%d, want 0",
+          dt_lifted_ground_order_calls);
+    CHECK(g_native_right_clicks == 1,
+          "tree_right_pick native clicks=%d, want 1",
+          g_native_right_clicks);
+    CHECK(g_native_right_button == 2,
+          "tree_right_pick native button=%d, want right",
+          g_native_right_button);
+    CHECK(g_native_right_x == 0.5f && g_native_right_y == 0.5f,
+          "tree_right_pick native point=%.3f,%.3f, want 0.5,0.5",
+          g_native_right_x, g_native_right_y);
+}
+
+/* A right pick that still sees terrain keeps the existing ground smart order,
+ * using the right pick's world point. */
+static void scenario_tap_terrain_right_pick_terrain(void)
+{
+    uint32_t ui = 0u;
+    uint32_t world = 0u;
+    uint32_t mode = 0u;
+    if (!executor_scene(&ui, &world, &mode)) return;
+    reset_native_right_clicks();
+
+    const uint32_t plan_wx = 0x41200000u;
+    const uint32_t plan_wy = 0x41A00000u;
+    const uint32_t right_wx = 0x41C00000u;
+    const uint32_t right_wy = 0x42000000u;
+    dt_lifted_input_x = plan_wx;
+    dt_lifted_input_y = plan_wy;
+    dt_lifted_pick_result = 2u;
+    dt_lifted_pick_object = 0u;
+    dt_lifted_pick_wx = right_wx;
+    dt_lifted_pick_wy = right_wy;
+    dt_lifted_pick_wz = 0u;
+
+    CPU c;
+    dt_lifted_cpu_init(&c);
+    const int result = wc3_dt_test_execute_plan(
+        &c, ui, world, 0u, mode, WC3_DT_ACTION_SMART_ORDER,
+        WC3_DT_CACHED_TERRAIN, plan_wx, plan_wy, 0.5f, 0.5f, 1024u, 768u);
+
+    CHECK(result == DT_TEST_ORDER_GROUND,
+          "terrain_right_pick result=%d, want ground", result);
+    CHECK(dt_lifted_ground_order_calls == 1,
+          "terrain_right_pick ground calls=%d, want 1",
+          dt_lifted_ground_order_calls);
+    CHECK(dt_lifted_ground_order_args[0] == right_wx,
+          "terrain_right_pick wx=%08X, want right pick %08X",
+          dt_lifted_ground_order_args[0], right_wx);
+    CHECK(dt_lifted_ground_order_args[1] == right_wy,
+          "terrain_right_pick wy=%08X, want right pick %08X",
+          dt_lifted_ground_order_args[1], right_wy);
+    CHECK(g_native_right_clicks == 0,
+          "terrain_right_pick native clicks=%d, want 0",
+          g_native_right_clicks);
+    CHECK(dt_lifted_marker_calls == 0,
+          "terrain_right_pick marker calls=%d, want 0",
+          dt_lifted_marker_calls);
+}
+
+/* A failed right pick must not post an empty native click; it keeps the
+ * current move at the plan point. */
+static void scenario_tap_terrain_right_pick_no_hit(void)
+{
+    uint32_t ui = 0u;
+    uint32_t world = 0u;
+    uint32_t mode = 0u;
+    if (!executor_scene(&ui, &world, &mode)) return;
+    reset_native_right_clicks();
+
+    const uint32_t plan_wx = 0x41200000u;
+    const uint32_t plan_wy = 0x41A00000u;
+    dt_lifted_input_x = plan_wx;
+    dt_lifted_input_y = plan_wy;
+    dt_lifted_pick_result = 0u;
+    dt_lifted_pick_object = 0u;
+
+    CPU c;
+    dt_lifted_cpu_init(&c);
+    const int result = wc3_dt_test_execute_plan(
+        &c, ui, world, 0u, mode, WC3_DT_ACTION_SMART_ORDER,
+        WC3_DT_CACHED_TERRAIN, plan_wx, plan_wy, 0.5f, 0.5f, 1024u, 768u);
+
+    CHECK(result == DT_TEST_ORDER_GROUND,
+          "terrain_no_hit result=%d, want ground", result);
+    CHECK(dt_lifted_ground_order_calls == 1,
+          "terrain_no_hit ground calls=%d, want 1",
+          dt_lifted_ground_order_calls);
+    CHECK(dt_lifted_ground_order_args[0] == plan_wx,
+          "terrain_no_hit wx=%08X, want plan %08X",
+          dt_lifted_ground_order_args[0], plan_wx);
+    CHECK(dt_lifted_ground_order_args[1] == plan_wy,
+          "terrain_no_hit wy=%08X, want plan %08X",
+          dt_lifted_ground_order_args[1], plan_wy);
+    CHECK(g_native_right_clicks == 0,
+          "terrain_no_hit native clicks=%d, want 0",
+          g_native_right_clicks);
+}
+
+/*
+ * The direct attack path must issue the point order and then call the native
+ * marker 0x6F380FD0 with the same world point and attack order id.  The call
+ * sequence is part of the contract: the marker follows the order.
+ */
+static void scenario_attack_marker_after_point_order(void)
+{
+    uint32_t ui = 0u;
+    uint32_t world = 0u;
+    uint32_t mode = 0u;
+    if (!executor_scene(&ui, &world, &mode)) return;
+
+    const uint32_t manager = dt_lifted_alloc(0x100u, 4u);
+    const uint32_t player = dt_lifted_alloc(0x100u, 4u);
+    const uint32_t selection = dt_lifted_alloc(0x300u, 4u);
+    const uint32_t unit = dt_lifted_alloc(0x100u, 4u);
+    if (!manager || !player || !selection || !unit) {
+        failf("attack_marker allocation failed");
+        return;
+    }
+
+    wr32(manager + 0x28u, 0u);
+    wr32(player + 0x34u, selection);
+    wr32(selection + 0x1F8u, 1u);
+    wr32(unit + 0x58u, 0u); /* playable owner */
+    dt_lifted_player_object = player;
+    dt_lifted_selection_count = 1u;
+    dt_lifted_selection_primary = unit;
+    dt_lifted_unit_controllable = 1u;
+
+    const uint32_t wx = 0x41200000u; /* 10.0f */
+    const uint32_t wy = 0xC1200000u; /* -10.0f */
+    CPU c;
+    dt_lifted_cpu_init(&c);
+    const int result = wc3_dt_test_execute_plan(
+        &c, ui, world, manager, mode, WC3_DT_ACTION_ATTACK_MOVE,
+        WC3_DT_CACHED_TERRAIN, wx, wy, 0.5f, 0.5f, 1024u, 768u);
+
+    CHECK(result == DT_TEST_ORDER_ATTACK_MOVE,
+          "attack_marker result=%d, want attack-move", result);
+    CHECK(dt_lifted_point_order_calls == 1,
+          "attack_marker point calls=%d, want 1",
+          dt_lifted_point_order_calls);
+    CHECK(dt_lifted_marker_calls == 1,
+          "attack_marker marker calls=%d, want 1",
+          dt_lifted_marker_calls);
+    CHECK(dt_lifted_marker_this == world,
+          "attack_marker this=%08X, want world %08X",
+          dt_lifted_marker_this, world);
+    CHECK(dt_lifted_marker_order == 0xD000Fu,
+          "attack_marker order=%08X, want 000D000F",
+          dt_lifted_marker_order);
+    CHECK(dt_lifted_marker_point_xyz[0] == wx,
+          "attack_marker wx=%08X, want %08X",
+          dt_lifted_marker_point_xyz[0], wx);
+    CHECK(dt_lifted_marker_point_xyz[1] == wy,
+          "attack_marker wy=%08X, want %08X",
+          dt_lifted_marker_point_xyz[1], wy);
+    CHECK(dt_lifted_marker_point_xyz[2] == 0u,
+          "attack_marker wz=%08X, want 0",
+          dt_lifted_marker_point_xyz[2]);
+    CHECK(dt_lifted_point_order_seq > 0 &&
+              dt_lifted_marker_seq > dt_lifted_point_order_seq,
+          "attack_marker sequence point=%d marker=%d, want marker after",
+          dt_lifted_point_order_seq, dt_lifted_marker_seq);
+}
+
+/* Smart ground uses the native ground-order path; the executor must not add
+ * an attack marker of its own. */
+static void scenario_attack_marker_not_called_for_smart_ground(void)
+{
+    uint32_t ui = 0u;
+    uint32_t world = 0u;
+    uint32_t mode = 0u;
+    if (!executor_scene(&ui, &world, &mode)) return;
+    reset_native_right_clicks();
+
+    const uint32_t plan_wx = 0x41200000u;
+    const uint32_t plan_wy = 0x41A00000u;
+    dt_lifted_input_x = plan_wx;
+    dt_lifted_input_y = plan_wy;
+    dt_lifted_pick_result = 2u;
+    dt_lifted_pick_wx = plan_wx;
+    dt_lifted_pick_wy = plan_wy;
+
+    CPU c;
+    dt_lifted_cpu_init(&c);
+    const int result = wc3_dt_test_execute_plan(
+        &c, ui, world, 0u, mode, WC3_DT_ACTION_SMART_ORDER,
+        WC3_DT_CACHED_TERRAIN, plan_wx, plan_wy, 0.5f, 0.5f, 1024u, 768u);
+
+    CHECK(result == DT_TEST_ORDER_GROUND,
+          "smart_ground_marker result=%d, want ground", result);
+    CHECK(dt_lifted_ground_order_calls == 1,
+          "smart_ground_marker ground calls=%d, want 1",
+          dt_lifted_ground_order_calls);
+    CHECK(dt_lifted_point_order_calls == 0,
+          "smart_ground_marker point calls=%d, want 0",
+          dt_lifted_point_order_calls);
+    CHECK(dt_lifted_marker_calls == 0,
+          "smart_ground_marker marker calls=%d, want 0",
+          dt_lifted_marker_calls);
+}
+
 int main(void)
 {
     const int init = dt_lifted_guest_init();
@@ -2347,6 +2652,11 @@ int main(void)
     scenario_descriptor_accept();
     scenario_attack_point_order();
     scenario_attack_selection_guard();
+    scenario_tap_tree_right_pick_fallback();
+    scenario_tap_terrain_right_pick_terrain();
+    scenario_tap_terrain_right_pick_no_hit();
+    scenario_attack_marker_after_point_order();
+    scenario_attack_marker_not_called_for_smart_ground();
 
     /* Real CAbilityReplenish validator: damaged/organic or low mana accepts,
      * healthy/full-mana and mechanical units are refused by native code. */

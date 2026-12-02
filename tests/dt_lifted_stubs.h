@@ -243,6 +243,27 @@ extern uint32_t dt_lifted_unit_order_button;
 extern int dt_lifted_point_order_calls;
 extern uint32_t dt_lifted_point_order_this;
 extern uint32_t dt_lifted_point_order_args[7];
+/* Native pick/order/marker scene for the shared plan executor. */
+extern int dt_lifted_pick_calls;
+extern uint32_t dt_lifted_pick_result;
+extern uint32_t dt_lifted_pick_object;
+extern uint32_t dt_lifted_pick_wx;
+extern uint32_t dt_lifted_pick_wy;
+extern uint32_t dt_lifted_pick_wz;
+extern uint32_t dt_lifted_pick_flags;
+extern uint32_t dt_lifted_input_x;
+extern uint32_t dt_lifted_input_y;
+extern int dt_lifted_ground_order_calls;
+extern uint32_t dt_lifted_ground_order_this;
+extern uint32_t dt_lifted_ground_order_args[2];
+extern int dt_lifted_marker_calls;
+extern uint32_t dt_lifted_marker_this;
+extern uint32_t dt_lifted_marker_point;
+extern uint32_t dt_lifted_marker_order;
+extern uint32_t dt_lifted_marker_point_xyz[3];
+extern int dt_lifted_call_seq;
+extern int dt_lifted_point_order_seq;
+extern int dt_lifted_marker_seq;
 /* Minimal live selection scene for the executor's final order-source guard. */
 extern uint32_t dt_lifted_player_object;
 extern uint32_t dt_lifted_selection_count;
