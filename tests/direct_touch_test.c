@@ -793,30 +793,39 @@ static Wc3DtNativeTargetSnapshot make_target_snapshot(void)
     return snapshot;
 }
 
+/*
+ * Compile-time owner/health-free contract.  The verdict may consume only the
+ * native selection snapshot.  Adding a target owner or target health argument
+ * fails to compile here before a runtime test can silently ignore it.
+ */
+typedef Wc3DtSelectionVerdict (*DtSelectionVerdictFn)(
+    const Wc3DtNativeSelectionSnapshot *);
+
 static void test_smart_selection_verdict(void)
 {
+    DtSelectionVerdictFn const verdict = wc3_dt_selection_verdict;
     Wc3DtNativeSelectionSnapshot snapshot = make_selection_snapshot();
 
     /* A failed or missing selection query is the safe fallback, never HIGH
      * and never a silent LOW. */
-    assert(wc3_dt_selection_verdict(NULL) == WC3_DT_SELECTION_FALLBACK);
+    assert(verdict(NULL) == WC3_DT_SELECTION_FALLBACK);
     snapshot.query_ok = 0;
-    assert(wc3_dt_selection_verdict(&snapshot) == WC3_DT_SELECTION_FALLBACK);
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_FALLBACK);
 
     /* Without concrete queries the native branch alone decides. */
     snapshot = make_selection_snapshot();
     snapshot.result = 0u;
     snapshot.flag = 0u;
-    assert(wc3_dt_selection_verdict(&snapshot) == WC3_DT_SELECTION_HIGH);
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_HIGH);
     snapshot.result = 0x10u;
     snapshot.flag = 1u;
-    assert(wc3_dt_selection_verdict(&snapshot) == WC3_DT_SELECTION_HIGH);
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_HIGH);
     snapshot.result = 0xDCu;
     snapshot.flag = 1u;
-    assert(wc3_dt_selection_verdict(&snapshot) == WC3_DT_SELECTION_LOW);
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_LOW);
     snapshot.result = 0xDDu;
     snapshot.flag = 0u;
-    assert(wc3_dt_selection_verdict(&snapshot) == WC3_DT_SELECTION_LOW);
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_LOW);
 
     /* Only branch result 0 asks the concrete low-list orders.  A failed
      * concrete query is FALLBACK rather than a guessed branch. */
@@ -825,39 +834,31 @@ static void test_smart_selection_verdict(void)
     snapshot.flag = 0u;
     snapshot.concrete_queried = 1;
     snapshot.concrete_ok = 0;
-    assert(wc3_dt_selection_verdict(&snapshot) == WC3_DT_SELECTION_FALLBACK);
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_FALLBACK);
 
-    /* Result 0/flag 0 with a concrete move accept is the ability path: the
-     * move answer is not authoritative there and must not demote HIGH. */
+    /* Result 0/flag 0 with a concrete move accept is the native ability path:
+     * the move answer is not authoritative there and must not demote HIGH.
+     * The 2026-12-02 live neutral gold mine trace is exactly this shape:
+     * result 0/flag 0, move 0, rally/patrol 0xDD, full-health repairable
+     * target, target unit/descriptor 0xDD.  Target ownership and target
+     * health are not inputs, so tap orders harvest and long tap selects. */
     snapshot.concrete_ok = 1;
     snapshot.move = 0u;
     snapshot.rally = 0xDDu;
     snapshot.patrol = 0xDDu;
-    assert(wc3_dt_selection_verdict(&snapshot) == WC3_DT_SELECTION_HIGH);
-
-    /* A healthy repairable target cannot need repair; the same 0/0 + move-0
-     * answer is the ordinary move and must select.  Damaged, unknown-health
-     * and non-repairable targets stay on the conservative ability path. */
-    assert(wc3_dt_selection_verdict_with_target(
-               &snapshot, 1, 1, 0) == WC3_DT_SELECTION_LOW);
-    assert(wc3_dt_selection_verdict_with_target(
-               &snapshot, 1, 1, 1) == WC3_DT_SELECTION_HIGH);
-    assert(wc3_dt_selection_verdict_with_target(
-               &snapshot, 1, 0, 0) == WC3_DT_SELECTION_HIGH);
-    assert(wc3_dt_selection_verdict_with_target(
-               &snapshot, 0, 1, 0) == WC3_DT_SELECTION_HIGH);
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_HIGH);
 
     /* On the unit path the concrete accept is authoritative LOW. */
     snapshot.flag = 1u;
-    assert(wc3_dt_selection_verdict(&snapshot) == WC3_DT_SELECTION_LOW);
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_LOW);
     snapshot.move = 0xDDu;
     snapshot.rally = 0u;
-    assert(wc3_dt_selection_verdict(&snapshot) == WC3_DT_SELECTION_LOW);
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_LOW);
     snapshot.rally = 0xDDu;
     snapshot.patrol = 0u;
-    assert(wc3_dt_selection_verdict(&snapshot) == WC3_DT_SELECTION_LOW);
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_LOW);
     snapshot.patrol = 0xDDu;
-    assert(wc3_dt_selection_verdict(&snapshot) == WC3_DT_SELECTION_HIGH);
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_HIGH);
 }
 
 static void test_smart_target_verdict(void)
@@ -1457,12 +1458,17 @@ static void test_selection_can_order(void)
     /* Only playable slots 0..11 can be an order source.  Slots 12..15 are
      * neutral: selectable, but not controllable by the local player.  The
      * native predicate alone accepted a selected neutral Goblin Ammo Dump
-     * (ngad, owner 15), so the owner gate is required. */
-    assert(wc3_dt_selection_can_order(0u, 1));
-    assert(wc3_dt_selection_can_order(11u, 1));
-    assert(!wc3_dt_selection_can_order(12u, 1));
-    assert(!wc3_dt_selection_can_order(15u, 1));
+     * (ngad, owner 15), so the owner gate is required.
+     *
+     * This is the only owner rule.  It is applied to the selected source;
+     * target ownership never reaches this helper or the tap/long-tap
+     * decision. */
+    for (uint32_t owner = 0u; owner < 12u; owner++)
+        assert(wc3_dt_selection_can_order(owner, 1));
+    for (uint32_t owner = 12u; owner < 16u; owner++)
+        assert(!wc3_dt_selection_can_order(owner, 1));
     assert(!wc3_dt_selection_can_order(0u, 0));
+    assert(!wc3_dt_selection_can_order(15u, 0));
 }
 
 static void test_configured_long_press_and_threshold(void)

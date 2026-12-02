@@ -283,14 +283,6 @@
  * order path calls it with the primary selected CUnit, never with the
  * selection object. */
 #define DT_FN_UNIT_CONTROLLABLE 0x6F66EC60u
-/* Native CUnit state helper.  thiscall: ecx = CUnit*, stack args are
- * (out_ptr, state), and eax returns out_ptr.  State 0 is life, state 1 is
- * max life; both are written to out_ptr as a float.  0x6F204050 is the JASS
- * wrapper and expects a handle, so the smart path calls this inner helper
- * with the already-validated CUnit pointer instead. */
-#define DT_FN_UNIT_STATE 0x6F687270u
-#define DT_UNIT_STRUCTURE_FLAG 0x00010000u
-#define DT_UNIT_MECHANICAL_FLAG 0x00000010u
 #define DT_FN_GHOST_INIT       0x6F37C550u
 #define DT_FN_CLICK_DISPATCH   0x6F392FA0u
 /* Native click on a picked CUnit builds 0x1A0064 (CSpriteClickEvent): the
@@ -4401,66 +4393,6 @@ static uint32_t dt_unit_type_id(uint32_t unit)
     return wc3_rd32g(unit + 0x30u);
 }
 
-/* Target-side health fact for the one ambiguous smart-order answer.  The
- * structure and mechanical bits are the documented CUnit flags used by the
- * native repair branch; they decide whether life/max-life can distinguish
- * repair from a plain move. */
-typedef struct {
-    int repairable;
-    int damage_known;
-    int damaged;
-    uint32_t life_bits;
-    uint32_t max_life_bits;
-} DtTargetHealth;
-
-static int dt_unit_state_value(CPU *c, uint32_t unit, uint32_t state,
-                               uint32_t *out_bits)
-{
-    if (!c || !unit || !out_bits) return 0;
-    const uint32_t out = dt_scratch_alloc();
-    if (!out) return 0;
-    const uint32_t args[2] = { out, state };
-    const uint32_t ret =
-        dt_call_thiscall(c, unit, DT_FN_UNIT_STATE, 2, args);
-    int ok = 0;
-    if (ret && dt_guest_readable(ret, 4u)) {
-        *out_bits = wc3_rd32g(ret);
-        ok = 1;
-    }
-    dt_scratch_free(out);
-    return ok;
-}
-
-static void dt_target_health(CPU *c, uint32_t unit, DtTargetHealth *out)
-{
-    if (out) memset(out, 0, sizeof *out);
-    if (!c || !unit || !out || !dt_guest_readable(unit, 0x24Cu)) return;
-
-    out->repairable =
-        (wc3_rd32g(unit + 0x5Cu) & DT_UNIT_STRUCTURE_FLAG) != 0u ||
-        (wc3_rd32g(unit + 0x248u) & DT_UNIT_MECHANICAL_FLAG) != 0u;
-    if (!out->repairable) return;
-
-    uint32_t life_bits = 0u;
-    uint32_t max_life_bits = 0u;
-    if (!dt_unit_state_value(c, unit, 0u, &life_bits) ||
-        !dt_unit_state_value(c, unit, 1u, &max_life_bits))
-        return;
-
-    union {
-        uint32_t u;
-        float f;
-    } life, max_life;
-    life.u = life_bits;
-    max_life.u = max_life_bits;
-    if (!(max_life.f > 0.0f) || !(life.f >= 0.0f)) return;
-
-    out->life_bits = life_bits;
-    out->max_life_bits = max_life_bits;
-    out->damage_known = 1;
-    out->damaged = life.f + 0.5f < max_life.f;
-}
-
 /* Smart-order probe context.  The target descriptor and the two globals are
  * read once per gesture and shared by the native branch query and the
  * ability walk.  The descriptor is guest memory owned by the scratch arena;
@@ -4738,6 +4670,22 @@ static int dt_cargo_validator_known(uint32_t validator)
     return validator == DT_FN_CAPACITY_CARGO;
 }
 
+/*
+ * Cargo Hold, Bunker and EntangleCargo return 0 from the native +0x308
+ * slot.  MeatCargo and DevourCargo share the same +0x2FC validator but
+ * return 1: they carry corpses or devoured enemies, not the selected unit.
+ * Ask the ability itself instead of classifying by rawcode, vtable or
+ * ability-list order.  A missing or failed probe is not unit cargo.
+ */
+static int dt_cargo_is_unit_cargo(CPU *c, uint32_t ability, uint32_t vt)
+{
+    if (!c || !ability || !vt) return 0;
+    if (!dt_guest_readable(vt, 0x30Cu)) return 0;
+    const uint32_t fn = wc3_rd32g(vt + 0x308u);
+    if (!fn || !hle_android_guest_ok(fn, 4u)) return 0;
+    return dt_call_thiscall(c, ability, fn, 0, NULL) == 0u;
+}
+
 /* Safety allowlist for the Replenish ability's +0x2FC slot.  The Moon Well
  * trace exposes 0x6F6261F0, a thin wrapper that resolves the smart order and
  * calls the lifted C0/C1 Replenish validator.  The adapter does not call the
@@ -4776,6 +4724,7 @@ uint32_t wc3_dt_test_cargo_slot_target;
 uint32_t wc3_dt_test_cargo_slot_ret;
 uint32_t wc3_dt_test_cargo_slot_out;
 int wc3_dt_test_capacity_calls;
+uint32_t wc3_dt_test_capacity_order;
 uint32_t wc3_dt_test_capacity_source;
 uint32_t wc3_dt_test_capacity_this;
 uint32_t wc3_dt_test_capacity_ret;
@@ -4889,6 +4838,7 @@ static int dt_capacity_query_run(CPU *c, uint32_t ability,
         wc3_dt_test_cargo_slot_ret = slot_ret;
         wc3_dt_test_cargo_slot_out = slot_out;
         wc3_dt_test_capacity_calls++;
+        wc3_dt_test_capacity_order = query_order;
         wc3_dt_test_capacity_source = source;
         wc3_dt_test_capacity_this = ability;
         wc3_dt_test_capacity_ret = slot_ret;
@@ -4941,6 +4891,9 @@ static int dt_capacity_query_run(CPU *c, uint32_t ability,
  * Cargo answer lives on ability vtable +0x2FC.  The adapter accepts only the
  * real CAbilityCargoHold validator 0x6F5823F0 and asks the validation-only
  * capacity helper.  CAbilityAttack's 0x6F4965D0 is not Cargo evidence.
+ * Cargo Hold, Bunker and EntangleCargo answer 0 from +0x308 (unit cargo);
+ * MeatCargo and DevourCargo share the validator but answer 1 (corpse/enemy
+ * cargo), so the native +0x308 answer gates the capacity query.
  *
  * Replenish: the Moon Well exposes the named wrapper 0x6F6261F0 on its
  * Replenish ability's +0x2FC slot.  The generic +0x260 query already ran that
@@ -5003,20 +4956,29 @@ static int dt_native_target_specific_answers(
                         out->cargo_status = WC3_DT_ADAPTER_FAILED;
                         return 1;
                     }
-                    uint32_t answer = UINT32_MAX;
-                    Wc3DtCargoFacts facts;
-                    if (!dt_capacity_query_run(c, ability, validator, order,
-                                               source_unit, target_unit,
-                                               &answer, &facts)) {
-                        out->cargo_status = WC3_DT_ADAPTER_FAILED;
-                        return 1;
+                    if (!dt_cargo_is_unit_cargo(c, ability, vt)) {
+                        /* Same validator, but this is corpse/enemy cargo.
+                         * It cannot load the selected living unit. */
+                        dt_log("cargo kind ability=%08X validator=%08X "
+                               "unit_cargo=0 source=%08X",
+                               ability, validator, source_unit);
+                    } else {
+                        uint32_t answer = UINT32_MAX;
+                        Wc3DtCargoFacts facts;
+                        if (!dt_capacity_query_run(c, ability, validator,
+                                                   order, source_unit,
+                                                   target_unit, &answer,
+                                                   &facts)) {
+                            out->cargo_status = WC3_DT_ADAPTER_FAILED;
+                            return 1;
+                        }
+                        out->cargo_answer = answer;
+                        out->cargo_facts = facts;
+                        if (facts.queried) out->cargo_facts_present = 1;
+                        out->cargo_status = WC3_DT_ADAPTER_OK;
+                        out->cargo_class = WC3_DT_CARGO_CLASS_HOLD;
+                        found = 1;
                     }
-                    out->cargo_answer = answer;
-                    out->cargo_facts = facts;
-                    if (facts.queried) out->cargo_facts_present = 1;
-                    out->cargo_status = WC3_DT_ADAPTER_OK;
-                    out->cargo_class = WC3_DT_CARGO_CLASS_HOLD;
-                    found = 1;
                 } else if (replenish_known &&
                            out->replenish_status ==
                                WC3_DT_ADAPTER_NOT_APPLICABLE) {
@@ -5191,27 +5153,12 @@ static Wc3DtDecision dt_smart_decide(
     selection_snapshot.rally = answer.rally;
     selection_snapshot.patrol = answer.patrol;
 
-    /* Ask for target health only on the shared 0/0 + move-0 answer.  Other
-     * answers are already unambiguous and must not pay for two guest vtable
-     * calls. */
-    DtTargetHealth target_health;
-    memset(&target_health, 0, sizeof target_health);
-    const int health_needed =
-        ok && answer.result == 0u && answer.flag == 0u &&
-        answer.concrete_queried && answer.concrete_ok &&
-        answer.move == 0u;
-    if (health_needed) {
-        dt_target_health(c, target_unit, &target_health);
-        dt_log("smart target health repairable=%d damage_known=%d "
-               "damaged=%d life=%08X max_life=%08X",
-               target_health.repairable, target_health.damage_known,
-               target_health.damaged, target_health.life_bits,
-               target_health.max_life_bits);
-    }
+    /* The selection answer is final.  Target ownership, target health and
+     * target class are not inputs to the HIGH/LOW verdict: a full-health
+     * neutral gold mine and a damaged building can both resolve to the
+     * native ability path 0/0.  The target snapshot is asked only for LOW. */
     const Wc3DtSelectionVerdict selection_verdict =
-        wc3_dt_selection_verdict_with_target(
-            &selection_snapshot, target_health.repairable,
-            target_health.damage_known, target_health.damaged);
+        wc3_dt_selection_verdict(&selection_snapshot);
 
     const int ambiguous_high =
         ok && wc3_dt_native_smart_is_ambiguous_high(answer.result,
@@ -5243,8 +5190,7 @@ static Wc3DtDecision dt_smart_decide(
 
     dt_log("smart decision selection=%08X primary=%08X target=%08X "
            "query_ok=%d result=%08X flag=%u concrete_ok=%d low=%d "
-           "ambiguous=%d target_repairable=%d target_damage_known=%d "
-           "target_damaged=%d selection_verdict=%d target_attempted=%d "
+           "ambiguous=%d selection_verdict=%d target_attempted=%d "
            "unit_status=%d unit_answer=%08X descriptor_status=%d "
            "descriptor_answer=%08X cargo_status=%d cargo_answer=%08X "
            "cargo_raw=%08X cargo_slot_ret=%08X cargo_slot_out=%08X "
@@ -5253,8 +5199,7 @@ static Wc3DtDecision dt_smart_decide(
            "tap=%d long=%d",
            selection_id, selection->primary, target_unit, ok, answer.result,
            answer.flag, answer.concrete_ok, answer.low, ambiguous_high,
-           target_health.repairable, target_health.damage_known,
-           target_health.damaged, (int)selection_verdict, target.attempted,
+           (int)selection_verdict, target.attempted,
            (int)target.unit_status, target.unit_answer,
            (int)target.descriptor_status, target.descriptor_answer,
            (int)target.cargo_status, target.cargo_answer,

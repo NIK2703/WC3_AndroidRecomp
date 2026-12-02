@@ -1,0 +1,21 @@
+[dt] t=149938230 tap target kind=unit object=63F33734 unit=63F33734 type=6E676F6C controlled=0 r=1
+[dt] t=149938230 tap pick r=1 object=63F33734 world=C5A2317E,45A0AD3A,440E7912 controlled=1
+[dt] t=149938230 smart probe prep=00000000 target=63F33734 desc=3A05C910 order=000D0003 player=0 kind=0 fields=6E676F6C,55A00008,00000000,0000000F,C5A00000,45A00000
+[dt] t=149938230 low-order native branch order=000D0012 query=6F293FB0 arg=3A05C910 result=00000000
+[dt] t=149938230 low-order native branch order=000D000C query=6F293FB0 arg=3A05C910 result=000000DD
+[dt] t=149938230 low-order native branch order=000D0016 query=6F293FB0 arg=3A05C910 result=000000DD
+[dt] t=149938230 smart native branch kind=0 query=6F293F10 arg=63F33734 result=00000000 flag=0 branch_low=0 concrete=queried concrete_ok=1 move_auth=0 move=00000000 rally=000000DD patrol=000000DD low=0
+[dt] t=149938230 smart target health repairable=1 damage_known=1 damaged=0 life=48127C00 max_life=48127C00
+[dt] t=149938230 target-descriptor query=6F69E040 target=63F33734 source=63F53CC4 source_desc=3A05CA10 order=000D0003 player=0 selection_result=00000000 answer=000000DD flag=0 ok=1
+[dt] t=149938230 cargo ability=63C509DC vt=6FAC4150 validator=72616C41 known=0 replenish=0 smart=000D0003 source=63F53CC4
+[dt] t=149938230 cargo ability=61C20A84 vt=6FAD600C validator=6F41D2E0 known=0 replenish=0 smart=000D0003 source=63F53CC4
+[dt] t=149938230 cargo ability=63AE09F4 vt=6FB68A04 validator=6F40B0A0 known=0 replenish=0 smart=000D0003 source=63F53CC4
+[dt] t=149938230 cargo ability=639F0B10 vt=6FB5F84C validator=656E694D known=0 replenish=0 smart=000D0003 source=63F53CC4
+[dt] t=149938230 target-native target=63F33734 source=63F53CC4 order=000D0003 player=0 selection_result=00000000 unit_status=1 unit_answer=000000DD unit_flag=0 descriptor_status=1 descriptor_answer=000000DD cargo_status=0 cargo_answer=FFFFFFFF cargo_raw=00000000 cargo_slot_ret=00000000 cargo_slot_out=00000000 cargo_slot_queried=0 cargo_source_gate=0/00000000 replenish_status=0 replenish_answer=FFFFFFFF
+[dt] t=149938230 smart decision selection=41DC0088 primary=63F53CC4 target=63F33734 query_ok=1 result=00000000 flag=0 concrete_ok=1 low=0 ambiguous=1 target_repairable=1 target_damage_known=1 target_damaged=0 selection_verdict=0 target_attempted=1 unit_status=1 unit_answer=000000DD descriptor_status=1 descriptor_answer=000000DD cargo_status=0 cargo_answer=FFFFFFFF cargo_raw=00000000 cargo_slot_ret=00000000 cargo_slot_out=00000000 cargo_slot_queried=0 cargo_source_gate=0/00000000 target_verdict=0 priority=low reason=low-order tap=1 long=3
+[dt] t=149938230 tap target object=63F33734 unit=63F33734 is_unit=1 target_type=6E676F6C target_controlled=0 controlled=1 field_target=3 priority=low reason=low-order action=1
+[dt] t=149938230 map-tap#1 pick object=63F33734 unit=63F33734 type=6E676F6C action=1 controlled=1 target_controlled=0 priority=low reason=low-order
+[dt] t=149938230 [direct] native-press-deferred a=3ED51C6D b=3EE95D83
+[dt] t=149938230 tap action result=1
+[dt] t=149938230 [direct] tap-select-unit-native a=63F33734 b=00000000
+[dt] t=149938230 map-audit arm contact=1 unit=63F33734 until=149943230

@@ -39,6 +39,16 @@ int dt_lifted_target_seq_pos;
 uint32_t dt_lifted_ability_seq[DT_LIFTED_SEQ_MAX];
 int dt_lifted_ability_seq_len;
 int dt_lifted_ability_seq_pos;
+uint32_t dt_lifted_ability_list2;
+uint32_t dt_lifted_ability_seq2[DT_LIFTED_SEQ_MAX];
+int dt_lifted_ability_seq2_len;
+int dt_lifted_ability_seq2_pos;
+uint32_t dt_lifted_iter_next2;
+uint32_t dt_lifted_ability_list3;
+uint32_t dt_lifted_ability_seq3[DT_LIFTED_SEQ_MAX];
+int dt_lifted_ability_seq3_len;
+int dt_lifted_ability_seq3_pos;
+uint32_t dt_lifted_iter_next3;
 uint32_t dt_lifted_autocast_list;
 uint32_t dt_lifted_autocast_ability;
 uint32_t dt_lifted_target_kind;
@@ -57,6 +67,8 @@ uint32_t dt_lifted_source_concrete_answer;
 uint32_t dt_lifted_source_move_answer;
 uint32_t dt_lifted_desc_answer;
 uint32_t dt_lifted_capacity_answer;
+int dt_lifted_cargo_kind_real_calls;
+uint32_t dt_lifted_cargo_kind_this;
 uint32_t dt_lifted_cargo_slot_answer;
 uint32_t dt_lifted_cargo_slot_ret;
 uint32_t dt_lifted_cargo_slot_target;
@@ -97,13 +109,15 @@ int dt_lifted_unknown_calls;
 uint32_t dt_lifted_unknown_target;
 int dt_lifted_unit_event_calls;
 int dt_lifted_unit_order_calls;
+uint32_t dt_lifted_unit_order_target;
+uint32_t dt_lifted_unit_order_button;
 uint32_t dt_lifted_last_order;
 uint32_t dt_lifted_last_player;
 uint32_t dt_lifted_last_source;
 uint32_t dt_lifted_last_ability_arg;
 
-/* Unique lifted bodies reached by the current test process.  The table is
- * intentionally larger than the 54-body fixture; overflow is a test bug. */
+/* Unique lifted bodies reached by the current test process.  The hit log
+ * is intentionally larger than any current fixture; overflow is a test bug. */
 #define DT_LIFTED_MAX_HITS 256
 static uint32_t g_lifted_hits[DT_LIFTED_MAX_HITS];
 int dt_lifted_unique_hits;
@@ -150,6 +164,14 @@ static const uint32_t kLiftedAll[] = {
     0x6F3FE66Du, 0x6F3FE69Cu, 0x6F3FE6A0u, 0x6F3FE6B5u,
     0x6F3FE6B7u, 0x6F41DBD0u, 0x6F41DBFBu,
     0x6F3FCDA0u, 0x6F3FCDD6u, 0x6F3FCDEEu, 0x6F3FCE0Au,
+    /* target order getters */
+    0x6F5A69C0u, 0x6F5A69A0u, 0x6F5A69B0u,
+    0x6F6435A0u, 0x6F4C3100u, 0x6F4C3110u,
+    0x6F51DF60u, 0x6F51DF70u, 0x6F51DF80u,
+    0x6F6435F0u, 0x6F4E4070u, 0x6F4E40D0u,
+    0x6F4E4150u, 0x6F5A6B80u, 0x6F643610u,
+    /* cargo kind getters */
+    0x6F4DC1C0u, 0x6F63E3A0u, 0x6F5EA010u,
 };
 
 /* These entries are present in the curated fixture but cannot be reached
@@ -219,7 +241,7 @@ void dt_lifted_coverage_report(void)
             required_hits++;
     }
     printf("lifted coverage: %d/%d required bodies "
-           "(%d/%u entries total, %d unreachable)\n",
+           "(%d bodies hit, %u coverage entries, %d unreachable)\n",
            required_hits, DT_LIFTED_REQUIRED_COUNT,
            dt_lifted_unique_hits, (unsigned)DT_LIFTED_EXPECTED_COUNT,
            (int)(sizeof(kLiftedUnreachable) / sizeof(kLiftedUnreachable[0])));
@@ -297,6 +319,7 @@ static const DtStubSpec kStubs[] = {
     { DT_STUB_VT_114, 0, "vtable +0x114" },
     { DT_STUB_VT_1C, 0, "vtable +0x1c" },
     { DT_STUB_VT_13C, 0, "vtable +0x13c" },
+    { DT_STUB_VT_13C_TARGET, 0, "vtable +0x13c target unit" },
     { DT_STUB_VT_250, 4, "vtable +0x250 old oracle" },
     { DT_STUB_VT_250_SOURCE, 4, "vtable +0x250 source oracle" },
     { DT_STUB_VT_260, 4, "vtable +0x260 unit oracle" },
@@ -340,13 +363,19 @@ static void stub_call(CPU *c, uint32_t target)
     case DT_STUB_UNIT_EVENT_INIT:
         dt_lifted_unit_event_calls++;
         break;
-    case DT_STUB_UNIT_ORDER:
+    case DT_STUB_UNIT_ORDER: {
         dt_lifted_unit_order_calls++;
+        const uint32_t event = rd32(c->esp + 4u);
+        if (event) {
+            dt_lifted_unit_order_target = rd32(event + 0x30u);
+            dt_lifted_unit_order_button = rd32(event + 0x28u);
+        }
         /* The native 0x6F394B90 dispatches the order and leaves eax at the
          * inner call's result.  The device trace for Peon -> Orc Burrow has
          * eax == 0 after the load was issued. */
         c->eax = 0u;
         break;
+    }
     case 0x6F62622Fu:
         /* Shared accept epilogue at 0x6F62622F:
          *   pop edi; xor eax,eax; pop esi; pop ebp; ret 8
@@ -380,6 +409,22 @@ static void stub_call(CPU *c, uint32_t target)
                     ? dt_lifted_ability_seq[dt_lifted_ability_seq_pos++] : 0u;
             } else {
                 c->eax = dt_lifted_iter_next;
+            }
+        } else if (dt_lifted_ability_list2 &&
+                   c->ecx == dt_lifted_ability_list2) {
+            if (dt_lifted_ability_seq2_len > 0) {
+                c->eax = dt_lifted_ability_seq2_pos < dt_lifted_ability_seq2_len
+                    ? dt_lifted_ability_seq2[dt_lifted_ability_seq2_pos++] : 0u;
+            } else {
+                c->eax = dt_lifted_iter_next2;
+            }
+        } else if (dt_lifted_ability_list3 &&
+                   c->ecx == dt_lifted_ability_list3) {
+            if (dt_lifted_ability_seq3_len > 0) {
+                c->eax = dt_lifted_ability_seq3_pos < dt_lifted_ability_seq3_len
+                    ? dt_lifted_ability_seq3[dt_lifted_ability_seq3_pos++] : 0u;
+            } else {
+                c->eax = dt_lifted_iter_next3;
             }
         } else if (dt_lifted_autocast_list &&
                    c->ecx == dt_lifted_autocast_list) {
@@ -505,10 +550,21 @@ static void stub_call(CPU *c, uint32_t target)
     case DT_STUB_VT_13C:
         c->eax = dt_lifted_source_gate_answer;
         break;
+    case DT_STUB_VT_13C_TARGET:
+        /* A wrong-object source-gate read (target unit instead of selected
+         * source) must not see the source's answer.  The selected source's
+         * vtable is the only one with DT_STUB_VT_13C. */
+        c->eax = 1;
+        break;
     case DT_STUB_VT_250:
         dt_lifted_old_calls++;
         record_ability_args(c);
         c->eax = dt_lifted_desc_answer;
+        break;
+    case DT_STUB_VT_250_UNIT:
+        /* Wrong-object descriptor read: only an ability vtable should answer
+         * +0x250.  A unit vtable read returns a value no test expects. */
+        c->eax = 0xDEADBEEFu;
         break;
     case DT_STUB_VT_250_SOURCE:
         dt_lifted_old_calls++;
@@ -524,6 +580,9 @@ static void stub_call(CPU *c, uint32_t target)
         } else {
             c->eax = dt_lifted_source_concrete_answer;
         }
+        break;
+    case DT_STUB_VT_260_UNIT:
+        c->eax = 0xDEADBEEFu;
         break;
     case DT_STUB_VT_260:
         dt_lifted_target_calls++;
@@ -619,6 +678,12 @@ void dispatch(CPU *c, uint32_t target)
     for (;;) {
         c->disp_pending_valid = 0u;
         if (have_fn) {
+            if (target == DT_VA_CARGO_KIND_HOLD ||
+                target == DT_VA_CARGO_KIND_MEAT ||
+                target == DT_VA_CARGO_KIND_DEVOUR) {
+                dt_lifted_cargo_kind_real_calls++;
+                dt_lifted_cargo_kind_this = c->ecx;
+            }
             dt_lifted_note_hit(target);
             DtLiftedFn call = fn;
             have_fn = 0;
@@ -735,6 +800,16 @@ void dt_lifted_guest_reset(void)
     memset(dt_lifted_ability_seq, 0, sizeof(dt_lifted_ability_seq));
     dt_lifted_ability_seq_len = 0;
     dt_lifted_ability_seq_pos = 0;
+    dt_lifted_ability_list2 = 0;
+    memset(dt_lifted_ability_seq2, 0, sizeof(dt_lifted_ability_seq2));
+    dt_lifted_ability_seq2_len = 0;
+    dt_lifted_ability_seq2_pos = 0;
+    dt_lifted_iter_next2 = 0;
+    dt_lifted_ability_list3 = 0;
+    memset(dt_lifted_ability_seq3, 0, sizeof(dt_lifted_ability_seq3));
+    dt_lifted_ability_seq3_len = 0;
+    dt_lifted_ability_seq3_pos = 0;
+    dt_lifted_iter_next3 = 0;
     dt_lifted_autocast_list = 0;
     dt_lifted_autocast_ability = 0;
     dt_lifted_target_kind = 0;
@@ -753,6 +828,8 @@ void dt_lifted_guest_reset(void)
     dt_lifted_source_move_answer = 0xDDu;
     dt_lifted_desc_answer = 0xDCu;
     dt_lifted_capacity_answer = 1;
+    dt_lifted_cargo_kind_real_calls = 0;
+    dt_lifted_cargo_kind_this = 0;
     dt_lifted_cargo_slot_answer = 0;
     dt_lifted_cargo_slot_ret = 0xDDu;
     dt_lifted_cargo_slot_target = 0;
@@ -761,6 +838,7 @@ void dt_lifted_guest_reset(void)
     wc3_dt_test_cargo_slot_ret = 0;
     wc3_dt_test_cargo_slot_out = 0;
     wc3_dt_test_capacity_calls = 0;
+    wc3_dt_test_capacity_order = 0;
     wc3_dt_test_capacity_source = 0;
     wc3_dt_test_capacity_this = 0;
     wc3_dt_test_capacity_ret = 0;
@@ -816,6 +894,8 @@ void dt_lifted_guest_reset(void)
     dt_lifted_unknown_target = 0;
     dt_lifted_unit_event_calls = 0;
     dt_lifted_unit_order_calls = 0;
+    dt_lifted_unit_order_target = 0;
+    dt_lifted_unit_order_button = 0;
     dt_lifted_last_order = 0;
     dt_lifted_last_player = 0;
     dt_lifted_last_source = 0;

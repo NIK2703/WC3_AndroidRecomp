@@ -248,8 +248,21 @@ def _parse_trace(manifest: dict) -> dict[str, object]:
         # selected unit flag.  The target-native line is the only captured
         # place that records it, so keep that fact for the source-validity
         # checks that distinguish a real boarding source from a refusal.
-        if "target-native" in line and "unit_flag" in fields:
-            facts["unit_flag"] = _int(fields["unit_flag"], "unit_flag")
+        # It also carries the named Replenish status when that adapter ran;
+        # keep those facts available to live regressions that need them.
+        if "target-native" in line:
+            if "unit_flag" in fields:
+                facts["unit_flag"] = _int(fields["unit_flag"], "unit_flag")
+            for key in ("replenish_status", "replenish_answer"):
+                if key not in fields:
+                    continue
+                if key == "replenish_status":
+                    value = str(_int(fields[key], key))
+                    if value not in STATUS_FROM_TRACE:
+                        raise FixtureError(f"unknown {key} {value}")
+                    facts[key] = STATUS_FROM_TRACE[value]
+                else:
+                    facts[key] = _int(fields[key], key)
 
         if "cargo ability=" in line:
             validator = fields.get("validator", "").upper()

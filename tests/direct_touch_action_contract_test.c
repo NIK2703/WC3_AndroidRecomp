@@ -171,9 +171,23 @@ static void test_cargo_fact_mapping(void)
           "the airship empty hold must refuse a source whose native unit "
           "query answered the 0xDC marker");
     snapshot.unit_answer = 0xDDu;
+    snapshot.unit_flag = 0u;
+    CHECK(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+              WC3_DT_TARGET_ACCEPT_EXECUTION,
+          "the captured Orc Burrow empty hold must accept the native "
+          "0xDD ground/building answer instead of treating it as an "
+          "airship source refusal");
+    snapshot.unit_flag = 1u;
     CHECK(wc3_dt_target_verdict(0xDCu, &snapshot) ==
               WC3_DT_TARGET_REFUSE,
-          "the airship empty hold must refuse any nonzero source answer");
+          "a 0xDD answer with the native unit flag set must stay a "
+          "refusal");
+    snapshot.unit_flag = 0u;
+    snapshot.unit_answer = 0x52u;
+    CHECK(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+              WC3_DT_TARGET_REFUSE,
+          "any other nonzero source answer must still refuse the empty "
+          "hold");
     snapshot.unit_answer = 0u;
     snapshot.unit_status = WC3_DT_ADAPTER_FAILED;
     CHECK(wc3_dt_target_verdict(0xDCu, &snapshot) ==
@@ -203,8 +217,18 @@ typedef struct {
     Wc3DtGestureAction want;
 } ActionCase;
 
+/*
+ * Compile-time owner-free contract.  Tap/long-tap selection may depend on
+ * the gesture, target kind, source controllability and priority, but there
+ * is no target-owner parameter to pass.  Growing the signature fails here
+ * before a runtime test can silently ignore the new input.
+ */
+typedef Wc3DtGestureAction (*DtGestureActionFn)(
+    Wc3DtGesture, Wc3DtFieldTarget, int, Wc3DtPriority);
+
 static void test_action_table(void)
 {
+    static DtGestureActionFn const action_fn = wc3_dt_action_for_gesture;
     static const ActionCase cases[] = {
         {WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
          WC3_DT_PRIORITY_LOW, WC3_DT_ACTION_NATIVE_LEFT},
@@ -238,7 +262,7 @@ static void test_action_table(void)
 
     for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         const ActionCase *c = &cases[i];
-        const Wc3DtGestureAction got = wc3_dt_action_for_gesture(
+        const Wc3DtGestureAction got = action_fn(
             c->gesture, c->target, c->controlled, c->priority);
         CHECK(got == c->want,
               "action table[%u]: gesture=%d target=%d controlled=%d "

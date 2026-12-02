@@ -47,6 +47,7 @@ uint32_t wc3_dt_test_cargo_slot_target;
 uint32_t wc3_dt_test_cargo_slot_ret;
 uint32_t wc3_dt_test_cargo_slot_out;
 int wc3_dt_test_capacity_calls;
+uint32_t wc3_dt_test_capacity_order;
 uint32_t wc3_dt_test_capacity_source;
 uint32_t wc3_dt_test_capacity_this;
 uint32_t wc3_dt_test_capacity_ret;
@@ -637,8 +638,9 @@ static void scene_cargo_hold(Scene *s)
      * ability mask contains 0x80000, the selected source has no full or
      * alternate flag, and the source-flag gate is forced checked.  With the
      * empty-list sentinel from scene_init this reaches B80's C59 -> D0E
-     * path, producing raw=0, slot_ret=0, slot_out=0.  That is the only
-     * accepted L_6F4968E0 shape; 0xDD/-1 is a refusal. */
+     * path, producing raw=0, slot_ret=0, slot_out=0.  The separate
+     * 0xDD/-1 empty-list shape needs a captured zero source gate and a
+     * non-refused source. */
     wr32(s->ability + 0x20u, 0x80090u);
     wr32(s->target + 0x20u, 0x80090u);
     wr32(s->source + 0x15Cu, 0u);
@@ -1014,11 +1016,12 @@ static void scenario_live_target(const char *name,
     target.target_descriptor_ok = target_descriptor_answer != UINT32_MAX;
     target.target_descriptor_answer = target_descriptor_answer;
     /* The production Cargo adapter consumes the one 8E0 return as both raw
-     * and slot_ret.  The live empty-Burrow accept is raw=0, slot_ret=0,
-     * slot_out=0.  The checked 0xDD/-1 shape is a native refusal (including
-     * the airship tap), and a full transport reaches 0x36/-1 or 0xBC/-1.
-     * Use the same pure function as production instead of a second copy of
-     * the rule. */
+     * and slot_ret.  The historical empty-Burrow accept is raw=0,
+     * slot_ret=0, slot_out=0.  The 0xDD/-1 empty-list shape needs a captured
+     * zero source gate and a non-refused source; without those facts it is
+     * still a refusal.  A full transport reaches 0x36/-1 or 0xBC/-1.  Use
+     * the same pure function as production instead of a second copy of the
+     * rule. */
     Wc3DtCargoFacts cargo_facts = {
         .queried = 1,
         .raw = capacity_answer,
@@ -2071,10 +2074,11 @@ static void scenario_cargo_alternate_orders(void)
  * The live device trace shows cache52F0 == 0, where B80 skips its
  * source-flag helpers.  With the live ability mask 0x80090 and the empty
  * list sentinel, both the empty and selected-slot unchecked paths write
- * raw=0 and slot_out=0.  That is the only accepted shape; 0xDD/-1 is a
- * native refusal.  This runs the real 8E0 -> B80 body with the ability as
- * `this`; it is not a second policy and does not substitute a fixture for a
- * device tap.
+ * raw=0 and slot_out=0.  That raw-zero shape is accepted directly; the
+ * 0xDD/-1 empty-list shape is accepted only with a captured zero source
+ * gate and a non-refused source.  This runs the real 8E0 -> B80 body with
+ * the ability as `this`; it is not a second policy and does not substitute a
+ * fixture for a device tap.
  */
 static void scenario_cache0_shapes(void)
 {
@@ -2115,6 +2119,130 @@ static void scenario_cache0_shapes(void)
               "cache0 full fast path must be HIGH");
         printf("cache0_full                  raw=%08X slot=%08X/%08X "
                "priority=HIGH\n", ret, ret, out);
+    }
+}
+
+/*
+ * Inventory of the native ability +0x308 order getters.  These ids are the
+ * orders the target ability itself uses; they are not the production
+ * decision input.  Cargo Hold keeps the resolved smart order 0xD000F for
+ * its capacity query, while CargoLoad's public order is 0xD004E.  The table
+ * separates target-initiated, self/unload, and source-initiated families so
+ * a future change cannot silently collapse them.
+ */
+static void scenario_target_order_inventory(void)
+{
+    static const struct {
+        const char *ability;
+        const char *direction;
+        uint32_t va;
+        uint32_t order;
+    } rows[] = {
+        { "CargoLoad", "target-lift", 0x6F5A69C0u, 0xD004Eu },
+        { "CargoDrop", "self/unload", 0x6F5A69A0u, 0xD0050u },
+        { "CargoDropInstant", "self/unload", 0x6F5A69B0u, 0xD0051u },
+        { "ManaBattery", "target-lift", 0x6F6435A0u, 0xD00BEu },
+        { "CoupleArcher", "source", 0x6F4C3100u, 0xD00AFu },
+        { "CoupleHippogryph", "source", 0x6F4C3110u, 0xD00AEu },
+        { "Replenish", "target-lift", 0x6F51DF60u, 0xD023Fu },
+        { "ReplenishLife", "target-lift", 0x6F51DF70u, 0xD0242u },
+        { "ReplenishMana", "target-lift", 0x6F51DF80u, 0xD0245u },
+        { "MeatLoad", "corpse-load", 0x6F6435F0u, 0xD0053u },
+        { "CoupleInstant", "source", 0x6F4E4070u, 0xD021Cu },
+        { "Decouple", "self", 0x6F4E40D0u, 0xD021Du },
+        { "Possession", "source", 0x6F4E4150u, 0xD00E4u },
+        { "TankLoadPilot", "self/pilot", 0x6F5A6B80u, 0xD0070u },
+        { "Militia", "self", 0x6F643610u, 0xD0068u },
+    };
+
+    int target_lift = 0;
+    int self_unload = 0;
+    int self_only = 0;
+    int self_pilot = 0;
+    int source = 0;
+    int corpse = 0;
+    for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        CPU c;
+        const int ok = call_lifted(&c, rows[i].va, 0u, NULL, 0);
+        printf("%-28s %-14s order=%08X\n", rows[i].ability,
+               rows[i].direction, c.eax);
+        CHECK(ok, "%s +0x308 call failed", rows[i].ability);
+        CHECK(c.eax == rows[i].order,
+              "%s order=%08X, want %08X", rows[i].ability, c.eax,
+              rows[i].order);
+        CHECK(dt_lifted_unknown_calls == 0,
+              "%s unknown dispatch %08X", rows[i].ability,
+              dt_lifted_unknown_target);
+        if (strcmp(rows[i].direction, "target-lift") == 0)
+            target_lift++;
+        else if (strcmp(rows[i].direction, "self/unload") == 0)
+            self_unload++;
+        else if (strcmp(rows[i].direction, "self") == 0)
+            self_only++;
+        else if (strcmp(rows[i].direction, "self/pilot") == 0)
+            self_pilot++;
+        else if (strcmp(rows[i].direction, "source") == 0)
+            source++;
+        else if (strcmp(rows[i].direction, "corpse-load") == 0)
+            corpse++;
+        else
+            CHECK(0, "%s has unknown direction %s", rows[i].ability,
+                  rows[i].direction);
+    }
+    for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        for (size_t j = 0; j < i; j++) {
+            CHECK(rows[i].va != rows[j].va,
+                  "%s duplicates %s getter %08X", rows[i].ability,
+                  rows[j].ability, rows[i].va);
+            CHECK(rows[i].order != rows[j].order,
+                  "%s duplicates %s order %08X", rows[i].ability,
+                  rows[j].ability, rows[i].order);
+        }
+    }
+    CHECK(target_lift + self_unload + self_only + self_pilot + source +
+              corpse == 15,
+          "inventory rows=%d, want 15", target_lift + self_unload +
+              self_only + self_pilot + source + corpse);
+    CHECK(target_lift == 5, "target-lift rows=%d, want 5", target_lift);
+    CHECK(self_unload == 2, "self/unload rows=%d, want 2", self_unload);
+    CHECK(self_only == 2, "self rows=%d, want 2", self_only);
+    CHECK(self_pilot == 1, "self/pilot rows=%d, want 1", self_pilot);
+    CHECK(source == 4, "source rows=%d, want 4", source);
+    CHECK(corpse == 1, "corpse-load rows=%d, want 1", corpse);
+}
+
+/*
+ * The +0x308 kind probe is the behavioral distinction behind the Cargo
+ * adapter: unit cargo answers 0, corpse/enemy cargo answers 1.  MeatCargo
+ * and DevourCargo share the Cargo Hold +0x2FC validator, so this probe is
+ * what keeps a living selected unit from boarding a Meat Wagon.
+ */
+static void scenario_cargo_kind_inventory(void)
+{
+    static const struct {
+        const char *ability;
+        uint32_t va;
+        uint32_t kind;
+    } rows[] = {
+        { "CargoHold/Bunker/EntangleCargo", 0x6F4DC1C0u, 0u },
+        { "MeatCargo", 0x6F63E3A0u, 1u },
+        { "DevourCargo", 0x6F5EA010u, 1u },
+    };
+
+    CHECK(sizeof rows / sizeof rows[0] == 3,
+          "cargo kind inventory rows=%zu, want 3",
+          sizeof rows / sizeof rows[0]);
+    for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        CPU c;
+        const int ok = call_lifted(&c, rows[i].va, 0u, NULL, 0);
+        printf("%-28s kind=%u\n", rows[i].ability, c.eax);
+        CHECK(ok, "%s +0x308 call failed", rows[i].ability);
+        CHECK(c.eax == rows[i].kind,
+              "%s kind=%u, want %u", rows[i].ability, c.eax,
+              rows[i].kind);
+        CHECK(dt_lifted_unknown_calls == 0,
+              "%s unknown dispatch %08X", rows[i].ability,
+              dt_lifted_unknown_target);
     }
 }
 
@@ -2277,6 +2405,9 @@ int main(void)
     } else {
         printf("cargo_* SKIP order page unavailable\n");
     }
+
+    scenario_target_order_inventory();
+    scenario_cargo_kind_inventory();
 
     dt_lifted_coverage_report();
     CHECK(dt_lifted_coverage_required_hits() == DT_LIFTED_REQUIRED_COUNT,

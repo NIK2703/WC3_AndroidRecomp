@@ -251,29 +251,18 @@ static inline int wc3_dt_concrete_low(uint32_t result, uint32_t flag,
 }
 
 /*
- * Result 0/flag 0 is shared by an accepted unit-target ability and an
- * ordinary move.  The concrete move answer alone cannot separate them: a
- * damaged building also accepts a ground move while its Wisp Renew/repair
- * path is the ability that must stay HIGH.  A repairable target (building or
- * mechanical unit) with known health gives the missing discriminator: if it
- * is already at full life, the only accepted result-0 path is the move, so
- * the tap must select.  Unknown health and non-repairable targets keep the
- * old conservative HIGH; this protects heals and abilities that do not use
- * the life bar.
- */
-static inline int wc3_dt_ambiguous_result_is_move(
-    uint32_t result, uint32_t flag, uint32_t move, int target_repairable,
-    int target_damage_known, int target_damaged)
-{
-    return result == 0u && flag == 0u && move == 0u &&
-           target_repairable && target_damage_known && !target_damaged;
-}
-
-/*
  * One selection-side snapshot.  The executor fills it once per gesture from
  * the native query; the pure adapter is the only place that translates the
  * branch and concrete answers into a verdict.  A failed concrete query is
  * FALLBACK, never HIGH and never a silent LOW.
+ *
+ * Result 0/flag 0 is the native ability path.  The concrete move answer is
+ * not authoritative on that path: a target can accept both a ground move and
+ * an ability (repair, harvest, replenish).  Target ownership, target health
+ * and target class are not inputs.  The 2026-12-02 live neutral gold mine
+ * trace has exactly this shape: result 0/flag 0, move 0, rally/patrol 0xDD,
+ * full-health repairable target, target unit/descriptor 0xDD.  It must stay
+ * HIGH so tap orders harvest and long tap selects.
  */
 typedef struct {
     int query_ok;
@@ -286,9 +275,8 @@ typedef struct {
     uint32_t patrol;
 } Wc3DtNativeSelectionSnapshot;
 
-static inline Wc3DtSelectionVerdict wc3_dt_selection_verdict_with_target(
-    const Wc3DtNativeSelectionSnapshot *snapshot, int target_repairable,
-    int target_damage_known, int target_damaged)
+static inline Wc3DtSelectionVerdict wc3_dt_selection_verdict(
+    const Wc3DtNativeSelectionSnapshot *snapshot)
 {
     if (!snapshot || !snapshot->query_ok)
         return WC3_DT_SELECTION_FALLBACK;
@@ -298,23 +286,11 @@ static inline Wc3DtSelectionVerdict wc3_dt_selection_verdict_with_target(
                    : WC3_DT_SELECTION_HIGH;
     if (!snapshot->concrete_ok)
         return WC3_DT_SELECTION_FALLBACK;
-    if (wc3_dt_ambiguous_result_is_move(
-            snapshot->result, snapshot->flag, snapshot->move,
-            target_repairable, target_damage_known, target_damaged))
-        return WC3_DT_SELECTION_LOW;
     return wc3_dt_concrete_low(snapshot->result, snapshot->flag,
                                snapshot->move, snapshot->rally,
                                snapshot->patrol)
                ? WC3_DT_SELECTION_LOW
                : WC3_DT_SELECTION_HIGH;
-}
-
-/* Legacy/fixture entry point: no target-health fact, so the ambiguous result
- * 0 path keeps the conservative HIGH behavior. */
-static inline Wc3DtSelectionVerdict wc3_dt_selection_verdict(
-    const Wc3DtNativeSelectionSnapshot *snapshot)
-{
-    return wc3_dt_selection_verdict_with_target(snapshot, 0, 0, 0);
 }
 
 /*
@@ -622,22 +598,35 @@ static inline Wc3DtTargetEvidence wc3_dt_evidence_cargo(
 
 /*
  * The zero-gated empty-hold accept is only as good as the selected source.
- * The target's +0x260 unit query is the native answer for that source: a
- * valid airship boarder answers 0, while a refused unit or building answers
- * 0xDC.  The source gate alone does not prove the source can take the
- * order, so the ambiguous 0xDD/-1 empty hold needs this second fact.  A
- * failed query is not an accept even though dt_smart_query_run_raw() leaves
- * result_out at 0 on failure; the FAILED status is the authority there.
+ * The target's +0x260 unit query supplies the native branch for that source:
+ * 0 is the ability path, 0xDD is the ground/building path, and 0xDC is the
+ * unit-target/no-ability marker.  The 2026-12-01 airship invalid sources
+ * answer 0xDC; the 2026-12-02 Orc Burrow valid load answers 0xDD with flag
+ * 0.  0xDD is not a source refusal, so it must not veto the named Cargo
+ * validator's zero-gated empty-list accept.  A failed query still refuses
+ * even though dt_smart_query_run_raw() leaves result_out at 0 on failure.
  * The real selected-slot raw=0 accept is a different shape and stays
- * available to the empty-Burrow boarding path.
+ * available to the historical empty-Burrow boarding path.
  */
+static inline int wc3_dt_empty_hold_source_ok(
+    const Wc3DtNativeTargetSnapshot *snapshot)
+{
+    if (snapshot->unit_status == WC3_DT_ADAPTER_FAILED) return 0;
+    if (snapshot->unit_answer == 0u) return 1;
+    /* 0xDD is the building/ground branch.  Require an actually completed
+     * native query with the flag clear so a legacy snapshot with no status
+     * and a unit-target fallback cannot claim it. */
+    return snapshot->unit_status == WC3_DT_ADAPTER_OK &&
+           snapshot->unit_answer == 0xDDu &&
+           snapshot->unit_flag == 0u;
+}
+
 static inline uint32_t wc3_dt_cargo_answer_for_selection(
     const Wc3DtNativeTargetSnapshot *snapshot)
 {
     uint32_t answer = wc3_dt_cargo_answer_from_facts(&snapshot->cargo_facts);
     if (answer == 0u && snapshot->cargo_facts.raw == 0xDDu &&
-        (snapshot->unit_status == WC3_DT_ADAPTER_FAILED ||
-         snapshot->unit_answer != 0u))
+        !wc3_dt_empty_hold_source_ok(snapshot))
         return 0xDDu;
     return answer;
 }

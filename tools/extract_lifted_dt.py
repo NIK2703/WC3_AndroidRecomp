@@ -75,6 +75,19 @@ GROUPS = {
         0x6F41DBD0, 0x6F41DBFB,
         0x6F3FCDA0, 0x6F3FCDD6, 0x6F3FCDEE, 0x6F3FCE0A,
     ),
+    # Native ability +0x308 getters.  These are leaf functions that return
+    # the order id the ability uses; the inventory test pins the exact ids.
+    "target order getters": (
+        0x6F5A69C0, 0x6F5A69A0, 0x6F5A69B0,
+        0x6F6435A0, 0x6F4C3100, 0x6F4C3110,
+        0x6F51DF60, 0x6F51DF70, 0x6F51DF80,
+        0x6F6435F0, 0x6F4E4070, 0x6F4E40D0,
+        0x6F4E4150, 0x6F5A6B80, 0x6F643610,
+    ),
+    # Cargo +0x308 kind probes: 0 is unit cargo, 1 is corpse/enemy cargo.
+    "cargo kind getters": (
+        0x6F4DC1C0, 0x6F63E3A0, 0x6F5EA010,
+    ),
 }
 LIFTED = tuple(sorted({addr for addrs in GROUPS.values() for addr in addrs}))
 

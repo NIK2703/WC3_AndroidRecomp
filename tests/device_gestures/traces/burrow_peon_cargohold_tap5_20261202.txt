@@ -1,0 +1,14 @@
+[dt] t=131535776 sel[tap-pre] primary_unit=40333CC4 primary_selected=40333CC4 active=425200C0
+[dt] t=131535776 sel[tap-pre] active=425200C0 count=5 first=40333CC4
+[dt] t=131535776 sel[tap-pre] unit[0]=40333CC4 node=425102B8 cls=0000A418 owner=0 flags=00000201 can=1
+[dt] t=131535776 sel[tap-pre] unit[1]=40333FD4 node=42510288 cls=0000A42E owner=0 flags=00000201 can=1
+[dt] t=131535776 sel[tap-pre] unit[2]=403342E4 node=42510168 cls=0000A444 owner=0 flags=00000201 can=1
+[dt] t=131535776 sel[tap-pre] unit[3]=403345F4 node=42510138 cls=0000A45A owner=0 flags=00000201 can=1
+[dt] t=131535776 sel[tap-pre] unit[4]=40334904 node=42510108 cls=0000A470 owner=0 flags=00000201 can=1
+[dt] t=131535776 controlled selection=42050088 primary=40333CC4 owner=0 native_controllable=1 can_order=1 count=5 hash=6146491A
+[dt] t=131535776 cargo ability=63B00094 vt=6FAF4C94 validator=6F5823F0 known=1 replenish=0 smart=000D0003 source=40333CC4
+[dt] t=131535776 capacity answer ability=63B00094 validator=6F5823F0 order=000D000F smart=000D0003 source=40333CC4 target=4032D4A4 answer=00000000 raw=000000DD slot_ret=000000DD slot_out=FFFFFFFF slot_queried=1 cache52F0=00000001 cache_forced=1 ability_list=00000000/00000010 ability_mask=00000010 target_list=00000000/00000000 source_flags=00000000/00000000 source_mask=00149646 source_gate=1/00000000
+[dt] t=131535776 target-native target=4032D4A4 source=40333CC4 order=000D0003 player=0 selection_result=000000DC unit_status=1 unit_answer=000000DD unit_flag=0 descriptor_status=1 descriptor_answer=000000DD cargo_status=1 cargo_answer=00000000 cargo_raw=000000DD cargo_slot_ret=000000DD cargo_slot_out=FFFFFFFF cargo_slot_queried=1 cargo_source_gate=1/00000000 replenish_status=0 replenish_answer=FFFFFFFF
+[dt] t=131535776 smart decision selection=42050088 primary=40333CC4 target=4032D4A4 query_ok=1 result=000000DC flag=1 concrete_ok=1 low=1 ambiguous=0 target_repairable=0 target_damage_known=0 target_damaged=0 selection_verdict=0 target_attempted=1 unit_status=1 unit_answer=000000DD descriptor_status=1 descriptor_answer=000000DD cargo_status=1 cargo_answer=00000000 cargo_raw=000000DD cargo_slot_ret=000000DD cargo_slot_out=FFFFFFFF cargo_slot_queried=1 cargo_source_gate=1/00000000 target_verdict=0 priority=low reason=low-order tap=1 long=3
+[dt] t=131535776 tap target object=4032D4A4 unit=4032D4A4 is_unit=1 target_type=6F747262 target_controlled=1 controlled=1 field_target=3 priority=low reason=low-order action=1
+[dt] t=131535776 map-tap#1 pick object=4032D4A4 unit=4032D4A4 type=6F747262 action=1 controlled=1 target_controlled=1 priority=low reason=low-order

@@ -3587,6 +3587,7 @@ def test_direct_touch() -> int:
     test_src = (ROOT / "tests" / "direct_touch_test.c").read_text(
         encoding="utf-8", errors="replace")
     for token in ("wc3_dt_target_verdict(", "wc3_dt_gesture_decision(",
+                  "DtSelectionVerdictFn", "wc3_dt_selection_verdict;",
                   "burrow-empty", "burrow-full", "burrow-cargo-handled",
                   "test_gesture_context(", "test_gesture_temporal_harness(",
                   "wc3_dt_gesture_context_valid(",
@@ -3641,6 +3642,8 @@ def test_direct_touch_lifted() -> int:
                   "wc3_dt_target_accepts_for_selection(",
                   "wc3_dt_native_smart_is_ambiguous_high(",
                   "scenario_ambiguous_high(", "scenario_low_target(",
+                  "scenario_target_order_inventory(",
+                  "scenario_cargo_kind_inventory(",
                   "burrow_peon_empty_live", "burrow_peon_full_live",
                   "capacity_answer"):
         if token not in test_src:
@@ -3709,7 +3712,8 @@ def test_direct_touch_production() -> int:
                     encoding="utf-8", errors="replace")
     test_src = (ROOT / "tests" / "direct_touch_production_test.c").read_text(
         encoding="utf-8", errors="replace")
-    for token in ("WC3_DT_TEST_HOOKS", "wc3_dt_test_smart_decide("):
+    for token in ("WC3_DT_TEST_HOOKS", "wc3_dt_test_smart_decide(",
+                  "dt_cargo_is_unit_cargo"):
         if token not in prod_src:
             print(f"direct_touch_production: production lost {token}",
                   file=sys.stderr)
@@ -3719,7 +3723,11 @@ def test_direct_touch_production() -> int:
                   "wc3_dt_test_tap_unit_uses_native_fallback(",
                   "wc3_dt_gesture_decision(",
                   "DT_SMART_ORDER_GLOBAL", "scenario_ambiguous_high(",
-                  "scenario_low_target(", "scenario_low_target_matrix(",
+                  "scenario_ambiguous_undamaged_target(",
+                  "scenario_ambiguous_target_owner_matrix(",
+                  "scenario_low_target(", "scenario_low_target_owned(",
+                  "scenario_low_target_matrix(",
+                  "scenario_low_target_owner_matrix(",
                   "scenario_unambiguous_high(",
                   "worker_damaged_full_burrow",
                   "scenario_burrow_descriptor(",
@@ -3728,16 +3736,68 @@ def test_direct_touch_production() -> int:
                   "scenario_owner_gate(",
                   "scenario_burrow_capacity_live(",
                   "scenario_cargo_source_gate_reject(",
+                  "scenario_cargo_source_gate_reject_owned(",
+                  "scenario_cargo_native_owned(",
+                  "scenario_cargo_kind_reject(",
+                  "scenario_cargo_kind_missing(",
+                  "scenario_cargo_kind_unreadable(",
+                  "scenario_cargo_middle_ability(",
+                  "cargo_garbage_target_type",
+                  "cargo_garbage_source_type",
+                  "scenario_cargo_foreign_validator(",
+                  "scenario_cargo_shared_validator_matrix(",
                   "dt_lifted_source_gate_answer",
                   "transport_live_empty", "burrow_peon_empty_live",
                   "burrow_peon_full_live", "burrow_peon_room_live",
                   "burrow_peon_full", "burrow_descriptor_capability",
                   "burrow_descriptor_zero",
                   "dt_lifted_unit_order_calls",
+                  "dt_lifted_unit_order_target",
+                  "dt_lifted_unit_order_button",
                   "dt_lifted_capacity_answer",
-                  "dt_lifted_capacity_calls"):
+                  "dt_lifted_capacity_calls",
+                  "wc3_dt_test_capacity_order",
+                  "dt_lifted_cargo_kind_real_calls",
+                  "DT_VA_CARGO_KIND_HOLD",
+                  "DT_VA_CARGO_KIND_MEAT",
+                  "DT_VA_CARGO_KIND_DEVOUR",
+                  "DT_VA_CARGO_BASE_VALIDATOR",
+                  "DT_VA_CARGO_LOAD_VALIDATOR",
+                  "DT_VA_CARGO_DROP_VALIDATOR",
+                  "DT_VA_COUPLE_VALIDATOR",
+                  "DT_VA_SACRIFICE_VALIDATOR"):
         if token not in test_src:
             print(f"direct_touch_production: test lost {token}",
+                  file=sys.stderr)
+            return 1
+
+    # The production regressions cite a live trace excerpt.  Pin both its
+    # hash and the observed row so the evidence cannot be edited into the
+    # expected answer: the device observed LOW/SELECT, the contract is
+    # HIGH/ORDER.  The excerpt still contains the health fields that used to
+    # demote the answer; the policy no longer reads them, so those fields are
+    # historical evidence rather than a test input.
+    mine_trace = (ROOT / "tests" / "device_gestures" / "traces" /
+                  "neutral_mine_worker_tap_20261202.txt")
+    if not mine_trace.is_file():
+        print("direct_touch_production: neutral mine evidence missing",
+              file=sys.stderr)
+        return 1
+    mine_bytes = mine_trace.read_bytes()
+    if hashlib.sha256(mine_bytes).hexdigest() != (
+            "151b2b7b6184d899b566338f130f3a11a534095ba6a78e5ffc3a1a9db3b32d84"):
+        print("direct_touch_production: neutral mine evidence hash changed",
+              file=sys.stderr)
+        return 1
+    mine_text = mine_bytes.decode("utf-8", errors="replace")
+    for token in ("type=6E676F6C",
+                  "result=00000000 flag=0 branch_low=0",
+                  "damaged=0 life=48127C00 max_life=48127C00",
+                  "selection_verdict=0",
+                  "priority=low reason=low-order tap=1 long=3",
+                  "tap action result=1"):
+        if token not in mine_text:
+            print(f"direct_touch_production: mine evidence lost {token}",
                   file=sys.stderr)
             return 1
 
@@ -3840,6 +3900,66 @@ def test_direct_touch_live_empty_burrow() -> int:
         "-I" + str(ROOT / "runtime" / "hle" / "android"),
         "-I" + str(BUILD),
         str(ROOT / "tests" / "direct_touch_live_empty_burrow_test.c"),
+        "-o",
+        str(exe),
+    ])
+    if rc != 0:
+        return rc
+    return run([str(exe)])
+
+
+def test_direct_touch_live_burrow_cargohold() -> int:
+    """T0: selected peons must load into an empty Cargo-Hold Burrow.
+
+    The 2026-12-02 device trace has two controlled LOW-selection taps on the
+    same Orc Burrow (`otrb`, 6F747262).  Its real Cargo Hold validator
+    6F5823F0 returns the empty-hold shape raw=0xDD, slot_ret=0xDD,
+    slot_out=-1 with source_gate=1/0.  The target's +0x260 query answers
+    0xDD for this source, and the installed airship-source gate treats that
+    as a refusal: observed LOW/SELECT/ORDER.  The required load contract is
+    HIGH/ORDER/SELECT.  This is separate from the historical raw-zero
+    Burrow row because the current Cargo Hold path uses the 0xDD/-1 shape.
+    """
+    cc = gcc()
+    if not cc:
+        print("direct_touch_live_burrow_cargohold: unavailable "
+              "(no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    generator = ROOT / "tools" / "dt_live_burrow_cargohold_fixture.py"
+    rc = run([sys.executable, str(generator)])
+    if rc != 0:
+        return rc
+    fixture = BUILD / "dt_live_burrow_cargohold_fixture.h"
+    if not fixture.is_file():
+        print("direct_touch_live_burrow_cargohold: fixture was not generated",
+              file=sys.stderr)
+        return 1
+    test_src = (ROOT / "tests" /
+                "direct_touch_live_burrow_cargohold_test.c").read_text(
+                    encoding="utf-8", errors="replace")
+    for token in ("dt_live_burrow_cargohold_fixture.h",
+                  "wc3_dt_target_verdict(",
+                  "wc3_dt_gesture_decision(",
+                  "cargo_facts.raw",
+                  "ACCEPT_EXECUTION",
+                  "WC3_DT_ACTION_SMART_ORDER",
+                  "0x6F747262u"):
+        if token not in test_src:
+            print(f"direct_touch_live_burrow_cargohold: test lost {token}",
+                  file=sys.stderr)
+            return 1
+    exe = BUILD / "direct_touch_live_burrow_cargohold_test.exe"
+    rc = run([
+        cc,
+        "-std=gnu11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-I" + str(ROOT / "runtime" / "hle" / "android"),
+        "-I" + str(BUILD),
+        str(ROOT / "tests" / "direct_touch_live_burrow_cargohold_test.c"),
         "-o",
         str(exe),
     ])
@@ -4046,9 +4166,9 @@ def test_direct_touch_action_contract() -> int:
     test_src = (ROOT / "tests" / "direct_touch_action_contract_test.c"
                 ).read_text(encoding="utf-8", errors="replace")
     for token in ("dt_action_fixture.h", "wc3_dt_cargo_answer_from_facts(",
-                  "wc3_dt_action_for_gesture(", "kDtActionScenarios",
-                  "test_action_table(", "test_identifiability(",
-                  "BLOCKED"):
+                  "wc3_dt_action_for_gesture", "action_fn(",
+                  "kDtActionScenarios", "test_action_table(",
+                  "test_identifiability(", "BLOCKED"):
         if token not in test_src:
             print(f"direct_touch_action_contract: test lost {token}",
                   file=sys.stderr)
@@ -4555,7 +4675,11 @@ def test_direct_touch_wiring() -> int:
                   "wc3_dt_smart_unit_class", "Wc3DtSmartTargetFacts",
                   "Wc3DtSmartSourceFacts", "gold_mine",
                   "manual_low", "Wc3DtTapIntent", "Wc3DtSmartPriority",
-                  "WC3_DT_ACTION_CLEAR"):
+                  "WC3_DT_ACTION_CLEAR",
+                  "wc3_dt_ambiguous_result_is_move",
+                  "wc3_dt_selection_verdict_with_target",
+                  "target_repairable", "target_damage_known",
+                  "target_damaged"):
         if token in intent:
             errors.append(
                 f"rejected target classifier or legacy API still in the pure "
@@ -4759,8 +4883,27 @@ def test_direct_touch_wiring() -> int:
             errors.append("dt_smart_decide is still gated by target controllability")
         if "wc3_dt_native_smart_is_ambiguous_high(" not in decide:
             errors.append("dt_smart_decide lost the ambiguous-high input")
+        for forbidden in ("dt_target_health(", "target_health",
+                          "target_repairable", "target_damage_known",
+                          "target_damaged",
+                          "selection_verdict_with_target",
+                          "wc3_rd16g(target_unit + 0x58u)",
+                          "dt_unit_authority(", "can_order"):
+            if forbidden in decide:
+                errors.append(
+                    f"dt_smart_decide uses target ownership/health: {forbidden}")
         if "wc3_dt_gesture_decision(" not in decide:
             errors.append("dt_smart_decide lost the one pure gesture decision")
+    decide_target = function_body("static Wc3DtDecision dt_decide_target(")
+    if not decide_target:
+        errors.append("dt_decide_target definition missing")
+    else:
+        for forbidden in ("target->controllable", "target.controllable",
+                          "0x58u", "can_order", "dt_unit_authority("):
+            if forbidden in decide_target:
+                errors.append(
+                    f"dt_decide_target uses target ownership/controllability: "
+                    f"{forbidden}")
     oracle = function_body("static int dt_native_target_snapshot(")
     if not oracle:
         errors.append("dt_native_target_snapshot definition missing")
@@ -5324,6 +5467,8 @@ TESTS = {
     "direct_touch_lifted": test_direct_touch_lifted,
     "direct_touch_production": test_direct_touch_production,
     "direct_touch_live_empty_burrow": test_direct_touch_live_empty_burrow,
+    "direct_touch_live_burrow_cargohold":
+        test_direct_touch_live_burrow_cargohold,
     "direct_touch_live_airship": test_direct_touch_live_airship,
     "direct_touch_live_eaom": test_direct_touch_live_eaom,
     "direct_touch_live_moonwell": test_direct_touch_live_moonwell,

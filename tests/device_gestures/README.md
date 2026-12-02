@@ -44,6 +44,37 @@ python3 tools/run_tests.py --test direct_touch_live_empty_burrow
 
 It is not counted as a passing action-contract scenario.
 
+## Live Cargo-Hold Burrow regression
+
+The 2026-12-02 device trace at
+`build/device_dt_trace_burrow_20261202.txt` captures two taps on the same Orc
+Burrow (`otrb`, target type `6F747262`) with five and then four peons
+selected.  The Burrow's real Cargo Hold validator `6F5823F0` returns the
+empty-hold shape `raw=0xDD`, `slot_ret=0xDD`, `slot_out=-1`, `queried=1`,
+with `source_gate=1/0` and `source_mask=00149646`.  The target's `+0x260`
+unit query answers `0xDD` for this source, the native ground/building branch.
+The installed build incorrectly treated every nonzero answer as an airship
+source refusal and observed LOW/SELECT/ORDER.  The required behavior is
+HIGH/ORDER/SELECT: a short tap loads the selected peons, a long tap selects
+the Burrow.
+
+This is separate from the historical raw-zero Burrow row above.  The current
+Cargo Hold path uses the empty-candidate `0xDD/-1` shape, not raw zero.  Both
+captured taps are stored under `regressions/`;
+`tools/dt_live_burrow_cargohold_fixture.py` verifies the selected unit
+identities, classes, flags, nodes, the named Cargo Hold ability, target type,
+native answers and the observed LOW/SELECT/ORDER decision.  The test
+`tests/direct_touch_live_burrow_cargohold_test.c` requires
+HIGH/ORDER/SELECT.  The policy now accepts `0xDD` as the native
+ground/building branch while keeping `0xDC` as the airship invalid-source
+marker, so a valid Burrow load is not rejected as an invalid airship source.
+
+Run it separately:
+
+```sh
+python3 tools/run_tests.py --test direct_touch_live_burrow_cargohold
+```
+
 ## Live Moon Well regression
 
 The 2026-12-01 post-install trace at
@@ -141,8 +172,10 @@ ordered boarding.  The required contract is per row:
 refusal, before B80 runs.  The empty-hold accept is therefore conditional:
 it requires a queried `raw=0xDD`, `slot_ret=0xDD`, `slot_out=-1` result, a
 captured source gate that is known zero, and a target unit answer that
-accepts the selected source (`unit_answer=0`).  An unknown or nonzero gate
-stays a refusal, and so does a refused source.  A failed native unit query
+accepts the selected source: `0` is the ability path and `0xDD` is the
+ground/building path (the Orc Burrow row); `0xDC` is the captured airship
+invalid-source marker.  An unknown or nonzero gate stays a refusal, and so
+does a refused source.  A failed native unit query
 also refuses: the raw query wrapper leaves its result at 0 on failure, so
 the adapter's FAILED status, not the zero answer, is authoritative there.
 The separate raw-zero accept
@@ -166,6 +199,75 @@ Run it separately:
 
 ```sh
 python3 tools/run_tests.py --test direct_touch_live_airship
+```
+
+## Live neutral mine regression
+
+The 2026-12-02 trace at
+`traces/neutral_mine_worker_tap_20261202.txt` captures a worker tap on a
+neutral `ngol`.  The selection query returned `0/0` with `move=0` and
+`rally/patrol=0xDD`; the target was a full-health repairable structure with
+unit/descriptor answers `0xDD`.  The installed build observed LOW/SELECT/ORDER
+because a target-health heuristic demoted the ability path.  The required
+contract is HIGH/ORDER/SELECT.
+
+The trace excerpt is evidence only, not an action-contract manifest: the
+generic action fixture cannot model target health, and inventing a selection
+override would falsify the observed row.  The production test reproduces the
+exact shape and varies target owner across all 16 slots; it also checks that
+the target query and target health are never called on HIGH.
+
+Run it separately:
+
+```sh
+python3 tools/run_tests.py --test direct_touch_production
+```
+
+## Target-order inventory and cargo-kind gate
+
+The lifted fixture now executes the native ability `+0x308` getters and
+pins the target-initiated order ids (CargoLoad, CargoDrop, ManaBattery,
+Couple, Replenish, MeatLoad, Possession and the rest).  The production
+Cargo adapter still asks the resolved smart order `0xD000F`; those ids are
+inventory and test evidence, not decision inputs.
+
+CargoHold, Bunker and EntangleCargo share `+0x2FC=0x6F5823F0` and answer
+`0` from `+0x308` (unit cargo).  MeatCargo and DevourCargo share the same
+validator but answer `1` (corpse/enemy cargo).  The adapter now requires
+the native `+0x308` answer `0` before the capacity helper, so a living
+selected unit cannot board a Meat Wagon.  This is a behavioral probe, not
+a rawcode, vtable, class or owner list.  Couple and Sacrifice stay
+source-initiated and are covered as refusals.
+
+The production tests now use the real `+0x308` getters, not a test stub:
+CargoHold/Bunker/EntangleCargo answer `0`, MeatCargo/DevourCargo answer
+`1`, and a missing or unreadable getter is a refusal.  The foreign-validator negatives
+put the real unit-cargo getter in the `+0x308` slot on purpose, so a
+future validator-whitelist regression cannot hide behind a missing probe.
+A three-ability scene puts non-cargo abilities before and after CargoHold,
+matching the real Burrow shape where CargoHold is in the middle of the list.
+`CargoLoad`'s `0xD004E` is still inventory-only: it is target-lift for the
+order table, but its `0x6F582560` validator is not Cargo Hold evidence.
+The `Slo2`-only refusal is a conservative boundary, not a claim that any
+shipped unit has only that ability.  Garbage target and source rawcodes
+must leave the same CargoHold decision, so a hidden rawcode whitelist is
+caught.  The tap executor test also pins the native unit-event target and
+right-button value, not just the call count.
+
+These host tests prove the decision and native getter/validator contract.
+The target unit, selected source and ability objects deliberately use
+separate vtables; a wrong-object read (target instead of source, unit instead
+of ability) changes behavior and fails the row.  They are not current device
+evidence.  The stored live traces were
+captured from the installed build and preserve its observed answer; a
+fresh `files/dt_trace.txt` still requires an approved debug build and
+manual taps.
+
+Run it separately:
+
+```sh
+python3 tools/run_tests.py --test direct_touch_lifted
+python3 tools/run_tests.py --test direct_touch_production
 ```
 
 ## Scenario rules

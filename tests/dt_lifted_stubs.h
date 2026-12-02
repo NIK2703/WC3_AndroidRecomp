@@ -40,9 +40,12 @@
 #define DT_STUB_VT_EC     0x6F9000ECu
 #define DT_STUB_VT_114    0x6F900114u
 #define DT_STUB_VT_13C    0x6F90013Cu
+#define DT_STUB_VT_13C_TARGET 0x6F90053Cu
 #define DT_STUB_VT_250    0x6F900250u
+#define DT_STUB_VT_250_UNIT 0x6F900550u
 #define DT_STUB_VT_250_SOURCE 0x6F900251u
 #define DT_STUB_VT_260    0x6F900260u
+#define DT_STUB_VT_260_UNIT 0x6F900560u
 #define DT_STUB_VT_268    0x6F900268u
 #define DT_STUB_VT_2F8    0x6F9002F8u
 
@@ -76,6 +79,16 @@
 #define DT_VA_ATTACK_ENTRY    0x6F49EF50u
 #define DT_VA_ATTACK_VALIDATOR 0x6F4965D0u
 #define DT_VA_CARGO_HOLD_VALIDATOR 0x6F5823F0u
+/* Real +0x308 kind getters: CargoHold/Bunker/EntangleCargo, MeatCargo and
+ * DevourCargo.  Unit cargo is 0; corpse/enemy cargo is 1. */
+#define DT_VA_CARGO_KIND_HOLD 0x6F4DC1C0u
+#define DT_VA_CARGO_KIND_MEAT 0x6F63E3A0u
+#define DT_VA_CARGO_KIND_DEVOUR 0x6F5EA010u
+#define DT_VA_CARGO_BASE_VALIDATOR 0x6F5892D0u
+#define DT_VA_CARGO_LOAD_VALIDATOR 0x6F582560u
+#define DT_VA_CARGO_DROP_VALIDATOR 0x6F5822A0u
+#define DT_VA_COUPLE_VALIDATOR 0x6F4BE6C0u
+#define DT_VA_SACRIFICE_VALIDATOR 0x6F40E670u
 #define DT_VA_ABILITY_ENTRY  0x6F43B760u
 #define DT_VA_REPLENISH_VALIDATOR 0x6F3FE3F0u
 #define DT_VA_REPLENISH_WRAPPER 0x6F6261F0u
@@ -111,6 +124,19 @@ extern int dt_lifted_target_seq_pos;
 extern uint32_t dt_lifted_ability_seq[DT_LIFTED_SEQ_MAX];
 extern int dt_lifted_ability_seq_len;
 extern int dt_lifted_ability_seq_pos;
+/* Additional ability-list objects for a target with more than one ability.
+ * Each CUnit ability owns a distinct +0x24 list; production walks them in
+ * order.  The third slot lets a test place CargoHold in the middle. */
+extern uint32_t dt_lifted_ability_list2;
+extern uint32_t dt_lifted_ability_seq2[DT_LIFTED_SEQ_MAX];
+extern int dt_lifted_ability_seq2_len;
+extern int dt_lifted_ability_seq2_pos;
+extern uint32_t dt_lifted_iter_next2;
+extern uint32_t dt_lifted_ability_list3;
+extern uint32_t dt_lifted_ability_seq3[DT_LIFTED_SEQ_MAX];
+extern int dt_lifted_ability_seq3_len;
+extern int dt_lifted_ability_seq3_pos;
+extern uint32_t dt_lifted_iter_next3;
 
 /* Autocast-list iterator used by L_6F41DBD0.  The real function walks the
  * ability's +0xA0 list, which is distinct from the +0x24 list. */
@@ -136,6 +162,10 @@ extern uint32_t dt_lifted_source_concrete_answer;
 extern uint32_t dt_lifted_source_move_answer;
 extern uint32_t dt_lifted_desc_answer;
 extern uint32_t dt_lifted_capacity_answer;
+/* Incremented when production calls one of the three real CargoHold/Meat/
+ * Devour +0x308 getters.  The old synthetic cargo-kind stub is gone. */
+extern int dt_lifted_cargo_kind_real_calls;
+extern uint32_t dt_lifted_cargo_kind_this;
 extern uint32_t dt_lifted_cargo_slot_answer;
 extern uint32_t dt_lifted_cargo_slot_ret;
 extern uint32_t dt_lifted_cargo_slot_target;
@@ -144,6 +174,7 @@ extern uint32_t wc3_dt_test_cargo_slot_target;
 extern uint32_t wc3_dt_test_cargo_slot_ret;
 extern uint32_t wc3_dt_test_cargo_slot_out;
 extern int wc3_dt_test_capacity_calls;
+extern uint32_t wc3_dt_test_capacity_order;
 extern uint32_t wc3_dt_test_capacity_source;
 extern uint32_t wc3_dt_test_capacity_this;
 extern uint32_t wc3_dt_test_capacity_ret;
@@ -180,9 +211,10 @@ extern int dt_lifted_replenish_meta_calls;
 extern int dt_lifted_replenish_issue_calls;
 
 /* Test-contour coverage: every lifted body reached through dispatch() or a
- * direct call_lifted() is recorded once.  The fixture has 54 bodies. */
-#define DT_LIFTED_EXPECTED_COUNT 54
-#define DT_LIFTED_REQUIRED_COUNT 49
+ * direct call_lifted() is recorded once.  The required table has 72 entries:
+ * 67 reachable bodies plus 5 explicitly unreachable entries. */
+#define DT_LIFTED_EXPECTED_COUNT 72
+#define DT_LIFTED_REQUIRED_COUNT 67
 extern int dt_lifted_unique_hits;
 void dt_lifted_note_hit(uint32_t va);
 void dt_lifted_coverage_reset(void);
@@ -204,6 +236,9 @@ extern int dt_lifted_unknown_calls;
 extern uint32_t dt_lifted_unknown_target;
 extern int dt_lifted_unit_event_calls;
 extern int dt_lifted_unit_order_calls;
+/* Native unit-event fields recorded from the tap executor's order call. */
+extern uint32_t dt_lifted_unit_order_target;
+extern uint32_t dt_lifted_unit_order_button;
 extern uint32_t dt_lifted_last_order;
 extern uint32_t dt_lifted_last_player;
 extern uint32_t dt_lifted_last_source;
