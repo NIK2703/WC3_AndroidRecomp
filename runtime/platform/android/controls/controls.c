@@ -93,7 +93,7 @@ static bool g_button_down[8];
  * feature is disabled stays on the vendored path.  The ownership table is
  * touched only by the Android input thread.
  */
-#define DIRECT_OWNER_SLOTS 16
+#define DIRECT_OWNER_SLOTS WC3_DIRECT_TOUCH_MAX_POINTERS
 #define DIRECT_OWNER_NONE 0
 #define DIRECT_OWNER_VENDOR 1
 #define DIRECT_OWNER_FIELD 2

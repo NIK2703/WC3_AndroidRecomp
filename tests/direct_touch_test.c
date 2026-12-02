@@ -1535,35 +1535,6 @@ static void test_smart_order_candidate(void)
     assert(!wc3_dt_smart_order_candidate(1, 1, 0, 0, 0, 1));
 }
 
-static void test_order_route(void)
-{
-    /* A picked unit object is a unit target whether 0x6F21B730 accepts it
-     * (hostile/neutral ghost) or rejects it (controllable CUnit).  The CUnit
-     * uses the native 0x1A0064 CSpriteClickEvent; 0x6F394B90 dispatches by
-     * button and +0x28 == 4 issues the smart order.  0x6F394D50 is the
-     * 0x1A0066 track handler and is not an order route.  The native right
-     * click remains the fallback if that handler refuses.  A failed pick has
-     * no object and keeps the fallback. */
-    assert(wc3_dt_order_route(WC3_DT_PICK_OBJECT, 1, 1) ==
-           WC3_DT_ORDER_ROUTE_UNIT);
-    assert(wc3_dt_order_route(WC3_DT_PICK_OBJECT, 1, 0) ==
-           WC3_DT_ORDER_ROUTE_UNIT);
-    assert(wc3_dt_order_route(WC3_DT_PICK_OBJECT, 0, 1) ==
-           WC3_DT_ORDER_ROUTE_FALLBACK);
-    assert(wc3_dt_order_route(WC3_DT_PICK_OBJECT, 0, 0) ==
-           WC3_DT_ORDER_ROUTE_FALLBACK);
-    /* Terrain: tap is a smart move, long tap is attack-move. */
-    assert(wc3_dt_order_route(WC3_DT_PICK_TERRAIN, 0, 0) ==
-           WC3_DT_ORDER_ROUTE_GROUND);
-    assert(wc3_dt_order_route(WC3_DT_PICK_TERRAIN, 0, 1) ==
-           WC3_DT_ORDER_ROUTE_ATTACK_MOVE);
-    /* A failed pick: tap falls back to native, long tap keeps attack-move. */
-    assert(wc3_dt_order_route(WC3_DT_PICK_NONE, 0, 0) ==
-           WC3_DT_ORDER_ROUTE_FALLBACK);
-    assert(wc3_dt_order_route(WC3_DT_PICK_NONE, 0, 1) ==
-           WC3_DT_ORDER_ROUTE_ATTACK_MOVE);
-}
-
 static void test_point_in_rect(void)
 {
     /* Published HUD snapshots are half-open. */
@@ -2484,7 +2455,6 @@ int main(void)
     test_selection_can_order();
     test_configured_long_press_and_threshold();
     test_smart_order_candidate();
-    test_order_route();
     test_point_in_rect();
     test_rect_union();
     test_native_left_busy();

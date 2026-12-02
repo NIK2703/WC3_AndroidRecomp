@@ -365,48 +365,6 @@ static inline int wc3_dt_smart_order_candidate(int controlled,
            !target_active && !paused && !native_busy;
 }
 
-/*
- * Order route for a right-button pick.  WC3_DT_PICK_OBJECT is not only a
- * CGhostImage: a controllable unit is returned as a CUnit, and 0x6F21B730
- * accepts only the ghost.  A CUnit pick is still a unit target: native
- * click builds the 0x1A0064 CSpriteClickEvent and 0x6F394B90 dispatches by
- * button, issuing the smart order for +0x28 == 4 and selecting for
- * +0x28 == 1.  So it never uses the terrain attack-move.  0x6F394D50 is
- * the 0x1A0066 track handler and is not an order route.  A + left click on
- * a friendly unit is not a valid confirmation and the game drops that
- * order.
- *
- * Terrain and a failed pick use the attack-move only when the caller asked
- * for it (long tap); tap keeps the right-click smart move and the native
- * fallback.  Only a failed tap pick keeps the FALLBACK leg: the game's
- * native right click is the fallback when no unit event could issue the
- * order.  Once a unit/ghost event was dispatched, its eax cannot turn the
- * action into a selection: zero drops the order instead of replaying a
- * right-click.
- */
-typedef enum {
-    WC3_DT_ORDER_ROUTE_FALLBACK = 0,
-    WC3_DT_ORDER_ROUTE_UNIT,
-    WC3_DT_ORDER_ROUTE_GROUND,
-    WC3_DT_ORDER_ROUTE_ATTACK_MOVE
-} Wc3DtOrderRoute;
-
-static inline Wc3DtOrderRoute wc3_dt_order_route(int pick_result,
-                                                 int unit_valid,
-                                                 int attack_move)
-{
-    if (pick_result == WC3_DT_PICK_OBJECT) {
-        return unit_valid ? WC3_DT_ORDER_ROUTE_UNIT
-                          : WC3_DT_ORDER_ROUTE_FALLBACK;
-    }
-    if (pick_result == WC3_DT_PICK_TERRAIN) {
-        return attack_move ? WC3_DT_ORDER_ROUTE_ATTACK_MOVE
-                           : WC3_DT_ORDER_ROUTE_GROUND;
-    }
-    return attack_move ? WC3_DT_ORDER_ROUTE_ATTACK_MOVE
-                       : WC3_DT_ORDER_ROUTE_FALLBACK;
-}
-
 /* Beacon button (MinimapSignal) release decision.  A release on the button
  * arms the next minimap tap; a release over the minimap places there; a
  * release over the portrait places on the displayed unit; a release over

@@ -4366,9 +4366,9 @@ def test_native_press_barrier() -> int:
         errors.append("select-unit action lost its tap trace")
     if "dt_native_left_click" in tap_block:
         errors.append("select-unit tap uses the modal replay")
-    exec_fn = dt.split("static DtOrderResult dt_execute_action(", 1)
+    exec_fn = dt.split("static DtOrderResult dt_execute_tap_plan(", 1)
     if len(exec_fn) != 2:
-        errors.append("gesture action executor missing")
+        errors.append("tap plan executor missing")
     else:
         block = exec_fn[1].split("\n}\n", 1)[0]
         if "case WC3_DT_ACTION_NATIVE_LEFT:" not in block:
@@ -4388,7 +4388,7 @@ def test_native_press_barrier() -> int:
     if "g_native_up_modal &&" not in dt:
         errors.append("native-up fallback is not gated by the modal policy")
     # A long tap no longer falls back to a release-point click: one
-    # NATIVE_LEFT arm in dt_execute_action is the only field press.  The
+    # NATIVE_LEFT arm in dt_execute_tap_plan is the only field press.  The
     # single ev=1 call belongs to the late native UI release.
     if dt.count("dt_native_press_deferred(ev, 0)") != 1:
         errors.append("field deferred press is not owned by the executor")
@@ -4478,27 +4478,43 @@ def test_native_press_barrier() -> int:
             errors.append(f"{name} lost the synthetic key path")
     if "hle_android_key_event(0x41" in dt:
         errors.append("attack-move A key still advances the input epoch")
-    order_fn = dt.split("static DtOrderResult dt_smart_order_at", 1)
+    order_fn = dt.split("static DtOrderResult dt_execute_plan(", 1)
     if len(order_fn) != 2:
-        errors.append("smart-order executor missing")
+        errors.append("shared plan executor missing")
     else:
         block = order_fn[1].split("\n}\n", 1)[0]
         snap = block.find("hle_android_input_epoch()")
         a_down = block.find("hle_android_key_event_synthetic(0x41, 1)")
         queue = block.find(
-            "dt_field_attack_move_click_queue_at(ev, input_epoch)")
+            "dt_field_attack_move_click_queue_at(&at, input_epoch)")
         if min(snap, a_down, queue) < 0 or not (snap < a_down < queue):
             errors.append("attack-move epoch snapshot does not precede the "
                           "synthetic A and click")
-        # A right pick on a controllable target is a CUnit, not a ghost.
-        # The executor must keep every object pick on the unit leg and use
-        # the native right click when the ghost validation fails; only
-        # terrain and a failed pick may enter attack-move.  The pure rule is
-        # covered by direct_touch; this keeps the executor wired to it.
-        route = block.find("wc3_dt_order_route(r, unit_valid, attack_move)")
-        attack = block.find("WC3_DT_ORDER_ROUTE_ATTACK_MOVE")
-        if route < 0 or attack < 0 or route > attack:
-            errors.append("smart-order executor bypasses wc3_dt_order_route")
+        # The plan already carries the resolved target class.  Execution must
+        # dispatch on it rather than pick again, and each class must keep its
+        # one native leg.
+        unit_case = block.find("case WC3_DT_CACHED_UNIT:")
+        ghost_case = block.find("case WC3_DT_CACHED_GHOST:")
+        terrain_case = block.find("case WC3_DT_CACHED_TERRAIN:")
+        nonunit_case = block.find("case WC3_DT_CACHED_NONUNIT_POINT:")
+        fallback = block.find("dt_native_right_fallback(c, ctx, &at)")
+        if (min(unit_case, ghost_case, terrain_case, nonunit_case,
+                fallback) < 0 or
+                not (unit_case < ghost_case < terrain_case <
+                     nonunit_case < fallback)):
+            errors.append("plan executor target routes are missing or out "
+                          "of order")
+        for token in (
+                "dt_cached_unit_order(c, ctx, target, target->unit, 0u)",
+                "dt_order_ground(c, ctx, target->wx, target->wy)",
+                "if (target->kind != WC3_DT_CACHED_TERRAIN &&",
+                "target->kind != WC3_DT_CACHED_NO_HIT"):
+            if token not in block:
+                errors.append(f"plan executor lost target leg: {token}")
+        for forbidden in ("dt_pick_at_prepare(", "dt_pick_at_execute(",
+                          "dt_smart_order_at(", "dt_resolve_target_at("):
+            if forbidden in block:
+                errors.append(f"plan executor re-picks target: {forbidden}")
     # The tap must ask the game's smart-order query before the single
     # field-tap decision point, not classify the target from a rawcode
     # exception list.  The rawcode helper must be gone from both the
@@ -4511,12 +4527,16 @@ def test_native_press_barrier() -> int:
         resolve = block.find("dt_resolve_target_at(")
         classify = block.find("dt_decide_target(")
         action = block.find("decision.tap_action")
-        execute = block.find("dt_execute_action(")
-        if (min(resolve, classify, action, execute) < 0 or
-                not (resolve < classify < action < execute)):
+        plan = block.find("dt_action_plan_from_resolution(")
+        execute = block.find("dt_execute_tap_plan(")
+        if (min(resolve, classify, action, plan, execute) < 0 or
+                not (resolve < classify < action < plan < execute)):
             errors.append("tap executor bypasses the smart-order classifier")
         if "dt_smart_order_at(" in block:
-            errors.append("tap executor bypasses the action executor")
+            errors.append("tap executor bypasses the plan executor")
+        if ("dt_pick_at_prepare(" in block or
+                "dt_pick_at_execute(" in block):
+            errors.append("tap executor re-picks the resolved target")
         if ("dt_smart_decide(" in block or
                 "dt_native_target_accepts(" in block):
             errors.append("tap executor bypasses the one smart-decision point")
@@ -4622,8 +4642,8 @@ def test_direct_touch_wiring() -> int:
     The pure rules are covered by direct_touch_test.  This gate keeps the
     guest call order that the pure tests cannot see: reset policies must keep
     their exact composition/order, a grid gesture must keep DOWN/MOVE/UP
-    ownership, a long tap must convert the point once and then use the left
-    pick before the right-pick smart order, and portrait follow must take the
+    ownership, a tap/long tap must resolve their target once and execute the
+    resulting plan without a second pick, and portrait follow must take the
     holder published at [portrait+0x238] rather than rebuilding it.
     """
     def strip_comments(text: str) -> str:
@@ -4798,8 +4818,8 @@ def test_direct_touch_wiring() -> int:
                 "grid UP")
 
     # Phase 2/3 long tap: the deadline owns the single resolve and decision.
-    # The release executor only validates the cached context and executes the
-    # cached action; it must never pick, resolve or re-decide.
+    # The release adapter validates the cached context and passes a plan to
+    # the shared executor; neither path may pick, resolve or re-decide.
     deadline = function_body("static DtLongDecision dt_long_tap_select_ready(")
     if not deadline:
         errors.append("dt_long_tap_select_ready definition missing")
@@ -4816,17 +4836,16 @@ def test_direct_touch_wiring() -> int:
         if "dt_execute_action(" in deadline:
             errors.append("long tap executes before the release")
         if "dt_smart_order_at(" in deadline:
-            errors.append("long tap bypasses the cached executor")
-    executor = function_body("static DtOrderResult dt_execute_cached_order(")
+            errors.append("long tap bypasses the plan executor")
+    executor = function_body("static DtOrderResult dt_execute_plan(")
     if not executor:
-        errors.append("dt_execute_cached_order definition missing")
+        errors.append("dt_execute_plan definition missing")
     else:
-        for token in ("context->decision.long_action",
-                      "context->target", "dt_cached_unit_order(",
+        for token in ("plan->action", "plan->target", "dt_cached_unit_order(",
                       "dt_order_ground(", "dt_native_right_fallback(",
                       "DT_ORDER_ATTACK_MOVE", "WC3_DT_CACHED_GHOST"):
             if token not in executor:
-                errors.append(f"cached executor missing: {token}")
+                errors.append(f"plan executor missing: {token}")
         cached_unit = function_body(
             "static DtOrderResult dt_cached_unit_order(")
         if not cached_unit:
@@ -4849,7 +4868,23 @@ def test_direct_touch_wiring() -> int:
                           "dt_smart_decide("):
             if forbidden in executor:
                 errors.append(
-                    f"cached executor re-resolves or re-decides: {forbidden}")
+                    f"plan executor re-resolves or re-decides: {forbidden}")
+    adapter = function_body("static DtOrderResult dt_execute_cached_order(")
+    if not adapter:
+        errors.append("dt_execute_cached_order adapter missing")
+    else:
+        for token in ("context->decision.long_action", "context->target",
+                      "context->hold_x", "context->hold_y",
+                      "dt_execute_plan("):
+            if token not in adapter:
+                errors.append(f"cached executor adapter missing: {token}")
+        for forbidden in ("dt_resolve_target_at(", "dt_decide_target(",
+                          "dt_pick_at_prepare(", "dt_pick_at_execute(",
+                          "dt_smart_order_at(", "dt_execute_action(",
+                          "dt_smart_decide("):
+            if forbidden in adapter:
+                errors.append(
+                    f"cached executor adapter re-resolves: {forbidden}")
     if "static DtOrderResult dt_long_tap_at(" in dt:
         errors.append("old re-resolving long-tap path is still present")
     release = function_body("static void dt_field_select_end(")
@@ -4867,12 +4902,14 @@ def test_direct_touch_wiring() -> int:
                 errors.append(f"deferred release re-resolves: {forbidden}")
     if dt.count("static Wc3DtFieldTarget dt_field_target_from_kind(") != 1:
         errors.append("target-kind mapping must have one definition")
+    if dt.count("static DtOrderResult dt_execute_plan(") != 1:
+        errors.append("plan executor must have one definition")
     if dt.count("static DtOrderResult dt_execute_cached_order(") != 1:
-        errors.append("cached executor must have one definition")
+        errors.append("cached executor adapter must have one definition")
 
     # Phase 7 invariants.  A tap resolves at release and decides once.  A
     # long tap resolves and decides once at the deadline.  Both share the
-    # resolver, but only the tap may execute directly.
+    # resolver and the plan executor, but only the tap executes directly.
     for marker in ("static void dt_tap(",
                    "static DtLongDecision dt_long_tap_select_ready("):
         body = function_body(marker)
@@ -4880,6 +4917,21 @@ def test_direct_touch_wiring() -> int:
             errors.append(f"gesture entry point missing: {marker}")
         elif "dt_resolve_target_at(" not in body:
             errors.append(f"gesture entry point bypasses the resolver: {marker}")
+    tap = function_body("static void dt_tap(")
+    if tap:
+        require_order(
+            tap,
+            ("dt_resolve_target_at(", "dt_decide_target(",
+             "dt_action_plan_from_resolution(", "dt_execute_tap_plan("),
+            "tap plan")
+        for forbidden in ("dt_pick_at_prepare(", "dt_pick_at_execute(",
+                          "dt_smart_order_at(", "dt_execute_action("):
+            if forbidden in tap:
+                errors.append(f"tap re-resolves before execution: {forbidden}")
+    if "static DtOrderResult dt_smart_order_at(" in dt:
+        errors.append("old second-pick tap executor is still present")
+    if dt.count("dt_pick_at_execute(c, ctx, &at)") != 1:
+        errors.append("left pick must have one call site in the resolver")
     decide = function_body("static Wc3DtDecision dt_smart_decide(")
     if not decide:
         errors.append("dt_smart_decide definition missing")
@@ -5146,7 +5198,7 @@ def test_direct_touch_wiring() -> int:
         for line in errors:
             print(f"direct-touch-wiring: {line}", file=sys.stderr)
         return 1
-    print("direct-touch-wiring: reset, grid, long tap and portrait order kept")
+    print("direct-touch-wiring: reset, grid, tap/long plan and portrait order kept")
     return 0
 
 

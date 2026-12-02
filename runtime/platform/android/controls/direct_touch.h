@@ -25,7 +25,10 @@ extern "C" {
 void wc3_direct_touch_debug_log(const char *fmt, ...);
 #endif
 
-#define WC3_DIRECT_TOUCH_MAX_POINTERS 4
+/* One slot per owner slot in controls.c.  Android usually reports at most ten
+ * contacts; 16 keeps the recognizer and router tables the same size so a
+ * valid fifth contact is never silently dropped. */
+#define WC3_DIRECT_TOUCH_MAX_POINTERS 16
 
 /* Field gesture state.  A quick move before the long-press deadline becomes
  * a camera drag; a move after the deadline becomes a selection drag.  The

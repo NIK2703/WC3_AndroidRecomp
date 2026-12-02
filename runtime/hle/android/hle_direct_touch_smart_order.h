@@ -142,6 +142,19 @@ typedef struct {
 } Wc3DtGestureContext;
 
 /*
+ * One executable action.  Tap and long tap both resolve their target once,
+ * then hand this plan to the same executor.  The plan owns no reference by
+ * itself: a UNIT/GHOST handle remains owned by the resolver/gesture context
+ * and is released after execution.  `x`/`y` are the decision point (tap
+ * release or long-tap hold point), not a later pick location.
+ */
+typedef struct {
+    Wc3DtGestureAction action;
+    Wc3DtCachedTarget target;
+    float x, y;
+} Wc3DtActionPlan;
+
+/*
  * Release validation.  The target liveness flag is supplied by the executor
  * because only guest memory can answer it.  A moved unit remains valid; its
  * cached handle is still the order recipient.  A missing handle or a changed

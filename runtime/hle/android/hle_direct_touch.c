@@ -250,7 +250,6 @@
 #define DT_FN_INPUT_COORDS     0x6F8B38A0u
 #define DT_FN_PICK             0x6F3840E0u
 #define DT_FN_PLAYER           0x6F1E0EA0u
-#define DT_FN_VALIDATE_OBJECT  0x6F21B730u
 /* 0x6F1D73B0 is the CUnit counterpart of 0x6F21B730.  It validates a CUnit
  * (class 0x2B773375), takes its own reference and writes it to the guest
  * dword at ecx.  The native unit-at-point helper uses it on pick+0x0C. */
@@ -2430,7 +2429,7 @@ static void dt_ui_probe(DtUiProbe *probe)
 }
 
 static Wc3DirectTouchRoute dt_route_snapshot_from_probe(
-    const DtUiProbe *probe)
+    const DtUiProbe *probe, int pause_menu)
 {
     Wc3DirectTouchRoute route = WC3_DIRECT_TOUCH_ROUTE_LEGACY;
     const char *reason = "no-ui-global";
@@ -2450,7 +2449,7 @@ static Wc3DirectTouchRoute dt_route_snapshot_from_probe(
     /* CEscMenu is a native menu.  It must override the live battlefield
      * snapshot: a point inside the field, minimap or command card is still a
      * menu click while the pause panel is open. */
-    if (dt_pause_menu_active()) {
+    if (pause_menu) {
         route = WC3_DIRECT_TOUCH_ROUTE_MENU;
         reason = "pause-menu";
         goto done;
@@ -2526,10 +2525,11 @@ done:
 
 static Wc3DirectTouchRoute dt_route_snapshot(void)
 {
-    if (dt_pause_menu_active()) return WC3_DIRECT_TOUCH_ROUTE_MENU;
+    const int pause_menu = dt_pause_menu_active();
+    if (pause_menu) return WC3_DIRECT_TOUCH_ROUTE_MENU;
     DtUiProbe probe;
     dt_ui_probe(&probe);
-    return dt_route_snapshot_from_probe(&probe);
+    return dt_route_snapshot_from_probe(&probe, pause_menu);
 }
 
 /* hle_guest_alloc() is 8-byte aligned and the guest mapping may live in a
@@ -3145,7 +3145,7 @@ static void dt_sync_idle_context(uint32_t width, uint32_t height)
  * "no semantic field action", not "send the touch to the overlay engine".
  */
 static Wc3DirectTouchRoute dt_ready_route_from_probe(
-    CPU *c, DtContext *ctx, const DtUiProbe *probe)
+    CPU *c, DtContext *ctx, const DtUiProbe *probe, int pause_menu)
 {
     Wc3DirectTouchRoute route = WC3_DIRECT_TOUCH_ROUTE_NATIVE;
     const char *reason = "unknown";
@@ -3168,7 +3168,7 @@ static Wc3DirectTouchRoute dt_ready_route_from_probe(
     /* The pause menu is a native menu.  It has no semantic executor path:
      * its contacts are raw pointer phases, exactly like the main menu.  The
      * native dispatch path does not need this context, so leave it zero. */
-    if (dt_pause_menu_active()) {
+    if (pause_menu) {
         route = WC3_DIRECT_TOUCH_ROUTE_NATIVE;
         reason = "pause-menu";
         goto done;
@@ -3188,7 +3188,7 @@ static Wc3DirectTouchRoute dt_ready_route_from_probe(
         memset(&target_ctx, 0, sizeof target_ctx);
         if (dt_context_from_probe(&target_ctx, 0, probe) &&
             dt_target_mode_live(target_ctx.ui) &&
-            !dt_pause_menu_active() &&
+            !pause_menu &&
             dt_call_ui_bool(c, target_ctx.ui, DT_FN_IN_GAME)) {
             *ctx = target_ctx;
             route = WC3_DIRECT_TOUCH_ROUTE_NATIVE;
@@ -3263,28 +3263,29 @@ done:
 
 static Wc3DirectTouchRoute dt_ready_route(CPU *c, DtContext *ctx)
 {
-    if (dt_pause_menu_active()) return WC3_DIRECT_TOUCH_ROUTE_NATIVE;
+    const int pause_menu = dt_pause_menu_active();
+    if (pause_menu) return WC3_DIRECT_TOUCH_ROUTE_NATIVE;
     DtUiProbe probe;
     dt_ui_probe(&probe);
-    return dt_ready_route_from_probe(c, ctx, &probe);
+    return dt_ready_route_from_probe(c, ctx, &probe, pause_menu);
 }
 
 /* One UI probe per pump boundary feeds both the semantic readiness check and
  * the physical route snapshot.  A pause menu short-circuits before the probe,
  * matching the old no-probe path. */
-static void dt_pump_routes(CPU *c, DtContext *ctx,
+static void dt_pump_routes(CPU *c, DtContext *ctx, int pause_menu,
                            Wc3DirectTouchRoute *route_out,
                            Wc3DirectTouchRoute *physical_out)
 {
-    if (dt_pause_menu_active()) {
+    if (pause_menu) {
         *route_out = WC3_DIRECT_TOUCH_ROUTE_NATIVE;
         *physical_out = WC3_DIRECT_TOUCH_ROUTE_MENU;
         return;
     }
     DtUiProbe probe;
     dt_ui_probe(&probe);
-    *route_out = dt_ready_route_from_probe(c, ctx, &probe);
-    *physical_out = dt_route_snapshot_from_probe(&probe);
+    *route_out = dt_ready_route_from_probe(c, ctx, &probe, pause_menu);
+    *physical_out = dt_route_snapshot_from_probe(&probe, pause_menu);
 }
 
 static void dt_publish_service_route(Wc3DirectTouchRoute route,
@@ -3485,12 +3486,11 @@ static DtPickAtStatus dt_pick_at_prepare(CPU *c,
     return DT_PICK_AT_OK;
 }
 
-static int dt_pick_at_execute(CPU *c, const DtContext *ctx, uint32_t button,
-                              DtPickAt *at)
+static int dt_pick_at_execute(CPU *c, const DtContext *ctx, DtPickAt *at)
 {
     if (!at || !at->scratch) return 0;
     at->result = dt_pick(c, ctx, wc3_rd32g(at->point),
-                         wc3_rd32g(at->point + 4u), at->pick, button,
+                         wc3_rd32g(at->point + 4u), at->pick, 1u,
                          &at->object, &at->wx, &at->wy, &at->wz);
     return at->result;
 }
@@ -3569,23 +3569,6 @@ static int dt_beacon_place_field(CPU *c, const DtContext *ctx, float nx,
     if (!dt_add_beacon(c, minimap, fx, fy, fz)) return 0;
     dt_trace("beacon-field", wx, wy);
     return 1;
-}
-
-/*
- * 0x6F21B730 writes a validated, reference-counted object to the guest dword
- * at ecx.  The caller must release it after the action, exactly like
- * CWorldFrameWar3::OnSelect does.
- */
-static uint32_t dt_validate_object(CPU *c, uint32_t object, uint32_t out)
-{
-    if (!object) return 0;
-    wc3_wr32g(out, 0);
-    (void)dt_call_thiscall(c, out, DT_FN_VALIDATE_OBJECT, 1, &object);
-#if WC3_DEBUG && WC3_DEBUG_INPUT
-    dt_log("validate ghost object=%08X valid=%08X out=%08X", object,
-           wc3_rd32g(out), out);
-#endif
-    return wc3_rd32g(out);
 }
 
 /*
@@ -5312,7 +5295,7 @@ static DtPickAtStatus dt_resolve_target_at(
     /* Always left pick.  Only a left-button pick returns a CUnit, and only a
      * CUnit can be tested with 0x6F66EC60; a right pick returns a
      * CGhostImage and cannot answer whether the target is controllable. */
-    const int r = dt_pick_at_execute(c, ctx, 1u, &at);
+    const int r = dt_pick_at_execute(c, ctx, &at);
     out->object = at.object;
     out->wx = at.wx;
     out->wy = at.wy;
@@ -5392,6 +5375,39 @@ static Wc3DtCachedTargetKind dt_cached_target_from_kind(DtTargetKind kind)
     default:
         return WC3_DT_CACHED_NO_HIT;
     }
+}
+
+/* The resolver target is the only target source for both gestures.  The
+ * plan/context owns the CUnit reference supplied here; the cached target
+ * never takes a second reference. */
+static void dt_cached_target_from_resolution(
+    Wc3DtCachedTarget *out, const DtTargetResolution *target)
+{
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    if (!target) {
+        out->kind = WC3_DT_CACHED_NO_HIT;
+        return;
+    }
+    out->kind = dt_cached_target_from_kind(target->kind);
+    out->wx = target->wx;
+    out->wy = target->wy;
+    out->wz = target->wz;
+    if (target->kind == DT_TARGET_UNIT) out->unit = target->unit;
+}
+
+/* Build the one executable plan.  The caller keeps ownership of a UNIT
+ * reference and releases it after dt_execute_plan(). */
+static void dt_action_plan_from_resolution(
+    Wc3DtActionPlan *plan, Wc3DtGestureAction action,
+    const DtTargetResolution *target, float x, float y)
+{
+    if (!plan) return;
+    memset(plan, 0, sizeof *plan);
+    plan->action = action;
+    plan->x = x;
+    plan->y = y;
+    dt_cached_target_from_resolution(&plan->target, target);
 }
 
 /* The resolver is the only place that validates a target.  This decision is
@@ -6116,8 +6132,8 @@ static int dt_native_right_fallback(CPU *c, const DtContext *ctx,
 }
 
 /*
- * Result of dt_smart_order_at().  The caller uses it only for tracing; the
- * native handlers have already accepted or rejected the order.
+ * Result of the shared plan executor.  The caller uses it only for tracing;
+ * the native handlers have already accepted or rejected the order.
  */
 typedef enum {
     DT_ORDER_NONE = 0,
@@ -6140,127 +6156,6 @@ static DtOrderResult dt_unit_order_result(uint32_t accepted)
 {
     return accepted ? DT_ORDER_UNIT : DT_ORDER_NONE;
 }
-
-/*
- * Issue one smart order at the contact point.  This is the tap executor; the
- * long-tap deadline has already chosen and cached its action before
- * dt_execute_cached_order() runs:
- *   - a right-button pick yields a CGhostImage for a hostile/neutral unit
- *     or decoration, a CUnit for a controllable unit, or a world point for
- *     terrain;
- *   - a picked object goes through its native event: a ghost through
- *     0x6F392FA0, a CUnit through 0x6F394B90.  A zero return from that event
- *     drops the order; it never replays a right-click, which would select
- *     the target instead;
- *   - only a failed pick with no unit event keeps the native right-click
- *     fallback;
- *   - terrain is a right-click smart move.  Attack-move is long-tap-only and
- *     is rejected by dt_execute_action() before this function.
- * The native right-click fallback is used only while the live context still
- * owns a world click.
- */
-static DtOrderResult dt_smart_order_at(CPU *c, const DtContext *ctx,
-                                       const Wc3DirectTouchEvent *ev,
-                                       uint32_t width, uint32_t height)
-{
-    if (!c || !ctx || !ctx->ui || !ctx->world) return DT_ORDER_NONE;
-    if (dt_paused(c)) {
-        dt_trace("order-paused", 0, 0);
-        return DT_ORDER_NONE;
-    }
-
-    DtPickAt at;
-    const DtPickAtStatus pick_status =
-        dt_pick_at_prepare(c, ev, width, height, &at);
-    if (pick_status == DT_PICK_AT_NO_SCRATCH) {
-        dt_log("order no-scratch");
-        return DT_ORDER_NONE;
-    }
-    if (pick_status == DT_PICK_AT_NO_POINT) {
-        dt_log("order no-point");
-        return DT_ORDER_NONE;
-    }
-
-    const uint32_t pick = at.pick;
-    const uint32_t unit_out = at.unit_out;
-    const int r = dt_pick_at_execute(c, ctx, 4u, &at);
-    const uint32_t object = at.object;
-    const uint32_t wx = at.wx;
-    const uint32_t wy = at.wy;
-    const uint32_t wz = at.wz;
-    const uint32_t candidate = wc3_rd32g(pick + 8u);
-    dt_log("order pick r=%d object=%08X world=%08X,%08X,%08X",
-           r, object, wx, wy, wz);
-
-    /* 0x6F21B730 accepts only a CGhostImage and takes its own reference for
-     * the ghost event.  A controllable target is a CUnit instead; the native
-     * click builds the 0x1A0064 CSpriteClickEvent for it.  Both are unit
-     * targets, so a picked object stays on the unit leg rather than the
-     * terrain attack-move.  Only a failed pick keeps the native fallback. */
-    uint32_t ghost = 0;
-    if (r == WC3_DT_PICK_OBJECT) {
-        ghost = dt_validate_object(c, object, unit_out);
-    }
-    const int unit_valid = r == WC3_DT_PICK_OBJECT && object != 0;
-    const Wc3DtOrderRoute route = wc3_dt_order_route(r, unit_valid, 0);
-
-    DtOrderResult result = DT_ORDER_FALLBACK;
-    switch (route) {
-    case WC3_DT_ORDER_ROUTE_UNIT: {
-        const uint32_t accepted =
-            dt_order_unit(c, ctx, at.scratch, object, ghost, candidate,
-                          wx, wy, wz);
-        result = dt_unit_order_result(accepted);
-        dt_release_object(c, ghost);
-        break;
-    }
-    case WC3_DT_ORDER_ROUTE_GROUND:
-        result = dt_order_ground(c, ctx, wx, wy) ? DT_ORDER_GROUND
-                                                 : DT_ORDER_FALLBACK;
-        break;
-    case WC3_DT_ORDER_ROUTE_ATTACK_MOVE:
-    case WC3_DT_ORDER_ROUTE_FALLBACK:
-    default:
-        break;
-    }
-    dt_log("order r=%d object=%08X ghost=%08X route=%d result=%d", r, object,
-           ghost, route, result);
-
-    if (result == DT_ORDER_FALLBACK &&
-        !dt_native_right_fallback(c, ctx, ev)) {
-        dt_trace("order-fallback-dropped", dt_bits(ev->x), dt_bits(ev->y));
-    }
-
-    dt_pick_at_free(&at);
-    return result;
-}
-
-/* Single executor switch for a tap action.  The pure policy already chose the
- * action; this function only performs it and returns a result for trace.
- * SMART_ORDER uses the right-pick executor, whose native route still decides
- * unit order, ground order or fallback.  ATTACK_MOVE is long-tap-only, so a tap
- * contract violation must be rejected before any order is issued. */
-static DtOrderResult dt_execute_action(
-    CPU *c, const DtContext *ctx, const Wc3DirectTouchEvent *ev,
-    uint32_t width, uint32_t height, Wc3DtGestureAction action)
-{
-    switch (action) {
-    case WC3_DT_ACTION_NATIVE_LEFT:
-        dt_native_press_deferred(ev, 0);
-        return DT_ORDER_SELECT;
-    case WC3_DT_ACTION_NATIVE_RIGHT:
-        return dt_native_right_fallback(c, ctx, ev) ? DT_ORDER_FALLBACK
-                                                    : DT_ORDER_NONE;
-    case WC3_DT_ACTION_SMART_ORDER:
-        return dt_smart_order_at(c, ctx, ev, width, height);
-    case WC3_DT_ACTION_ATTACK_MOVE:
-        return DT_ORDER_NONE;
-    case WC3_DT_ACTION_NONE:
-    default:
-        return DT_ORDER_NONE;
-    }
-}
-
 
 /* The release validator can only ask whether a cached ref-owned target is
  * still readable.  A moved unit stays valid; its handle, not the release
@@ -6293,26 +6188,22 @@ static DtOrderResult dt_cached_unit_order(
 }
 
 /*
- * Execute the action cached at the hold deadline.  This is the only deferred
- * release executor: it never picks, resolves, or re-decides.  A unit goes to
- * the native unit-order handler through its retained handle; a ghost uses the
- * native ghost order path with its retained ghost handle; terrain uses the
- * cached world point; a non-unit object uses the cached hold point because no
- * raw object is retained.
+ * Execute one resolved plan.  Both tap and long tap reach this function;
+ * neither path picks or re-decides here.  The plan's UNIT/GHOST handle is
+ * borrowed and remains owned by the caller.
  */
-static DtOrderResult dt_execute_cached_order(
-    CPU *c, const DtContext *ctx, const Wc3DtGestureContext *context,
+static DtOrderResult dt_execute_plan(
+    CPU *c, const DtContext *ctx, const Wc3DtActionPlan *plan,
     const Wc3DirectTouchEvent *release)
 {
-    if (!c || !ctx || !context || !context->active) return DT_ORDER_NONE;
+    if (!c || !ctx || !plan) return DT_ORDER_NONE;
 
     Wc3DirectTouchEvent at = *release;
-    at.x = context->hold_x;
-    at.y = context->hold_y;
-    const Wc3DtCachedTarget *target = &context->target;
-    const Wc3DtGestureAction action = context->decision.long_action;
+    at.x = plan->x;
+    at.y = plan->y;
+    const Wc3DtCachedTarget *target = &plan->target;
 
-    switch (action) {
+    switch (plan->action) {
     case WC3_DT_ACTION_SMART_ORDER:
         switch (target->kind) {
         case WC3_DT_CACHED_UNIT:
@@ -6350,6 +6241,52 @@ static DtOrderResult dt_execute_cached_order(
         return dt_native_right_fallback(c, ctx, &at) ? DT_ORDER_FALLBACK
                                                      : DT_ORDER_NONE;
     case WC3_DT_ACTION_NATIVE_LEFT:
+    case WC3_DT_ACTION_NONE:
+    default:
+        return DT_ORDER_NONE;
+    }
+}
+
+/* The long-tap context is already a validated plan.  Adapt it without a new
+ * pick; the plan executor owns the native route. */
+static DtOrderResult dt_execute_cached_order(
+    CPU *c, const DtContext *ctx, const Wc3DtGestureContext *context,
+    const Wc3DirectTouchEvent *release)
+{
+    if (!context || !context->active) return DT_ORDER_NONE;
+    Wc3DtActionPlan plan;
+    memset(&plan, 0, sizeof plan);
+    plan.action = context->decision.long_action;
+    plan.target = context->target;
+    plan.x = context->hold_x;
+    plan.y = context->hold_y;
+    return dt_execute_plan(c, ctx, &plan, release);
+}
+
+/* Tap keeps its native-left contract and rejects attack-move before any
+ * execution.  Every other verb goes through the shared plan executor. */
+static DtOrderResult dt_execute_tap_plan(
+    CPU *c, const DtContext *ctx, const Wc3DirectTouchEvent *ev,
+    const Wc3DtActionPlan *plan)
+{
+    if (!plan) return DT_ORDER_NONE;
+    switch (plan->action) {
+    case WC3_DT_ACTION_NATIVE_LEFT:
+        dt_native_press_deferred(ev, 0);
+        return DT_ORDER_SELECT;
+    case WC3_DT_ACTION_ATTACK_MOVE:
+        return DT_ORDER_NONE;
+    case WC3_DT_ACTION_SMART_ORDER:
+        /* The tap entry checked pause before the pick.  A native query in
+         * resolve/decide can still open the pause menu, so keep the old
+         * executor-time guard for the smart-order leg. */
+        if (dt_paused(c) || !ctx || !ctx->ui || !ctx->world) {
+            dt_trace("order-paused", 0, 0);
+            return DT_ORDER_NONE;
+        }
+        return dt_execute_plan(c, ctx, plan, ev);
+    case WC3_DT_ACTION_NATIVE_RIGHT:
+        return dt_execute_plan(c, ctx, plan, ev);
     case WC3_DT_ACTION_NONE:
     default:
         return DT_ORDER_NONE;
@@ -6411,8 +6348,12 @@ static void dt_tap(CPU *c, const DtContext *ctx, const Wc3DirectTouchEvent *ev,
     }
 #endif
 
-    const DtOrderResult order = dt_execute_action(
-        c, ctx, ev, width, height, action);
+    /* The left-pick target is also the execution target.  Build the plan once
+     * and let the shared executor issue it; the old path right-picked a second
+     * time here, which could resolve a different target after the decision. */
+    Wc3DtActionPlan plan;
+    dt_action_plan_from_resolution(&plan, action, &target, ev->x, ev->y);
+    const DtOrderResult order = dt_execute_tap_plan(c, ctx, ev, &plan);
     dt_log("tap action result=%d", order);
 
     switch (action) {
@@ -7942,7 +7883,9 @@ static void dt_camera_pan_apply(CPU *c, const DtContext *ctx,
 
 /* True when the point is inside a published HUD rectangle.  These are the
  * same snapshots the controls layer uses for its route priority; no
- * frame-registry scan or DFS is involved. */
+ * frame-registry scan or DFS is involved.  Hero must be part of this list:
+ * controls claims it before the field rectangle, and a tap that starts in
+ * the field can release over the hero bar on short surfaces. */
 static int dt_field_hud_contains(float x, float y)
 {
     float left = 0.0f;
@@ -7970,6 +7913,10 @@ static int dt_field_hud_contains(float x, float y)
         return 1;
     }
     if (wc3_hle_direct_touch_grid_rect(&left, &top, &right, &bottom) &&
+        wc3_dt_point_in_rect(x, y, left, top, right, bottom)) {
+        return 1;
+    }
+    if (wc3_hle_direct_touch_hero_rect(&left, &top, &right, &bottom) &&
         wc3_dt_point_in_rect(x, y, left, top, right, bottom)) {
         return 1;
     }
@@ -8037,13 +7984,7 @@ static DtLongDecision dt_long_tap_select_ready(
         context_out->selection_verdict = gesture.selection_verdict;
         context_out->target_verdict = gesture.target_verdict;
         context_out->decision = gesture;
-        context_out->target.wx = target.wx;
-        context_out->target.wy = target.wy;
-        context_out->target.wz = target.wz;
-        context_out->target.candidate = 0;
-        context_out->target.kind = dt_cached_target_from_kind(target.kind);
-        if (target.kind == DT_TARGET_UNIT)
-            context_out->target.unit = target.unit;
+        dt_cached_target_from_resolution(&context_out->target, &target);
     }
 
     /* A unit reference is retained only by an ORDER context.  SELECT and a
@@ -10249,7 +10190,7 @@ void wc3_hle_direct_touch_service(CPU *c, uint32_t width, uint32_t height)
      * nor an atomic route store. */
     Wc3DirectTouchRoute route;
     Wc3DirectTouchRoute physical;
-    dt_pump_routes(c, &ctx, &route, &physical);
+    dt_pump_routes(c, &ctx, pause_menu, &route, &physical);
     g_service_field_ready = route == WC3_DIRECT_TOUCH_ROUTE_FIELD;
     dt_publish_service_route(route, physical);
     /* The native press of an owned field drag can make the route read NATIVE
@@ -10507,7 +10448,7 @@ void wc3_hle_direct_touch_service(CPU *c, uint32_t width, uint32_t height)
             pause_menu = dt_pause_menu_sync();
             DtContext next_ctx;
             memset(&next_ctx, 0, sizeof next_ctx);
-            dt_pump_routes(c, &next_ctx, &route, &physical);
+            dt_pump_routes(c, &next_ctx, pause_menu, &route, &physical);
             g_service_field_ready = route == WC3_DIRECT_TOUCH_ROUTE_FIELD;
             dt_publish_service_route(route, physical);
             /* Do not cancel the drag that the event just started/continued. */
@@ -10578,9 +10519,9 @@ Wc3DtDecision wc3_dt_test_smart_decide(
 }
 
 /*
- * Host-test entry point for the tap unit-order leg.  The target is the raw
- * CUnit the tap picked; the native event init and 0x6F394B90 are supplied by
- * the host stubs.  This returns exactly what dt_smart_order_at() sees, so a
+ * Host-test entry point for the unit-order leg.  The target is the raw CUnit
+ * the tap resolver picked; the native event init and 0x6F394B90 are supplied
+ * by the host stubs.  This returns exactly what dt_execute_plan() sees, so a
  * test can pin the executor's interpretation of the native handler return.
  */
 uint32_t wc3_dt_test_tap_unit_order(CPU *c, uint32_t mode, uint32_t scratch,
