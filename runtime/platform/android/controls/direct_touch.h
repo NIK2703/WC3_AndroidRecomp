@@ -76,7 +76,6 @@ typedef struct {
     uint32_t route;      /* Wc3DirectTouchRoute that owns the gesture */
     uint32_t gesture_id; /* monotonic id of the claimed camera gesture */
     uint8_t active;
-    uint8_t moved;
     uint8_t multi;
     uint8_t long_fired;
     uint8_t mode;        /* Wc3DirectTouchFieldMode */

@@ -2429,11 +2429,11 @@ static void dt_ui_probe(DtUiProbe *probe)
     }
 }
 
-static Wc3DirectTouchRoute dt_route_snapshot(void)
+static Wc3DirectTouchRoute dt_route_snapshot_from_probe(
+    const DtUiProbe *probe)
 {
     Wc3DirectTouchRoute route = WC3_DIRECT_TOUCH_ROUTE_LEGACY;
     const char *reason = "no-ui-global";
-    DtUiProbe probe;
     uint32_t select_mode = 0;
 #if WC3_DEBUG && WC3_DEBUG_INPUT
     /* Debug-only fields: the snapshot decision itself uses select_mode and
@@ -2445,6 +2445,8 @@ static Wc3DirectTouchRoute dt_route_snapshot(void)
     int world_ready = 0;
     int click_gate = 0;
 
+    if (!probe) return WC3_DIRECT_TOUCH_ROUTE_LEGACY;
+
     /* CEscMenu is a native menu.  It must override the live battlefield
      * snapshot: a point inside the field, minimap or command card is still a
      * menu click while the pause panel is open. */
@@ -2454,22 +2456,21 @@ static Wc3DirectTouchRoute dt_route_snapshot(void)
         goto done;
     }
 
-    dt_ui_probe(&probe);
-    if (!probe.ui_global_ok) {
+    if (!probe->ui_global_ok) {
         goto done;
     }
-    if (!probe.ui_ok) {
+    if (!probe->ui_ok) {
         reason = "no-ui";
         goto done;
     }
 
-    select_mode = probe.select_mode;
+    select_mode = probe->select_mode;
 #if WC3_DEBUG && WC3_DEBUG_INPUT
-    active_mode = wc3_rd32g(probe.ui + DT_UI_ACTIVE_MODE);
-    target_mode = wc3_rd32g(probe.ui + DT_UI_TARGET_MODE);
+    active_mode = wc3_rd32g(probe->ui + DT_UI_ACTIVE_MODE);
+    target_mode = wc3_rd32g(probe->ui + DT_UI_TARGET_MODE);
 #endif
-    world = probe.world;
-    click_gate = probe.click_gate;
+    world = probe->world;
+    click_gate = probe->click_gate;
 
     /* The physical owner needs a battlefield, not a particular input mode.
      * Target/placement is handled on release.  Without a world or with the
@@ -2485,8 +2486,8 @@ static Wc3DirectTouchRoute dt_route_snapshot(void)
     /* The semantic executor needs the live world and player manager.  If
      * either is in transition, native pointer phases are still safe; do not
      * claim a field gesture that the executor would have to drop. */
-    if (!probe.world_ok || !probe.manager_global_ok ||
-        !probe.manager) {
+    if (!probe->world_ok || !probe->manager_global_ok ||
+        !probe->manager) {
         route = WC3_DIRECT_TOUCH_ROUTE_NATIVE;
         reason = "no-world-or-manager";
         goto done;
@@ -2510,9 +2511,9 @@ done:
                    "active=%08X target=%08X world_present=%d click_gate=%d "
                    "world=%08X manager=%08X select_active=%d target_active=%d "
                    "active_eq=%d target_eq=%d",
-                   dt_route_name(route), reason, probe.ui, select_mode,
+                   dt_route_name(route), reason, probe->ui, select_mode,
                    active_mode, target_mode, world != 0, click_gate, world,
-                   probe.manager,
+                   probe->manager,
                    select_mode && active_mode == select_mode,
                    target_mode && active_mode == target_mode,
                    active_mode == select_mode,
@@ -2521,6 +2522,14 @@ done:
     }
 #endif
     return route;
+}
+
+static Wc3DirectTouchRoute dt_route_snapshot(void)
+{
+    if (dt_pause_menu_active()) return WC3_DIRECT_TOUCH_ROUTE_MENU;
+    DtUiProbe probe;
+    dt_ui_probe(&probe);
+    return dt_route_snapshot_from_probe(&probe);
 }
 
 /* hle_guest_alloc() is 8-byte aligned and the guest mapping may live in a
@@ -2997,23 +3006,28 @@ static int dt_event_point(CPU *c, float nx, float ny, uint32_t width,
     return dt_guest_readable(out, 8);
 }
 
+static int dt_context_from_probe(DtContext *ctx, int require_gate,
+                                 const DtUiProbe *probe)
+{
+    if (!probe || !probe->ui_ok) return 0;
+    if (!probe->world) return 0;
+    if (require_gate && !probe->click_gate) return 0;
+    if (!probe->select_mode) return 0;
+    if (!probe->world_ok) return 0;
+    if (!probe->manager_ok) return 0;
+
+    ctx->ui = probe->ui;
+    ctx->world = probe->world;
+    ctx->manager = probe->manager;
+    ctx->mode = probe->select_mode;
+    return 1;
+}
+
 static int dt_context_impl(DtContext *ctx, int require_gate)
 {
     DtUiProbe probe;
     dt_ui_probe(&probe);
-
-    if (!probe.ui_ok) return 0;
-    if (!probe.world) return 0;
-    if (require_gate && !probe.click_gate) return 0;
-    if (!probe.select_mode) return 0;
-    if (!probe.world_ok) return 0;
-    if (!probe.manager_ok) return 0;
-
-    ctx->ui = probe.ui;
-    ctx->world = probe.world;
-    ctx->manager = probe.manager;
-    ctx->mode = probe.select_mode;
-    return 1;
+    return dt_context_from_probe(ctx, require_gate, &probe);
 }
 
 /* The semantic field executor needs the click gate.  Target/placement mode
@@ -3130,7 +3144,8 @@ static void dt_sync_idle_context(uint32_t width, uint32_t height)
  * need this context: they only post Win32 mouse messages.  LEGACY here means
  * "no semantic field action", not "send the touch to the overlay engine".
  */
-static Wc3DirectTouchRoute dt_ready_route(CPU *c, DtContext *ctx)
+static Wc3DirectTouchRoute dt_ready_route_from_probe(
+    CPU *c, DtContext *ctx, const DtUiProbe *probe)
 {
     Wc3DirectTouchRoute route = WC3_DIRECT_TOUCH_ROUTE_NATIVE;
     const char *reason = "unknown";
@@ -3159,7 +3174,7 @@ static Wc3DirectTouchRoute dt_ready_route(CPU *c, DtContext *ctx)
         goto done;
     }
 
-    if (!dt_context(ctx)) {
+    if (!dt_context_from_probe(ctx, 1, probe)) {
         /* Target/placement mode closes the click gate but still owns the
          * next world click.  Keep the route native so the release resolves
          * as a target confirmation instead of an ordinary UI click.  An open
@@ -3171,7 +3186,7 @@ static Wc3DirectTouchRoute dt_ready_route(CPU *c, DtContext *ctx)
          * gate either. */
         DtContext target_ctx;
         memset(&target_ctx, 0, sizeof target_ctx);
-        if (dt_target_context(&target_ctx) &&
+        if (dt_context_from_probe(&target_ctx, 0, probe) &&
             dt_target_mode_live(target_ctx.ui) &&
             !dt_pause_menu_active() &&
             dt_call_ui_bool(c, target_ctx.ui, DT_FN_IN_GAME)) {
@@ -3244,6 +3259,32 @@ done:
     }
 #endif
     return route;
+}
+
+static Wc3DirectTouchRoute dt_ready_route(CPU *c, DtContext *ctx)
+{
+    if (dt_pause_menu_active()) return WC3_DIRECT_TOUCH_ROUTE_NATIVE;
+    DtUiProbe probe;
+    dt_ui_probe(&probe);
+    return dt_ready_route_from_probe(c, ctx, &probe);
+}
+
+/* One UI probe per pump boundary feeds both the semantic readiness check and
+ * the physical route snapshot.  A pause menu short-circuits before the probe,
+ * matching the old no-probe path. */
+static void dt_pump_routes(CPU *c, DtContext *ctx,
+                           Wc3DirectTouchRoute *route_out,
+                           Wc3DirectTouchRoute *physical_out)
+{
+    if (dt_pause_menu_active()) {
+        *route_out = WC3_DIRECT_TOUCH_ROUTE_NATIVE;
+        *physical_out = WC3_DIRECT_TOUCH_ROUTE_MENU;
+        return;
+    }
+    DtUiProbe probe;
+    dt_ui_probe(&probe);
+    *route_out = dt_ready_route_from_probe(c, ctx, &probe);
+    *physical_out = dt_route_snapshot_from_probe(&probe);
 }
 
 static void dt_publish_service_route(Wc3DirectTouchRoute route,
@@ -5335,6 +5376,24 @@ static Wc3DtFieldTarget dt_field_target_from_kind(DtTargetKind kind)
     }
 }
 
+/* The long-tap cache stores the resolver target in a release-safe form.  Keep
+ * this mapping next to the resolver contract instead of repeating the switch
+ * in the cache construction. */
+static Wc3DtCachedTargetKind dt_cached_target_from_kind(DtTargetKind kind)
+{
+    switch (kind) {
+    case DT_TARGET_UNIT:
+        return WC3_DT_CACHED_UNIT;
+    case DT_TARGET_TERRAIN:
+        return WC3_DT_CACHED_TERRAIN;
+    case DT_TARGET_NON_UNIT:
+        return WC3_DT_CACHED_NONUNIT_POINT;
+    case DT_TARGET_NONE:
+    default:
+        return WC3_DT_CACHED_NO_HIT;
+    }
+}
+
 /* The resolver is the only place that validates a target.  This decision is
  * the only place that starts a selection-side smart query for a unit target;
  * terrain, non-unit objects and no-hit do not ask Axis B. */
@@ -6043,6 +6102,19 @@ static int dt_world_click_allowed(CPU *c, const DtContext *ctx,
     return 1;
 }
 
+/* One guarded native right-click fallback for every executor path.  The
+ * live-context check is deliberately repeated after a pick or cache lookup:
+ * a mode change can invalidate the click between decision and release. */
+static int dt_native_right_fallback(CPU *c, const DtContext *ctx,
+                                    const Wc3DirectTouchEvent *ev)
+{
+    if (!dt_world_click_allowed(c, ctx, ev)) return 0;
+    dt_log("order fallback native pending=%d down=%d",
+           g_native_release.right, hle_android_mouse_is_down(2));
+    dt_native_right_click(ev->x, ev->y);
+    return 1;
+}
+
 /*
  * Result of dt_smart_order_at().  The caller uses it only for tracing; the
  * native handlers have already accepted or rejected the order.
@@ -6070,9 +6142,9 @@ static DtOrderResult dt_unit_order_result(uint32_t accepted)
 }
 
 /*
- * Issue one order at the contact point.  Tap and the cached order leg of a
- * long tap share this executor; the long-tap deadline has already chosen the
- * action and cached its target before this function runs:
+ * Issue one smart order at the contact point.  This is the tap executor; the
+ * long-tap deadline has already chosen and cached its action before
+ * dt_execute_cached_order() runs:
  *   - a right-button pick yields a CGhostImage for a hostile/neutral unit
  *     or decoration, a CUnit for a controllable unit, or a world point for
  *     terrain;
@@ -6082,32 +6154,20 @@ static DtOrderResult dt_unit_order_result(uint32_t accepted)
  *     the target instead;
  *   - only a failed pick with no unit event keeps the native right-click
  *     fallback;
- *   - terrain is a right-click smart move for tap and the legacy attack-move
- *     (A + left click) for long tap.
+ *   - terrain is a right-click smart move.  Attack-move is long-tap-only and
+ *     is rejected by dt_execute_action() before this function.
  * The native right-click fallback is used only while the live context still
  * owns a world click.
  */
 static DtOrderResult dt_smart_order_at(CPU *c, const DtContext *ctx,
                                        const Wc3DirectTouchEvent *ev,
-                                       uint32_t width, uint32_t height,
-                                       Wc3DtGestureAction action)
+                                       uint32_t width, uint32_t height)
 {
     if (!c || !ctx || !ctx->ui || !ctx->world) return DT_ORDER_NONE;
-    if (action != WC3_DT_ACTION_SMART_ORDER &&
-        action != WC3_DT_ACTION_ATTACK_MOVE) {
-        return DT_ORDER_NONE;
-    }
     if (dt_paused(c)) {
         dt_trace("order-paused", 0, 0);
         return DT_ORDER_NONE;
     }
-    const int attack_move = action == WC3_DT_ACTION_ATTACK_MOVE;
-
-    /* Capture the user-input epoch before the pick, the synthetic A key and
-     * the deferred click.  All three are part of the command the release
-     * already started; only a real input after this point may cancel the
-     * confirmation.  The synthetic A does not advance the epoch itself. */
-    const uint32_t input_epoch = hle_android_input_epoch();
 
     DtPickAt at;
     const DtPickAtStatus pick_status =
@@ -6129,8 +6189,8 @@ static DtOrderResult dt_smart_order_at(CPU *c, const DtContext *ctx,
     const uint32_t wy = at.wy;
     const uint32_t wz = at.wz;
     const uint32_t candidate = wc3_rd32g(pick + 8u);
-    dt_log("order pick r=%d object=%08X world=%08X,%08X,%08X action=%d",
-           r, object, wx, wy, wz, (int)action);
+    dt_log("order pick r=%d object=%08X world=%08X,%08X,%08X",
+           r, object, wx, wy, wz);
 
     /* 0x6F21B730 accepts only a CGhostImage and takes its own reference for
      * the ghost event.  A controllable target is a CUnit instead; the native
@@ -6142,8 +6202,7 @@ static DtOrderResult dt_smart_order_at(CPU *c, const DtContext *ctx,
         ghost = dt_validate_object(c, object, unit_out);
     }
     const int unit_valid = r == WC3_DT_PICK_OBJECT && object != 0;
-    const Wc3DtOrderRoute route =
-        wc3_dt_order_route(r, unit_valid, attack_move);
+    const Wc3DtOrderRoute route = wc3_dt_order_route(r, unit_valid, 0);
 
     DtOrderResult result = DT_ORDER_FALLBACK;
     switch (route) {
@@ -6160,17 +6219,6 @@ static DtOrderResult dt_smart_order_at(CPU *c, const DtContext *ctx,
                                                  : DT_ORDER_FALLBACK;
         break;
     case WC3_DT_ORDER_ROUTE_ATTACK_MOVE:
-        /* Long tap on terrain keeps the legacy attack-move: the native A
-         * key enters target mode, then a deferred native left click
-         * confirms the ground point once the guest has built that mode.
-         * Tap keeps the right-click smart move.  The A key is synthetic:
-         * it belongs to this command and must not advance the input epoch
-         * past the click's snapshot. */
-        hle_android_key_event_synthetic(0x41, 1);
-        hle_android_key_event_synthetic(0x41, 0);
-        dt_field_attack_move_click_queue_at(ev, input_epoch);
-        result = DT_ORDER_ATTACK_MOVE;
-        break;
     case WC3_DT_ORDER_ROUTE_FALLBACK:
     default:
         break;
@@ -6178,26 +6226,20 @@ static DtOrderResult dt_smart_order_at(CPU *c, const DtContext *ctx,
     dt_log("order r=%d object=%08X ghost=%08X route=%d result=%d", r, object,
            ghost, route, result);
 
-    if (result == DT_ORDER_FALLBACK) {
-        if (dt_world_click_allowed(c, ctx, ev)) {
-            dt_log("order fallback native pending=%d down=%d",
-                   g_native_release.right, hle_android_mouse_is_down(2));
-            dt_native_right_click(ev->x, ev->y);
-            result = DT_ORDER_FALLBACK;
-        } else {
-            dt_trace("order-fallback-dropped", dt_bits(ev->x),
-                     dt_bits(ev->y));
-        }
+    if (result == DT_ORDER_FALLBACK &&
+        !dt_native_right_fallback(c, ctx, ev)) {
+        dt_trace("order-fallback-dropped", dt_bits(ev->x), dt_bits(ev->y));
     }
 
     dt_pick_at_free(&at);
     return result;
 }
 
-/* Single executor switch for a tap/long-tap action.  The pure policy already
- * chose the action; this function only performs it and returns a result for
- * trace.  SMART_ORDER and ATTACK_MOVE share the right-pick executor, whose
- * native route still decides unit order, ground order or fallback. */
+/* Single executor switch for a tap action.  The pure policy already chose the
+ * action; this function only performs it and returns a result for trace.
+ * SMART_ORDER uses the right-pick executor, whose native route still decides
+ * unit order, ground order or fallback.  ATTACK_MOVE is long-tap-only, so a tap
+ * contract violation must be rejected before any order is issued. */
 static DtOrderResult dt_execute_action(
     CPU *c, const DtContext *ctx, const Wc3DirectTouchEvent *ev,
     uint32_t width, uint32_t height, Wc3DtGestureAction action)
@@ -6207,16 +6249,12 @@ static DtOrderResult dt_execute_action(
         dt_native_press_deferred(ev, 0);
         return DT_ORDER_SELECT;
     case WC3_DT_ACTION_NATIVE_RIGHT:
-        if (dt_world_click_allowed(c, ctx, ev)) {
-            dt_log("order fallback native pending=%d down=%d",
-                   g_native_release.right, hle_android_mouse_is_down(2));
-            dt_native_right_click(ev->x, ev->y);
-            return DT_ORDER_FALLBACK;
-        }
-        return DT_ORDER_NONE;
+        return dt_native_right_fallback(c, ctx, ev) ? DT_ORDER_FALLBACK
+                                                    : DT_ORDER_NONE;
     case WC3_DT_ACTION_SMART_ORDER:
+        return dt_smart_order_at(c, ctx, ev, width, height);
     case WC3_DT_ACTION_ATTACK_MOVE:
-        return dt_smart_order_at(c, ctx, ev, width, height, action);
+        return DT_ORDER_NONE;
     case WC3_DT_ACTION_NONE:
     default:
         return DT_ORDER_NONE;
@@ -6236,6 +6274,22 @@ static int dt_cached_target_alive(CPU *c, const Wc3DtCachedTarget *target)
     if (target->kind == WC3_DT_CACHED_GHOST)
         return target->ghost && dt_guest_readable(target->ghost, 0x08u);
     return 1;
+}
+
+/* The cached UNIT and GHOST legs share the same scratch/order/free lifecycle;
+ * only the raw object and the ghost argument differ.  Keep that lifecycle in
+ * one place so a new cached kind cannot forget to release the scratch. */
+static DtOrderResult dt_cached_unit_order(
+    CPU *c, const DtContext *ctx, const Wc3DtCachedTarget *target,
+    uint32_t object, uint32_t ghost)
+{
+    const uint32_t scratch = dt_scratch_alloc();
+    if (!scratch) return DT_ORDER_NONE;
+    const uint32_t accepted = dt_order_unit(
+        c, ctx, scratch, object, ghost, target->candidate,
+        target->wx, target->wy, target->wz);
+    dt_scratch_free(scratch);
+    return accepted ? DT_ORDER_UNIT : DT_ORDER_NONE;
 }
 
 /*
@@ -6261,33 +6315,19 @@ static DtOrderResult dt_execute_cached_order(
     switch (action) {
     case WC3_DT_ACTION_SMART_ORDER:
         switch (target->kind) {
-        case WC3_DT_CACHED_UNIT: {
-            const uint32_t scratch = dt_scratch_alloc();
-            if (!scratch) return DT_ORDER_NONE;
-            const uint32_t accepted = dt_order_unit(
-                c, ctx, scratch, target->unit, 0u, target->candidate,
-                target->wx, target->wy, target->wz);
-            dt_scratch_free(scratch);
-            return accepted ? DT_ORDER_UNIT : DT_ORDER_NONE;
-        }
-        case WC3_DT_CACHED_GHOST: {
-            const uint32_t scratch = dt_scratch_alloc();
-            if (!scratch) return DT_ORDER_NONE;
-            const uint32_t accepted = dt_order_unit(
-                c, ctx, scratch, target->ghost, target->ghost,
-                target->candidate, target->wx, target->wy, target->wz);
-            dt_scratch_free(scratch);
-            return accepted ? DT_ORDER_UNIT : DT_ORDER_NONE;
-        }
+        case WC3_DT_CACHED_UNIT:
+            return dt_cached_unit_order(c, ctx, target, target->unit, 0u);
+        case WC3_DT_CACHED_GHOST:
+            return dt_cached_unit_order(c, ctx, target, target->ghost,
+                                        target->ghost);
         case WC3_DT_CACHED_TERRAIN:
             return dt_order_ground(c, ctx, target->wx, target->wy)
                        ? DT_ORDER_GROUND
                        : DT_ORDER_NONE;
         case WC3_DT_CACHED_NONUNIT_POINT:
         case WC3_DT_CACHED_NO_HIT:
-            if (!dt_world_click_allowed(c, ctx, &at)) return DT_ORDER_NONE;
-            dt_native_right_click(at.x, at.y);
-            return DT_ORDER_FALLBACK;
+            return dt_native_right_fallback(c, ctx, &at) ? DT_ORDER_FALLBACK
+                                                         : DT_ORDER_NONE;
         case WC3_DT_CACHED_NONE:
         default:
             return DT_ORDER_NONE;
@@ -6307,9 +6347,8 @@ static DtOrderResult dt_execute_cached_order(
         }
         return DT_ORDER_ATTACK_MOVE;
     case WC3_DT_ACTION_NATIVE_RIGHT:
-        if (!dt_world_click_allowed(c, ctx, &at)) return DT_ORDER_NONE;
-        dt_native_right_click(at.x, at.y);
-        return DT_ORDER_FALLBACK;
+        return dt_native_right_fallback(c, ctx, &at) ? DT_ORDER_FALLBACK
+                                                     : DT_ORDER_NONE;
     case WC3_DT_ACTION_NATIVE_LEFT:
     case WC3_DT_ACTION_NONE:
     default:
@@ -8002,22 +8041,9 @@ static DtLongDecision dt_long_tap_select_ready(
         context_out->target.wy = target.wy;
         context_out->target.wz = target.wz;
         context_out->target.candidate = 0;
-        switch (target.kind) {
-        case DT_TARGET_UNIT:
-            context_out->target.kind = WC3_DT_CACHED_UNIT;
+        context_out->target.kind = dt_cached_target_from_kind(target.kind);
+        if (target.kind == DT_TARGET_UNIT)
             context_out->target.unit = target.unit;
-            break;
-        case DT_TARGET_TERRAIN:
-            context_out->target.kind = WC3_DT_CACHED_TERRAIN;
-            break;
-        case DT_TARGET_NON_UNIT:
-            context_out->target.kind = WC3_DT_CACHED_NONUNIT_POINT;
-            break;
-        case DT_TARGET_NONE:
-        default:
-            context_out->target.kind = WC3_DT_CACHED_NO_HIT;
-            break;
-        }
     }
 
     /* A unit reference is retained only by an ORDER context.  SELECT and a
@@ -10221,8 +10247,9 @@ void wc3_hle_direct_touch_service(CPU *c, uint32_t width, uint32_t height)
      * Both are cached below and refreshed only when an event can change the
      * mode or the context; pure motion then costs neither guest dispatches
      * nor an atomic route store. */
-    Wc3DirectTouchRoute route = dt_ready_route(c, &ctx);
-    Wc3DirectTouchRoute physical = dt_route_snapshot();
+    Wc3DirectTouchRoute route;
+    Wc3DirectTouchRoute physical;
+    dt_pump_routes(c, &ctx, &route, &physical);
     g_service_field_ready = route == WC3_DIRECT_TOUCH_ROUTE_FIELD;
     dt_publish_service_route(route, physical);
     /* The native press of an owned field drag can make the route read NATIVE
@@ -10232,6 +10259,7 @@ void wc3_hle_direct_touch_service(CPU *c, uint32_t width, uint32_t height)
         dt_field_reset(c);
     }
 
+    uint32_t batch_events = 0;
     for (uint32_t i = 0; i < DT_MAX_EVENTS_PER_PUMP; i++) {
         /* An event handled earlier in this batch may have posted a native
          * button (command select, target confirmation, field drag).  Stop
@@ -10244,6 +10272,7 @@ void wc3_hle_direct_touch_service(CPU *c, uint32_t width, uint32_t height)
         }
         Wc3DirectTouchEvent event;
         if (!wc3_direct_touch_pop(&event)) break;
+        batch_events++;
 
 #if WC3_DEBUG && WC3_DEBUG_INPUT
         /* Count contact starts, not the individual hover/tap events of one
@@ -10478,11 +10507,7 @@ void wc3_hle_direct_touch_service(CPU *c, uint32_t width, uint32_t height)
             pause_menu = dt_pause_menu_sync();
             DtContext next_ctx;
             memset(&next_ctx, 0, sizeof next_ctx);
-            const Wc3DirectTouchRoute next_route =
-                dt_ready_route(c, &next_ctx);
-            const Wc3DirectTouchRoute next_physical = dt_route_snapshot();
-            route = next_route;
-            physical = next_physical;
+            dt_pump_routes(c, &next_ctx, &route, &physical);
             g_service_field_ready = route == WC3_DIRECT_TOUCH_ROUTE_FIELD;
             dt_publish_service_route(route, physical);
             /* Do not cancel the drag that the event just started/continued. */
@@ -10512,15 +10537,19 @@ void wc3_hle_direct_touch_service(CPU *c, uint32_t width, uint32_t height)
     dt_camera_pan_apply(c, &ctx, width, height);
 
     /* A native click can dismiss a modal or open a menu; refresh the frames
-     * once at the end of the batch so the input thread sees the new UI. */
-    uint32_t final_ui = 0;
-    if (dt_guest_readable(DT_UI_GLOBAL, 4u)) {
-        final_ui = wc3_rd32g(DT_UI_GLOBAL);
-    }
-    dt_snapshot_all(final_ui, width, height);
+     * once at the end of the batch so the input thread sees the new UI.  An
+     * empty batch cannot change the frames between the start-of-pump snapshot
+     * and this point, so skip the identical second publish. */
+    if (batch_events) {
+        uint32_t final_ui = 0;
+        if (dt_guest_readable(DT_UI_GLOBAL, 4u)) {
+            final_ui = wc3_rd32g(DT_UI_GLOBAL);
+        }
+        dt_snapshot_all(final_ui, width, height);
 #if WC3_DEBUG && WC3_DEBUG_INPUT
-    dt_trace_snapshots("final");
+        dt_trace_snapshots("final");
 #endif
+    }
 
     __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
 }

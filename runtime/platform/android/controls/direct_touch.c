@@ -312,7 +312,6 @@ static void claim_camera(Wc3DirectTouch *dt, Wc3DirectTouchPointer *pointer,
     pointer->role = WC3_DT_CONTACT_CAMERA;
     pointer->camera_claim = 0;
     pointer->mode = WC3_DIRECT_TOUCH_FIELD_CAMERA;
-    pointer->moved = 1;
     dt->g_camera_seq++;
     pointer->gesture_id = dt->g_camera_seq;
     DT_LOG("move ptr=%d PENDING -> CAMERA gid=%u", pointer->pointer_id,
@@ -432,9 +431,10 @@ void wc3_direct_touch_down_route(Wc3DirectTouch *dt, int pointer_id,
 
     /* Every FIELD contact is a camera candidate.  A second finger may land
      * while another camera drag is already active: it can still tap or hold,
-     * and a quick swipe of its own must join the camera pan. */
+     * and a quick swipe of its own must join the camera pan.  alloc_pointer()
+     * has already proved a free slot, so there is no ignored-contact branch
+     * here; active contacts never exceed WC3_DIRECT_TOUCH_MAX_POINTERS. */
     const int can_claim_camera = route == WC3_DIRECT_TOUCH_ROUTE_FIELD;
-    const int too_many = others >= WC3_DIRECT_TOUCH_MAX_POINTERS;
 
     pointer->pointer_id = pointer_id;
     pointer->down_x = x;
@@ -446,10 +446,9 @@ void wc3_direct_touch_down_route(Wc3DirectTouch *dt, int pointer_id,
     pointer->active = 1;
     pointer->multi = others > 0 ? 1 : 0;
     pointer->mode = WC3_DIRECT_TOUCH_FIELD_PENDING;
-    pointer->role = too_many ? WC3_DT_CONTACT_IGNORED
-                             : (can_claim_camera ? WC3_DT_CONTACT_UNASSIGNED
-                                                 : WC3_DT_CONTACT_ACTION);
-    pointer->camera_claim = (uint8_t)(can_claim_camera && !too_many);
+    pointer->role = can_claim_camera ? WC3_DT_CONTACT_UNASSIGNED
+                                     : WC3_DT_CONTACT_ACTION;
+    pointer->camera_claim = (uint8_t)can_claim_camera;
     DT_LOG("down-state ptr=%d mode=%s role=%s claim=%d multi=%d others=%d "
            "down_ms=%llu",
            pointer_id, dt_mode_name(pointer->mode),

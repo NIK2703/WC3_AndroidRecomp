@@ -4822,11 +4822,27 @@ def test_direct_touch_wiring() -> int:
         errors.append("dt_execute_cached_order definition missing")
     else:
         for token in ("context->decision.long_action",
-                      "context->target", "dt_order_unit(", "dt_order_ground(",
-                      "dt_native_right_click(", "DT_ORDER_ATTACK_MOVE",
-                      "WC3_DT_CACHED_GHOST"):
+                      "context->target", "dt_cached_unit_order(",
+                      "dt_order_ground(", "dt_native_right_fallback(",
+                      "DT_ORDER_ATTACK_MOVE", "WC3_DT_CACHED_GHOST"):
             if token not in executor:
                 errors.append(f"cached executor missing: {token}")
+        cached_unit = function_body(
+            "static DtOrderResult dt_cached_unit_order(")
+        if not cached_unit:
+            errors.append("cached unit-order helper missing")
+        else:
+            for token in ("dt_scratch_alloc()", "dt_order_unit(",
+                          "dt_scratch_free("):
+                if token not in cached_unit:
+                    errors.append(f"cached unit-order helper missing: {token}")
+        fallback = function_body("static int dt_native_right_fallback(")
+        if not fallback:
+            errors.append("native-right fallback helper missing")
+        else:
+            for token in ("dt_world_click_allowed(", "dt_native_right_click("):
+                if token not in fallback:
+                    errors.append(f"native-right fallback missing: {token}")
         for forbidden in ("dt_resolve_target_at(", "dt_decide_target(",
                           "dt_pick_at_prepare(", "dt_pick_at_execute(",
                           "dt_smart_order_at(", "dt_execute_action(",
@@ -5052,21 +5068,37 @@ def test_direct_touch_wiring() -> int:
              "g_portrait_follow_active = 1"),
             "portrait follow")
 
-    # Phase 3: both decisions share the UI probe, but only the semantic
-    # context may require manager+0x60.  The physical route must not.
-    route = function_body("static Wc3DirectTouchRoute dt_route_snapshot(")
-    context = function_body("static int dt_context_impl(")
-    if not route or not context:
-        errors.append("route/context definition missing")
+    # Phase 3: one UI probe per pump feeds both decisions, but only the
+    # semantic context may require manager+0x60.  The physical route must not.
+    route = function_body(
+        "static Wc3DirectTouchRoute dt_route_snapshot_from_probe(")
+    context = function_body("static int dt_context_from_probe(")
+    route_wrapper = function_body(
+        "static Wc3DirectTouchRoute dt_route_snapshot(void)")
+    context_wrapper = function_body("static int dt_context_impl(")
+    pump = function_body("static void dt_pump_routes(")
+    if (not route or not context or not route_wrapper or not context_wrapper
+            or not pump):
+        errors.append("route/context/pump definition missing")
     else:
-        if "dt_ui_probe(&probe)" not in route:
-            errors.append("physical route does not use dt_ui_probe")
-        if "dt_ui_probe(&probe)" not in context:
-            errors.append("semantic context does not use dt_ui_probe")
-        if "probe.manager_ok" in route:
+        if "dt_ui_probe(&probe)" not in route_wrapper:
+            errors.append("physical route wrapper does not use dt_ui_probe")
+        if "dt_ui_probe(&probe)" not in context_wrapper:
+            errors.append("semantic context wrapper does not use dt_ui_probe")
+        if "dt_ui_probe(" in route:
+            errors.append("physical route probes twice")
+        if "dt_ui_probe(" in context:
+            errors.append("semantic context probes twice")
+        if "probe->manager_ok" in route:
             errors.append("physical route requires manager+0x60")
-        if "probe.manager_ok" not in context:
+        if "probe->manager_ok" not in context:
             errors.append("semantic context lost the manager+0x60 gate")
+        if "dt_ui_probe(&probe)" not in pump:
+            errors.append("pump route does not use one shared UI probe")
+        if "dt_ready_route_from_probe(" not in pump:
+            errors.append("pump route bypasses the shared readiness probe")
+        if "dt_route_snapshot_from_probe(" not in pump:
+            errors.append("pump route bypasses the shared physical probe")
 
     # Boundary semantics stay explicit: the field is inclusive, the HUD
     # rectangles are half-open.
