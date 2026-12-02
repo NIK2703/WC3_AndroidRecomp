@@ -131,9 +131,12 @@ uint32_t dt_lifted_marker_this;
 uint32_t dt_lifted_marker_point;
 uint32_t dt_lifted_marker_order;
 uint32_t dt_lifted_marker_point_xyz[3];
+int dt_lifted_feedback_calls;
+uint32_t dt_lifted_feedback_this;
 int dt_lifted_call_seq;
 int dt_lifted_point_order_seq;
 int dt_lifted_marker_seq;
+int dt_lifted_feedback_seq;
 uint32_t dt_lifted_player_object;
 uint32_t dt_lifted_selection_count;
 uint32_t dt_lifted_selection_primary;
@@ -309,6 +312,7 @@ static const DtStubSpec kStubs[] = {
     { DT_STUB_UNIT_ORDER, 1, "native unit order handler" },
     { 0x6F3CBD70u, 7, "native point-order wrapper" },
     { 0x6F380FD0u, 2, "native order marker" },
+    { 0x6F690D70u, 0, "native order feedback" },
     { 0x6F394680u, 2, "native ground order" },
     { 0x6F3840E0u, 5, "native world pick" },
     { 0x6F8B38A0u, 2, "native input coordinates" },
@@ -437,6 +441,12 @@ static void stub_call(CPU *c, uint32_t target)
                     rd32(dt_lifted_marker_point + (uint32_t)i * 4u);
         }
         c->eax = 0u;
+        break;
+    case 0x6F690D70u:
+        dt_lifted_feedback_calls++;
+        dt_lifted_feedback_this = c->ecx;
+        dt_lifted_feedback_seq = ++dt_lifted_call_seq;
+        c->eax = 1u;
         break;
     case 0x6F394680u:
         dt_lifted_ground_order_calls++;
@@ -1027,9 +1037,12 @@ void dt_lifted_guest_reset(void)
     dt_lifted_marker_point = 0;
     dt_lifted_marker_order = 0;
     memset(dt_lifted_marker_point_xyz, 0, sizeof(dt_lifted_marker_point_xyz));
+    dt_lifted_feedback_calls = 0;
+    dt_lifted_feedback_this = 0;
     dt_lifted_call_seq = 0;
     dt_lifted_point_order_seq = 0;
     dt_lifted_marker_seq = 0;
+    dt_lifted_feedback_seq = 0;
     dt_lifted_player_object = 0;
     dt_lifted_selection_count = 0;
     dt_lifted_selection_primary = 0;

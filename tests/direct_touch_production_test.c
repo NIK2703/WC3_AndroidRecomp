@@ -2376,6 +2376,9 @@ static void scenario_attack_selection_guard(void)
     dt_lifted_selection_primary = 0u;
     CHECK(wc3_dt_test_attack_selection_allowed(&c, manager) == 0,
           "attack_selection_guard accepted a missing primary");
+    CHECK(dt_lifted_feedback_calls == 0,
+          "attack_selection_guard feedback calls=%d, want 0",
+          dt_lifted_feedback_calls);
 }
 
 static int executor_scene(uint32_t *ui, uint32_t *world, uint32_t *mode)
@@ -2600,6 +2603,15 @@ static void scenario_attack_marker_after_point_order(void)
               dt_lifted_marker_seq > dt_lifted_point_order_seq,
           "attack_marker sequence point=%d marker=%d, want marker after",
           dt_lifted_point_order_seq, dt_lifted_marker_seq);
+    CHECK(dt_lifted_feedback_calls == 1,
+          "attack_marker feedback calls=%d, want 1",
+          dt_lifted_feedback_calls);
+    CHECK(dt_lifted_feedback_this == unit,
+          "attack_marker feedback this=%08X, want primary %08X",
+          dt_lifted_feedback_this, unit);
+    CHECK(dt_lifted_feedback_seq > dt_lifted_marker_seq,
+          "attack_marker sequence marker=%d feedback=%d, want feedback after",
+          dt_lifted_marker_seq, dt_lifted_feedback_seq);
 }
 
 /* Smart ground uses the native ground-order path; the executor must not add
@@ -2637,6 +2649,9 @@ static void scenario_attack_marker_not_called_for_smart_ground(void)
     CHECK(dt_lifted_marker_calls == 0,
           "smart_ground_marker marker calls=%d, want 0",
           dt_lifted_marker_calls);
+    CHECK(dt_lifted_feedback_calls == 0,
+          "smart_ground_marker feedback calls=%d, want 0",
+          dt_lifted_feedback_calls);
 }
 
 int main(void)

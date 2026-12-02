@@ -305,6 +305,12 @@
  * point order.  It builds the three offset marker points from the supplied
  * world point and the order id; DT_ORDER_ATTACK selects the red marker. */
 #define DT_FN_ORDER_MARKER     0x6F380FD0u
+/* 0x6F690D70 is the native move-order acknowledgement.  It takes the primary
+ * CUnit in ecx and has no stack arguments.  The ground smart path resolves
+ * that unit through 0x6F290240(selection) before calling it; the target-mode
+ * point branch does the same when an attack point has no target object, which
+ * is the direct attack-move case. */
+#define DT_FN_ORDER_FEEDBACK   0x6F690D70u
 #define DT_ORDER_ATTACK        0xD000Fu
 #define DT_POINT_TARGET        6u
 #define DT_FN_UNIT_POSITION    0x6F058900u
@@ -6051,7 +6057,8 @@ static uint32_t dt_order_ground(CPU *c, const DtContext *ctx,
  * the same playable-slot rule used by the gesture snapshot; target ownership
  * is not involved.
  */
-static int dt_attack_selection_allowed(CPU *c, const DtContext *ctx)
+static int dt_attack_selection_allowed(CPU *c, const DtContext *ctx,
+                                       uint32_t *primary_out)
 {
     if (!c || !ctx || !ctx->manager) return 0;
     const uint32_t selection = dt_selection(c, ctx);
@@ -6060,7 +6067,9 @@ static int dt_attack_selection_allowed(CPU *c, const DtContext *ctx)
         c, selection, DT_FN_SELECTION_PRIMARY_UNIT, 0, NULL);
     DtUnitAuthority authority;
     if (!dt_unit_authority(c, primary, &authority)) return 0;
-    return authority.can_order;
+    if (!authority.can_order) return 0;
+    if (primary_out) *primary_out = primary;
+    return 1;
 }
 
 /*
@@ -6098,6 +6107,17 @@ static void dt_order_attack_marker(CPU *c, const DtContext *ctx,
     dt_log("order-attack-marker world=%08X point=%08X order=%08X",
            ctx->world, point, DT_ORDER_ATTACK);
     dt_scratch_free(point);
+}
+
+/* The native target-mode point branch calls 0x6F690D70 on the primary CUnit
+ * after the marker.  That is the units' acknowledgement response; without it
+ * the attack order executes silently.  The caller passes the primary it just
+ * validated, so feedback cannot drift to a different unit. */
+static void dt_order_attack_feedback(CPU *c, uint32_t primary)
+{
+    if (!c || !primary) return;
+    (void)dt_call_thiscall(c, primary, DT_FN_ORDER_FEEDBACK, 0, NULL);
+    dt_log("order-attack-feedback primary=%08X", primary);
 }
 
 
@@ -6365,7 +6385,8 @@ static DtOrderResult dt_execute_plan(
                      dt_bits(plan->y));
             return DT_ORDER_NONE;
         }
-        if (!dt_attack_selection_allowed(c, ctx)) {
+        uint32_t primary = 0;
+        if (!dt_attack_selection_allowed(c, ctx, &primary)) {
             dt_trace("order-attack-selection-drop", dt_bits(plan->x),
                      dt_bits(plan->y));
             return DT_ORDER_NONE;
@@ -6374,7 +6395,9 @@ static DtOrderResult dt_execute_plan(
                DT_ORDER_ATTACK, target->wx, target->wy, ctx->mode);
         dt_order_attack_point(c, ctx, target->wx, target->wy);
         dt_order_attack_marker(c, ctx, target->wx, target->wy);
+        dt_order_attack_feedback(c, primary);
         dt_trace("order-attack-marker", target->wx, target->wy);
+        dt_trace("order-attack-feedback", target->wx, target->wy);
         dt_trace("order-attack-point", target->wx, target->wy);
         return DT_ORDER_ATTACK_MOVE;
     case WC3_DT_ACTION_NATIVE_RIGHT:
@@ -10643,7 +10666,7 @@ int wc3_dt_test_attack_selection_allowed(CPU *c, uint32_t manager)
     DtContext ctx;
     memset(&ctx, 0, sizeof ctx);
     ctx.manager = manager;
-    return dt_attack_selection_allowed(c, &ctx);
+    return dt_attack_selection_allowed(c, &ctx, NULL);
 }
 
 /*

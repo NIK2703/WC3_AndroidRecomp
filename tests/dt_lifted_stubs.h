@@ -261,9 +261,12 @@ extern uint32_t dt_lifted_marker_this;
 extern uint32_t dt_lifted_marker_point;
 extern uint32_t dt_lifted_marker_order;
 extern uint32_t dt_lifted_marker_point_xyz[3];
+extern int dt_lifted_feedback_calls;
+extern uint32_t dt_lifted_feedback_this;
 extern int dt_lifted_call_seq;
 extern int dt_lifted_point_order_seq;
 extern int dt_lifted_marker_seq;
+extern int dt_lifted_feedback_seq;
 /* Minimal live selection scene for the executor's final order-source guard. */
 extern uint32_t dt_lifted_player_object;
 extern uint32_t dt_lifted_selection_count;

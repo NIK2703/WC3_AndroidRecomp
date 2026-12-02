@@ -3715,7 +3715,8 @@ def test_direct_touch_production() -> int:
     for token in ("WC3_DT_TEST_HOOKS", "wc3_dt_test_smart_decide(",
                   "dt_cargo_is_unit_cargo", "dt_order_attack_point(",
                   "dt_attack_selection_allowed(", "dt_execute_terrain_smart(",
-                  "dt_order_attack_marker(", "DT_FN_ORDER_MARKER"):
+                  "dt_order_attack_marker(", "dt_order_attack_feedback(",
+                  "DT_FN_ORDER_MARKER", "DT_FN_ORDER_FEEDBACK"):
         if token not in prod_src:
             print(f"direct_touch_production: production lost {token}",
                   file=sys.stderr)
@@ -3733,7 +3734,9 @@ def test_direct_touch_production() -> int:
                   "scenario_attack_marker_after_point_order(",
                   "scenario_attack_marker_not_called_for_smart_ground(",
                   "wc3_dt_test_execute_plan(",
-                  "dt_lifted_marker_calls", "dt_lifted_pick_calls",
+                  "dt_lifted_marker_calls", "dt_lifted_feedback_calls",
+                  "dt_lifted_feedback_this", "dt_lifted_feedback_seq",
+                  "dt_lifted_pick_calls",
                   "dt_lifted_ground_order_calls",
                   "dt_lifted_point_order_args",
                   "wc3_dt_gesture_decision(",
@@ -4534,13 +4537,19 @@ def test_native_press_barrier() -> int:
             plan_guard = attack_block.find(
                 "if (!dt_plan_allowed(c, ctx, plan))")
             selection_guard = attack_block.find(
-                "if (!dt_attack_selection_allowed(c, ctx))")
+                "if (!dt_attack_selection_allowed(c, ctx, &primary))")
             direct = attack_block.find(
                 "dt_order_attack_point(c, ctx, target->wx, target->wy)")
-            if min(plan_guard, selection_guard, direct) < 0 or not (
-                    plan_guard < selection_guard < direct):
+            marker = attack_block.find(
+                "dt_order_attack_marker(c, ctx, target->wx, target->wy)")
+            feedback = attack_block.find(
+                "dt_order_attack_feedback(c, primary)")
+            if min(plan_guard, selection_guard, direct, marker,
+                   feedback) < 0 or not (
+                    plan_guard < selection_guard < direct < marker <
+                    feedback):
                 errors.append(
-                    "attack-move guard/direct point-order order is wrong")
+                    "attack-move guard/order/marker/feedback order is wrong")
             if "return DT_ORDER_ATTACK_MOVE;" not in attack_block:
                 errors.append("attack-move executor lost its result")
             for forbidden in ("hle_android_key_event_synthetic(",
