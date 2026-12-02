@@ -51,6 +51,9 @@ Wc3DtDecision wc3_dt_test_smart_decide(
 uint32_t wc3_dt_test_tap_unit_order(CPU *c, uint32_t mode, uint32_t scratch,
                                     uint32_t object, uint32_t candidate);
 int wc3_dt_test_tap_unit_uses_native_fallback(uint32_t accepted);
+void wc3_dt_test_order_attack_point(CPU *c, uint32_t mode,
+                                    uint32_t wx_bits, uint32_t wy_bits);
+int wc3_dt_test_attack_selection_allowed(CPU *c, uint32_t manager);
 
 typedef Wc3DtPriority Wc3DtSmartPriority;
 #define WC3_DT_SMART_UNKNOWN WC3_DT_PRIORITY_NONE
@@ -2153,6 +2156,106 @@ static void scenario_unambiguous_high(void)
                  WC3_DT_ACTION_NATIVE_LEFT, 0, 0u);
 }
 
+/*
+ * The attack executor has no synthetic A key and no deferred click.  It calls
+ * the native point-order wrapper with exactly seven stack arguments.  Pin the
+ * order id, world-point bits, point discriminator and zero flags here; the
+ * wrapper's own body is not part of the curated fixture.
+ */
+static void scenario_attack_point_order(void)
+{
+    dt_lifted_guest_reset();
+    CPU c;
+    dt_lifted_cpu_init(&c);
+    const uint32_t mode = 0x1234ABCDu;
+    const uint32_t wx = 0x41200000u; /* 10.0f */
+    const uint32_t wy = 0xC1200000u; /* -10.0f */
+
+    wc3_dt_test_order_attack_point(&c, mode, wx, wy);
+
+    CHECK(dt_lifted_point_order_calls == 1,
+          "attack_point_order calls=%d, want 1",
+          dt_lifted_point_order_calls);
+    CHECK(dt_lifted_point_order_this == mode,
+          "attack_point_order this=%08X, want mode %08X",
+          dt_lifted_point_order_this, mode);
+    CHECK(dt_lifted_point_order_args[0] == 0xD000Fu,
+          "attack_point_order order=%08X, want 000D000F",
+          dt_lifted_point_order_args[0]);
+    CHECK(dt_lifted_point_order_args[1] == 0u,
+          "attack_point_order a1=%08X, want 0",
+          dt_lifted_point_order_args[1]);
+    CHECK(dt_lifted_point_order_args[2] == wx,
+          "attack_point_order wx=%08X, want %08X",
+          dt_lifted_point_order_args[2], wx);
+    CHECK(dt_lifted_point_order_args[3] == wy,
+          "attack_point_order wy=%08X, want %08X",
+          dt_lifted_point_order_args[3], wy);
+    CHECK(dt_lifted_point_order_args[4] == 0u,
+          "attack_point_order a4=%08X, want 0",
+          dt_lifted_point_order_args[4]);
+    CHECK(dt_lifted_point_order_args[5] == 6u,
+          "attack_point_order a5=%08X, want point target 6",
+          dt_lifted_point_order_args[5]);
+    CHECK(dt_lifted_point_order_args[6] == 0u,
+          "attack_point_order flags=%08X, want 0",
+          dt_lifted_point_order_args[6]);
+    CHECK(dt_lifted_unknown_calls == 0,
+          "attack_point_order unknown dispatch %08X",
+          dt_lifted_unknown_target);
+}
+
+/*
+ * The release identity check is followed by a live order-source check.  A
+ * neutral owner or an uncontrollable primary must not reach the point-order
+ * wrapper, and an empty selection must fail before the primary is read.
+ */
+static void scenario_attack_selection_guard(void)
+{
+    dt_lifted_guest_reset();
+    const uint32_t manager = dt_lifted_alloc(0x100u, 4u);
+    const uint32_t player = dt_lifted_alloc(0x100u, 4u);
+    const uint32_t selection = dt_lifted_alloc(0x300u, 4u);
+    const uint32_t unit = dt_lifted_alloc(0x100u, 4u);
+    if (!manager || !player || !selection || !unit) {
+        failf("attack_selection_guard allocation failed");
+        return;
+    }
+
+    wr32(manager + 0x28u, 0u);
+    wr32(player + 0x34u, selection);
+    wr32(selection + 0x1F8u, 1u);
+    wr32(unit + 0x58u, 0u); /* playable owner */
+    dt_lifted_player_object = player;
+    dt_lifted_selection_count = 1u;
+    dt_lifted_selection_primary = unit;
+    dt_lifted_unit_controllable = 1u;
+
+    CPU c;
+    dt_lifted_cpu_init(&c);
+    CHECK(wc3_dt_test_attack_selection_allowed(&c, manager) == 1,
+          "attack_selection_guard rejected a controllable playable selection");
+
+    wr32(unit + 0x58u, 12u); /* neutral owner */
+    CHECK(wc3_dt_test_attack_selection_allowed(&c, manager) == 0,
+          "attack_selection_guard accepted a neutral owner");
+
+    wr32(unit + 0x58u, 0u);
+    dt_lifted_unit_controllable = 0u;
+    CHECK(wc3_dt_test_attack_selection_allowed(&c, manager) == 0,
+          "attack_selection_guard accepted an uncontrollable primary");
+
+    dt_lifted_unit_controllable = 1u;
+    dt_lifted_selection_count = 0u;
+    CHECK(wc3_dt_test_attack_selection_allowed(&c, manager) == 0,
+          "attack_selection_guard accepted an empty selection");
+
+    dt_lifted_selection_count = 1u;
+    dt_lifted_selection_primary = 0u;
+    CHECK(wc3_dt_test_attack_selection_allowed(&c, manager) == 0,
+          "attack_selection_guard accepted a missing primary");
+}
+
 int main(void)
 {
     const int init = dt_lifted_guest_init();
@@ -2164,6 +2267,8 @@ int main(void)
     scenario_transport_tap();
     scenario_transport_reject();
     scenario_descriptor_accept();
+    scenario_attack_point_order();
+    scenario_attack_selection_guard();
 
     /* Real CAbilityReplenish validator: damaged/organic or low mana accepts,
      * healthy/full-mana and mechanical units are refused by native code. */

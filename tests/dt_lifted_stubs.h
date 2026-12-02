@@ -239,6 +239,15 @@ extern int dt_lifted_unit_order_calls;
 /* Native unit-event fields recorded from the tap executor's order call. */
 extern uint32_t dt_lifted_unit_order_target;
 extern uint32_t dt_lifted_unit_order_button;
+/* Direct attack-point wrapper 0x6F3CBD70: exact seven stack arguments. */
+extern int dt_lifted_point_order_calls;
+extern uint32_t dt_lifted_point_order_this;
+extern uint32_t dt_lifted_point_order_args[7];
+/* Minimal live selection scene for the executor's final order-source guard. */
+extern uint32_t dt_lifted_player_object;
+extern uint32_t dt_lifted_selection_count;
+extern uint32_t dt_lifted_selection_primary;
+extern uint32_t dt_lifted_unit_controllable;
 extern uint32_t dt_lifted_last_order;
 extern uint32_t dt_lifted_last_player;
 extern uint32_t dt_lifted_last_source;

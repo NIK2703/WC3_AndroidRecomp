@@ -111,6 +111,13 @@ int dt_lifted_unit_event_calls;
 int dt_lifted_unit_order_calls;
 uint32_t dt_lifted_unit_order_target;
 uint32_t dt_lifted_unit_order_button;
+int dt_lifted_point_order_calls;
+uint32_t dt_lifted_point_order_this;
+uint32_t dt_lifted_point_order_args[7];
+uint32_t dt_lifted_player_object;
+uint32_t dt_lifted_selection_count;
+uint32_t dt_lifted_selection_primary;
+uint32_t dt_lifted_unit_controllable;
 uint32_t dt_lifted_last_order;
 uint32_t dt_lifted_last_player;
 uint32_t dt_lifted_last_source;
@@ -280,6 +287,11 @@ typedef struct {
 static const DtStubSpec kStubs[] = {
     { DT_STUB_UNIT_EVENT_INIT, 1, "native unit event init" },
     { DT_STUB_UNIT_ORDER, 1, "native unit order handler" },
+    { 0x6F3CBD70u, 7, "native point-order wrapper" },
+    { 0x6F1E0EA0u, 1, "local player by id" },
+    { 0x6F290270u, 0, "selection count" },
+    { 0x6F290240u, 0, "selection primary unit" },
+    { 0x6F66EC60u, 0, "unit controllable" },
     /* The Replenish wrapper's accept path tail-jumps here with its own frame
      * and two arguments still on the stack.  nargs=-1 tells dispatch() not to
      * add a call adjustment; the stub performs the complete ret 8 epilogue. */
@@ -376,6 +388,26 @@ static void stub_call(CPU *c, uint32_t target)
         c->eax = 0u;
         break;
     }
+    case 0x6F3CBD70u:
+        dt_lifted_point_order_calls++;
+        dt_lifted_point_order_this = c->ecx;
+        for (int i = 0; i < 7; i++)
+            dt_lifted_point_order_args[i] = rd32(c->esp + 4u +
+                                                 (uint32_t)i * 4u);
+        c->eax = 0u;
+        break;
+    case 0x6F1E0EA0u:
+        c->eax = dt_lifted_player_object;
+        break;
+    case 0x6F290270u:
+        c->eax = dt_lifted_selection_count;
+        break;
+    case 0x6F290240u:
+        c->eax = dt_lifted_selection_primary;
+        break;
+    case 0x6F66EC60u:
+        c->eax = dt_lifted_unit_controllable;
+        break;
     case 0x6F62622Fu:
         /* Shared accept epilogue at 0x6F62622F:
          *   pop edi; xor eax,eax; pop esi; pop ebp; ret 8
@@ -896,6 +928,13 @@ void dt_lifted_guest_reset(void)
     dt_lifted_unit_order_calls = 0;
     dt_lifted_unit_order_target = 0;
     dt_lifted_unit_order_button = 0;
+    dt_lifted_point_order_calls = 0;
+    dt_lifted_point_order_this = 0;
+    memset(dt_lifted_point_order_args, 0, sizeof(dt_lifted_point_order_args));
+    dt_lifted_player_object = 0;
+    dt_lifted_selection_count = 0;
+    dt_lifted_selection_primary = 0;
+    dt_lifted_unit_controllable = 0;
     dt_lifted_last_order = 0;
     dt_lifted_last_player = 0;
     dt_lifted_last_source = 0;

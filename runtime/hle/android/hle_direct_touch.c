@@ -294,6 +294,14 @@
 #define DT_FN_UNIT_EVENT_INIT  0x6F37C5F0u
 #define DT_FN_UNIT_ORDER       0x6F394B90u
 #define DT_FN_GROUND_ORDER     0x6F394680u
+/* 0x6F3CBD70 is the native point-order wrapper.  It has ret 0x1C (seven
+ * stack arguments) and forwards to 0x6F6BD5F0, which builds packet 0xA0012.
+ * The native ground path (0x6F394680) and the target-mode point branch
+ * (0x6F3C3D62) both use this wrapper.  It does not validate pause, selection
+ * or HUD; the caller owns those guards. */
+#define DT_FN_POINT_ORDER      0x6F3CBD70u
+#define DT_ORDER_ATTACK        0xD000Fu
+#define DT_POINT_TARGET        6u
 #define DT_FN_UNIT_POSITION    0x6F058900u
 #define DT_FN_CAMERA_PAN       0x6F361B90u
 #define DT_FN_CAMERA_FOLLOW    0x6F3635E0u
@@ -847,11 +855,6 @@ static uint32_t g_field_click_input_epoch;
  * the live target/placement native click.  The latter is held for one frame
  * so the preview has moved before the mode resolves it. */
 static int g_field_click_native;
-/* The queued native click confirms the attack-move target mode opened by the
- * A key.  The tick waits for the game's live-mode signal instead of the fixed
- * target/placement delay: the mode is created on the guest update after the
- * A key, with the release hover already in place. */
-static int g_field_click_attack_move;
 static uint64_t g_field_click_ready_ms;
 /* Exact service route for the current pump.  The input-thread snapshot can
  * already see a live select mode while the guest still reports not-in-game;
@@ -1058,7 +1061,6 @@ static void dt_field_click_reset(void)
     memset(&g_field_click_event, 0, sizeof g_field_click_event);
     g_field_click_input_epoch = 0;
     g_field_click_native = 0;
-    g_field_click_attack_move = 0;
     g_field_click_ready_ms = 0;
 }
 
@@ -1165,7 +1167,6 @@ static void dt_field_click_queue(const Wc3DirectTouchEvent *ev)
     g_field_click_event.route = WC3_DIRECT_TOUCH_ROUTE_FIELD;
     g_field_click_pending = 1;
     g_field_click_native = 0;
-    g_field_click_attack_move = 0;
     g_field_click_ready_ms = 0;
 }
 
@@ -1186,7 +1187,6 @@ static void dt_field_target_click_queue_at(const Wc3DirectTouchEvent *ev,
     g_field_click_event = *ev;
     g_field_click_pending = 1;
     g_field_click_native = 1;
-    g_field_click_attack_move = 0;
     g_field_click_ready_ms = dt_now_ms() +
                              DT_FIELD_TARGET_CLICK_DELAY_MS;
     hle_android_mouse_move(ev->x, ev->y);
@@ -1195,20 +1195,6 @@ static void dt_field_target_click_queue_at(const Wc3DirectTouchEvent *ev,
 static void dt_field_target_click_queue(const Wc3DirectTouchEvent *ev)
 {
     dt_field_target_click_queue_at(ev, hle_android_input_epoch());
-}
-
-/* The A key opens attack-move target mode on the guest's next update, not in
- * the release pump.  Queue the confirming left click through the same slot as
- * a live target/placement click, but do not wait the fixed 33 ms: the tick
- * fires as soon as the game reports the mode live.  The mode is created with
- * the release hover already in place, so the target/placement preview delay
- * is not needed here. */
-static void dt_field_attack_move_click_queue_at(const Wc3DirectTouchEvent *ev,
-                                                uint32_t input_epoch)
-{
-    dt_field_target_click_queue_at(ev, input_epoch);
-    g_field_click_attack_move = 1;
-    g_field_click_ready_ms = 0;
 }
 
 static int dt_guest_readable(uint32_t va, uint32_t size)
@@ -6036,6 +6022,41 @@ static uint32_t dt_order_ground(CPU *c, const DtContext *ctx,
     return dt_call_thiscall(c, ctx->mode, DT_FN_GROUND_ORDER, 2, args);
 }
 
+/*
+ * The release already proved that the selection identity is unchanged.  The
+ * point-order wrapper has no validation of its own, so re-check the live
+ * primary immediately before issuing attack: a selection can become empty or
+ * uncontrollable between the deadline and the release.  The owner rule is
+ * the same playable-slot rule used by the gesture snapshot; target ownership
+ * is not involved.
+ */
+static int dt_attack_selection_allowed(CPU *c, const DtContext *ctx)
+{
+    if (!c || !ctx || !ctx->manager) return 0;
+    const uint32_t selection = dt_selection(c, ctx);
+    if (!selection || !dt_selection_nonempty(c, selection)) return 0;
+    const uint32_t primary = dt_call_thiscall(
+        c, selection, DT_FN_SELECTION_PRIMARY_UNIT, 0, NULL);
+    DtUnitAuthority authority;
+    if (!dt_unit_authority(c, primary, &authority)) return 0;
+    return authority.can_order;
+}
+
+/*
+ * Issue an attack order directly to the selected units at a world point.
+ * This is the native point-order call used by the ground path and by the
+ * target-mode point branch.  The wrapper does not return a meaningful
+ * success flag; after the guards, dispatch is the result.
+ */
+static void dt_order_attack_point(CPU *c, const DtContext *ctx,
+                                  uint32_t wx_bits, uint32_t wy_bits)
+{
+    const uint32_t args[7] = {
+        DT_ORDER_ATTACK, 0u, wx_bits, wy_bits, 0u, DT_POINT_TARGET, 0u
+    };
+    (void)dt_call_thiscall(c, ctx->mode, DT_FN_POINT_ORDER, 7, args);
+}
+
 
 /*
  * Build the same click event OnSelect builds for a picked unit, then let the
@@ -6254,12 +6275,15 @@ static DtOrderResult dt_execute_plan(
                      dt_bits(plan->y));
             return DT_ORDER_NONE;
         }
-        {
-            const uint32_t input_epoch = hle_android_input_epoch();
-            hle_android_key_event_synthetic(0x41, 1);
-            hle_android_key_event_synthetic(0x41, 0);
-            dt_field_attack_move_click_queue_at(&at, input_epoch);
+        if (!dt_attack_selection_allowed(c, ctx)) {
+            dt_trace("order-attack-selection-drop", dt_bits(plan->x),
+                     dt_bits(plan->y));
+            return DT_ORDER_NONE;
         }
+        dt_log("order attack point order=%08X wx=%08X wy=%08X mode=%08X",
+               DT_ORDER_ATTACK, target->wx, target->wy, ctx->mode);
+        dt_order_attack_point(c, ctx, target->wx, target->wy);
+        dt_trace("order-attack-point", target->wx, target->wy);
         return DT_ORDER_ATTACK_MOVE;
     case WC3_DT_ACTION_NATIVE_RIGHT:
         return dt_native_right_fallback(c, ctx, &at) ? DT_ORDER_FALLBACK
@@ -6673,10 +6697,9 @@ static int dt_native_defer_pointer(CPU *c, const Wc3DirectTouchEvent *ev)
         }
         if (g_field_click_pending) {
             /* A new gesture supersedes the load-time replay or a deferred
-             * attack-move confirmation. */
+             * target/placement confirmation. */
             dt_trace("field-click-cancel", dt_bits(ev->x), dt_bits(ev->y));
             g_field_click_pending = 0;
-            g_field_click_attack_move = 0;
         }
         /* A raw field press on the live FIELD route is a tap candidate.  It
          * is recognized on release, so the native DOWN is not posted until a
@@ -7522,7 +7545,6 @@ static void dt_camera_pan_cancel_field_click(const Wc3DirectTouchEvent *ev)
             WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN, 1)) {
         dt_trace("field-click-cancel", dt_bits(ev->x), dt_bits(ev->y));
         g_field_click_pending = 0;
-        g_field_click_attack_move = 0;
     }
 }
 
@@ -8602,9 +8624,9 @@ static void dt_native_left_click(float x, float y)
 /* Replay a deferred field tap.  A map-load tap waits for the exact service
  * route FIELD; the semantic path gives a selected unit a smart order rather
  * than the left-click selection a native replay would do.  A live target
- * click and the attack-move confirmation both wait for the guest to build
- * their mode, then replay natively; revalidation cancels a stale click when
- * a new gesture or an open pause menu takes over. */
+ * click waits for the guest to build its mode, then replays natively;
+ * revalidation cancels a stale click when a new gesture or an open pause menu
+ * takes over. */
 static void dt_field_click_tick(CPU *c, uint32_t width, uint32_t height)
 {
     if (!g_field_click_pending) return;
@@ -8618,23 +8640,20 @@ static void dt_field_click_tick(CPU *c, uint32_t width, uint32_t height)
      * hle_android_mouse_click_if_epoch() under the same g_uq_lock that the
      * input path uses to advance the epoch. */
     if (hle_android_input_epoch() != g_field_click_input_epoch) {
-        dt_trace(g_field_click_attack_move ? "field-attack-move-superseded"
-                                           : "field-click-superseded",
+        dt_trace("field-click-superseded",
                  dt_bits(g_field_click_event.x),
                  dt_bits(g_field_click_event.y));
         g_field_click_pending = 0;
-        g_field_click_attack_move = 0;
         return;
     }
 
     const uint64_t now = dt_now_ms();
-    /* A live target/placement click and the A-key attack-move click share the
-     * field-click slot but need a guest update before the click.  The mode
-     * builds its target/placement preview from the hover on that update;
-     * posting the click in the release pump made the first contact resolve
-     * against the stale mode, so the user had to tap twice.  Revalidate the
-     * mode here: a new gesture, a pause menu, a context loss or a mode exit
-     * cancels the queued click. */
+    /* A live target/placement click needs a guest update before the click.
+     * The mode builds its target/placement preview from the hover on that
+     * update; posting the click in the release pump made the first contact
+     * resolve against the stale mode, so the user had to tap twice.
+     * Revalidate the mode here: a new gesture, a pause menu, a context loss or
+     * a mode exit cancels the queued click. */
     if (g_field_click_native) {
         if (g_field_click_ready_ms && now && now < g_field_click_ready_ms)
             return;
@@ -8654,19 +8673,13 @@ static void dt_field_click_tick(CPU *c, uint32_t width, uint32_t height)
                      dt_bits(g_field_click_event.x),
                      dt_bits(g_field_click_event.y));
             g_field_click_pending = 0;
-            g_field_click_attack_move = 0;
             return;
         }
         if (!dt_field_target_tap_ready(c, g_field_click_event.x,
                                        g_field_click_event.y, pause_menu)) {
-            /* The A key target mode appears on the guest update after the
-             * release.  Keep the attack-move click queued until the game
-             * reports it live; a new input advances the epoch and cancels it,
-             * and a lost context cancels it above.  Target/placement has no
-             * such retry: its mode was already live before the gesture, so a
+            /* Target/placement was already live before the gesture, so a
              * missing mode means the context changed and the click must be
              * dropped. */
-            if (g_field_click_attack_move) return;
             dt_trace("field-target-click-cancel",
                      dt_bits(g_field_click_event.x),
                      dt_bits(g_field_click_event.y));
@@ -8679,7 +8692,6 @@ static void dt_field_click_tick(CPU *c, uint32_t width, uint32_t height)
             dt_trace("native-click-busy", dt_bits(g_field_click_event.x),
                      dt_bits(g_field_click_event.y));
             g_field_click_pending = 0;
-            g_field_click_attack_move = 0;
             return;
         }
 #if WC3_DEBUG && WC3_DEBUG_INPUT
@@ -8697,19 +8709,16 @@ static void dt_field_click_tick(CPU *c, uint32_t width, uint32_t height)
                      dt_bits(g_field_click_event.x),
                      dt_bits(g_field_click_event.y));
             g_field_click_pending = 0;
-            g_field_click_attack_move = 0;
             return;
         }
         dt_native_replay_done();
-        dt_trace(g_field_click_attack_move ? "field-attack-move-click"
-                                           : "field-target-click-deferred",
+        dt_trace("field-target-click-deferred",
                  dt_bits(g_field_click_event.x),
                  dt_bits(g_field_click_event.y));
 #if WC3_DEBUG && WC3_DEBUG_INPUT
         wc3_hle_direct_touch_probe_mark("native-click-up", 0, 0);
 #endif
         g_field_click_pending = 0;
-        g_field_click_attack_move = 0;
         return;
     }
 
@@ -10286,7 +10295,6 @@ void wc3_hle_direct_touch_service(CPU *c, uint32_t width, uint32_t height)
             dt_trace("field-click-cancel", dt_bits(event.x),
                      dt_bits(event.y));
             g_field_click_pending = 0;
-            g_field_click_attack_move = 0;
         }
 
         /* A queued command confirmation is only valid until the next touch
@@ -10523,5 +10531,27 @@ uint32_t wc3_dt_test_tap_unit_order(CPU *c, uint32_t mode, uint32_t scratch,
 int wc3_dt_test_tap_unit_uses_native_fallback(uint32_t accepted)
 {
     return dt_unit_order_result(accepted) == DT_ORDER_FALLBACK;
+}
+
+/*
+ * Host-test entry points for the direct attack point order.  The first calls
+ * the same seven-argument wrapper the executor uses; the second exercises the
+ * final controlled-selection guard with a live manager/player/selection scene.
+ */
+void wc3_dt_test_order_attack_point(CPU *c, uint32_t mode,
+                                    uint32_t wx_bits, uint32_t wy_bits)
+{
+    DtContext ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.mode = mode;
+    dt_order_attack_point(c, &ctx, wx_bits, wy_bits);
+}
+
+int wc3_dt_test_attack_selection_allowed(CPU *c, uint32_t manager)
+{
+    DtContext ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.manager = manager;
+    return dt_attack_selection_allowed(c, &ctx);
 }
 #endif

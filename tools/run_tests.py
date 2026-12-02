@@ -3713,7 +3713,8 @@ def test_direct_touch_production() -> int:
     test_src = (ROOT / "tests" / "direct_touch_production_test.c").read_text(
         encoding="utf-8", errors="replace")
     for token in ("WC3_DT_TEST_HOOKS", "wc3_dt_test_smart_decide(",
-                  "dt_cargo_is_unit_cargo"):
+                  "dt_cargo_is_unit_cargo", "dt_order_attack_point(",
+                  "dt_attack_selection_allowed("):
         if token not in prod_src:
             print(f"direct_touch_production: production lost {token}",
                   file=sys.stderr)
@@ -3721,6 +3722,11 @@ def test_direct_touch_production() -> int:
     for token in ("wc3_dt_test_smart_decide(",
                   "wc3_dt_test_tap_unit_order(",
                   "wc3_dt_test_tap_unit_uses_native_fallback(",
+                  "wc3_dt_test_order_attack_point(",
+                  "wc3_dt_test_attack_selection_allowed(",
+                  "scenario_attack_point_order(",
+                  "scenario_attack_selection_guard(",
+                  "dt_lifted_point_order_args",
                   "wc3_dt_gesture_decision(",
                   "DT_SMART_ORDER_GLOBAL", "scenario_ambiguous_high(",
                   "scenario_ambiguous_undamaged_target(",
@@ -4469,27 +4475,24 @@ def test_native_press_barrier() -> int:
             "mouse buttons do not advance the input epoch under the queue lock")
     if "hle_android_input_epoch_bump" not in dt:
         errors.append("direct-touch enqueue does not advance the input epoch")
-    # The A of attack-move belongs to the command that the release started.
-    # It must be posted synthetically so it does not advance the epoch past
-    # the click's snapshot, and the snapshot must be taken before both.
-    for text, name in ((dt, "direct touch"), (ha, "HLE"),
-                       (hdr, "header")):
-        if "hle_android_key_event_synthetic" not in text:
-            errors.append(f"{name} lost the synthetic key path")
-    if "hle_android_key_event(0x41" in dt:
-        errors.append("attack-move A key still advances the input epoch")
+    # Attack-move is a direct native point order.  The old synthetic A plus
+    # deferred click must not survive: it depended on target mode appearing on
+    # a later guest update.  Pin the seven-argument wrapper and the live
+    # selection guard here.
+    if "hle_android_key_event_synthetic(0x41" in dt:
+        errors.append("attack-move still synthesizes the A key")
+    for forbidden in ("dt_field_attack_move_click_queue_at",
+                      "g_field_click_attack_move",
+                      "field-attack-move-click",
+                      "field-attack-move-superseded"):
+        if forbidden in dt:
+            errors.append(
+                f"attack-move deferred-click path still present: {forbidden}")
     order_fn = dt.split("static DtOrderResult dt_execute_plan(", 1)
     if len(order_fn) != 2:
         errors.append("shared plan executor missing")
     else:
         block = order_fn[1].split("\n}\n", 1)[0]
-        snap = block.find("hle_android_input_epoch()")
-        a_down = block.find("hle_android_key_event_synthetic(0x41, 1)")
-        queue = block.find(
-            "dt_field_attack_move_click_queue_at(&at, input_epoch)")
-        if min(snap, a_down, queue) < 0 or not (snap < a_down < queue):
-            errors.append("attack-move epoch snapshot does not precede the "
-                          "synthetic A and click")
         # The plan already carries the resolved target class.  Execution must
         # dispatch on it rather than pick again, and each class must keep its
         # one native leg.
@@ -4511,10 +4514,61 @@ def test_native_press_barrier() -> int:
                 "target->kind != WC3_DT_CACHED_NO_HIT"):
             if token not in block:
                 errors.append(f"plan executor lost target leg: {token}")
+        attack = block.split("case WC3_DT_ACTION_ATTACK_MOVE:", 1)
+        if len(attack) != 2:
+            errors.append("attack-move executor branch missing")
+        else:
+            attack_block = attack[1].split(
+                "case WC3_DT_ACTION_NATIVE_RIGHT:", 1)[0]
+            plan_guard = attack_block.find(
+                "if (!dt_plan_allowed(c, ctx, plan))")
+            selection_guard = attack_block.find(
+                "if (!dt_attack_selection_allowed(c, ctx))")
+            direct = attack_block.find(
+                "dt_order_attack_point(c, ctx, target->wx, target->wy)")
+            if min(plan_guard, selection_guard, direct) < 0 or not (
+                    plan_guard < selection_guard < direct):
+                errors.append(
+                    "attack-move guard/direct point-order order is wrong")
+            if "return DT_ORDER_ATTACK_MOVE;" not in attack_block:
+                errors.append("attack-move executor lost its result")
+            for forbidden in ("hle_android_key_event_synthetic(",
+                              "hle_android_input_epoch()",
+                              "dt_field_target_click_queue",
+                              "dt_native_right_click("):
+                if forbidden in attack_block:
+                    errors.append(
+                        f"attack-move still uses a synthetic/deferred path: "
+                        f"{forbidden}")
         for forbidden in ("dt_pick_at_prepare(", "dt_pick_at_execute(",
                           "dt_smart_order_at(", "dt_resolve_target_at("):
             if forbidden in block:
                 errors.append(f"plan executor re-picks target: {forbidden}")
+
+    attack_helper = dt.split("static void dt_order_attack_point(", 1)
+    if len(attack_helper) != 2:
+        errors.append("direct attack point-order helper missing")
+    else:
+        helper_block = attack_helper[1].split("\n}\n", 1)[0]
+        for token in ("DT_ORDER_ATTACK", "DT_POINT_TARGET",
+                      "DT_FN_POINT_ORDER", "args[7]",
+                      "DT_FN_POINT_ORDER, 7, args"):
+            if token not in helper_block:
+                errors.append(
+                    f"direct attack point-order helper missing: {token}")
+        if "0xD000F" in helper_block or "0x6F3CBD70" in helper_block:
+            errors.append(
+                "direct attack point-order helper duplicates its constants")
+    attack_guard = dt.split("static int dt_attack_selection_allowed(", 1)
+    if len(attack_guard) != 2:
+        errors.append("attack selection guard missing")
+    else:
+        guard_block = attack_guard[1].split("\n}\n", 1)[0]
+        for token in ("dt_selection(c, ctx)", "dt_selection_nonempty(",
+                      "DT_FN_SELECTION_PRIMARY_UNIT", "dt_unit_authority(",
+                      "authority.can_order"):
+            if token not in guard_block:
+                errors.append(f"attack selection guard missing: {token}")
     # The tap must ask the game's smart-order query before the single
     # field-tap decision point, not classify the target from a rawcode
     # exception list.  The rawcode helper must be gone from both the
@@ -4844,9 +4898,12 @@ def test_direct_touch_wiring() -> int:
     else:
         for token in ("plan->action", "plan->target", "dt_cached_unit_order(",
                       "dt_order_ground(", "dt_native_right_fallback(",
+                      "dt_order_attack_point(", "dt_attack_selection_allowed(",
                       "DT_ORDER_ATTACK_MOVE", "WC3_DT_CACHED_GHOST"):
             if token not in executor:
                 errors.append(f"plan executor missing: {token}")
+        if "hle_android_key_event_synthetic(" in executor:
+            errors.append("plan executor still synthesizes a key")
         cached_unit = function_body(
             "static DtOrderResult dt_cached_unit_order(")
         if not cached_unit:
