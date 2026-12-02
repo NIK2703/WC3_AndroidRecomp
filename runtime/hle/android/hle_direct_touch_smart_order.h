@@ -130,17 +130,6 @@ typedef struct {
     uint32_t wx, wy, wz;
 } Wc3DtCachedTarget;
 
-typedef struct {
-    int active;
-    int pointer;
-    Wc3DtSelectionIdentity selection;
-    Wc3DtCachedTarget target;
-    float hold_x, hold_y;
-    Wc3DtSelectionVerdict selection_verdict;
-    Wc3DtTargetVerdict target_verdict;
-    Wc3DtDecision decision;
-} Wc3DtGestureContext;
-
 /*
  * One executable action.  Tap and long tap both resolve their target once,
  * then hand this plan to the same executor.  The plan owns no reference by
@@ -155,6 +144,18 @@ typedef struct {
 } Wc3DtActionPlan;
 
 /*
+ * The long-tap context stores the executable plan directly.  It does not keep
+ * a second copy of the target, the hold point or the gesture decision: the
+ * plan built at the deadline is the action that release validates and runs.
+ */
+typedef struct {
+    int active;
+    int pointer;
+    Wc3DtSelectionIdentity selection;
+    Wc3DtActionPlan plan;
+} Wc3DtGestureContext;
+
+/*
  * Release validation.  The target liveness flag is supplied by the executor
  * because only guest memory can answer it.  A moved unit remains valid; its
  * cached handle is still the order recipient.  A missing handle or a changed
@@ -167,8 +168,8 @@ static inline int wc3_dt_gesture_context_valid(
     if (!context || !context->active) return 0;
     if (!wc3_dt_selection_equal(&context->selection, live_selection))
         return 0;
-    if (context->target.kind == WC3_DT_CACHED_UNIT ||
-        context->target.kind == WC3_DT_CACHED_GHOST) {
+    if (context->plan.target.kind == WC3_DT_CACHED_UNIT ||
+        context->plan.target.kind == WC3_DT_CACHED_GHOST) {
         if (!target_alive) return 0;
     }
     return 1;

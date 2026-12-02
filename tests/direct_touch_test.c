@@ -1123,39 +1123,29 @@ static Wc3DtGestureContext fake_deadline(uint32_t selection,
     context.pointer = 1;
     context.selection = make_selection_identity(selection, primary, 2u,
                                                 0x5151u);
-    context.target.kind = kind;
-    context.target.unit = unit;
-    context.target.wx = 1u;
-    context.target.wy = 2u;
-    context.target.wz = 3u;
-    context.hold_x = hold_x;
-    context.hold_y = hold_y;
-    context.selection_verdict = WC3_DT_SELECTION_LOW;
-    context.target_verdict = WC3_DT_TARGET_UNKNOWN;
-    context.decision = wc3_dt_gesture_decision(
-        1, context.selection_verdict, context.target_verdict,
-        kind == WC3_DT_CACHED_UNIT
-            ? WC3_DT_FIELD_TARGET_UNIT
-            : kind == WC3_DT_CACHED_TERRAIN
-                  ? WC3_DT_FIELD_TARGET_TERRAIN
-                  : kind == WC3_DT_CACHED_NONUNIT_POINT
-                        ? WC3_DT_FIELD_TARGET_OBJECT_INVALID
-                        : WC3_DT_FIELD_TARGET_NONE);
+    context.plan.action = WC3_DT_ACTION_SMART_ORDER;
+    context.plan.target.kind = kind;
+    context.plan.target.unit = unit;
+    context.plan.target.wx = 1u;
+    context.plan.target.wy = 2u;
+    context.plan.target.wz = 3u;
+    context.plan.x = hold_x;
+    context.plan.y = hold_y;
     return context;
 }
 
 static void fake_release_handle(Wc3DtGestureContext *context)
 {
     if (!context->active) return;
-    if (context->target.unit) {
+    if (context->plan.target.unit) {
         g_fake_native.release_count++;
-        g_fake_native.released_handle = context->target.unit;
-        context->target.unit = 0;
+        g_fake_native.released_handle = context->plan.target.unit;
+        context->plan.target.unit = 0;
     }
-    if (context->target.ghost) {
+    if (context->plan.target.ghost) {
         g_fake_native.release_count++;
-        g_fake_native.released_ghost = context->target.ghost;
-        context->target.ghost = 0;
+        g_fake_native.released_ghost = context->plan.target.ghost;
+        context->plan.target.ghost = 0;
     }
     context->active = 0;
 }
@@ -1169,10 +1159,10 @@ static int fake_release(Wc3DtGestureContext *context)
         return 0;
     }
     g_fake_native.execute_count++;
-    g_fake_native.executed_unit = context->target.unit;
-    g_fake_native.executed_ghost = context->target.ghost;
-    g_fake_native.executed_x = context->hold_x;
-    g_fake_native.executed_y = context->hold_y;
+    g_fake_native.executed_unit = context->plan.target.unit;
+    g_fake_native.executed_ghost = context->plan.target.ghost;
+    g_fake_native.executed_x = context->plan.x;
+    g_fake_native.executed_y = context->plan.y;
     fake_release_handle(context);
     return 1;
 }
@@ -1261,7 +1251,7 @@ static void test_gesture_temporal_harness(void)
     g_fake_native.target_alive = 1;
     context = fake_deadline(0x1000u, 0x2000u, WC3_DT_CACHED_GHOST, 0,
                             0.3f, 0.7f);
-    context.target.ghost = 0x5000u;
+    context.plan.target.ghost = 0x5000u;
     assert(fake_release(&context) == 1);
     assert(g_fake_native.execute_count == 1);
     assert(g_fake_native.executed_unit == 0);
@@ -1313,22 +1303,16 @@ static void test_gesture_context(void)
     context.pointer = 2;
     context.selection = make_selection_identity(0x1000u, 0x2000u, 3u,
                                                 0xA5A5u);
-    context.target.kind = WC3_DT_CACHED_UNIT;
-    context.target.unit = 0x3000u;
-    context.target.wx = 1u;
-    context.target.wy = 2u;
-    context.target.wz = 3u;
-    context.hold_x = 0.25f;
-    context.hold_y = 0.75f;
-    context.selection_verdict = WC3_DT_SELECTION_LOW;
-    context.target_verdict = WC3_DT_TARGET_ACCEPT_EXECUTION;
-    context.decision = wc3_dt_gesture_decision(
-        1, context.selection_verdict, context.target_verdict,
-        WC3_DT_FIELD_TARGET_UNIT);
-    assert(context.decision.selection_verdict == WC3_DT_SELECTION_LOW);
-    assert(context.decision.target_verdict ==
-           WC3_DT_TARGET_ACCEPT_EXECUTION);
-    assert(context.target.unit == 0x3000u);
+    context.plan.action = WC3_DT_ACTION_SMART_ORDER;
+    context.plan.target.kind = WC3_DT_CACHED_UNIT;
+    context.plan.target.unit = 0x3000u;
+    context.plan.target.wx = 1u;
+    context.plan.target.wy = 2u;
+    context.plan.target.wz = 3u;
+    context.plan.x = 0.25f;
+    context.plan.y = 0.75f;
+    assert(context.plan.action == WC3_DT_ACTION_SMART_ORDER);
+    assert(context.plan.target.unit == 0x3000u);
 
     /* A moved unit stays valid: the cached handle is the order recipient,
      * not the release point. */
@@ -1340,17 +1324,17 @@ static void test_gesture_context(void)
     assert(!wc3_dt_gesture_context_valid(&context, &changed, 1));
 
     /* A cached ghost is a ref-owned handle too: it must be alive at release. */
-    context.target.kind = WC3_DT_CACHED_GHOST;
-    context.target.unit = 0;
-    context.target.ghost = 0x4000u;
+    context.plan.target.kind = WC3_DT_CACHED_GHOST;
+    context.plan.target.unit = 0;
+    context.plan.target.ghost = 0x4000u;
     assert(wc3_dt_gesture_context_valid(&context, &live_again, 1));
     assert(!wc3_dt_gesture_context_valid(&context, &live_again, 0));
 
     /* A non-unit target stores only the point, so target liveness is not a
      * pointer dereference and the cached point remains executable. */
-    context.target.kind = WC3_DT_CACHED_NONUNIT_POINT;
-    context.target.unit = 0;
-    context.target.ghost = 0;
+    context.plan.target.kind = WC3_DT_CACHED_NONUNIT_POINT;
+    context.plan.target.unit = 0;
+    context.plan.target.ghost = 0;
     assert(wc3_dt_gesture_context_valid(&context, &live_again, 0));
 
     /* Cancel/drop clears active.  A second release cannot execute twice. */

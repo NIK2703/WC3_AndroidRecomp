@@ -4831,7 +4831,8 @@ def test_direct_touch_wiring() -> int:
         require_order(
             deadline,
             ("dt_resolve_target_at(", "dt_decide_target(",
-             "gesture.long_action", "context_out->decision = gesture"),
+             "gesture.long_action", "dt_action_plan_from_resolution(",
+             "&context_out->plan"),
             "long tap deadline")
         if "dt_execute_action(" in deadline:
             errors.append("long tap executes before the release")
@@ -4852,7 +4853,7 @@ def test_direct_touch_wiring() -> int:
             errors.append("cached unit-order helper missing")
         else:
             for token in ("dt_scratch_alloc()", "dt_order_unit(",
-                          "dt_scratch_free("):
+                          "dt_scratch_free(", "dt_unit_order_result("):
                 if token not in cached_unit:
                     errors.append(f"cached unit-order helper missing: {token}")
         fallback = function_body("static int dt_native_right_fallback(")
@@ -4869,22 +4870,8 @@ def test_direct_touch_wiring() -> int:
             if forbidden in executor:
                 errors.append(
                     f"plan executor re-resolves or re-decides: {forbidden}")
-    adapter = function_body("static DtOrderResult dt_execute_cached_order(")
-    if not adapter:
-        errors.append("dt_execute_cached_order adapter missing")
-    else:
-        for token in ("context->decision.long_action", "context->target",
-                      "context->hold_x", "context->hold_y",
-                      "dt_execute_plan("):
-            if token not in adapter:
-                errors.append(f"cached executor adapter missing: {token}")
-        for forbidden in ("dt_resolve_target_at(", "dt_decide_target(",
-                          "dt_pick_at_prepare(", "dt_pick_at_execute(",
-                          "dt_smart_order_at(", "dt_execute_action(",
-                          "dt_smart_decide("):
-            if forbidden in adapter:
-                errors.append(
-                    f"cached executor adapter re-resolves: {forbidden}")
+    if "static DtOrderResult dt_execute_cached_order(" in dt:
+        errors.append("cached executor adapter must not rebuild the plan")
     if "static DtOrderResult dt_long_tap_at(" in dt:
         errors.append("old re-resolving long-tap path is still present")
     release = function_body("static void dt_field_select_end(")
@@ -4893,19 +4880,37 @@ def test_direct_touch_wiring() -> int:
     else:
         require_order(
             release,
-            ("wc3_dt_gesture_context_valid(", "dt_execute_cached_order(",
+            ("wc3_dt_gesture_context_valid(", "dt_execute_plan(",
              "dt_cached_target_release("),
             "deferred release")
+        if "deferred.plan.target" not in release:
+            errors.append("deferred release does not use the cached plan target")
         for forbidden in ("dt_resolve_target_at(", "dt_decide_target(",
                           "dt_pick_at_prepare(", "dt_smart_order_at("):
             if forbidden in release:
                 errors.append(f"deferred release re-resolves: {forbidden}")
+    release_tap = function_body("static void dt_field_release_tap(")
+    if not release_tap:
+        errors.append("tap-release resolver missing")
+    else:
+        for forbidden in ("dt_ready_route(", "dt_pause_menu_active()"):
+            if forbidden in release_tap:
+                errors.append(
+                    f"tap-release resolver repeats a pump probe: {forbidden}")
+        if ("dt_field_target_tap_ready(c, ev->x, ev->y, pause_menu)"
+                not in release_tap):
+            errors.append("tap-release resolver does not use the pump pause")
+    dispatch = function_body("static void dt_dispatch(")
+    if not dispatch:
+        errors.append("dispatch definition missing")
+    elif "dt_field_release_tap(c, ctx, route, pause_menu, ev" not in dispatch:
+        errors.append("dispatch does not pass the pump state to tap release")
     if dt.count("static Wc3DtFieldTarget dt_field_target_from_kind(") != 1:
         errors.append("target-kind mapping must have one definition")
     if dt.count("static DtOrderResult dt_execute_plan(") != 1:
         errors.append("plan executor must have one definition")
-    if dt.count("static DtOrderResult dt_execute_cached_order(") != 1:
-        errors.append("cached executor adapter must have one definition")
+    if "dt_plan_allowed(c, ctx, plan)" not in executor:
+        errors.append("plan executor lost its world-order guard")
 
     # Phase 7 invariants.  A tap resolves at release and decides once.  A
     # long tap resolves and decides once at the deadline.  Both share the
@@ -5060,12 +5065,12 @@ def test_direct_touch_wiring() -> int:
     if not context:
         errors.append("Wc3DtGestureContext definition missing")
     else:
-        for field in ("decision", "selection", "target", "hold_x", "hold_y",
-                      "selection_verdict", "target_verdict", "pointer",
-                      "active"):
+        for field in ("plan", "selection", "pointer", "active"):
             if not re.search(r"\b" + field + r"\b", context.group(1)):
                 errors.append(f"gesture context lost field: {field}")
-        for field in ("priority", "answer", "object"):
+        for field in ("decision", "target", "hold_x", "hold_y",
+                      "selection_verdict", "target_verdict", "priority",
+                      "answer", "object"):
             if re.search(r"\b" + field + r"\b", context.group(1)):
                 errors.append(f"gesture context leaks stale field: {field}")
     if "static void dt_field_deferred_clear(CPU *c)" not in dt:
