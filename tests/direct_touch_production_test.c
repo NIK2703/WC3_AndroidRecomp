@@ -27,9 +27,12 @@
  * accept/refuse branch is native code.  The production gesture decision is
  * therefore checked end to end against real validator output.
  */
+#include <assert.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cpu.h"
@@ -58,6 +61,15 @@ int wc3_dt_test_execute_plan(
     CPU *c, uint32_t ui, uint32_t world, uint32_t manager, uint32_t mode,
     int action, int target_kind, uint32_t target_wx, uint32_t target_wy,
     float x, float y, uint32_t width, uint32_t height);
+float wc3_dt_test_camera_scroll_return_duration(float current, float target,
+                                                 float deg_per_raw);
+void wc3_dt_test_camera_scroll_targets(float baseline_aoa,
+                                        float baseline_rotate,
+                                        float deg_per_raw,
+                                        float total_dx_px,
+                                        float total_dy_px,
+                                        float *aoa_raw, float *rotate_raw,
+                                        int *aoa_clamped);
 
 typedef Wc3DtPriority Wc3DtSmartPriority;
 #define WC3_DT_SMART_UNKNOWN WC3_DT_PRIORITY_NONE
@@ -70,6 +82,92 @@ static Wc3DtPriority test_decide(CPU *c, uint32_t selection_id,
 {
     return wc3_dt_test_smart_decide(c, selection_id, primary, nonempty,
                                     controlled, target_unit).priority;
+}
+
+static void expect_near_float(const char *name, float got, float want,
+                              float tolerance)
+{
+    if (fabsf(got - want) > tolerance) {
+        fprintf(stderr, "FAIL: %s: got %.6f want %.6f\n", name, got, want);
+        exit(1);
+    }
+}
+
+static void test_camera_scroll_math(void)
+{
+    const float deg_per_rad = 57.2957795f;
+    float aoa = 0.0f;
+    float rotate = 0.0f;
+    int clamped = 0;
+
+    /* The stock span is inclusive and never leaves the AoA preset range. */
+    wc3_dt_test_camera_scroll_targets(304.0f, 90.0f, 1.0f, 0.0f, 0.0f,
+                                      &aoa, &rotate, &clamped);
+    expect_near_float("degree baseline aoa", aoa, 304.0f, 1e-3f);
+    expect_near_float("degree baseline rotate", rotate, 90.0f, 1e-3f);
+    assert(!clamped);
+
+    wc3_dt_test_camera_scroll_targets(304.0f, 90.0f, 1.0f, 0.0f, -1000.0f,
+                                      &aoa, &rotate, &clamped);
+    expect_near_float("aoa high clamp", aoa, 335.0f, 1e-3f);
+    assert(clamped);
+
+    wc3_dt_test_camera_scroll_targets(304.0f, 90.0f, 1.0f, 0.0f, 1000.0f,
+                                      &aoa, &rotate, &clamped);
+    expect_near_float("aoa low clamp", aoa, 304.0f, 1e-3f);
+    assert(clamped);
+
+    /* A radian field uses the same degree targets. */
+    const float baseline_aoa_rad = 304.0f / deg_per_rad;
+    wc3_dt_test_camera_scroll_targets(
+        baseline_aoa_rad, 90.0f / deg_per_rad, deg_per_rad, 1000.0f, 0.0f,
+        &aoa, &rotate, &clamped);
+    expect_near_float("radian baseline aoa", aoa * deg_per_rad, 304.0f,
+                      0.01f);
+    /* Current tuning is 0.15 deg/px on both axes (the plan's 0.12 baseline
+     * was raised after device feel testing). */
+    expect_near_float("radian rotate", rotate * deg_per_rad, 240.0f, 0.01f);
+    assert(!clamped);
+
+    /* Crossing 0/360 keeps the equivalent angle in the native range. */
+    wc3_dt_test_camera_scroll_targets(
+        baseline_aoa_rad, 350.0f / deg_per_rad, deg_per_rad,
+        200.0f, 0.0f, &aoa, &rotate, &clamped);
+    expect_near_float("rotate seam", rotate * deg_per_rad, 20.0f, 0.01f);
+
+    /* A pure axis changes only its own target. */
+    wc3_dt_test_camera_scroll_targets(
+        baseline_aoa_rad, 90.0f / deg_per_rad, deg_per_rad,
+        0.0f, -100.0f, &aoa, &rotate, &clamped);
+    expect_near_float("vertical keeps rotate", rotate * deg_per_rad, 90.0f,
+                      0.01f);
+    expect_near_float("vertical aoa", aoa * deg_per_rad, 319.0f, 0.01f);
+    wc3_dt_test_camera_scroll_targets(
+        baseline_aoa_rad, 90.0f / deg_per_rad, deg_per_rad,
+        100.0f, 0.0f, &aoa, &rotate, &clamped);
+    expect_near_float("horizontal keeps aoa", aoa * deg_per_rad, 304.0f,
+                      0.01f);
+
+    expect_near_float("return min",
+                      wc3_dt_test_camera_scroll_return_duration(
+                          90.0f / deg_per_rad, 100.0f / deg_per_rad,
+                          deg_per_rad),
+                      0.12f, 1e-4f);
+    expect_near_float("return nominal",
+                      wc3_dt_test_camera_scroll_return_duration(
+                          90.0f / deg_per_rad, 180.0f / deg_per_rad,
+                          deg_per_rad),
+                      0.5f, 1e-4f);
+    expect_near_float("return max",
+                      wc3_dt_test_camera_scroll_return_duration(
+                          90.0f / deg_per_rad, 260.0f / deg_per_rad,
+                          deg_per_rad),
+                      0.6f, 1e-4f);
+    expect_near_float("return short way",
+                      wc3_dt_test_camera_scroll_return_duration(
+                          350.0f / deg_per_rad, 90.0f / deg_per_rad,
+                          deg_per_rad),
+                      100.0f / 180.0f, 1e-4f);
 }
 
 /* Production dependencies that the host test replaces. */
@@ -2656,6 +2754,8 @@ static void scenario_attack_marker_not_called_for_smart_ground(void)
 
 int main(void)
 {
+    test_camera_scroll_math();
+
     const int init = dt_lifted_guest_init();
     if (init != 0) {
         printf("direct_touch_production: SKIP guest window unavailable\n");

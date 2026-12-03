@@ -150,6 +150,11 @@ static void *g_direct_touch_haptic_user;
 /* Legacy profile default; direct_touch_configure() replaces it with the
  * authored gestureLongPressHaptic value. */
 static int g_direct_touch_haptic_effect = 3;
+/* 1 = semantic direct camera, 0 = legacy Sd2 key pulses.  -1 means "read the
+ * WC3_CAMERA_SCROLL_DIRECT environment override once"; the public setter can
+ * still change it at runtime.  Keeping this outside Wc3DirectTouch lets a
+ * resize reapply the same mode without losing an explicit choice. */
+static int g_camera_scroll_direct = -1;
 static Wc3DirectTouch g_direct_touch;
 static DirectOwner g_direct_owners[DIRECT_OWNER_SLOTS];
 
@@ -1183,6 +1188,15 @@ static void direct_camera_key_action(int keycode, int down, void *user) {
     emit_actions(&result);
 }
 
+static int camera_scroll_direct_mode(void) {
+    if (g_camera_scroll_direct < 0) {
+        g_camera_scroll_direct = 1;
+        const char *env = getenv("WC3_CAMERA_SCROLL_DIRECT");
+        if (env && *env) g_camera_scroll_direct = atoi(env) != 0;
+    }
+    return g_camera_scroll_direct;
+}
+
 static void direct_touch_configure(int width, int height,
                                    const ProfileData *profile) {
     /* The battlefield gestures mirror the authored legacy profile: one drag
@@ -1243,14 +1257,30 @@ static void direct_touch_configure(int width, int height,
             profile->gesture_settings.scroll_hold_h[PROFILE_SCROLL_SLOT_SD2]
             ? 1u : 0u;
     }
+    /* The authored profile has no pair-distance/window controls.  0 selects
+     * the recognizer's 35%-of-short-side radius; 300 ms is the pair window,
+     * further capped by the two contacts' own long-press deadlines. */
+    camera.pair_max_px = 0.0f;
+    camera.pair_window_ms = 300u;
     WC3_CTRL_LOG("dt camera-scroll keys=%d,%d,%d,%d step=%.1f hold=%.1f "
-                 "hold_v=%d hold_h=%d",
+                 "hold_v=%d hold_h=%d direct=%d",
                  camera.up_keycode, camera.down_keycode,
                  camera.left_keycode, camera.right_keycode,
                  camera.step_px, camera.hold_step_px,
-                 (int)camera.hold_vertical, (int)camera.hold_horizontal);
+                 (int)camera.hold_vertical, (int)camera.hold_horizontal,
+                 camera_scroll_direct_mode());
     wc3_direct_touch_set_camera_scroll(&g_direct_touch, &camera,
                                        direct_camera_key_action, NULL);
+    wc3_direct_touch_set_camera_scroll_direct(
+        &g_direct_touch, camera_scroll_direct_mode());
+}
+
+void controls_set_camera_scroll_direct(bool direct) {
+    g_camera_scroll_direct = direct ? 1 : 0;
+    if (g_initialized) {
+        wc3_direct_touch_set_camera_scroll_direct(&g_direct_touch,
+                                                  g_camera_scroll_direct);
+    }
 }
 
 void controls_set_direct_touch_haptic_sink(Wc3DirectTouchHapticSink sink,

@@ -54,6 +54,14 @@ void controls_set_direct_touch_enabled(bool enabled);
 void controls_set_direct_touch_sink(Wc3DirectTouchSink sink, void *user);
 
 /*
+ * Select the two-finger camera implementation.  true (default) publishes the
+ * semantic FIELD_CAMERA events and drives the native camera fields; false
+ * restores the legacy Sd2 key-pulse fallback.  The choice survives resize and
+ * can also be seeded once from WC3_CAMERA_SCROLL_DIRECT=0/1.
+ */
+void controls_set_camera_scroll_direct(bool direct);
+
+/*
  * Legacy long-press haptic for the battlefield.  The direct recognizer runs
  * on the input thread and cannot call the guest, so it delivers the haptic
  * directly through this sink when the profile's gesture long-press timer

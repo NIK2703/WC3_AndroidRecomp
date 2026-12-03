@@ -593,6 +593,161 @@ static void test_camera_scroll_pair_gate_close_and_fast(void)
     assert(g_camera_key_count == 0);
 }
 
+static void test_camera_scroll_pair_ignores_nonfield_contacts(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(120);
+    events_clear();
+
+    /* A raw NATIVE contact is alive, but it is not an eligible FIELD partner
+     * and must not prevent the two field fingers from pairing. */
+    wc3_direct_touch_down_route(&dt, 70, 100.0f, 100.0f, 1000,
+                                WC3_DIRECT_TOUCH_ROUTE_NATIVE);
+    wc3_direct_touch_down(&dt, 71, 500.0f, 600.0f, 1010);
+    wc3_direct_touch_down(&dt, 72, 540.0f, 600.0f, 1020);
+
+    assert(wc3_direct_touch_active_count(&dt) == 3);
+    assert(wc3_direct_touch_contact_role(&dt, 71) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(wc3_direct_touch_contact_role(&dt, 72) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(g_event_count == 1);
+    expect_camera_scroll_event(0, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    wc3_direct_touch_reset(&dt);
+
+    /* The portrait follow owns its pointer and is not a pair partner either. */
+    events_clear();
+    wc3_direct_touch_down_route(&dt, 73, 100.0f, 100.0f, 2000,
+                                WC3_DIRECT_TOUCH_ROUTE_PORTRAIT);
+    wc3_direct_touch_down(&dt, 74, 500.0f, 600.0f, 2010);
+    wc3_direct_touch_down(&dt, 75, 540.0f, 600.0f, 2020);
+
+    assert(wc3_direct_touch_active_count(&dt) == 3);
+    assert(wc3_direct_touch_contact_role(&dt, 73) == WC3_DT_CONTACT_ACTION);
+    assert(wc3_direct_touch_contact_role(&dt, 74) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(wc3_direct_touch_contact_role(&dt, 75) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(g_event_count == 2);
+    assert(g_events[0].kind == WC3_DIRECT_TOUCH_FOLLOW_START);
+    expect_camera_scroll_event(1, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    wc3_direct_touch_reset(&dt);
+}
+
+static void test_camera_scroll_pair_ignores_action_contact(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(120);
+    events_clear();
+
+    /* The first finger is already an ACTION selection.  The next two field
+     * fingers are still an unassigned pair. */
+    wc3_direct_touch_down(&dt, 76, 100.0f, 100.0f, 1000);
+    assert(wc3_direct_touch_tick(&dt, 1121) == 1);
+    assert(wc3_direct_touch_contact_role(&dt, 76) ==
+           WC3_DT_CONTACT_ACTION);
+    events_clear();
+
+    wc3_direct_touch_down(&dt, 77, 500.0f, 600.0f, 1130);
+    wc3_direct_touch_down(&dt, 78, 540.0f, 600.0f, 1140);
+
+    assert(wc3_direct_touch_contact_role(&dt, 76) ==
+           WC3_DT_CONTACT_ACTION);
+    assert(wc3_direct_touch_contact_role(&dt, 77) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(wc3_direct_touch_contact_role(&dt, 78) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(g_event_count == 1);
+    expect_camera_scroll_event(0, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    wc3_direct_touch_reset(&dt);
+}
+
+static void test_camera_scroll_three_eligible_is_ambiguous(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(500);
+    events_clear();
+
+    /* The first two are too far apart to pair, so both stay eligible.  A
+     * third finger close to one of them must not guess a partner. */
+    wc3_direct_touch_down(&dt, 79, 100.0f, 100.0f, 0);
+    wc3_direct_touch_down(&dt, 80, 500.0f, 500.0f, 10);
+    wc3_direct_touch_down(&dt, 81, 140.0f, 100.0f, 20);
+
+    assert(wc3_direct_touch_contact_role(&dt, 79) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(wc3_direct_touch_contact_role(&dt, 80) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(wc3_direct_touch_contact_role(&dt, 81) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(g_event_count == 0);
+    wc3_direct_touch_reset(&dt);
+}
+
+static void test_camera_scroll_resize_ends_pair(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(120);
+    events_clear();
+
+    wc3_direct_touch_down(&dt, 82, 500.0f, 600.0f, 1000);
+    wc3_direct_touch_down(&dt, 83, 540.0f, 600.0f, 1010);
+    assert(g_event_count == 1);
+
+    wc3_direct_touch_set_size(&dt, 900.0f, 1000.0f);
+    assert(g_event_count == 2);
+    expect_camera_scroll_event(1, WC3_DIRECT_TOUCH_FIELD_CAMERA_END);
+
+    /* The pointers still finish normally, but the pair is already closed. */
+    wc3_direct_touch_up(&dt, 83, 540.0f, 600.0f, 1050);
+    wc3_direct_touch_up(&dt, 82, 500.0f, 600.0f, 1060);
+    assert(g_event_count == 2);
+}
+
+static void test_camera_scroll_direct_without_sd2_keys(void)
+{
+    Wc3DirectTouch dt = make_recognizer();
+    Wc3DirectTouchCameraScrollConfig config;
+    memset(&config, 0, sizeof(config));
+    config.pair_max_px = 100.0f;
+    config.pair_window_ms = 300;
+    wc3_direct_touch_set_camera_scroll(&dt, &config, NULL, NULL);
+    events_clear();
+
+    /* Direct mode is an event producer: the authored Sd2 keycodes are not a
+     * prerequisite.  Only the sink is. */
+    wc3_direct_touch_down(&dt, 0, 500.0f, 600.0f, 1000);
+    wc3_direct_touch_down(&dt, 1, 540.0f, 600.0f, 1010);
+    assert(wc3_direct_touch_contact_role(&dt, 0) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(wc3_direct_touch_contact_role(&dt, 1) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(g_event_count == 1);
+    expect_camera_scroll_event(0, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    wc3_direct_touch_reset(&dt);
+
+    /* Switching to the key-pulse fallback without a key callback disables
+     * the pair instead of consuming two FIELD contacts silently. */
+    wc3_direct_touch_set_camera_scroll_direct(&dt, 0);
+    events_clear();
+    wc3_direct_touch_down(&dt, 2, 500.0f, 600.0f, 2000);
+    wc3_direct_touch_down(&dt, 3, 540.0f, 600.0f, 2010);
+    assert(wc3_direct_touch_contact_role(&dt, 2) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(wc3_direct_touch_contact_role(&dt, 3) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(g_event_count == 0);
+    wc3_direct_touch_reset(&dt);
+
+    /* And back to direct. */
+    wc3_direct_touch_set_camera_scroll_direct(&dt, 1);
+    events_clear();
+    wc3_direct_touch_down(&dt, 4, 500.0f, 600.0f, 3000);
+    wc3_direct_touch_down(&dt, 5, 540.0f, 600.0f, 3010);
+    assert(wc3_direct_touch_contact_role(&dt, 4) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(wc3_direct_touch_contact_role(&dt, 5) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(g_event_count == 1);
+    wc3_direct_touch_reset(&dt);
+}
+
 static void test_camera_scroll_far_keeps_two_finger_pan(void)
 {
     Wc3DirectTouch dt = make_camera_recognizer(120);
@@ -953,7 +1108,7 @@ static void test_camera_scroll_pair_does_not_arm_hold(void)
 static void test_camera_scroll_legacy_key_fallback(void)
 {
     Wc3DirectTouch dt = make_camera_recognizer(120);
-    dt.camera_scroll_direct = 0;
+    wc3_direct_touch_set_camera_scroll_direct(&dt, 0);
     events_clear();
 
     wc3_direct_touch_down(&dt, 110, 500.0f, 600.0f, 7100);
@@ -2915,6 +3070,11 @@ int main(void)
     test_reset_releases_field_drag();
     test_two_finger_camera_and_action();
     test_camera_scroll_pair_gate_close_and_fast();
+    test_camera_scroll_pair_ignores_nonfield_contacts();
+    test_camera_scroll_pair_ignores_action_contact();
+    test_camera_scroll_three_eligible_is_ambiguous();
+    test_camera_scroll_resize_ends_pair();
+    test_camera_scroll_direct_without_sd2_keys();
     test_camera_scroll_far_keeps_two_finger_pan();
     test_camera_scroll_default_pair_radius();
     test_camera_scroll_late_second_keeps_pending();

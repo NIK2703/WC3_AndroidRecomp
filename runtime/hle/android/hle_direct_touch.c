@@ -354,6 +354,10 @@
 #define DT_CAMERA_SCROLL_RETURN_DEG_PER_SEC 180.0f
 #define DT_CAMERA_SCROLL_RETURN_MIN_SEC 0.12f
 #define DT_CAMERA_SCROLL_RETURN_MAX_SEC 0.60f
+/* A lost FIELD_CAMERA_END leaves the pair state active with no further
+ * writes.  The backstop is deliberately much longer than a normal hold so a
+ * stationary two-finger gesture is not mistaken for a dropped release. */
+#define DT_CAMERA_SCROLL_EVENT_TIMEOUT_MS 2000u
 /* The raw angle fields are normally radians, but calibrate from the captured
  * AoA so a degree-valued field (baseline near 304 rather than 5.3) keeps the
  * same degree-based limits and sensitivity. */
@@ -361,9 +365,9 @@
 #define DT_CAMERA_SCROLL_DEG_FIELD_THRESHOLD 10.0f
 /* Centroid pixels to degrees.  Both axes use the same scale so a diagonal
  * two-finger drag changes tilt and heading by the same angular amount.  A
- * 300 px drag spans 36 degrees, enough to cover the 31-degree stock tilt
+ * 300 px drag spans 45 degrees, enough to cover the 31-degree stock tilt
  * span while keeping small corrections controllable. */
-#define DT_CAMERA_SCROLL_DEG_PER_PX 0.12f
+#define DT_CAMERA_SCROLL_DEG_PER_PX 0.15f
 /* Cursor-free camera drag.  CSimpleMessageFrame at CGameUI+0x250 owns the
  * native drag state; CDragScrollManager at +0x24C only provides the +0xA0
  * gate.  0x6F391170 captures projection/target, 0x6F390DE0 clears +0x84, and
@@ -754,9 +758,14 @@ typedef struct {
     uint8_t  pending;
     uint8_t  closing;
     uint8_t  baseline_valid;
+    uint8_t  aoa_applied;
+    uint8_t  rotate_applied;
     uint32_t gesture_id;
     uint32_t ui;
     uint32_t camera;
+    uint32_t width;            /* surface size captured at BEGIN */
+    uint32_t height;
+    uint64_t last_event_ms;    /* last BEGIN/MOVE/END, lost-END backstop */
     float    last_x;           /* surface-normalised last applied centroid */
     float    last_y;
     float    pending_x;        /* surface-normalised latest MOVE */
@@ -766,9 +775,25 @@ typedef struct {
     float    baseline_aoa;     /* raw field units captured at BEGIN */
     float    baseline_rotate;  /* raw field units captured at BEGIN */
     float    deg_per_raw;      /* calibration from the baseline AoA */
+    float    applied_aoa_raw;  /* last absolute value written */
+    float    applied_rotate_raw;
 } Wc3CameraScroll;
 
 static Wc3CameraScroll g_camera_scroll;
+
+/* A release glide outlives the gesture state: dt_camera_scroll_reset() clears
+ * the fingers, but the native rotation transition keeps running.  Keep its
+ * owner here so pause, map change, a dropped END or a new BEGIN can cancel or
+ * finish it explicitly.  Reset must not memset this structure. */
+typedef struct {
+    uint8_t  active;
+    uint32_t camera;
+    uint32_t ui;
+    float    target_rotate;
+    float    deg_per_raw;
+} Wc3CameraScrollGlide;
+
+static Wc3CameraScrollGlide g_camera_scroll_glide;
 
 /* A battlefield drag that starts while target/placement/transient owns the
  * world.  The recognizer still sees the physical FIELD gesture, but the
@@ -3027,7 +3052,12 @@ static int dt_pause_menu_active(void)
  * must tear down every game-owned gesture before any menu event is drained. */
 static void dt_camera_pan_reset(void);
 static void dt_camera_scroll_reset(void);
+static int dt_camera_scroll_camera_live(CPU *c, uint32_t camera, uint32_t ui);
+static void dt_camera_scroll_cancel_glide(CPU *c, int snap);
+static void dt_camera_scroll_finish(CPU *c, int smooth);
 static void dt_camera_scroll_restore_rotation(CPU *c, int smooth);
+static void dt_camera_scroll_flush(CPU *c, const DtContext *ctx,
+                                   uint32_t width, uint32_t height);
 static void dt_field_reset(CPU *c);
 static void dt_grid_reset(void);
 static void dt_inventory_reset(void);
@@ -8074,7 +8104,17 @@ static void dt_camera_pan_apply(CPU *c, const DtContext *ctx,
 
 static void dt_camera_scroll_reset(void)
 {
+    /* The release glide is deliberately outside this structure.  A normal
+     * END resets the finger state while the native rotation transition is
+     * still running; dt_camera_scroll_cancel_glide() owns that lifetime. */
     memset(&g_camera_scroll, 0, sizeof g_camera_scroll);
+}
+
+static uint32_t dt_camera_scroll_field_offset(uint32_t field_id)
+{
+    if (field_id == DT_CAMERA_ROTATE_FIELD_ID) return DT_CAMERA_ROTATE_OFFSET;
+    if (field_id == DT_CAMERA_AOA_FIELD_ID) return DT_CAMERA_AOA_OFFSET;
+    return 0u;
 }
 
 static int dt_camera_scroll_field_ready(uint32_t field)
@@ -8113,16 +8153,38 @@ static int dt_camera_scroll_field_set(CPU *c, uint32_t field, float value)
     return 1;
 }
 
-/* Stop any glide that is still running for this camera.  The direct gesture
- * reads the live rotation as its new baseline, so an old release animation
- * must not keep writing the field underneath it. */
-static void dt_camera_scroll_cancel_rotation(CPU *c, uint32_t camera)
+/* Stop a native transition on one camera field. */
+static void dt_camera_scroll_cancel_field(CPU *c, uint32_t camera,
+                                          uint32_t field_id)
 {
-    if (!c || !camera) return;
-    if (!dt_camera_scroll_field_ready(camera + DT_CAMERA_ROTATE_OFFSET))
-        return;
-    const uint32_t args[1] = { DT_CAMERA_ROTATE_FIELD_ID };
+    const uint32_t offset = dt_camera_scroll_field_offset(field_id);
+    if (!c || !camera || !offset) return;
+    if (!dt_camera_scroll_field_ready(camera + offset)) return;
+    const uint32_t args[1] = { field_id };
     (void)dt_call_thiscall(c, camera, DT_FN_CAMERA_FIELD_CANCEL, 1, args);
+}
+
+/* Stop the release glide recorded by dt_camera_scroll_restore_rotation().
+ * `snap` writes the stock heading immediately; pause/stale paths use it when
+ * the camera is still live but the animation must not continue under a menu.
+ * A new gesture and a map teardown cancel without snapping so the next
+ * baseline is the heading the player actually sees. */
+static void dt_camera_scroll_cancel_glide(CPU *c, int snap)
+{
+    if (!g_camera_scroll_glide.active) return;
+    const uint32_t camera = g_camera_scroll_glide.camera;
+    const uint32_t ui = g_camera_scroll_glide.ui;
+    const float target = g_camera_scroll_glide.target_rotate;
+    if (dt_camera_scroll_camera_live(c, camera, ui)) {
+        dt_camera_scroll_cancel_field(c, camera, DT_CAMERA_ROTATE_FIELD_ID);
+        if (snap && isfinite(target) &&
+            dt_camera_scroll_field_set(
+                c, camera + DT_CAMERA_ROTATE_OFFSET, target)) {
+            dt_trace("camera-scroll-glide-snap", dt_bits(target), camera);
+        }
+    }
+    dt_trace("camera-scroll-glide-cancel", camera, (uint32_t)(snap != 0));
+    memset(&g_camera_scroll_glide, 0, sizeof g_camera_scroll_glide);
 }
 
 /* Absolute field write with a native transition duration.  This is the same
@@ -8136,13 +8198,8 @@ static int dt_camera_scroll_field_set_duration(CPU *c, uint32_t camera,
         duration <= 0.0f) {
         return 0;
     }
-    uint32_t offset;
-    if (field_id == DT_CAMERA_ROTATE_FIELD_ID)
-        offset = DT_CAMERA_ROTATE_OFFSET;
-    else if (field_id == DT_CAMERA_AOA_FIELD_ID)
-        offset = DT_CAMERA_AOA_OFFSET;
-    else
-        return 0;
+    const uint32_t offset = dt_camera_scroll_field_offset(field_id);
+    if (!offset) return 0;
     if (!dt_camera_scroll_field_ready(camera + offset)) return 0;
     const uint32_t args[4] = {
         field_id, dt_bits(value), dt_bits(duration), 0u
@@ -8169,20 +8226,74 @@ static float dt_camera_scroll_return_duration(float current, float target,
     return duration;
 }
 
+/* Absolute targets from the captured baseline, expressed in degrees so the
+ * native preset span is the reference.  The original camera's zoom presets
+ * only span AoA 304..335, so the tilt stops at the same two ends and stays
+ * there when the fingers lift.  A custom camera whose baseline is outside
+ * that span keeps its own position as an extra endpoint instead of jumping on
+ * the first move. */
+typedef struct {
+    float aoa_raw;
+    float rotate_raw;
+    uint8_t aoa_clamped;
+} Wc3CameraScrollTarget;
+
+static Wc3CameraScrollTarget dt_camera_scroll_compute_targets(
+    float baseline_aoa_raw, float baseline_rotate_raw, float deg_per_raw,
+    float total_dx_px, float total_dy_px)
+{
+    Wc3CameraScrollTarget out;
+    memset(&out, 0, sizeof out);
+    if (!(deg_per_raw > 0.0f) || !isfinite(deg_per_raw))
+        deg_per_raw = DT_CAMERA_SCROLL_DEG_PER_RAD;
+
+    const float baseline_aoa_deg = baseline_aoa_raw * deg_per_raw;
+    float lo_deg = DT_CAMERA_SCROLL_AOA_MIN_DEG;
+    float hi_deg = DT_CAMERA_SCROLL_AOA_MAX_DEG;
+    if (baseline_aoa_deg < lo_deg) lo_deg = baseline_aoa_deg;
+    if (baseline_aoa_deg > hi_deg) hi_deg = baseline_aoa_deg;
+
+    const float raw_aoa_deg = baseline_aoa_deg +
+        (-total_dy_px) * DT_CAMERA_SCROLL_DEG_PER_PX;
+    float target_aoa_deg = raw_aoa_deg;
+    if (target_aoa_deg < lo_deg) target_aoa_deg = lo_deg;
+    if (target_aoa_deg > hi_deg) target_aoa_deg = hi_deg;
+    out.aoa_clamped = target_aoa_deg != raw_aoa_deg;
+    out.aoa_raw = target_aoa_deg / deg_per_raw;
+
+    float target_rotate = baseline_rotate_raw +
+        (total_dx_px * DT_CAMERA_SCROLL_DEG_PER_PX) / deg_per_raw;
+    /* Keep the target in the native angle range; equivalent orientations
+     * differ by a full turn. */
+    const float turn_raw = 360.0f / deg_per_raw;
+    if (isfinite(turn_raw) && turn_raw > 0.0f) {
+        target_rotate = fmodf(target_rotate, turn_raw);
+        if (target_rotate < 0.0f) target_rotate += turn_raw;
+    }
+    out.rotate_raw = target_rotate;
+    return out;
+}
+
 /* Capture the two angle fields before the first centroid travel is applied.
  * The field getter reports the raw radians stored by the native camera, which
  * is also what the field setter consumes. */
 static int dt_camera_scroll_capture(CPU *c, uint32_t camera, uint32_t ui)
 {
     g_camera_scroll.baseline_valid = 0;
+    g_camera_scroll.aoa_applied = 0;
+    g_camera_scroll.rotate_applied = 0;
     g_camera_scroll.camera = camera;
     g_camera_scroll.ui = ui;
     if (!camera) return 0;
 
     /* A release glide from the previous gesture may still be running.  Stop
      * it before sampling the live heading so the new gesture starts from the
-     * value the player actually sees. */
-    dt_camera_scroll_cancel_rotation(c, camera);
+     * value the player actually sees.  Also cancel both fields explicitly:
+     * a native transition can exist without a glide record (for example a
+     * camera preset), and the absolute targets below must not race it. */
+    dt_camera_scroll_cancel_glide(c, 0);
+    dt_camera_scroll_cancel_field(c, camera, DT_CAMERA_AOA_FIELD_ID);
+    dt_camera_scroll_cancel_field(c, camera, DT_CAMERA_ROTATE_FIELD_ID);
 
     float aoa = 0.0f;
     float rotate = 0.0f;
@@ -8195,12 +8306,32 @@ static int dt_camera_scroll_capture(CPU *c, uint32_t camera, uint32_t ui)
     }
     g_camera_scroll.baseline_aoa = aoa;
     g_camera_scroll.baseline_rotate = rotate;
+    /* Either angle can reveal a degree-valued custom camera.  Stock rotation
+     * is 90 degrees (1.57 rad), so this also covers a degree camera whose AoA
+     * happens to sit below the ten-degree heuristic. */
+    const int degree_field =
+        fabsf(aoa) > DT_CAMERA_SCROLL_DEG_FIELD_THRESHOLD ||
+        fabsf(rotate) > DT_CAMERA_SCROLL_DEG_FIELD_THRESHOLD;
     g_camera_scroll.deg_per_raw =
-        fabsf(aoa) > DT_CAMERA_SCROLL_DEG_FIELD_THRESHOLD
-            ? 1.0f : DT_CAMERA_SCROLL_DEG_PER_RAD;
+        degree_field ? 1.0f : DT_CAMERA_SCROLL_DEG_PER_RAD;
     g_camera_scroll.baseline_valid = 1;
     dt_trace("camera-scroll-baseline", dt_bits(aoa), dt_bits(rotate));
     dt_trace("camera-scroll-units", dt_bits(g_camera_scroll.deg_per_raw), 0u);
+    return 1;
+}
+
+/* One liveness rule for apply and restore.  The captured camera must be
+ * readable; when its UI owner is still readable and still points at a camera,
+ * that camera must be the captured one.  A dead/recreated UI must not turn a
+ * live captured camera into a false conflict during the release path. */
+static int dt_camera_scroll_camera_live(CPU *c, uint32_t camera, uint32_t ui)
+{
+    if (!c || !camera) return 0;
+    if (!dt_guest_readable(camera, DT_CAMERA_READ_SIZE)) return 0;
+    if (ui && dt_guest_readable(ui, 4u)) {
+        const uint32_t live = dt_camera(ui);
+        if (live && live != camera) return 0;
+    }
     return 1;
 }
 
@@ -8212,12 +8343,14 @@ static int dt_camera_scroll_capture(CPU *c, uint32_t camera, uint32_t ui)
  * paths snap immediately because the camera or map may be going away. */
 static void dt_camera_scroll_restore_rotation(CPU *c, int smooth)
 {
-    if (!c || !g_camera_scroll.baseline_valid || !g_camera_scroll.camera)
-        return;
-    if (!dt_guest_readable(g_camera_scroll.camera, DT_CAMERA_READ_SIZE))
-        return;
-    if (g_camera_scroll.ui &&
-        dt_camera(g_camera_scroll.ui) != g_camera_scroll.camera) {
+    /* A glide from a previous release is never allowed to race this write.
+     * Smooth restore replaces it from the current visible heading; immediate
+     * restore first snaps the old target so a paused menu cannot keep moving
+     * the camera. */
+    dt_camera_scroll_cancel_glide(c, smooth ? 0 : 1);
+    if (!g_camera_scroll.baseline_valid || !g_camera_scroll.camera) return;
+    if (!dt_camera_scroll_camera_live(c, g_camera_scroll.camera,
+                                      g_camera_scroll.ui)) {
         return;
     }
     const float deg_per_raw = g_camera_scroll.deg_per_raw > 0.0f
@@ -8232,21 +8365,31 @@ static void dt_camera_scroll_restore_rotation(CPU *c, int smooth)
         if (dt_camera_scroll_field_get(
                 c, g_camera_scroll.camera + DT_CAMERA_ROTATE_OFFSET,
                 &current)) {
+            /* Releasing without horizontal travel must not start a no-op
+             * native transition; just leave the stock heading in place. */
+            if (fabsf(current - default_rotate) * deg_per_raw < 0.01f) {
+                dt_trace("camera-scroll-rotate-already", dt_bits(current), 0u);
+                return;
+            }
             const float duration = dt_camera_scroll_return_duration(
                 current, default_rotate, deg_per_raw);
             if (dt_camera_scroll_field_set_duration(
                     c, g_camera_scroll.camera, DT_CAMERA_ROTATE_FIELD_ID,
                     default_rotate, duration)) {
+                g_camera_scroll_glide.active = 1;
+                g_camera_scroll_glide.camera = g_camera_scroll.camera;
+                g_camera_scroll_glide.ui = g_camera_scroll.ui;
+                g_camera_scroll_glide.target_rotate = default_rotate;
+                g_camera_scroll_glide.deg_per_raw = deg_per_raw;
                 dt_trace("camera-scroll-rotate-glide",
                          dt_bits(default_rotate), dt_bits(duration));
                 return;
             }
         }
     }
-    /* Immediate fallback, and the pause/stale path.  Cancel first so a glide
-     * left over from the gesture cannot overwrite the snapped value on the
-     * next frame. */
-    dt_camera_scroll_cancel_rotation(c, g_camera_scroll.camera);
+    /* Immediate fallback, and the pause/stale path. */
+    dt_camera_scroll_cancel_field(c, g_camera_scroll.camera,
+                                  DT_CAMERA_ROTATE_FIELD_ID);
     if (dt_camera_scroll_field_set(
             c, g_camera_scroll.camera + DT_CAMERA_ROTATE_OFFSET,
             default_rotate)) {
@@ -8255,30 +8398,71 @@ static void dt_camera_scroll_restore_rotation(CPU *c, int smooth)
     }
 }
 
-static void dt_camera_scroll_begin(CPU *c, const DtContext *ctx,
-                                   const Wc3DirectTouchEvent *ev)
+static void dt_camera_scroll_finish(CPU *c, int smooth)
 {
+    dt_camera_scroll_restore_rotation(c, smooth);
+    dt_camera_scroll_reset();
+}
+
+static int dt_camera_scroll_begin(CPU *c, const DtContext *ctx,
+                                  const Wc3DirectTouchEvent *ev,
+                                  uint32_t width, uint32_t height)
+{
+    /* A new pair can arrive while a native click still owns the mouse queue.
+     * Do not flush or capture through the barrier; the next MOVE retries this
+     * begin with the latest centroid.  The old gesture's END stays pending
+     * and its own apply pass will finish it once the barrier clears. */
+    if (hle_android_native_button_pending()) {
+        dt_trace("camera-scroll-begin-barrier", ev->gesture_id, 0u);
+        return 0;
+    }
+
+    /* A second BEGIN can arrive in the same pump, before the previous END's
+     * pending travel was applied.  Finish the old gesture first instead of
+     * discarding its last centroid and rotation restore. */
+    if (g_camera_scroll.active)
+        dt_camera_scroll_flush(c, ctx, width, height);
+
+    if (!c || !ctx || !ctx->ui) return 0;
+    if (dt_paused(c)) {
+        dt_trace("camera-scroll-begin-paused", ev->gesture_id, 0u);
+        return 0;
+    }
+    if (!dt_call_ui_bool(c, ctx->ui, DT_FN_IN_GAME)) {
+        dt_trace("camera-scroll-begin-not-ingame", ctx->ui, 0u);
+        return 0;
+    }
+    const uint32_t camera = dt_camera(ctx->ui);
+    if (!camera) {
+        dt_trace("camera-scroll-begin-no-camera", ctx->ui, 0u);
+        return 0;
+    }
+
     dt_camera_scroll_reset();
     g_camera_scroll.active = 1;
     g_camera_scroll.gesture_id = ev->gesture_id;
+    g_camera_scroll.width = width;
+    g_camera_scroll.height = height;
     g_camera_scroll.last_x = ev->x;
     g_camera_scroll.last_y = ev->y;
-    if (c && ctx) {
-        (void)dt_camera_scroll_capture(c, dt_camera(ctx->ui), ctx->ui);
-    }
+    g_camera_scroll.last_event_ms = ev->time_ms ? ev->time_ms : dt_now_ms();
+    (void)dt_camera_scroll_capture(c, camera, ctx->ui);
+    return 1;
 }
 
 static void dt_camera_scroll_move(CPU *c, const DtContext *ctx,
-                                  const Wc3DirectTouchEvent *ev)
+                                  const Wc3DirectTouchEvent *ev,
+                                  uint32_t width, uint32_t height)
 {
     if (!g_camera_scroll.active ||
         g_camera_scroll.gesture_id != ev->gesture_id) {
-        dt_camera_scroll_begin(c, ctx, ev);
+        (void)dt_camera_scroll_begin(c, ctx, ev, width, height);
         return;
     }
     g_camera_scroll.pending = 1;
     g_camera_scroll.pending_x = ev->x;
     g_camera_scroll.pending_y = ev->y;
+    g_camera_scroll.last_event_ms = ev->time_ms ? ev->time_ms : dt_now_ms();
 }
 
 static void dt_camera_scroll_end(const Wc3DirectTouchEvent *ev)
@@ -8293,50 +8477,97 @@ static void dt_camera_scroll_end(const Wc3DirectTouchEvent *ev)
     g_camera_scroll.pending_x = ev->x;
     g_camera_scroll.pending_y = ev->y;
     g_camera_scroll.closing = 1;
+    g_camera_scroll.last_event_ms = ev->time_ms ? ev->time_ms : dt_now_ms();
 }
 
 static void dt_camera_scroll_apply(CPU *c, const DtContext *ctx,
                                    uint32_t width, uint32_t height)
 {
     if (!c || !g_camera_scroll.active) return;
+
+    /* The input barrier owns the guest mouse queue.  Leave the latest centroid
+     * pending (and defer timeout/finish writes) for the next service call
+     * instead of ordering a camera field write between a native DOWN and its
+     * matching UP. */
+    if (hle_android_native_button_pending()) return;
+
+    const uint64_t now_ms = dt_now_ms();
     if (!g_camera_scroll.pending) {
         if (g_camera_scroll.closing) {
-            dt_camera_scroll_restore_rotation(c, 1);
-            dt_camera_scroll_reset();
+            dt_camera_scroll_finish(c, 1);
+            return;
+        }
+        /* A dropped FIELD_CAMERA_END must not leave the pair latched for the
+         * rest of the match.  The timeout is long enough that a stationary
+         * two-finger hold is not mistaken for a lost release. */
+        if (g_camera_scroll.last_event_ms && now_ms &&
+            now_ms > g_camera_scroll.last_event_ms &&
+            now_ms - g_camera_scroll.last_event_ms >
+                DT_CAMERA_SCROLL_EVENT_TIMEOUT_MS) {
+            dt_trace("camera-scroll-timeout", g_camera_scroll.gesture_id, 0u);
+            dt_camera_scroll_finish(c, 0);
         }
         return;
     }
 
     const float pending_x = g_camera_scroll.pending_x;
     const float pending_y = g_camera_scroll.pending_y;
-    const float dx = (pending_x - g_camera_scroll.last_x) * (float)width;
-    const float dy = (pending_y - g_camera_scroll.last_y) * (float)height;
+    const int closing = g_camera_scroll.closing;
+
+    /* Pause and portrait/minimap conflict rebase rather than accumulate.
+     * The field targets are absolute from the baseline, so silently adding
+     * travel the player could not see would make the first post-conflict
+     * move jump.  Update last to the latest centroid and drop the delta. */
+    if (dt_paused(c)) {
+        g_camera_scroll.pending = 0;
+        g_camera_scroll.last_x = pending_x;
+        g_camera_scroll.last_y = pending_y;
+        if (closing) dt_camera_scroll_finish(c, 0);
+        return;
+    }
+    if (dt_camera_conflict_active()) {
+        dt_trace("camera-scroll-conflict", g_camera_scroll.gesture_id, 0u);
+        g_camera_scroll.pending = 0;
+        g_camera_scroll.last_x = pending_x;
+        g_camera_scroll.last_y = pending_y;
+        if (closing) dt_camera_scroll_finish(c, 0);
+        return;
+    }
+    if (!ctx) {
+        g_camera_scroll.pending = 0;
+        if (closing) dt_camera_scroll_finish(c, 0);
+        else dt_camera_scroll_reset();
+        return;
+    }
+
+    /* Scale with the surface size captured at BEGIN.  If the window rotates
+     * or resizes mid-gesture, the recognizer ends the pair, but a MOVE already
+     * queued from the old surface must still use the old dimensions. */
+    const uint32_t apply_width =
+        g_camera_scroll.width ? g_camera_scroll.width : width;
+    const uint32_t apply_height =
+        g_camera_scroll.height ? g_camera_scroll.height : height;
+    const float dx =
+        (pending_x - g_camera_scroll.last_x) * (float)apply_width;
+    const float dy =
+        (pending_y - g_camera_scroll.last_y) * (float)apply_height;
     g_camera_scroll.pending = 0;
     g_camera_scroll.last_x = pending_x;
     g_camera_scroll.last_y = pending_y;
+    if (fabsf(dx) < 0.001f && fabsf(dy) < 0.001f && !closing) return;
     g_camera_scroll.total_dx_px += dx;
     g_camera_scroll.total_dy_px += dy;
-
-    const int closing = g_camera_scroll.closing;
-    if (fabsf(dx) < 0.001f && fabsf(dy) < 0.001f && !closing) return;
-    if (dt_paused(c)) {
-        if (closing) {
-            dt_camera_scroll_restore_rotation(c, 0);
-            dt_camera_scroll_reset();
-        }
-        return;
-    }
 
     const uint32_t camera = dt_camera(ctx->ui);
     if (!camera || camera != g_camera_scroll.camera) {
         dt_trace("camera-scroll-no-camera", camera, g_camera_scroll.camera);
-        if (closing) dt_camera_scroll_restore_rotation(c, 0);
-        dt_camera_scroll_reset();
+        if (closing) dt_camera_scroll_finish(c, 0);
+        else dt_camera_scroll_reset();
         return;
     }
     if (!g_camera_scroll.baseline_valid) {
         if (!dt_camera_scroll_capture(c, camera, ctx->ui)) {
-            if (closing) dt_camera_scroll_reset();
+            if (closing) dt_camera_scroll_finish(c, 0);
             return;
         }
         /* No field has been changed yet; this move starts the new baseline. */
@@ -8344,54 +8575,59 @@ static void dt_camera_scroll_apply(CPU *c, const DtContext *ctx,
         g_camera_scroll.total_dy_px = 0.0f;
     }
 
-    /* Absolute targets from the captured baseline, expressed in degrees so
-     * the native preset span is the reference.  The original camera's zoom
-     * presets only span AoA 304..335, so the tilt stops at the same two ends
-     * and stays there when the fingers lift.  A custom camera whose baseline
-     * is outside that span keeps its own position as an extra endpoint
-     * instead of jumping on the first move. */
     const float deg_per_raw = g_camera_scroll.deg_per_raw > 0.0f
         ? g_camera_scroll.deg_per_raw : DT_CAMERA_SCROLL_DEG_PER_RAD;
-    const float baseline_aoa_deg =
-        g_camera_scroll.baseline_aoa * deg_per_raw;
-    float lo_deg = DT_CAMERA_SCROLL_AOA_MIN_DEG;
-    float hi_deg = DT_CAMERA_SCROLL_AOA_MAX_DEG;
-    if (baseline_aoa_deg < lo_deg) lo_deg = baseline_aoa_deg;
-    if (baseline_aoa_deg > hi_deg) hi_deg = baseline_aoa_deg;
-
-    const float raw_aoa_deg = baseline_aoa_deg +
-        (-g_camera_scroll.total_dy_px) * DT_CAMERA_SCROLL_DEG_PER_PX;
-    float target_aoa_deg = raw_aoa_deg;
-    if (target_aoa_deg < lo_deg) target_aoa_deg = lo_deg;
-    if (target_aoa_deg > hi_deg) target_aoa_deg = hi_deg;
-    (void)dt_camera_scroll_field_set(
-        c, camera + DT_CAMERA_AOA_OFFSET, target_aoa_deg / deg_per_raw);
-    dt_trace(target_aoa_deg != raw_aoa_deg ? "camera-scroll-tilt-stop" :
-                                             "camera-scroll-tilt",
-             dt_bits(g_camera_scroll.total_dy_px),
-             dt_bits(target_aoa_deg / deg_per_raw));
-
-    if (closing) {
-        /* Rotation is a spring: releasing the gesture returns the camera to
-         * the stock heading instead of leaving the net travel applied. */
-        dt_camera_scroll_restore_rotation(c, 1);
-        dt_camera_scroll_reset();
-        return;
+    const Wc3CameraScrollTarget target = dt_camera_scroll_compute_targets(
+        g_camera_scroll.baseline_aoa, g_camera_scroll.baseline_rotate,
+        deg_per_raw, g_camera_scroll.total_dx_px,
+        g_camera_scroll.total_dy_px);
+    if (!g_camera_scroll.aoa_applied ||
+        fabsf(target.aoa_raw - g_camera_scroll.applied_aoa_raw) > 1e-5f) {
+        if (dt_camera_scroll_field_set(
+                c, camera + DT_CAMERA_AOA_OFFSET, target.aoa_raw)) {
+            g_camera_scroll.aoa_applied = 1;
+            g_camera_scroll.applied_aoa_raw = target.aoa_raw;
+            dt_trace(target.aoa_clamped ?
+                         "camera-scroll-tilt-stop" : "camera-scroll-tilt",
+                     dt_bits(g_camera_scroll.total_dy_px),
+                     dt_bits(target.aoa_raw));
+        }
+    }
+    if (!g_camera_scroll.rotate_applied ||
+        fabsf(target.rotate_raw - g_camera_scroll.applied_rotate_raw) > 1e-5f) {
+        if (dt_camera_scroll_field_set(
+                c, camera + DT_CAMERA_ROTATE_OFFSET, target.rotate_raw)) {
+            g_camera_scroll.rotate_applied = 1;
+            g_camera_scroll.applied_rotate_raw = target.rotate_raw;
+            dt_trace("camera-scroll-rotate",
+                     dt_bits(g_camera_scroll.total_dx_px),
+                     dt_bits(target.rotate_raw));
+        }
     }
 
-    float target_rotate = g_camera_scroll.baseline_rotate +
-        (g_camera_scroll.total_dx_px * DT_CAMERA_SCROLL_DEG_PER_PX) /
-            deg_per_raw;
-    /* Keep the target in the native angle range; equivalent orientations
-     * differ by a full turn. */
-    const float turn_raw = 360.0f / deg_per_raw;
-    target_rotate = fmodf(target_rotate, turn_raw);
-    if (target_rotate <= -turn_raw) target_rotate += turn_raw;
-    if (target_rotate >= turn_raw) target_rotate -= turn_raw;
-    (void)dt_camera_scroll_field_set(
-        c, camera + DT_CAMERA_ROTATE_OFFSET, target_rotate);
-    dt_trace("camera-scroll-rotate",
-             dt_bits(g_camera_scroll.total_dx_px), dt_bits(target_rotate));
+    if (closing) {
+        /* Rotation is a spring: apply the final horizontal travel first, then
+         * release the gesture back to the stock heading. */
+        dt_camera_scroll_finish(c, 1);
+    }
+}
+
+/* Finish a gesture that is still active when the next BEGIN arrives.  The
+ * recognizer can queue END+BEGIN for two pairs in one pump; the old END's
+ * pending centroid and rotation restore must run before the new baseline is
+ * captured. */
+static void dt_camera_scroll_flush(CPU *c, const DtContext *ctx,
+                                   uint32_t width, uint32_t height)
+{
+    if (!g_camera_scroll.active) return;
+    if (!g_camera_scroll.pending) {
+        g_camera_scroll.pending = 1;
+        g_camera_scroll.pending_x = g_camera_scroll.last_x;
+        g_camera_scroll.pending_y = g_camera_scroll.last_y;
+    }
+    g_camera_scroll.closing = 1;
+    dt_camera_scroll_apply(c, ctx, width, height);
+    if (g_camera_scroll.active) dt_camera_scroll_finish(c, 1);
 }
 
 /*
@@ -9485,6 +9721,9 @@ static void dt_state_reset(DtResetPolicy policy, CPU *c)
         dt_command_target_reset();
         dt_field_reset(c);
         dt_camera_pan_reset();
+        /* The map/UI may be recycled; stop a release glide but do not write a
+         * stale camera value during teardown. */
+        dt_camera_scroll_cancel_glide(c, 0);
         dt_camera_scroll_reset();
         dt_field_click_reset();
         dt_native_release();
@@ -9492,9 +9731,10 @@ static void dt_state_reset(DtResetPolicy policy, CPU *c)
         wc3_direct_touch_clear();
         break;
     case DT_RESET_PAUSE:
-        /* The pause transition can clear the UI camera link below, so spring
-         * the rotation back while the captured camera is still live. */
-        dt_camera_scroll_restore_rotation(c, 0);
+        /* The pause transition can clear the UI camera link below, so finish
+         * the gesture and stop any release glide while the captured camera is
+         * still live.  A glide that outlived its gesture is snapped home. */
+        dt_camera_scroll_finish(c, 0);
         dt_grid_reset();
         dt_hero_reset();
         dt_inventory_reset();
@@ -9502,7 +9742,6 @@ static void dt_state_reset(DtResetPolicy policy, CPU *c)
         dt_command_target_reset();
         dt_field_reset(c);
         dt_camera_pan_reset();
-        dt_camera_scroll_reset();
         /* A field release may have armed its DOWN but not yet reached the
          * idle hover pass.  The pause entry supersedes that gesture; cancel
          * it before it can be forced into the menu or block the next tap. */
@@ -10220,10 +10459,17 @@ static void dt_dispatch(CPU *c, const DtContext *ctx,
     if (ev->owner_role == WC3_DT_OWNER_CAMERA_SCROLL) {
         switch (ev->kind) {
         case WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN:
-            dt_camera_scroll_begin(c, ctx, ev);
+            /* A camera owns the world now.  Do not leave a pending field
+             * click or a beacon press armed underneath the two-finger
+             * gesture; either could fire on release.  Disarm even if the
+             * begin is rejected, because the recognizer has already consumed
+             * both FIELD contacts and will not turn them into a tap. */
+            g_beacon.armed = 0;
+            dt_camera_pan_cancel_field_click(ev);
+            (void)dt_camera_scroll_begin(c, ctx, ev, width, height);
             break;
         case WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE:
-            dt_camera_scroll_move(c, ctx, ev);
+            dt_camera_scroll_move(c, ctx, ev, width, height);
             break;
         case WC3_DIRECT_TOUCH_FIELD_CAMERA_END:
             dt_camera_scroll_end(ev);
@@ -10474,6 +10720,7 @@ void wc3_hle_direct_touch_start(void)
     dt_command_target_reset();
     dt_field_reset(NULL);
     dt_camera_pan_reset();
+    dt_camera_scroll_cancel_glide(NULL, 0);
     dt_camera_scroll_reset();
     dt_field_click_reset();
     dt_native_release();
@@ -10525,6 +10772,7 @@ void wc3_hle_direct_touch_reset(void)
     dt_command_target_reset();
     dt_field_reset(NULL);
     dt_camera_pan_reset();
+    dt_camera_scroll_cancel_glide(NULL, 0);
     dt_camera_scroll_reset();
     dt_field_click_reset();
     dt_native_release();
@@ -10785,8 +11033,7 @@ void wc3_hle_direct_touch_service(CPU *c, uint32_t width, uint32_t height)
             if (event.owner_role == WC3_DT_OWNER_CAMERA) {
                 dt_camera_pan_reset();
             } else if (event.owner_role == WC3_DT_OWNER_CAMERA_SCROLL) {
-                dt_camera_scroll_restore_rotation(c, 0);
-                dt_camera_scroll_reset();
+                dt_camera_scroll_finish(c, 0);
             } else if (dt_is_field_drag_kind(event.kind)) {
                 dt_field_reset(c);
             } else if (dt_is_native_pointer(event.kind)) {
@@ -11033,6 +11280,31 @@ void wc3_hle_direct_touch_service(CPU *c, uint32_t width, uint32_t height)
 }
 
 #ifdef WC3_DT_TEST_HOOKS
+/* Camera-scroll math is pure; expose it so the host test can check the stock
+ * AoA clamp, the rotation wrap and the release-glide duration without a fake
+ * guest CPU. */
+float wc3_dt_test_camera_scroll_return_duration(float current, float target,
+                                                 float deg_per_raw)
+{
+    return dt_camera_scroll_return_duration(current, target, deg_per_raw);
+}
+
+void wc3_dt_test_camera_scroll_targets(float baseline_aoa,
+                                        float baseline_rotate,
+                                        float deg_per_raw,
+                                        float total_dx_px,
+                                        float total_dy_px,
+                                        float *aoa_raw, float *rotate_raw,
+                                        int *aoa_clamped)
+{
+    const Wc3CameraScrollTarget target = dt_camera_scroll_compute_targets(
+        baseline_aoa, baseline_rotate, deg_per_raw, total_dx_px,
+        total_dy_px);
+    if (aoa_raw) *aoa_raw = target.aoa_raw;
+    if (rotate_raw) *rotate_raw = target.rotate_raw;
+    if (aoa_clamped) *aoa_clamped = target.aoa_clamped != 0;
+}
+
 /*
  * Host-test entry point for the production smart-order decision.  It takes the
  * selection snapshot as plain scalars so the test does not need the private
