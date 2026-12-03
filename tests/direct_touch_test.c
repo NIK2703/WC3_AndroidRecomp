@@ -46,28 +46,6 @@ static void camera_key(int keycode, int down, void *user)
     g_camera_key_count++;
 }
 
-static void expect_camera_key(int index, int keycode, int down)
-{
-    assert(index >= 0 && index < g_camera_key_count);
-    if (g_camera_keys[index].keycode != keycode ||
-        g_camera_keys[index].down != down) {
-        fprintf(stderr, "FAIL: camera key %d: got %d/%d want %d/%d\n",
-                index, g_camera_keys[index].keycode,
-                g_camera_keys[index].down, keycode, down);
-        assert(0);
-    }
-}
-
-static int camera_key_live(int keycode)
-{
-    int live = 0;
-    for (int i = 0; i < g_camera_key_count; i++) {
-        if (g_camera_keys[i].keycode != keycode) continue;
-        live += g_camera_keys[i].down ? 1 : -1;
-    }
-    return live;
-}
-
 static void sink(const Wc3DirectTouchEvent *event, void *user)
 {
     (void)user;
@@ -110,6 +88,15 @@ static void expect_near(const char *name, float got, float want)
         fprintf(stderr, "FAIL: %s: got %.6f want %.6f\n", name, got, want);
         assert(0);
     }
+}
+
+static void expect_camera_scroll_event(int index, Wc3DirectTouchKind kind)
+{
+    assert(index >= 0 && index < g_event_count);
+    assert(g_events[index].kind == kind);
+    assert(g_events[index].owner_role == WC3_DT_OWNER_CAMERA_SCROLL);
+    assert(g_events[index].route == WC3_DIRECT_TOUCH_ROUTE_FIELD);
+    assert(g_events[index].gesture_id != 0);
 }
 
 static void test_queue(void)
@@ -583,21 +570,26 @@ static void test_camera_scroll_pair_gate_close_and_fast(void)
     assert(wc3_direct_touch_camera_pointer(&dt) == -1);
     assert(wc3_direct_touch_action_pointer(&dt) == -1);
     /* Only the first DOWN published a field hover; pairing suppresses the
-     * second one and neither contact emits a semantic event. */
+     * second one and publishes the camera-scroll BEGIN at the centroid. */
     assert(g_hover_count == 1);
-    assert(g_event_count == 0);
+    assert(g_event_count == 1);
+    expect_camera_scroll_event(0, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    expect_near("pair begin x", g_events[0].x, 0.52f);
+    expect_near("pair begin y", g_events[0].y, 0.6f);
     assert(g_camera_key_count == 0);
 
     /* A pair owns no long-press deadline. */
     assert(wc3_direct_touch_tick(&dt, 1200) == 0);
     assert(wc3_direct_touch_next_deadline_ms(&dt) == 0);
     assert(g_haptic_count == 0);
-    assert(g_event_count == 0);
+    assert(g_event_count == 1);
 
     wc3_direct_touch_up(&dt, 80, 500.0f, 600.0f, 1300);
+    assert(g_event_count == 2);
+    expect_camera_scroll_event(1, WC3_DIRECT_TOUCH_FIELD_CAMERA_END);
     wc3_direct_touch_up(&dt, 81, 540.0f, 600.0f, 1310);
     assert(wc3_direct_touch_active_count(&dt) == 0);
-    assert(g_event_count == 0);
+    assert(g_event_count == 2);
     assert(g_camera_key_count == 0);
 }
 
@@ -652,7 +644,8 @@ static void test_camera_scroll_default_pair_radius(void)
            WC3_DT_CONTACT_CAMERA_SCROLL);
     assert(wc3_direct_touch_contact_role(&dt, 87) ==
            WC3_DT_CONTACT_CAMERA_SCROLL);
-    assert(g_event_count == 0);
+    assert(g_event_count == 1);
+    expect_camera_scroll_event(0, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
     assert(g_camera_key_count == 0);
     wc3_direct_touch_reset(&dt);
 
@@ -744,138 +737,120 @@ static void test_camera_scroll_vertical_direction_and_release(void)
 
     wc3_direct_touch_down(&dt, 90, 500.0f, 600.0f, 1000);
     wc3_direct_touch_down(&dt, 91, 540.0f, 600.0f, 1010);
+    assert(g_event_count == 1);
+    expect_camera_scroll_event(0, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
     assert(g_camera_key_count == 0);
 
-    /* Move both fingers up.  The first MOVE only moves the centroid half
-     * way; the second crosses the 30 px tilt threshold.  A non-hold axis
-     * sends a complete press/release pulse, because the guest treats Page
-     * Up/Down as discrete camera notches rather than a held key. */
+    /* Every MOVE publishes the live centroid; the guest turns the net travel
+     * into tilt deltas.  The first finger moves half the centroid, the second
+     * completes it. */
     wc3_direct_touch_move(&dt, 90, 500.0f, 569.0f, 1020);
-    assert(g_camera_key_count == 0);
+    assert(g_event_count == 2);
+    expect_camera_scroll_event(1, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_near("tilt half y", g_events[1].y, 0.5845f);
     wc3_direct_touch_move(&dt, 91, 540.0f, 569.0f, 1030);
-    assert(g_camera_key_count == 2);
-    expect_camera_key(0, 117, 1);
-    expect_camera_key(1, 117, 0);
-    assert(camera_key_live(117) == 0);
+    assert(g_event_count == 3);
+    expect_camera_scroll_event(2, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_near("tilt full y", g_events[2].y, 0.569f);
 
-    /* Another threshold step in the same direction is another notch. */
+    /* More travel keeps producing moves, with no threshold or key pulse. */
     wc3_direct_touch_move(&dt, 90, 500.0f, 539.0f, 1040);
     wc3_direct_touch_move(&dt, 91, 540.0f, 539.0f, 1050);
-    assert(g_camera_key_count == 4);
-    expect_camera_key(2, 117, 1);
-    expect_camera_key(3, 117, 0);
+    assert(g_event_count == 5);
+    expect_camera_scroll_event(3, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_camera_scroll_event(4, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_near("tilt deeper y", g_events[4].y, 0.539f);
 
-    /* A direction reversal pulses the other tilt key. */
+    /* Reversal is just more centroid travel in the other direction. */
     wc3_direct_touch_move(&dt, 90, 500.0f, 661.0f, 1060);
-    assert(g_camera_key_count == 6);
-    expect_camera_key(4, 112, 1);
-    expect_camera_key(5, 112, 0);
-    assert(camera_key_live(112) == 0);
+    assert(g_event_count == 6);
+    expect_camera_scroll_event(5, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_near("tilt reverse y", g_events[5].y, 0.6f);
 
-    /* Lifting either finger ends the pair; no key is still held. */
+    /* Lifting either finger ends the pair. */
     wc3_direct_touch_up(&dt, 90, 500.0f, 661.0f, 1080);
-    assert(g_camera_key_count == 6);
+    assert(g_event_count == 7);
+    expect_camera_scroll_event(6, WC3_DIRECT_TOUCH_FIELD_CAMERA_END);
 
     /* The remaining finger is inert until its own UP. */
     wc3_direct_touch_move(&dt, 91, 540.0f, 700.0f, 1090);
     wc3_direct_touch_up(&dt, 91, 540.0f, 700.0f, 1100);
-    assert(g_camera_key_count == 6);
-    assert(g_event_count == 0);
+    assert(g_event_count == 7);
+    assert(g_camera_key_count == 0);
     assert(g_haptic_count == 0);
     assert(wc3_direct_touch_active_count(&dt) == 0);
 }
 
-static void test_camera_scroll_horizontal_hold(void)
+static void test_camera_scroll_horizontal_move(void)
 {
     Wc3DirectTouch dt = make_camera_recognizer(120);
     events_clear();
 
     wc3_direct_touch_down(&dt, 92, 500.0f, 600.0f, 2000);
     wc3_direct_touch_down(&dt, 93, 540.0f, 600.0f, 2010);
+    assert(g_event_count == 1);
 
-    /* Move both fingers right past the 30 px hold threshold. */
+    /* Each finger move publishes the new centroid, including small
+     * reversals; no hold threshold latches a key. */
     wc3_direct_touch_move(&dt, 92, 540.0f, 600.0f, 2020);
-    assert(g_camera_key_count == 0);
     wc3_direct_touch_move(&dt, 93, 580.0f, 600.0f, 2030);
-    assert(g_camera_key_count == 1);
-    expect_camera_key(0, 118, 1);
+    assert(g_event_count == 3);
+    expect_camera_scroll_event(1, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_camera_scroll_event(2, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_near("rotate right x", g_events[2].x, 0.56f);
 
-    /* Returning inside the threshold releases the rotate key. */
     wc3_direct_touch_move(&dt, 92, 510.0f, 600.0f, 2040);
-    assert(g_camera_key_count == 2);
-    expect_camera_key(1, 118, 0);
     wc3_direct_touch_move(&dt, 93, 550.0f, 600.0f, 2050);
-    assert(g_camera_key_count == 2);
+    assert(g_event_count == 5);
+    expect_near("rotate back x", g_events[4].x, 0.53f);
 
-    /* A reversal to the left presses the other rotate key. */
+    /* A reversal to the left is continuous travel too. */
     wc3_direct_touch_move(&dt, 92, 460.0f, 600.0f, 2060);
-    assert(g_camera_key_count == 2);
     wc3_direct_touch_move(&dt, 93, 460.0f, 600.0f, 2070);
-    assert(g_camera_key_count == 3);
-    expect_camera_key(2, 119, 1);
+    assert(g_event_count == 7);
+    expect_near("rotate left x", g_events[6].x, 0.46f);
 
-    /* And returning inside releases it too. */
     wc3_direct_touch_move(&dt, 92, 490.0f, 600.0f, 2080);
     wc3_direct_touch_move(&dt, 93, 500.0f, 600.0f, 2090);
-    assert(g_camera_key_count == 4);
-    expect_camera_key(3, 119, 0);
-    assert(camera_key_live(118) == 0);
-    assert(camera_key_live(119) == 0);
+    assert(g_event_count == 9);
+    expect_near("rotate settle x", g_events[8].x, 0.495f);
 
     wc3_direct_touch_up(&dt, 92, 490.0f, 600.0f, 2100);
+    assert(g_event_count == 10);
+    expect_camera_scroll_event(9, WC3_DIRECT_TOUCH_FIELD_CAMERA_END);
     wc3_direct_touch_up(&dt, 93, 500.0f, 600.0f, 2110);
-    assert(g_camera_key_count == 4);
-    assert(g_event_count == 0);
+    assert(g_event_count == 10);
+    assert(g_camera_key_count == 0);
     assert(wc3_direct_touch_active_count(&dt) == 0);
 }
 
-static void test_camera_scroll_axis_thresholds(void)
+static void test_camera_scroll_continuous_below_legacy_thresholds(void)
 {
-    /* The real profile loader supplies a normal threshold of 30 and an
-     * effective hold threshold of 100.  The vertical axis must use 30 and
-     * the horizontal hold axis must use 100, independently. */
+    /* The profile still supplies a 30 px normal threshold and a 100 px hold
+     * threshold, but the direct-camera path must not wait for either.  A
+     * sub-pixel centroid change is already published. */
     Wc3DirectTouch dt = make_camera_recognizer_thresholds(120, 30.0f, 100.0f);
     events_clear();
 
     wc3_direct_touch_down(&dt, 102, 500.0f, 600.0f, 0);
     wc3_direct_touch_down(&dt, 103, 540.0f, 600.0f, 10);
+    assert(g_event_count == 1);
 
-    wc3_direct_touch_move(&dt, 102, 500.0f, 569.0f, 20);
-    wc3_direct_touch_move(&dt, 103, 540.0f, 569.0f, 30);
-    assert(g_camera_key_count == 2);
-    expect_camera_key(0, 117, 1);
-    expect_camera_key(1, 117, 0);
-    assert(camera_key_live(117) == 0);
+    wc3_direct_touch_move(&dt, 102, 500.0f, 599.0f, 20);
+    assert(g_event_count == 2);
+    expect_camera_scroll_event(1, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_near("below-threshold tilt y", g_events[1].y, 0.5995f);
 
-    /* 40 px of horizontal centroid movement stays below the 100 px hold
-     * threshold even though it is past the 30 px vertical threshold. */
-    wc3_direct_touch_move(&dt, 102, 540.0f, 569.0f, 40);
-    wc3_direct_touch_move(&dt, 103, 580.0f, 569.0f, 50);
-    assert(g_camera_key_count == 2);
+    wc3_direct_touch_move(&dt, 103, 541.0f, 600.0f, 30);
+    assert(g_event_count == 3);
+    expect_camera_scroll_event(2, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_near("below-threshold rotate x", g_events[2].x, 0.5205f);
 
-    /* At 100 px the rotate key presses; the tilt pulse is already released. */
-    wc3_direct_touch_move(&dt, 102, 600.0f, 569.0f, 60);
-    assert(g_camera_key_count == 2);
-    wc3_direct_touch_move(&dt, 103, 640.0f, 569.0f, 70);
-    assert(g_camera_key_count == 3);
-    expect_camera_key(2, 118, 1);
-    assert(camera_key_live(117) == 0);
-
-    /* Returning inside the hold threshold releases only the rotate key. */
-    wc3_direct_touch_move(&dt, 102, 590.0f, 569.0f, 80);
-    assert(g_camera_key_count == 4);
-    expect_camera_key(3, 118, 0);
-    assert(camera_key_live(117) == 0);
-    assert(camera_key_live(118) == 0);
-
-    wc3_direct_touch_up(&dt, 102, 590.0f, 569.0f, 90);
-    assert(g_camera_key_count == 4);
-    assert(camera_key_live(117) == 0);
-    assert(camera_key_live(118) == 0);
-
-    wc3_direct_touch_up(&dt, 103, 640.0f, 569.0f, 100);
-    assert(g_camera_key_count == 4);
-    assert(g_event_count == 0);
+    wc3_direct_touch_up(&dt, 102, 500.0f, 599.0f, 40);
+    assert(g_event_count == 4);
+    expect_camera_scroll_event(3, WC3_DIRECT_TOUCH_FIELD_CAMERA_END);
+    wc3_direct_touch_up(&dt, 103, 541.0f, 600.0f, 50);
+    assert(g_camera_key_count == 0);
     assert(wc3_direct_touch_active_count(&dt) == 0);
 }
 
@@ -888,24 +863,23 @@ static void test_camera_scroll_one_finger_lift(void)
     wc3_direct_touch_down(&dt, 95, 540.0f, 600.0f, 3010);
     wc3_direct_touch_move(&dt, 94, 500.0f, 560.0f, 3020);
     wc3_direct_touch_move(&dt, 95, 540.0f, 560.0f, 3030);
-    assert(g_camera_key_count == 2);
-    expect_camera_key(0, 117, 1);
-    expect_camera_key(1, 117, 0);
+    assert(g_event_count == 3);
+    expect_camera_scroll_event(1, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_camera_scroll_event(2, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
 
     wc3_direct_touch_up(&dt, 94, 500.0f, 560.0f, 3040);
-    assert(g_camera_key_count == 2);
-    assert(camera_key_live(117) == 0);
+    assert(g_event_count == 4);
+    expect_camera_scroll_event(3, WC3_DIRECT_TOUCH_FIELD_CAMERA_END);
 
     /* The remaining finger must not turn into a tap, camera pan, or a
-     * second tilt key. */
+     * second camera-scroll gesture. */
     wc3_direct_touch_move(&dt, 95, 700.0f, 400.0f, 3050);
-    assert(g_camera_key_count == 2);
-    assert(g_event_count == 0);
+    assert(g_event_count == 4);
     assert(wc3_direct_touch_active_count(&dt) == 1);
 
     wc3_direct_touch_up(&dt, 95, 700.0f, 400.0f, 3060);
-    assert(g_camera_key_count == 2);
-    assert(g_event_count == 0);
+    assert(g_event_count == 4);
+    assert(g_camera_key_count == 0);
     assert(wc3_direct_touch_active_count(&dt) == 0);
 }
 
@@ -918,19 +892,18 @@ static void test_camera_scroll_reset_releases(void)
     wc3_direct_touch_down(&dt, 97, 540.0f, 600.0f, 4010);
     wc3_direct_touch_move(&dt, 96, 540.0f, 560.0f, 4020);
     wc3_direct_touch_move(&dt, 97, 580.0f, 560.0f, 4030);
-    assert(g_camera_key_count == 2);   /* one released tilt pulse */
-    assert(camera_key_live(117) == 0);
+    assert(g_event_count == 3);
+    expect_camera_scroll_event(1, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_camera_scroll_event(2, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
 
     wc3_direct_touch_move(&dt, 96, 640.0f, 560.0f, 4040);
     wc3_direct_touch_move(&dt, 97, 680.0f, 560.0f, 4050);
-    assert(g_camera_key_count == 3);   /* horizontal hold is latched */
-    assert(camera_key_live(118) == 1);
+    assert(g_event_count == 5);
 
     wc3_direct_touch_reset(&dt);
-    assert(g_camera_key_count == 4);
-    assert(camera_key_live(117) == 0);
-    assert(camera_key_live(118) == 0);
-    assert(g_event_count == 0);
+    assert(g_event_count == 6);
+    expect_camera_scroll_event(5, WC3_DIRECT_TOUCH_FIELD_CAMERA_END);
+    assert(g_camera_key_count == 0);
     assert(wc3_direct_touch_active_count(&dt) == 0);
     assert(wc3_direct_touch_next_deadline_ms(&dt) == 0);
 }
@@ -968,10 +941,37 @@ static void test_camera_scroll_pair_does_not_arm_hold(void)
     assert(wc3_direct_touch_tick(&dt, 6120) == 0);
     assert(wc3_direct_touch_tick(&dt, 7000) == 0);
     assert(wc3_direct_touch_next_deadline_ms(&dt) == 0);
-    assert(g_event_count == 0);
+    assert(g_event_count == 1);
+    expect_camera_scroll_event(0, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
     assert(g_haptic_count == 0);
 
     wc3_direct_touch_reset(&dt);
+    assert(g_event_count == 2);
+    expect_camera_scroll_event(1, WC3_DIRECT_TOUCH_FIELD_CAMERA_END);
+}
+
+static void test_camera_scroll_legacy_key_fallback(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(120);
+    dt.camera_scroll_direct = 0;
+    events_clear();
+
+    wc3_direct_touch_down(&dt, 110, 500.0f, 600.0f, 7100);
+    wc3_direct_touch_down(&dt, 111, 540.0f, 600.0f, 7110);
+    assert(g_event_count == 0);
+
+    /* The fallback keeps the old 30 px discrete tilt pulse. */
+    wc3_direct_touch_move(&dt, 110, 500.0f, 569.0f, 7120);
+    wc3_direct_touch_move(&dt, 111, 540.0f, 569.0f, 7130);
+    assert(g_camera_key_count == 2);
+    assert(g_camera_keys[0].keycode == 117);
+    assert(g_camera_keys[0].down == 1);
+    assert(g_camera_keys[1].keycode == 117);
+    assert(g_camera_keys[1].down == 0);
+
+    wc3_direct_touch_reset(&dt);
+    assert(g_camera_key_count == 2);
+    assert(g_event_count == 0);
 }
 
 static void test_action_first_second_finger_camera(void)
@@ -2921,12 +2921,13 @@ int main(void)
     test_camera_scroll_first_hold_wins_without_delay();
     test_camera_scroll_first_moved_blocks_pair();
     test_camera_scroll_vertical_direction_and_release();
-    test_camera_scroll_horizontal_hold();
-    test_camera_scroll_axis_thresholds();
+    test_camera_scroll_horizontal_move();
+    test_camera_scroll_continuous_below_legacy_thresholds();
     test_camera_scroll_one_finger_lift();
     test_camera_scroll_reset_releases();
     test_camera_scroll_disabled_keeps_close_two_finger_pan();
     test_camera_scroll_pair_does_not_arm_hold();
+    test_camera_scroll_legacy_key_fallback();
     test_action_first_second_finger_camera();
     test_camera_first_second_finger_tap();
     test_second_finger_joins_camera();
