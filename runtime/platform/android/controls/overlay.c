@@ -7,7 +7,7 @@
 #define WC3_OVERLAY_CIRCLE_RADIUS_MULT 3.0f
 #define WC3_OVERLAY_STROKE_MULT_DEFAULT 0.15f
 #define WC3_OVERLAY_CORNER_RADIUS_DEFAULT 0.8f
-#define WC3_OVERLAY_OVERLAY_OPACITY_DEFAULT 0.4f
+#define WC3_OVERLAY_OVERLAY_OPACITY_DEFAULT 0.3f
 
 static float clampf(float v, float lo, float hi) {
     if (v < lo) return lo;

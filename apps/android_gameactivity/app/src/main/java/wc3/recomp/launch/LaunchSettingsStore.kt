@@ -114,6 +114,9 @@ class LaunchSettingsStore(context: Context) {
                     LaunchContract.DEFAULT_OVERLAY_OPACITY_PERCENT
                 }
             },
+            showDpad = prefs.getBoolean(
+                KEY_SHOW_DPAD, LaunchContract.DEFAULT_SHOW_DPAD
+            ),
             /* There is no separate switch: two or more selected cores enable
              * the parallel paths, one core keeps them sequential.  This also
              * overrides an old preference that still contains the removed
@@ -209,6 +212,7 @@ class LaunchSettingsStore(context: Context) {
             .putInt(KEY_SELECTION_CAP, selectionCap)
             .remove(LEGACY_KEY_SELECTION_24)
             .putBoolean(KEY_HIDE_CURSOR, settings.hideCursor)
+            .putBoolean(KEY_SHOW_DPAD, settings.showDpad)
             .putBoolean(KEY_PARALLEL_EXECUTION, workerCpus.size >= 2)
             .putString(KEY_WORKER_CPUS, workerCpus.joinToString(","))
             .putBoolean(KEY_GRID_ENABLED, settings.gridEnabled)
@@ -269,6 +273,7 @@ class LaunchSettingsStore(context: Context) {
         const val LEGACY_KEY_SELECTION_24 = "selection_24"
         const val KEY_HIDE_CURSOR = "hide_cursor"
         const val KEY_OVERLAY_OPACITY_PERCENT = "overlay_opacity_percent"
+        const val KEY_SHOW_DPAD = "show_dpad"
         const val KEY_PARALLEL_EXECUTION = "parallel_execution"
         const val KEY_WORKER_CPUS = "worker_cpus"
         const val KEY_GRID_ENABLED = "grid_enabled"

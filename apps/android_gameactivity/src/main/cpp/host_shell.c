@@ -602,6 +602,9 @@ static int g_tap_click_delay_ms;
 /* Product opacity of the control overlay in percent; 0 keeps the authored
  * profile opacity for a direct diagnostic launch. */
 static int g_overlay_opacity_percent;
+/* Diagnostic default keeps the authored D-pad; the product bundle controls
+ * whether it is part of the engine layout. */
+static int g_show_dpad = 1;
 
 #define SHARED_DATA_DIR_NAME "Warcraft 3"
 
@@ -1541,7 +1544,7 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
     jint overlay_opacity_percent, jboolean grid_enabled,
     jint grid_darken_percent, jint grid_cycle_seconds, jstring present_scale,
     jstring present_mode, jint present_buffers, jstring worker_cpus,
-    jint main_cpu, jboolean direct_upload)
+    jint main_cpu, jboolean direct_upload, jboolean show_dpad)
 {
     /* JNI has no type checking between two jstring parameters.  Keep this
      * order identical to Wc3GameActivity.nativeApplyLaunchSettings: id before
@@ -1551,8 +1554,9 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
      * then
      * the grid toggle, darken percent and cycle seconds, the presentation
      * scale string, the screen present mode string plus buffering count, the
-     * comma-separated worker CPU list, the main-thread CPU, and the direct
-     * upload toggle last, or values are copied into the wrong slot. */
+     * comma-separated worker CPU list, the main-thread CPU, the direct-upload
+     * toggle, and the D-pad visibility toggle last, or values are copied into
+     * the wrong slot. */
     (void)clazz;
     /* Enable the logcat tee before the first GPU/present log of this process.
      * Those lines arrive before android_main opens the boot log, so the tee
@@ -1567,6 +1571,7 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
     g_long_press_timeout_ms = (int)long_press_timeout_ms;
     g_tap_click_delay_ms = (int)tap_click_delay_ms;
     g_overlay_opacity_percent = (int)overlay_opacity_percent;
+    g_show_dpad = show_dpad ? 1 : 0;
     /* The 24-unit selection module latches this before the first panel is
      * constructed.  "1" enables the 24-unit cap and the 8x3 panel; "0" (the
      * product default) keeps the original 12-unit cap and 6x2 panel without a
@@ -2480,6 +2485,9 @@ static void apply_initial_game_state_mode(void)
 static int overlay_input_start(int width, int height)
 {
     if (width <= 0 || height <= 0) return -1;
+    /* The D-pad toggle changes the engine element list, so it must be known
+     * before the first profile apply and before a resize reapplies it. */
+    controls_set_show_dpad(g_show_dpad != 0);
     if (atomic_load_explicit(&g_input_ready, memory_order_acquire)) {
         if (width == g_input_width && height == g_input_height) return 0;
         overlay_input_stop();

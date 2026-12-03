@@ -76,8 +76,9 @@ public class Wc3GameActivity extends GameActivity {
      * flag, the overlay opacity percent, the grid toggle, darken percent and
      * cycle seconds, the presentation scale string, the screen present mode
      * string and buffering count, the comma-separated worker CPU list, the
-     * main-thread CPU id, and finally the direct-upload toggle).  Several
-     * values are strings, so a swap compiles and fails only at runtime. */
+     * main-thread CPU id, the direct-upload toggle, and finally the D-pad
+     * visibility toggle).  Several values are strings, so a swap compiles and
+     * fails only at runtime. */
     private static native void nativeApplyLaunchSettings(
             String gameDir, int width, int height, boolean sound,
             String extraArgs, String driverId, String driverRoot,
@@ -89,7 +90,7 @@ public class Wc3GameActivity extends GameActivity {
             int overlayOpacityPercent, boolean gridEnabled,
             int gridDarkenPercent, int gridCycleSeconds, String presentScale,
             String presentMode, int presentBuffers, String workerCpus,
-            int mainCpu, boolean directUpload);
+            int mainCpu, boolean directUpload, boolean showDpad);
 
     private native void nativeSetOverlaySurface(Surface surface, int width,
                                                 int height);
@@ -420,7 +421,10 @@ public class Wc3GameActivity extends GameActivity {
                 settings.getInt(LaunchContract.KEY_MAIN_CPU, -1),
                 settings.getBoolean(
                         LaunchContract.KEY_DIRECT_UPLOAD,
-                        LaunchContract.DEFAULT_DIRECT_UPLOAD));
+                        LaunchContract.DEFAULT_DIRECT_UPLOAD),
+                settings.getBoolean(
+                        LaunchContract.KEY_SHOW_DPAD,
+                        LaunchContract.DEFAULT_SHOW_DPAD));
     }
 
     /**

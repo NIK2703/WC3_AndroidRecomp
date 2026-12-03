@@ -1179,6 +1179,52 @@ int main(int argc, char **argv)
     assert(g_direct_count == 10);
     assert(g_action_count == 0);
 
+    /* Hiding the authored D-pad removes only that element.  Long-press and
+     * gesture packages live in separate engine arrays indexed by element
+     * index, so they must be compacted with the same mapping as the
+     * TouchElement list. */
+    controls_set_show_dpad(false);
+    assert(controls_init_ex(json, 1000, 1000, false, 0, 0, 0) == 0);
+    assert(g_state.element_count == 11);
+    const TouchElement *six_hidden = find_key(15);
+    const TouchElement *shift_hidden = find_key(50);
+    assert(six_hidden && shift_hidden);
+    assert((int)(six_hidden - g_state.elements) == 5);
+    assert((int)(shift_hidden - g_state.elements) == 6);
+    assert(g_state.g_element_long_press_count[5] == 2);
+    assert(g_state.g_element_gesture_count[5] == 2);
+    assert(g_state.g_element_long_press_count[6] == 0);
+    assert(g_state.g_element_gesture_count[6] == 0);
+
+    /* A resize reapplies the profile through the non-init path; it must not
+     * reintroduce the index shift. */
+    assert(controls_resize(900, 800) == 0);
+    assert(g_state.element_count == 11);
+    six_hidden = find_key(15);
+    shift_hidden = find_key(50);
+    assert(six_hidden && shift_hidden);
+    assert((int)(six_hidden - g_state.elements) == 5);
+    assert((int)(shift_hidden - g_state.elements) == 6);
+    assert(g_state.g_element_long_press_count[5] == 2);
+    assert(g_state.g_element_gesture_count[5] == 2);
+    assert(g_state.g_element_long_press_count[6] == 0);
+    assert(g_state.g_element_gesture_count[6] == 0);
+
+    /* Re-enabling restores the authored mapping: Shift is index 7 and still
+     * has no long-press/gesture package. */
+    controls_set_show_dpad(true);
+    assert(controls_init_ex(json, 1000, 1000, false, 0, 0, 0) == 0);
+    assert(g_state.element_count == 12);
+    const TouchElement *six_shown = find_key(15);
+    const TouchElement *shift_shown = find_key(50);
+    assert(six_shown && shift_shown);
+    assert((int)(six_shown - g_state.elements) == 6);
+    assert((int)(shift_shown - g_state.elements) == 7);
+    assert(g_state.g_element_long_press_count[6] == 2);
+    assert(g_state.g_element_gesture_count[6] == 2);
+    assert(g_state.g_element_long_press_count[7] == 0);
+    assert(g_state.g_element_gesture_count[7] == 0);
+
     controls_set_direct_touch_enabled(false);
     controls_set_direct_touch_sink(NULL, NULL);
     controls_set_direct_touch_route_gate(NULL, NULL);

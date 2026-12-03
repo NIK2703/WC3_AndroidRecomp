@@ -256,6 +256,15 @@ uint32_t controls_layout_id(void);
 void controls_set_opacity_percent(int percent);
 int controls_opacity_percent(void);
 
+/*
+ * Show the authored D-pad.  false removes every D_PAD element from the
+ * engine layout, so it is neither drawn nor hit-tested.  The host sets this
+ * before the first profile apply; a later resize or mode switch reuses the
+ * same value.  true is the diagnostic default.
+ */
+void controls_set_show_dpad(bool show);
+bool controls_show_dpad(void);
+
 /* Rebuild the current layout at a new size.  Returns 0 on success. */
 int controls_resize(int width, int height);
 

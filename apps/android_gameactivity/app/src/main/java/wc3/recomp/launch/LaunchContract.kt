@@ -36,6 +36,7 @@ object LaunchContract {
     const val KEY_SELECTION_CAP = "selection_cap"
     const val KEY_HIDE_CURSOR = "hide_cursor"
     const val KEY_OVERLAY_OPACITY_PERCENT = "overlay_opacity_percent"
+    const val KEY_SHOW_DPAD = "show_dpad"
     /* Derived from the selected CPU cores: two or more cores enable the
      * deterministic parallel guest paths for the next launch. */
     const val KEY_PARALLEL_EXECUTION = "parallel_execution"
@@ -80,17 +81,22 @@ object LaunchContract {
         else -> DEFAULT_SELECTION_CAP
     }
 
-    /* The guest draws its own CCursorFrame sprite.  Off keeps the original
-     * behavior; on skips that render without changing touch input. */
-    const val DEFAULT_HIDE_CURSOR = false
+    /* The guest draws its own CCursorFrame sprite.  The product default skips
+     * that render; touch input is unchanged. */
+    const val DEFAULT_HIDE_CURSOR = true
 
     /* Opacity of the on-screen control overlay, in percent of the alpha
      * channel.  10 is nearly invisible, 50 is half solid; the value replaces
      * the authored per-element opacity of the .icp profile.  The native
      * controls layer clamps the same range. */
-    const val DEFAULT_OVERLAY_OPACITY_PERCENT = 40
+    const val DEFAULT_OVERLAY_OPACITY_PERCENT = 30
     const val MIN_OVERLAY_OPACITY_PERCENT = 10
     const val MAX_OVERLAY_OPACITY_PERCENT = 50
+
+    /* The authored profile's D-pad.  The product default keeps it visible;
+     * hiding it removes both the visual and its touch region for the next
+     * launch. */
+    const val DEFAULT_SHOW_DPAD = true
 
     /* Half-resolution grid presentation: one pixel of every 2x2 screen cell
      * stays untouched and the other three are dimmed by the darken percent.

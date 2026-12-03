@@ -39,6 +39,7 @@
     <string name="launch_gesture_delay_value">%1$d мс</string>
     <string name="launch_overlay_opacity_label">Непрозрачность элементов управления</string>
     <string name="launch_overlay_opacity_value">%1$d %%</string>
+    <string name="launch_show_dpad_label">Отображать крестовину</string>
     <string name="launch_grid_darken_label">Затемнение сетки</string>
     <string name="launch_grid_darken_value">%1$d %%</string>
     <string name="launch_grid_cycle_label">Период сдвига сетки (OLED)</string>

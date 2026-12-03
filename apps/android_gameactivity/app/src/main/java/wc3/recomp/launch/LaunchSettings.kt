@@ -49,6 +49,9 @@ data class LaunchSettings(
      * exposes 10..50; the native controls layer clamps the same range and
      * replaces the authored per-element opacity. */
     val overlayOpacityPercent: Int = LaunchContract.DEFAULT_OVERLAY_OPACITY_PERCENT,
+    /* Show the authored D-pad in the on-screen overlay.  Off removes its
+     * visual and touch region from the engine layout for the next launch. */
+    val showDpad: Boolean = LaunchContract.DEFAULT_SHOW_DPAD,
     /* Derived from workerCpus: two or more selected cores enable the
      * deterministic chunked raycast/vertex/triangle paths, one core keeps
      * every wrapper on the original sequential guest function.  There is no
@@ -168,6 +171,7 @@ data class LaunchSettings(
         )
         putBoolean(LaunchContract.KEY_HIDE_CURSOR, hideCursor)
         putInt(LaunchContract.KEY_OVERLAY_OPACITY_PERCENT, overlayOpacityPercent)
+        putBoolean(LaunchContract.KEY_SHOW_DPAD, showDpad)
         putBoolean(LaunchContract.KEY_PARALLEL_EXECUTION, effectiveParallel)
         /* One core is the sequential product path: publish no worker list,
          * so the native side cannot mistake the caller's core for a pool. */

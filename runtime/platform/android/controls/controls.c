@@ -83,6 +83,10 @@ static int g_tap_click_delay_ms;
  * 0 means "keep the authored profile opacity".
  */
 static int g_opacity_percent;
+/* The authored D-pad is part of the product layout by default.  When the
+ * setting is off, controls_apply_profile() drops D_PAD elements so the
+ * control is neither drawn nor hit-tested. */
+static bool g_show_dpad = true;
 static char g_error[256];
 static bool g_key_down[256];
 static bool g_button_down[8];
@@ -270,6 +274,14 @@ void controls_set_opacity_percent(int percent) {
 
 int controls_opacity_percent(void) {
     return g_opacity_percent;
+}
+
+void controls_set_show_dpad(bool show) {
+    g_show_dpad = show;
+}
+
+bool controls_show_dpad(void) {
+    return g_show_dpad;
 }
 
 /* A move delivered by the engine, but not yet followed by an LMB press. */
@@ -578,6 +590,37 @@ static void apply_profile_labels(const ProfileData *profile,
     }
 }
 
+/* profile_to_elements() stores the per-element long-press and gesture
+ * packages in g_state arrays indexed by the authored profile index.  Hidden
+ * D-pad removal compacts the TouchElement list, so the arrays must follow the
+ * same mapping.  Otherwise every element after the removed D-pad inherits its
+ * predecessor's long-press/gesture bindings. */
+static int compact_hidden_dpad(TouchElement *elements, int count) {
+    int kept = 0;
+    for (int i = 0; i < count; i++) {
+        if (elements[i].type == D_PAD) continue;
+        if (kept != i) {
+            elements[kept] = elements[i];
+            memcpy(g_state.g_element_long_press[kept],
+                   g_state.g_element_long_press[i],
+                   sizeof(g_state.g_element_long_press[0]));
+            memcpy(g_state.g_element_gesture[kept],
+                   g_state.g_element_gesture[i],
+                   sizeof(g_state.g_element_gesture[0]));
+            g_state.g_element_long_press_count[kept] =
+                g_state.g_element_long_press_count[i];
+            g_state.g_element_gesture_count[kept] =
+                g_state.g_element_gesture_count[i];
+        }
+        kept++;
+    }
+    for (int i = kept; i < count; i++) {
+        g_state.g_element_long_press_count[i] = 0;
+        g_state.g_element_gesture_count[i] = 0;
+    }
+    return kept;
+}
+
 static void capture_engine_transform(float *xform_x, float *xform_y,
                                      float *view_x, float *view_y) {
     *xform_x = 1.0f;
@@ -701,39 +744,56 @@ static int controls_apply_profile(const ProfileData *profile, int width,
     config->view_offset_x = view_x;
     config->view_offset_y = view_y;
 
-    /* Convert and validate before touching the live engine.  A bad profile
-     * leaves the current mode and its input state intact.  An empty element
-     * list is valid: the menu SIMPLE variant has no on-screen controls. */
+    /* Validate the authored element list before touching the live engine so a
+     * bad profile leaves the current mode and its input state intact.  An empty
+     * element list is valid: the menu SIMPLE variant has no on-screen
+     * controls. */
+    if (profile->element_count < 0 ||
+        profile->element_count > WC3_OVERLAY_MAX_ELEMENTS) {
+        set_error("profile has %d elements; overlay supports %d",
+                  profile->element_count, WC3_OVERLAY_MAX_ELEMENTS);
+        goto out;
+    }
+    int visible_count = 0;
+    for (int i = 0; i < profile->element_count; i++) {
+        ProfileElementType type = profile->elements[i].type;
+        if (type != PROFILE_ELEM_BUTTON && type != PROFILE_ELEM_DPAD) {
+            set_error("unsupported element type %u at index %d",
+                      (unsigned)type, i);
+            goto out;
+        }
+        if (g_show_dpad || type != PROFILE_ELEM_DPAD) visible_count++;
+    }
+
+    /* touch_processor_set_elements() treats count 0 as "leave the current
+     * elements alone", so an empty variant is installed through init(): it
+     * clears the previous FULL layout even without cancelling it there.  The
+     * switch and resize paths have already cancelled all input.
+     *
+     * Init must run before profile_to_elements(): the vendored initializer
+     * clears the whole processor state, including the per-element long-press
+     * and gesture arrays that profile_to_elements() fills. */
+    if (initial || visible_count == 0) {
+        touch_processor_init(config);
+    } else {
+        touch_processor_update_config(config);
+    }
+    reset_action_filter();
+
     count = profile_to_elements(profile, width, height, elements,
                                 MAX_ELEMENTS);
     if (count < 0) {
         set_error("profile element conversion failed");
         goto out;
     }
-    if (count > WC3_OVERLAY_MAX_ELEMENTS) {
-        set_error("profile has %d elements; overlay supports %d", count,
-                  WC3_OVERLAY_MAX_ELEMENTS);
-        goto out;
-    }
-    for (int i = 0; i < count; i++) {
-        if (elements[i].type != BUTTON && elements[i].type != D_PAD) {
-            set_error("unsupported element type %u at index %d",
-                      (unsigned)elements[i].type, i);
-            goto out;
-        }
-    }
     apply_profile_labels(profile, elements, count);
 
-    /* touch_processor_set_elements() treats count 0 as "leave the current
-     * elements alone", so an empty variant is installed through init(): it
-     * clears the previous FULL layout even without cancelling it there.  The
-     * switch and resize paths have already cancelled all input. */
-    if (initial || count == 0) {
-        touch_processor_init(config);
-    } else {
-        touch_processor_update_config(config);
-    }
-    reset_action_filter();
+    /* The D-pad is the only product element with a visibility switch.  Remove
+     * it after labels are resolved so the remaining elements keep their
+     * profile labels and bindings; the vendored engine then neither draws nor
+     * hit-tests the hidden control.  The per-element bindings are compacted
+     * with the same mapping. */
+    if (!g_show_dpad) count = compact_hidden_dpad(elements, count);
 
     int snap = width / 100;
     if (snap <= 0) snap = 10;

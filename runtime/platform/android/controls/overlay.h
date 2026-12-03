@@ -111,7 +111,7 @@ typedef struct {
 typedef struct {
     Wc3OverlayColor primary;        /* default: opaque white */
     Wc3OverlayColor secondary;      /* default: opaque rgb(2,119,189) */
-    float overlay_opacity;          /* default: 0.4 */
+    float overlay_opacity;          /* default: 0.3 */
     float stroke_width_multiplier;  /* default: 0.15, matching ElementRenderer */
     float corner_radius;            /* default: 0.8 */
     int fill_alpha_inactive;        /* default: 0 for this profile */

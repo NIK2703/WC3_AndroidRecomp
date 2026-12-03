@@ -77,6 +77,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
     private lateinit var longPressDelayValue: TextView
     private lateinit var overlayOpacitySlider: SeekBar
     private lateinit var overlayOpacityValue: TextView
+    private lateinit var showDpadSwitch: SwitchCompat
     private lateinit var driverStore: VulkanDriverStore
     private lateinit var driverSpinner: Spinner
     private lateinit var driverRemoveButton: Button
@@ -175,6 +176,11 @@ class LaunchSettingsActivity : AppCompatActivity() {
         )
         gestureModeOptions = listOf(
             GestureModeOption(
+                mode = GestureMode.DIRECT_TOUCH,
+                label = getString(R.string.launch_gesture_mode_direct),
+                hint = getString(R.string.launch_gesture_hint_direct)
+            ),
+            GestureModeOption(
                 mode = GestureMode.DOUBLE_TAP,
                 label = getString(R.string.launch_gesture_mode_double),
                 hint = getString(R.string.launch_gesture_hint_double)
@@ -183,11 +189,6 @@ class LaunchSettingsActivity : AppCompatActivity() {
                 mode = GestureMode.SINGLE_TAP,
                 label = getString(R.string.launch_gesture_mode_single),
                 hint = getString(R.string.launch_gesture_hint_single)
-            ),
-            GestureModeOption(
-                mode = GestureMode.DIRECT_TOUCH,
-                label = getString(R.string.launch_gesture_mode_direct),
-                hint = getString(R.string.launch_gesture_hint_direct)
             )
         )
         presentModeOptions = listOf(
@@ -322,6 +323,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
         longPressDelayValue = controlsPage.findViewById(R.id.long_press_delay_value)
         overlayOpacitySlider = controlsPage.findViewById(R.id.overlay_opacity_slider)
         overlayOpacityValue = controlsPage.findViewById(R.id.overlay_opacity_value)
+        showDpadSwitch = controlsPage.findViewById(R.id.show_dpad_switch)
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
             // libadrenotools needs Android 9; keep the system-only path and
@@ -465,6 +467,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
             settings.longPressTimeoutMs
         )
         bindOverlayOpacitySlider(settings.overlayOpacityPercent)
+        showDpadSwitch.isChecked = settings.showDpad
         rebuildDriverOptions(settings.driverId)
         updateDriverState()
 
@@ -629,6 +632,13 @@ class LaunchSettingsActivity : AppCompatActivity() {
             }
 
         hideCursorSwitch.setOnCheckedChangeListener { _, _ ->
+            if (!binding) {
+                refreshValidation()
+                saveIfValid()
+            }
+        }
+
+        showDpadSwitch.setOnCheckedChangeListener { _, _ ->
             if (!binding) {
                 refreshValidation()
                 saveIfValid()
@@ -1548,6 +1558,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
             overlayOpacityPercent = overlayOpacityFromProgress(
                 overlayOpacitySlider.progress
             ),
+            showDpad = showDpadSwitch.isChecked,
             parallelExecution = workerCpus.size >= 2,
             workerCpus = workerCpus,
             gridEnabled = resolution.grid,
