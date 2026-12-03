@@ -258,6 +258,8 @@ $compat1Patch = Join-Path $dxvkRoot 'patches\dxvk-1.10.3-wc3-d3d9.patch'
 if (-not (Test-Path $compat1Patch)) { throw "DXVK 1.10.3 compatibility patch missing: $compat1Patch" }
 $bcFix1Patch = Join-Path $dxvkRoot 'patches\dxvk-1.10.3-wc3-bc-feature.patch'
 if (-not (Test-Path $bcFix1Patch)) { throw "DXVK 1.10.3 BC feature patch missing: $bcFix1Patch" }
+$vertexInput1Patch = Join-Path $dxvkRoot 'patches\dxvk-1.10.3-vertex-input-limit.patch'
+if (-not (Test-Path $vertexInput1Patch)) { throw "DXVK 1.10.3 vertex-input limit patch missing: $vertexInput1Patch" }
 $device1 = Join-Path $dxvk1 'src\d3d9\d3d9_device.cpp'
 $device1Header = Join-Path $dxvk1 'src\d3d9\d3d9_device.h'
 $adapter1 = Join-Path $dxvk1 'src\d3d9\d3d9_adapter.cpp'
@@ -295,6 +297,16 @@ if (-not (Select-String -LiteralPath $device1 -SimpleMatch -Pattern 'enabled.cor
     -not (Select-String -LiteralPath $vkAdapter1 -SimpleMatch -Pattern 'vkCreateDevice rejected forced' -Quiet) -or
     -not (Select-String -LiteralPath $unbound1 -SimpleMatch -Pattern 'core.features.imageCubeArray' -Quiet)) {
     throw "DXVK 1.10.3 source does not contain the WC3 optional-feature fallbacks"
+}
+
+# DXVK 1.10.3 vertex-input limit.  The limit is read from the physical device
+# and the filter activates only when a declaration exceeds it.  Maleoon 910
+# (limit 16, 18-attribute declaration) is the measured case.
+$graphics1 = Join-Path $dxvk1 'src\dxvk\dxvk_graphics.cpp'
+if (-not (Select-String -LiteralPath $graphics1 -SimpleMatch -Pattern 'filterUnused' -Quiet) -or
+    -not (Select-String -LiteralPath $graphics1 -SimpleMatch -Pattern 'maxVertexInputAttributes' -Quiet) -or
+    -not (Select-String -LiteralPath $graphics1 -SimpleMatch -Pattern 'm_vsIn & (1u << attribute.location())' -Quiet)) {
+    throw "DXVK 1.10.3 source does not contain the vertex-input limit fix"
 }
 
 # DXVK 1.10.3 startup diagnostics.  These are debug-level vendor log lines
