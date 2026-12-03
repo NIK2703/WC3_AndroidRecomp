@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
-    <application>
+    <application android:name=".DebugApplication">
         <!-- Debug-only simpleperf/Perfetto/heapprofd attach point. -->
         <profileable
             android:shell="true"
@@ -13,5 +13,15 @@
                 <action android:name="wc3.recomp.action.DEBUG_OVERLAY" />
             </intent-filter>
         </receiver>
+        <!-- Reached from the debug-only static shortcut on either game icon. -->
+        <activity
+            android:name=".DxvkDebugSettingsActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|uiMode|density"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/dxvk_debug_title"
+            android:launchMode="singleTop"
+            android:taskAffinity="${applicationId}.dxvkdebug"
+            android:theme="@style/Wc3LaunchTheme" />
     </application>
 </manifest>

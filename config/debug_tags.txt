@@ -23,6 +23,16 @@
 # ad hoc for a targeted repro: HLE (per-dispatch lock tracing), DXVK_DEBUG
 # (Vulkan validation and verbose vendor logs), NET/BATTLE_NET (packet traces),
 # PERF (Perfetto/counters), MOVIE (codec traces), SAVE/JASS (gameplay data).
+#
+# GRAPHICS also installs the debug-only Vulkan boundary pointer for focused
+# vkCreateGraphicsPipelines failure diagnostics: exact VkResult, full pipeline
+# state, physical-device limits, SPIR-V vertex-input reflection and
+# reduced-state retries.  Verbose per-call tracing is on by default in this
+# build; the debug-only DXVK diagnostics screen (static shortcut on either game
+# icon) can turn it off and can enable the optional pipeline fallback.  The
+# env/property form (WC3_DXVK_TRACE, debug.wc3.dxvk_trace,
+# WC3_DEBUG_PIPELINE_FALLBACK, debug.wc3.pipeline_fallback) remains available
+# for headless and non-Java runs.
 PARALLEL
 INPUT
 SELECTION

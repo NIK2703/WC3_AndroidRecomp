@@ -5,4 +5,17 @@
     <string name="app_name" translatable="false">WC3 recomp (debug)</string>
     <string name="app_name_roc" translatable="false">Reign of Chaos (debug)</string>
     <string name="app_name_tft" translatable="false">Frozen Throne (debug)</string>
+
+    <string name="dxvk_debug_title">DXVK diagnostics</string>
+    <string name="dxvk_debug_intro">Debug build only. Values are applied before the next game launch.</string>
+    <string name="dxvk_debug_verbose_label">Verbose Vulkan trace</string>
+    <string name="dxvk_debug_verbose_hint">Write every Vulkan call to the game log. On by default; turn it off for a shorter log.</string>
+    <string name="dxvk_debug_fallback_label">Pipeline fallback</string>
+    <string name="dxvk_debug_fallback_hint">Replace a failed graphics pipeline with the reduced vertex-input variant. Diagnostic only.</string>
+    <string name="dxvk_debug_reset">Reset to defaults</string>
+    <string name="dxvk_debug_note">The game log is exported to Download/wc3_log_debug.txt after a normal exit.</string>
+    <string name="dxvk_debug_applied">Applied on the next game launch</string>
+
+    <string name="shortcut_dxvk_debug_short">DXVK debug</string>
+    <string name="shortcut_dxvk_debug_long">DXVK diagnostics</string>
 </resources>

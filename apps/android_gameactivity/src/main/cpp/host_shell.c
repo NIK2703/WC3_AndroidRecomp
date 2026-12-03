@@ -34,6 +34,7 @@
 #include "game_state.h"
 #include "grid_android.h"
 #include "guest_layout.h"
+#include "dxvk_trace.h"
 #include "vulkan_driver_android.h"
 #include "guest_memory.h"
 #include "haptics_android.h"
@@ -1460,6 +1461,28 @@ Java_wc3_recomp_Wc3GameActivity_nativeSetGameMode(
     else
         LOGE("unknown game mode: %s", value);
     (*env)->ReleaseStringUTFChars(env, mode, value);
+}
+
+/*
+ * Debug-build DXVK controls from DxvkDebugBridge.  The debug Application calls
+ * this before the game activity starts android_main, so the tracer sees the
+ * final values when wc3_dxvk_prepare() installs the boundary pointer.  The
+ * bridge class exists only in app/src/debug; release keeps no-op stubs.
+ */
+JNIEXPORT void JNICALL
+Java_wc3_recomp_DxvkDebugBridge_nativeApply(
+    JNIEnv *env, jclass clazz, jboolean verbose_trace,
+    jboolean pipeline_fallback)
+{
+    (void)env;
+    (void)clazz;
+#if WC3_DEBUG && (WC3_DEBUG_DXVK_DEBUG || WC3_DEBUG_GRAPHICS)
+    wc3_dxvk_trace_set_verbose(verbose_trace ? 1 : 0);
+    wc3_dxvk_trace_set_pipeline_fallback(pipeline_fallback ? 1 : 0);
+#else
+    (void)verbose_trace;
+    (void)pipeline_fallback;
+#endif
 }
 
 /* Whole-token match for a space-separated guest command line. */

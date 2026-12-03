@@ -11,4 +11,15 @@
             android:targetClass="wc3.recomp.Wc3RocLauncherActivity"
             android:targetPackage="wc3.recomp.debug" />
     </shortcut>
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_roc"
+        android:shortcutId="dxvk_debug_roc"
+        android:shortcutLongLabel="@string/shortcut_dxvk_debug_long"
+        android:shortcutShortLabel="@string/shortcut_dxvk_debug_short">
+        <intent
+            android:action="wc3.recomp.action.DXVK_DEBUG"
+            android:targetClass="wc3.recomp.DxvkDebugSettingsActivity"
+            android:targetPackage="wc3.recomp.debug" />
+    </shortcut>
 </shortcuts>

@@ -124,6 +124,12 @@ extern "C" void wc3_dxvk_prepare(void)
         level = getenv("DXVK_LOG_LEVEL");
         DX_LOG("prepare DXVK_LOG_LEVEL effective=%s", level ? level : "(unset)");
     }
+#endif
+#if WC3_DEBUG && (WC3_DEBUG_DXVK_DEBUG || WC3_DEBUG_GRAPHICS)
+    /* GRAPHICS installs the same boundary pointer for the focused
+     * pipeline-failure diagnostics.  The verbose per-call trace stays off
+     * unless WC3_DXVK_TRACE=1; vkCreateGraphicsPipelines failures are logged
+     * unconditionally. */
     gipa = (void *)wc3_dxvk_trace_wrap_gipa(
         (PFN_vkGetInstanceProcAddr)gipa);
     wc3_dxvk_trace_mark("prepare: traced gipa installed");
@@ -351,7 +357,7 @@ extern "C" IDirect3D9 *__wrap_wc3_dxvk1_Direct3DCreate9(unsigned int sdk)
                dxvk_label(family));
         return nullptr;
     }
-#if WC3_DEBUG && WC3_DEBUG_DXVK_DEBUG
+#if WC3_DEBUG && (WC3_DEBUG_DXVK_DEBUG || WC3_DEBUG_GRAPHICS)
     wc3_dxvk_trace_set_version("1.10.3");
     wc3_dxvk_trace_mark("Direct3DCreate9 1.10.3");
 #endif
@@ -368,6 +374,8 @@ extern "C" IDirect3D9 *__wrap_wc3_dxvk3_Direct3DCreate9(unsigned int sdk)
      * validation path.  1.10.3 does not understand the value, so it is set
      * only for the archive that is about to run. */
     setenv("DXVK_DEBUG", "validation", 0);
+#endif
+#if WC3_DEBUG && (WC3_DEBUG_DXVK_DEBUG || WC3_DEBUG_GRAPHICS)
     wc3_dxvk_trace_set_version("3.1.1");
     wc3_dxvk_trace_mark("Direct3DCreate9 3.1.1");
 #endif
@@ -390,6 +398,8 @@ extern "C" IDirect3D9 *__wrap_wc3_dxvkll_Direct3DCreate9(unsigned int sdk)
 {
 #if WC3_DEBUG && WC3_DEBUG_DXVK_DEBUG
     setenv("DXVK_DEBUG", "validation", 0);
+#endif
+#if WC3_DEBUG && (WC3_DEBUG_DXVK_DEBUG || WC3_DEBUG_GRAPHICS)
     wc3_dxvk_trace_set_version("low-latency");
     wc3_dxvk_trace_mark("Direct3DCreate9 low-latency");
 #endif

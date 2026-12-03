@@ -985,6 +985,7 @@ if(WC3_BUILD_APP)
     target_include_directories(wc3gameactivity PRIVATE
         ${WC3_INCLUDES}
         "${WC3_ROOT}/runtime/diag"
+        "${WC3_ROOT}/runtime/gfx/android"
         "${CMAKE_CURRENT_BINARY_DIR}"
         "${WC3_ROOT}/runtime/app"
         "${WC3_FFMPEG_ROOT}/include")

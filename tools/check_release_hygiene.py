@@ -37,6 +37,7 @@ DEBUG_ONLY_MARKERS = (
     "[mss] USER32/KERNEL32 timer or pump row missing",
     "[mss] installed USER32 timer",
     "[dispatch]",
+    "PIPELINE_FAIL",  # BV-6.6: GRAPHICS Vulkan pipeline diagnostics
 )
 
 # Target errors that are part of the product, not diagnostics.  They must stay

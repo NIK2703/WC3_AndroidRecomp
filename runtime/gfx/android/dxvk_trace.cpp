@@ -14,26 +14,39 @@
  * visible without editing the vendored DXVK trees.  Unknown entries are
  * forwarded unchanged.
  *
- * Guard: WC3_DEBUG && WC3_DEBUG_DXVK_DEBUG.  Release compiles only the
- * pass-through stubs at the bottom, so no trace string reaches the product.
+ * Guard: WC3_DEBUG && (WC3_DEBUG_DXVK_DEBUG || WC3_DEBUG_GRAPHICS).
+ *
+ * WC3_DEBUG_DXVK_DEBUG enables the full boundary trace.  WC3_DEBUG_GRAPHICS
+ * enables the focused pipeline-failure diagnostics: when
+ * vkCreateGraphicsPipelines fails, the tracer logs the exact VkResult, the
+ * complete pipeline state, the relevant device limits, the reflected SPIR-V
+ * vertex inputs and the result of a few reduced-state retries.  The verbose
+ * boundary trace is on by default in this debug variant; the debug-only DXVK
+ * diagnostics screen (or WC3_DXVK_TRACE=0 / debug.wc3.dxvk_trace=0) can turn
+ * it off.  Release compiles only the pass-through stubs at the bottom, so no
+ * trace string reaches the product.
  */
 #define VK_USE_PLATFORM_ANDROID_KHR 1
 
 #include "dxvk_trace.h"
 #include "wc3_debug.h"
 
-#if WC3_DEBUG && WC3_DEBUG_DXVK_DEBUG
+#if WC3_DEBUG && (WC3_DEBUG_DXVK_DEBUG || WC3_DEBUG_GRAPHICS)
 
 #include <android/log.h>
+#include <sys/system_properties.h>
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_android.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 /* Maintenance 5/6 constants are not in every NDK Vulkan header revision.
@@ -52,18 +65,90 @@ namespace {
 
 /* ---------------------------------------------------------------- log ---- */
 
-void trace_log(const char *fmt, ...)
+std::atomic<int> g_trace_verbose{-1};
+std::atomic<int> g_trace_verbose_override{-1};
+std::atomic<int> g_pipeline_fallback_override{-1};
+std::mutex g_log_mutex;
+
+bool debug_flag_value(const char *value)
+{
+    if (!value)
+        return false;
+    if (value[0] == '1' || value[0] == 'y' || value[0] == 'Y' ||
+        value[0] == 't' || value[0] == 'T')
+        return true;
+    return strcmp(value, "on") == 0 || strcmp(value, "ON") == 0;
+}
+
+bool debug_property_flag(const char *name)
+{
+    char value[PROP_VALUE_MAX] = {};
+
+    return __system_property_get(name, value) > 0 &&
+           debug_flag_value(value);
+}
+
+bool trace_verbose_enabled()
+{
+#if WC3_DEBUG_DXVK_DEBUG
+    return true;
+#else
+    int override = g_trace_verbose_override.load(std::memory_order_relaxed);
+    if (override >= 0)
+        return override != 0;
+
+    int cached = g_trace_verbose.load(std::memory_order_relaxed);
+    if (cached < 0) {
+        const char *value = getenv("WC3_DXVK_TRACE");
+        /* GRAPHICS builds keep the verbose boundary trace on by default so a
+         * device run needs no adb property.  The debug settings screen can
+         * turn it off; an explicit env/property value overrides the default. */
+        bool on = true;
+        if (value) {
+            on = debug_flag_value(value);
+        } else {
+            char property[PROP_VALUE_MAX] = {};
+            if (__system_property_get("debug.wc3.dxvk_trace", property) > 0)
+                on = debug_flag_value(property);
+        }
+        cached = on ? 1 : 0;
+        g_trace_verbose.store(cached, std::memory_order_relaxed);
+    }
+    return cached != 0;
+#endif
+}
+
+void trace_vlog(bool force, const char *fmt, va_list ap)
 {
     char buf[1024];
+
+    if (!force && !trace_verbose_enabled())
+        return;
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        __android_log_print(ANDROID_LOG_INFO, "DXVK_DEBUG", "%s", buf);
+        fprintf(stderr, "[DXVK_DEBUG] %s\n", buf);
+        fflush(stderr);
+    }
+}
+
+void trace_log(const char *fmt, ...)
+{
     va_list ap;
 
     va_start(ap, fmt);
-    vsnprintf(buf, sizeof buf, fmt, ap);
+    trace_vlog(false, fmt, ap);
     va_end(ap);
+}
 
-    __android_log_print(ANDROID_LOG_INFO, "DXVK_DEBUG", "%s", buf);
-    fprintf(stderr, "[DXVK_DEBUG] %s\n", buf);
-    fflush(stderr);
+void trace_log_force(const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    trace_vlog(true, fmt, ap);
+    va_end(ap);
 }
 
 /* ------------------------------------------------------------- strings -- */
@@ -102,6 +187,21 @@ const char *result_name(VkResult r)
     case VK_ERROR_VALIDATION_FAILED_EXT:
         return "VK_ERROR_VALIDATION_FAILED_EXT";
     case VK_ERROR_INVALID_SHADER_NV: return "VK_ERROR_INVALID_SHADER_NV";
+#ifdef VK_ERROR_FRAGMENTATION_EXT
+    case VK_ERROR_FRAGMENTATION_EXT: return "VK_ERROR_FRAGMENTATION_EXT";
+#endif
+#ifdef VK_ERROR_INVALID_DEVICE_ADDRESS_EXT
+    case VK_ERROR_INVALID_DEVICE_ADDRESS_EXT:
+        return "VK_ERROR_INVALID_DEVICE_ADDRESS_EXT";
+#endif
+#ifdef VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS
+    case VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS:
+        return "VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS";
+#endif
+#ifdef VK_PIPELINE_COMPILE_REQUIRED_EXT
+    case VK_PIPELINE_COMPILE_REQUIRED_EXT:
+        return "VK_PIPELINE_COMPILE_REQUIRED_EXT";
+#endif
     default: return "VK_RESULT_OTHER";
     }
 }
@@ -143,7 +243,283 @@ const char *format_name(VkFormat f)
     case VK_FORMAT_D24_UNORM_S8_UINT: return "D24_UNORM_S8_UINT";
     case VK_FORMAT_D32_SFLOAT: return "D32_SFLOAT";
     case VK_FORMAT_D32_SFLOAT_S8_UINT: return "D32_SFLOAT_S8_UINT";
+    case VK_FORMAT_R32G32B32A32_SFLOAT: return "R32G32B32A32_SFLOAT";
+    case VK_FORMAT_R32G32B32A32_UINT: return "R32G32B32A32_UINT";
+    case VK_FORMAT_R32G32B32A32_SINT: return "R32G32B32A32_SINT";
+    case VK_FORMAT_R32G32B32_SFLOAT: return "R32G32B32_SFLOAT";
+    case VK_FORMAT_R32G32B32_UINT: return "R32G32B32_UINT";
+    case VK_FORMAT_R32G32B32_SINT: return "R32G32B32_SINT";
+    case VK_FORMAT_R32G32_SFLOAT: return "R32G32_SFLOAT";
+    case VK_FORMAT_R32G32_UINT: return "R32G32_UINT";
+    case VK_FORMAT_R32G32_SINT: return "R32G32_SINT";
+    case VK_FORMAT_R32_SFLOAT: return "R32_SFLOAT";
+    case VK_FORMAT_R32_UINT: return "R32_UINT";
+    case VK_FORMAT_R32_SINT: return "R32_SINT";
+    case VK_FORMAT_R16G16B16A16_SNORM: return "R16G16B16A16_SNORM";
+    case VK_FORMAT_R16G16B16A16_USCALED: return "R16G16B16A16_USCALED";
+    case VK_FORMAT_R16G16B16A16_SSCALED: return "R16G16B16A16_SSCALED";
+    case VK_FORMAT_R16G16B16A16_UINT: return "R16G16B16A16_UINT";
+    case VK_FORMAT_R16G16B16A16_SINT: return "R16G16B16A16_SINT";
+    case VK_FORMAT_R16G16_SFLOAT: return "R16G16_SFLOAT";
+    case VK_FORMAT_R16G16_UNORM: return "R16G16_UNORM";
+    case VK_FORMAT_R16G16_SNORM: return "R16G16_SNORM";
+    case VK_FORMAT_R16G16_USCALED: return "R16G16_USCALED";
+    case VK_FORMAT_R16G16_SSCALED: return "R16G16_SSCALED";
+    case VK_FORMAT_R16G16_UINT: return "R16G16_UINT";
+    case VK_FORMAT_R16G16_SINT: return "R16G16_SINT";
+    case VK_FORMAT_R16_SFLOAT: return "R16_SFLOAT";
+    case VK_FORMAT_R16_UNORM: return "R16_UNORM";
+    case VK_FORMAT_R16_SNORM: return "R16_SNORM";
+    case VK_FORMAT_R16_USCALED: return "R16_USCALED";
+    case VK_FORMAT_R16_SSCALED: return "R16_SSCALED";
+    case VK_FORMAT_R16_UINT: return "R16_UINT";
+    case VK_FORMAT_R16_SINT: return "R16_SINT";
+    case VK_FORMAT_R8G8B8A8_SNORM: return "R8G8B8A8_SNORM";
+    case VK_FORMAT_R8G8B8A8_USCALED: return "R8G8B8A8_USCALED";
+    case VK_FORMAT_R8G8B8A8_SSCALED: return "R8G8B8A8_SSCALED";
+    case VK_FORMAT_R8G8B8A8_UINT: return "R8G8B8A8_UINT";
+    case VK_FORMAT_R8G8B8A8_SINT: return "R8G8B8A8_SINT";
+    case VK_FORMAT_R8G8_UNORM: return "R8G8_UNORM";
+    case VK_FORMAT_R8G8_SNORM: return "R8G8_SNORM";
+    case VK_FORMAT_R8G8_USCALED: return "R8G8_USCALED";
+    case VK_FORMAT_R8G8_SSCALED: return "R8G8_SSCALED";
+    case VK_FORMAT_R8G8_UINT: return "R8G8_UINT";
+    case VK_FORMAT_R8G8_SINT: return "R8G8_SINT";
+    case VK_FORMAT_R8_UNORM: return "R8_UNORM";
+    case VK_FORMAT_R8_SNORM: return "R8_SNORM";
+    case VK_FORMAT_R8_USCALED: return "R8_USCALED";
+    case VK_FORMAT_R8_SSCALED: return "R8_SSCALED";
+    case VK_FORMAT_R8_UINT: return "R8_UINT";
+    case VK_FORMAT_R8_SINT: return "R8_SINT";
+    case VK_FORMAT_A2B10G10R10_UINT_PACK32: return "A2B10G10R10_UINT_PACK32";
+    case VK_FORMAT_A2B10G10R10_SNORM_PACK32: return "A2B10G10R10_SNORM_PACK32";
+    case VK_FORMAT_A2B10G10R10_SSCALED_PACK32:
+        return "A2B10G10R10_SSCALED_PACK32";
+    case VK_FORMAT_A2B10G10R10_SINT_PACK32: return "A2B10G10R10_SINT_PACK32";
+    case VK_FORMAT_B8G8R8A8_SNORM: return "B8G8R8A8_SNORM";
+    case VK_FORMAT_B8G8R8A8_USCALED: return "B8G8R8A8_USCALED";
+    case VK_FORMAT_B8G8R8A8_SSCALED: return "B8G8R8A8_SSCALED";
+    case VK_FORMAT_B8G8R8A8_UINT: return "B8G8R8A8_UINT";
+    case VK_FORMAT_B8G8R8A8_SINT: return "B8G8R8A8_SINT";
+    case VK_FORMAT_B5G6R5_UNORM_PACK16: return "B5G6R5_UNORM_PACK16";
+    case VK_FORMAT_B5G5R5A1_UNORM_PACK16: return "B5G5R5A1_UNORM_PACK16";
+    case VK_FORMAT_B4G4R4A4_UNORM_PACK16: return "B4G4R4A4_UNORM_PACK16";
+    case VK_FORMAT_D16_UNORM_S8_UINT: return "D16_UNORM_S8_UINT";
+    case VK_FORMAT_X8_D24_UNORM_PACK32: return "X8_D24_UNORM_PACK32";
     default: return "FORMAT_OTHER";
+    }
+}
+
+const char *input_rate_name(VkVertexInputRate rate)
+{
+    switch (rate) {
+    case VK_VERTEX_INPUT_RATE_VERTEX: return "VERTEX";
+    case VK_VERTEX_INPUT_RATE_INSTANCE: return "INSTANCE";
+    default: return "INPUT_RATE_OTHER";
+    }
+}
+
+const char *shader_stage_name(VkShaderStageFlags stage)
+{
+    switch (stage) {
+    case VK_SHADER_STAGE_VERTEX_BIT: return "VERTEX";
+    case VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT:
+        return "TESSELLATION_CONTROL";
+    case VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT:
+        return "TESSELLATION_EVALUATION";
+    case VK_SHADER_STAGE_GEOMETRY_BIT: return "GEOMETRY";
+    case VK_SHADER_STAGE_FRAGMENT_BIT: return "FRAGMENT";
+    case VK_SHADER_STAGE_COMPUTE_BIT: return "COMPUTE";
+    default: return "STAGE_OTHER";
+    }
+}
+
+const char *topology_name(VkPrimitiveTopology topology)
+{
+    switch (topology) {
+    case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: return "POINT_LIST";
+    case VK_PRIMITIVE_TOPOLOGY_LINE_LIST: return "LINE_LIST";
+    case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: return "LINE_STRIP";
+    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: return "TRIANGLE_LIST";
+    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: return "TRIANGLE_STRIP";
+    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN: return "TRIANGLE_FAN";
+    case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
+        return "LINE_LIST_WITH_ADJACENCY";
+    case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY:
+        return "LINE_STRIP_WITH_ADJACENCY";
+    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY:
+        return "TRIANGLE_LIST_WITH_ADJACENCY";
+    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY:
+        return "TRIANGLE_STRIP_WITH_ADJACENCY";
+    case VK_PRIMITIVE_TOPOLOGY_PATCH_LIST: return "PATCH_LIST";
+    default: return "TOPOLOGY_OTHER";
+    }
+}
+
+const char *polygon_mode_name(VkPolygonMode mode)
+{
+    switch (mode) {
+    case VK_POLYGON_MODE_FILL: return "FILL";
+    case VK_POLYGON_MODE_LINE: return "LINE";
+    case VK_POLYGON_MODE_POINT: return "POINT";
+    default: return "POLYGON_MODE_OTHER";
+    }
+}
+
+const char *cull_mode_name(VkCullModeFlags mode)
+{
+    switch (mode) {
+    case VK_CULL_MODE_NONE: return "NONE";
+    case VK_CULL_MODE_FRONT_BIT: return "FRONT";
+    case VK_CULL_MODE_BACK_BIT: return "BACK";
+    case VK_CULL_MODE_FRONT_AND_BACK: return "FRONT_AND_BACK";
+    default: return "CULL_MODE_OTHER";
+    }
+}
+
+const char *front_face_name(VkFrontFace face)
+{
+    switch (face) {
+    case VK_FRONT_FACE_COUNTER_CLOCKWISE: return "COUNTER_CLOCKWISE";
+    case VK_FRONT_FACE_CLOCKWISE: return "CLOCKWISE";
+    default: return "FRONT_FACE_OTHER";
+    }
+}
+
+const char *compare_op_name(VkCompareOp op)
+{
+    switch (op) {
+    case VK_COMPARE_OP_NEVER: return "NEVER";
+    case VK_COMPARE_OP_LESS: return "LESS";
+    case VK_COMPARE_OP_EQUAL: return "EQUAL";
+    case VK_COMPARE_OP_LESS_OR_EQUAL: return "LESS_OR_EQUAL";
+    case VK_COMPARE_OP_GREATER: return "GREATER";
+    case VK_COMPARE_OP_NOT_EQUAL: return "NOT_EQUAL";
+    case VK_COMPARE_OP_GREATER_OR_EQUAL: return "GREATER_OR_EQUAL";
+    case VK_COMPARE_OP_ALWAYS: return "ALWAYS";
+    default: return "COMPARE_OP_OTHER";
+    }
+}
+
+const char *stencil_op_name(VkStencilOp op)
+{
+    switch (op) {
+    case VK_STENCIL_OP_KEEP: return "KEEP";
+    case VK_STENCIL_OP_ZERO: return "ZERO";
+    case VK_STENCIL_OP_REPLACE: return "REPLACE";
+    case VK_STENCIL_OP_INCREMENT_AND_CLAMP: return "INCREMENT_AND_CLAMP";
+    case VK_STENCIL_OP_DECREMENT_AND_CLAMP: return "DECREMENT_AND_CLAMP";
+    case VK_STENCIL_OP_INVERT: return "INVERT";
+    case VK_STENCIL_OP_INCREMENT_AND_WRAP: return "INCREMENT_AND_WRAP";
+    case VK_STENCIL_OP_DECREMENT_AND_WRAP: return "DECREMENT_AND_WRAP";
+    default: return "STENCIL_OP_OTHER";
+    }
+}
+
+const char *blend_factor_name(VkBlendFactor factor)
+{
+    switch (factor) {
+    case VK_BLEND_FACTOR_ZERO: return "ZERO";
+    case VK_BLEND_FACTOR_ONE: return "ONE";
+    case VK_BLEND_FACTOR_SRC_COLOR: return "SRC_COLOR";
+    case VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR: return "ONE_MINUS_SRC_COLOR";
+    case VK_BLEND_FACTOR_SRC_ALPHA: return "SRC_ALPHA";
+    case VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA: return "ONE_MINUS_SRC_ALPHA";
+    case VK_BLEND_FACTOR_DST_ALPHA: return "DST_ALPHA";
+    case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA: return "ONE_MINUS_DST_ALPHA";
+    case VK_BLEND_FACTOR_DST_COLOR: return "DST_COLOR";
+    case VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR: return "ONE_MINUS_DST_COLOR";
+    case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE: return "SRC_ALPHA_SATURATE";
+    case VK_BLEND_FACTOR_SRC1_COLOR: return "SRC1_COLOR";
+    case VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR: return "ONE_MINUS_SRC1_COLOR";
+    case VK_BLEND_FACTOR_SRC1_ALPHA: return "SRC1_ALPHA";
+    case VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA: return "ONE_MINUS_SRC1_ALPHA";
+    default: return "BLEND_FACTOR_OTHER";
+    }
+}
+
+const char *blend_op_name(VkBlendOp op)
+{
+    switch (op) {
+    case VK_BLEND_OP_ADD: return "ADD";
+    case VK_BLEND_OP_SUBTRACT: return "SUBTRACT";
+    case VK_BLEND_OP_REVERSE_SUBTRACT: return "REVERSE_SUBTRACT";
+    case VK_BLEND_OP_MIN: return "MIN";
+    case VK_BLEND_OP_MAX: return "MAX";
+    default: return "BLEND_OP_OTHER";
+    }
+}
+
+const char *logic_op_name(VkLogicOp op)
+{
+    switch (op) {
+    case VK_LOGIC_OP_CLEAR: return "CLEAR";
+    case VK_LOGIC_OP_AND: return "AND";
+    case VK_LOGIC_OP_AND_REVERSE: return "AND_REVERSE";
+    case VK_LOGIC_OP_COPY: return "COPY";
+    case VK_LOGIC_OP_AND_INVERTED: return "AND_INVERTED";
+    case VK_LOGIC_OP_NO_OP: return "NO_OP";
+    case VK_LOGIC_OP_XOR: return "XOR";
+    case VK_LOGIC_OP_OR: return "OR";
+    case VK_LOGIC_OP_NOR: return "NOR";
+    case VK_LOGIC_OP_EQUIVALENT: return "EQUIVALENT";
+    case VK_LOGIC_OP_INVERT: return "INVERT";
+    case VK_LOGIC_OP_OR_REVERSE: return "OR_REVERSE";
+    case VK_LOGIC_OP_COPY_INVERTED: return "COPY_INVERTED";
+    case VK_LOGIC_OP_OR_INVERTED: return "OR_INVERTED";
+    case VK_LOGIC_OP_NAND: return "NAND";
+    case VK_LOGIC_OP_SET: return "SET";
+    default: return "LOGIC_OP_OTHER";
+    }
+}
+
+const char *dynamic_state_name(VkDynamicState state)
+{
+    switch (state) {
+    case VK_DYNAMIC_STATE_VIEWPORT: return "VIEWPORT";
+    case VK_DYNAMIC_STATE_SCISSOR: return "SCISSOR";
+    case VK_DYNAMIC_STATE_LINE_WIDTH: return "LINE_WIDTH";
+    case VK_DYNAMIC_STATE_DEPTH_BIAS: return "DEPTH_BIAS";
+    case VK_DYNAMIC_STATE_BLEND_CONSTANTS: return "BLEND_CONSTANTS";
+    case VK_DYNAMIC_STATE_DEPTH_BOUNDS: return "DEPTH_BOUNDS";
+    case VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK: return "STENCIL_COMPARE_MASK";
+    case VK_DYNAMIC_STATE_STENCIL_WRITE_MASK: return "STENCIL_WRITE_MASK";
+    case VK_DYNAMIC_STATE_STENCIL_REFERENCE: return "STENCIL_REFERENCE";
+    case VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT: return "VIEWPORT_WITH_COUNT";
+    case VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT: return "SCISSOR_WITH_COUNT";
+    case VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE:
+        return "VERTEX_INPUT_BINDING_STRIDE";
+    case VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE: return "DEPTH_TEST_ENABLE";
+    case VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE: return "DEPTH_WRITE_ENABLE";
+    case VK_DYNAMIC_STATE_DEPTH_COMPARE_OP: return "DEPTH_COMPARE_OP";
+    case VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE:
+        return "DEPTH_BOUNDS_TEST_ENABLE";
+    case VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE: return "STENCIL_TEST_ENABLE";
+    case VK_DYNAMIC_STATE_STENCIL_OP: return "STENCIL_OP";
+    case VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE:
+        return "RASTERIZER_DISCARD_ENABLE";
+    case VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY: return "PRIMITIVE_TOPOLOGY";
+    case VK_DYNAMIC_STATE_CULL_MODE: return "CULL_MODE";
+    case VK_DYNAMIC_STATE_FRONT_FACE: return "FRONT_FACE";
+    case VK_DYNAMIC_STATE_POLYGON_MODE_EXT: return "POLYGON_MODE";
+    case VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT:
+        return "DEPTH_CLAMP_ENABLE";
+    case VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT:
+        return "RASTERIZATION_SAMPLES";
+    case VK_DYNAMIC_STATE_SAMPLE_MASK_EXT: return "SAMPLE_MASK";
+    case VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT:
+        return "ALPHA_TO_COVERAGE_ENABLE";
+    case VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT:
+        return "ALPHA_TO_ONE_ENABLE";
+    case VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT: return "LOGIC_OP_ENABLE";
+    case VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT:
+        return "COLOR_BLEND_ENABLE";
+    case VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT:
+        return "COLOR_BLEND_EQUATION";
+    case VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT: return "COLOR_WRITE_MASK";
+    case VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT:
+        return "TESSELLATION_PATCH_CONTROL_POINTS";
+    default: return "DYNAMIC_STATE_OTHER";
     }
 }
 
@@ -338,6 +714,79 @@ void transform_string(VkSurfaceTransformFlagsKHR transform, char *buf,
         snprintf(buf, cap, "0");
 }
 
+/* -------------------------------------------------------------- spirv ---- */
+
+/* Minimal SPIR-V reflection for the vertex stage: collect OpVariable ids with
+ * Input storage and intersect them with OpDecorate Location.  DXVK's
+ * fixed-function shaders use simple scalar/vector inputs at locations 0..15,
+ * so a 64-bit mask is enough.  This is diagnostics only; if the module is not
+ * SPIR-V or uses an unexpected representation, the caller reports reflection
+ * as unavailable instead of guessing. */
+uint64_t spirv_input_mask(const void *code, size_t code_size,
+                          uint32_t *input_count, uint32_t *unlocated_count)
+{
+    const uint32_t *words = static_cast<const uint32_t *>(code);
+    size_t word_count;
+    size_t i;
+    uint64_t mask = 0;
+    std::unordered_map<uint32_t, uint32_t> locations;
+    std::vector<uint32_t> inputs;
+
+    if (input_count)
+        *input_count = 0;
+    if (unlocated_count)
+        *unlocated_count = 0;
+    if (!code || code_size < 5 * sizeof(uint32_t) ||
+        (code_size & 3) != 0)
+        return 0;
+    word_count = code_size / sizeof(uint32_t);
+    if (words[0] != 0x07230203u /* SPIR-V magic */)
+        return 0;
+
+    for (i = 5; i < word_count; ) {
+        uint32_t instruction = words[i];
+        uint32_t opcode = instruction & 0xFFFFu;
+        uint32_t inst_words = instruction >> 16;
+
+        if (inst_words == 0 || i + inst_words > word_count)
+            break;
+        if (opcode == 71 /* OpDecorate */ && inst_words >= 4) {
+            uint32_t target = words[i + 1];
+            uint32_t decoration = words[i + 2];
+
+            if (decoration == 30 /* Location */)
+                locations[target] = words[i + 3];
+        } else if (opcode == 59 /* OpVariable */ && inst_words >= 4) {
+            uint32_t result_id = words[i + 2];
+            uint32_t storage_class = words[i + 3];
+
+            if (storage_class == 1 /* Input */)
+                inputs.push_back(result_id);
+        }
+        i += inst_words;
+    }
+
+    {
+        uint32_t unlocated = 0;
+
+        for (uint32_t id : inputs) {
+            auto it = locations.find(id);
+
+            if (it == locations.end()) {
+                ++unlocated;
+                continue;
+            }
+            if (it->second < 64)
+                mask |= 1ull << it->second;
+        }
+        if (unlocated_count)
+            *unlocated_count = unlocated;
+    }
+    if (input_count)
+        *input_count = static_cast<uint32_t>(inputs.size());
+    return mask;
+}
+
 /* -------------------------------------------------------------- state ---- */
 
 std::atomic<uint64_t> g_present_count{0};
@@ -388,6 +837,25 @@ struct FramebufferRecord {
 };
 FramebufferRecord g_framebuffers[16] = {};
 
+/* Shader modules are kept only for pipeline-failure reflection: the table
+ * answers "which vertex input locations does this VS actually declare?" when
+ * vkCreateGraphicsPipelines fails.  The table is bounded; a module that does
+ * not fit is reported as untracked instead of evicting a live one. */
+struct ShaderModuleRecord {
+    VkShaderModule module;
+    bool valid;
+    uint64_t input_mask;
+    uint32_t input_count;
+    uint32_t unlocated_count;
+    uint32_t code_size;
+    uint32_t hash;
+};
+ShaderModuleRecord g_shader_modules[256] = {};
+std::atomic<bool> g_shader_table_full_logged{false};
+
+std::atomic<uint32_t> g_pipeline_fail_count{0};
+std::atomic<bool> g_pipeline_limits_logged{false};
+
 VkPhysicalDevice g_props_logged[4] = {};
 VkPhysicalDevice g_features_logged[4] = {};
 VkPhysicalDevice g_queue_logged[4] = {};
@@ -422,6 +890,79 @@ bool mark_device(VkPhysicalDevice device, VkPhysicalDevice *slots,
         }
     }
     return false;
+}
+
+void remember_shader_module(VkShaderModule module, bool valid,
+                            uint64_t input_mask, uint32_t input_count,
+                            uint32_t unlocated_count, uint32_t code_size,
+                            uint32_t hash)
+{
+    uint32_t i;
+
+    if (module == VK_NULL_HANDLE)
+        return;
+
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    for (i = 0; i < 256; ++i) {
+        if (g_shader_modules[i].module == module)
+            break;
+    }
+    if (i == 256) {
+        for (i = 0; i < 256; ++i) {
+            if (g_shader_modules[i].module == VK_NULL_HANDLE)
+                break;
+        }
+    }
+    if (i == 256) {
+        if (!g_shader_table_full_logged.exchange(true))
+            trace_log_force("shader reflection table full; module=%p is not "
+                            "tracked", (void *)module);
+        return;
+    }
+
+    g_shader_modules[i].module = module;
+    g_shader_modules[i].valid = valid;
+    g_shader_modules[i].input_mask = input_mask;
+    g_shader_modules[i].input_count = input_count;
+    g_shader_modules[i].unlocated_count = unlocated_count;
+    g_shader_modules[i].code_size = code_size;
+    g_shader_modules[i].hash = hash;
+}
+
+bool lookup_shader_module(VkShaderModule module, ShaderModuleRecord *record)
+{
+    uint32_t i;
+
+    if (!record)
+        return false;
+
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    for (i = 0; i < 256; ++i) {
+        if (g_shader_modules[i].module == module) {
+            *record = g_shader_modules[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+void forget_shader_module(VkShaderModule module)
+{
+    uint32_t i;
+
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    for (i = 0; i < 256; ++i) {
+        if (g_shader_modules[i].module == module) {
+            memset(&g_shader_modules[i], 0, sizeof g_shader_modules[i]);
+            return;
+        }
+    }
+}
+
+VkPhysicalDevice current_physical_device()
+{
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    return g_physical_device;
 }
 
 bool is_swapchain_image_locked(VkImage image)
@@ -984,7 +1525,8 @@ void log_memory_properties(const VkPhysicalDeviceMemoryProperties &mem)
 /* -------------------------------------------------------- property log --- */
 
 void log_device_properties(VkPhysicalDevice device,
-                           const VkPhysicalDeviceProperties &p)
+                           const VkPhysicalDeviceProperties &p,
+                           bool force = false)
 {
     char name[256];
     size_t n = strnlen(p.deviceName, sizeof p.deviceName);
@@ -994,24 +1536,99 @@ void log_device_properties(VkPhysicalDevice device,
     memcpy(name, p.deviceName, n);
     name[n] = 0;
 
-    trace_log("physical device %p: name='%s' type=%s api=%u.%u.%u "
-              "driver=0x%08x vendor=0x%04x device=0x%04x", (void *)device,
-              name, device_type_name(p.deviceType),
-              VK_API_VERSION_MAJOR(p.apiVersion),
-              VK_API_VERSION_MINOR(p.apiVersion),
-              VK_API_VERSION_PATCH(p.apiVersion), p.driverVersion,
-              p.vendorID, p.deviceID);
-    trace_log("limits: maxImageDimension2D=%u maxImageDimension3D=%u "
-              "maxColorAttachments=%u maxFramebufferWidth=%u "
-              "maxFramebufferHeight=%u maxViewportDimensions=%u,%u "
-              "maxDescriptorSetSampledImages=%u maxMemoryAllocationCount=%u",
-              p.limits.maxImageDimension2D, p.limits.maxImageDimension3D,
-              p.limits.maxColorAttachments, p.limits.maxFramebufferWidth,
-              p.limits.maxFramebufferHeight,
-              p.limits.maxViewportDimensions[0],
-              p.limits.maxViewportDimensions[1],
-              p.limits.maxDescriptorSetSampledImages,
-              p.limits.maxMemoryAllocationCount);
+#define WC3_TRACE_LIMIT(...)                                            \
+    do {                                                                \
+        if (force)                                                      \
+            trace_log_force(__VA_ARGS__);                               \
+        else                                                            \
+            trace_log(__VA_ARGS__);                                     \
+    } while (0)
+
+    WC3_TRACE_LIMIT("physical device %p: name='%s' type=%s api=%u.%u.%u "
+                    "driver=0x%08x vendor=0x%04x device=0x%04x",
+                    (void *)device, name, device_type_name(p.deviceType),
+                    VK_API_VERSION_MAJOR(p.apiVersion),
+                    VK_API_VERSION_MINOR(p.apiVersion),
+                    VK_API_VERSION_PATCH(p.apiVersion), p.driverVersion,
+                    p.vendorID, p.deviceID);
+    WC3_TRACE_LIMIT("image limits: maxImageDimension1D=%u "
+                    "maxImageDimension2D=%u maxImageDimension3D=%u "
+                    "maxImageDimensionCube=%u maxImageArrayLayers=%u "
+                    "maxColorAttachments=%u maxFramebufferWidth=%u "
+                    "maxFramebufferHeight=%u maxFramebufferLayers=%u "
+                    "maxViewportDimensions=%u,%u viewportBoundsRange=%f,%f "
+                    "maxMemoryAllocationCount=%u maxSamplerAllocationCount=%u",
+                    p.limits.maxImageDimension1D,
+                    p.limits.maxImageDimension2D,
+                    p.limits.maxImageDimension3D,
+                    p.limits.maxImageDimensionCube,
+                    p.limits.maxImageArrayLayers,
+                    p.limits.maxColorAttachments,
+                    p.limits.maxFramebufferWidth,
+                    p.limits.maxFramebufferHeight,
+                    p.limits.maxFramebufferLayers,
+                    p.limits.maxViewportDimensions[0],
+                    p.limits.maxViewportDimensions[1],
+                    p.limits.viewportBoundsRange[0],
+                    p.limits.viewportBoundsRange[1],
+                    p.limits.maxMemoryAllocationCount,
+                    p.limits.maxSamplerAllocationCount);
+    WC3_TRACE_LIMIT("vertex input limits: maxVertexInputAttributes=%u "
+                    "maxVertexInputBindings=%u "
+                    "maxVertexInputAttributeOffset=%u "
+                    "maxVertexInputBindingStride=%u "
+                    "maxVertexOutputComponents=%u "
+                    "maxFragmentInputComponents=%u",
+                    p.limits.maxVertexInputAttributes,
+                    p.limits.maxVertexInputBindings,
+                    p.limits.maxVertexInputAttributeOffset,
+                    p.limits.maxVertexInputBindingStride,
+                    p.limits.maxVertexOutputComponents,
+                    p.limits.maxFragmentInputComponents);
+    WC3_TRACE_LIMIT("draw limits: maxDrawIndexedIndexValue=%u "
+                    "maxDrawIndirectCount=%u maxViewports=%u "
+                    "maxFragmentOutputAttachments=%u "
+                    "maxFragmentCombinedOutputResources=%u",
+                    p.limits.maxDrawIndexedIndexValue,
+                    p.limits.maxDrawIndirectCount,
+                    p.limits.maxViewports,
+                    p.limits.maxFragmentOutputAttachments,
+                    p.limits.maxFragmentCombinedOutputResources);
+    WC3_TRACE_LIMIT("pipeline limits: maxPerStageDescriptorSamplers=%u "
+                    "maxPerStageDescriptorUniformBuffers=%u "
+                    "maxPerStageDescriptorStorageBuffers=%u "
+                    "maxPerStageDescriptorSampledImages=%u "
+                    "maxPerStageDescriptorStorageImages=%u "
+                    "maxPerStageDescriptorInputAttachments=%u "
+                    "maxPerStageResources=%u maxPushConstantsSize=%u",
+                    p.limits.maxPerStageDescriptorSamplers,
+                    p.limits.maxPerStageDescriptorUniformBuffers,
+                    p.limits.maxPerStageDescriptorStorageBuffers,
+                    p.limits.maxPerStageDescriptorSampledImages,
+                    p.limits.maxPerStageDescriptorStorageImages,
+                    p.limits.maxPerStageDescriptorInputAttachments,
+                    p.limits.maxPerStageResources,
+                    p.limits.maxPushConstantsSize);
+    WC3_TRACE_LIMIT("descriptor limits: maxBoundDescriptorSets=%u "
+                    "maxDescriptorSetSamplers=%u "
+                    "maxDescriptorSetUniformBuffers=%u "
+                    "maxDescriptorSetStorageBuffers=%u "
+                    "maxDescriptorSetSampledImages=%u "
+                    "maxDescriptorSetStorageImages=%u "
+                    "maxDescriptorSetInputAttachments=%u",
+                    p.limits.maxBoundDescriptorSets,
+                    p.limits.maxDescriptorSetSamplers,
+                    p.limits.maxDescriptorSetUniformBuffers,
+                    p.limits.maxDescriptorSetStorageBuffers,
+                    p.limits.maxDescriptorSetSampledImages,
+                    p.limits.maxDescriptorSetStorageImages,
+                    p.limits.maxDescriptorSetInputAttachments);
+    WC3_TRACE_LIMIT("sampler limits: maxSamplerLodBias=%f "
+                    "maxSamplerAnisotropy=%f",
+                    p.limits.maxSamplerLodBias,
+                    p.limits.maxSamplerAnisotropy);
+
+#undef WC3_TRACE_LIMIT
 }
 
 // ==== WRAPPERS ====
@@ -1408,8 +2025,10 @@ PFN_vkCreateImageView g_real_vkCreateImageView = nullptr;
 PFN_vkDestroyImageView g_real_vkDestroyImageView = nullptr;
 PFN_vkCreateImage g_real_vkCreateImage = nullptr;
 PFN_vkCreateGraphicsPipelines g_real_vkCreateGraphicsPipelines = nullptr;
+PFN_vkDestroyPipeline g_real_vkDestroyPipeline = nullptr;
 PFN_vkCreateComputePipelines g_real_vkCreateComputePipelines = nullptr;
 PFN_vkCreateShaderModule g_real_vkCreateShaderModule = nullptr;
+PFN_vkDestroyShaderModule g_real_vkDestroyShaderModule = nullptr;
 PFN_vkWaitForFences g_real_vkWaitForFences = nullptr;
 PFN_vkAllocateMemory g_real_vkAllocateMemory = nullptr;
 PFN_vkBindImageMemory g_real_vkBindImageMemory = nullptr;
@@ -2100,6 +2719,759 @@ static VKAPI_ATTR VkResult VKAPI_CALL trace_vkCreateRenderPass2(
     return r;
 }
 
+/* ------------------------------------------------------ pipeline diag ---- */
+
+void pf_log(uint32_t fail_id, const char *fmt, ...)
+{
+    char buf[900];
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    trace_log_force("PIPELINE_FAIL[%u] %s", fail_id, buf);
+}
+
+bool pipeline_fallback_enabled()
+{
+    static std::atomic<int> cached{-1};
+    int value = g_pipeline_fallback_override.load(std::memory_order_relaxed);
+
+    if (value >= 0)
+        return value != 0;
+
+    value = cached.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char *env = getenv("WC3_DEBUG_PIPELINE_FALLBACK");
+        bool on = env ? debug_flag_value(env)
+                      : debug_property_flag(
+                            "debug.wc3.pipeline_fallback");
+        value = on ? 1 : 0;
+        cached.store(value, std::memory_order_relaxed);
+    }
+    return value != 0;
+}
+
+bool find_vs_record(const VkGraphicsPipelineCreateInfo *info,
+                    ShaderModuleRecord *record)
+{
+    uint32_t i;
+
+    if (!info || !info->pStages)
+        return false;
+    for (i = 0; i < info->stageCount; ++i) {
+        if (info->pStages[i].stage & VK_SHADER_STAGE_VERTEX_BIT)
+            return lookup_shader_module(info->pStages[i].module, record);
+    }
+    return false;
+}
+
+void log_pipeline_limits_once()
+{
+    VkPhysicalDevice physical_device;
+    VkPhysicalDeviceProperties props = {};
+
+    if (g_pipeline_limits_logged.exchange(true))
+        return;
+
+    physical_device = current_physical_device();
+    if (!physical_device || !g_real_vkGetPhysicalDeviceProperties) {
+        trace_log_force("PIPELINE_LIMITS unavailable physicalDevice=%p "
+                        "vkGetPhysicalDeviceProperties=%s",
+                        (void *)physical_device,
+                        g_real_vkGetPhysicalDeviceProperties ? "set" : "null");
+        return;
+    }
+
+    g_real_vkGetPhysicalDeviceProperties(physical_device, &props);
+    trace_log_force("PIPELINE_LIMITS begin");
+    log_device_properties(physical_device, props, true);
+    trace_log_force("PIPELINE_LIMITS end");
+}
+
+void log_pipeline_state(uint32_t fail_id,
+                        const VkGraphicsPipelineCreateInfo *info)
+{
+    uint32_t i;
+
+    if (!info) {
+        pf_log(fail_id, "create_info=null");
+        return;
+    }
+
+    pf_log(fail_id, "flags=0x%x stages=%u renderPass=%p subpass=%u "
+                    "layout=%p basePipelineHandle=%p basePipelineIndex=%d "
+                    "pNext=%p",
+           info->flags, info->stageCount, (void *)info->renderPass,
+           info->subpass, (void *)info->layout,
+           (void *)info->basePipelineHandle, (int)info->basePipelineIndex,
+           (void *)info->pNext);
+
+    {
+        const VkBaseInStructure *next =
+            reinterpret_cast<const VkBaseInStructure *>(info->pNext);
+        uint32_t depth = 0;
+
+        while (next && depth++ < 16) {
+            pf_log(fail_id, "pNext[%u] sType=%d", depth - 1,
+                   (int)next->sType);
+            next = next->pNext;
+        }
+    }
+
+    if (info->stageCount && !info->pStages) {
+        pf_log(fail_id, "stages pointer null");
+    } else {
+        for (i = 0; i < info->stageCount; ++i) {
+            const VkPipelineShaderStageCreateInfo *stage = &info->pStages[i];
+            ShaderModuleRecord record;
+
+            pf_log(fail_id, "stage[%u] stage=%s flags=0x%x module=%p "
+                            "pName='%s'",
+                   i, shader_stage_name(stage->stage), stage->flags,
+                   (void *)stage->module,
+                   stage->pName ? stage->pName : "(null)");
+            if (lookup_shader_module(stage->module, &record) && record.valid) {
+                pf_log(fail_id, "stage[%u] reflection inputMask=0x%llx "
+                                "inputCount=%u unlocated=%u codeSize=%u "
+                                "hash=%08x",
+                       i, (unsigned long long)record.input_mask,
+                       record.input_count, record.unlocated_count,
+                       record.code_size, record.hash);
+            } else {
+                pf_log(fail_id, "stage[%u] reflection unavailable", i);
+            }
+            if (stage->pSpecializationInfo) {
+                const VkSpecializationInfo *spec = stage->pSpecializationInfo;
+                pf_log(fail_id, "stage[%u] specialization mapEntries=%u "
+                                "dataSize=%zu",
+                       i, spec->mapEntryCount, spec->dataSize);
+            }
+        }
+    }
+
+    if (!info->pVertexInputState) {
+        pf_log(fail_id, "vertex_input=null");
+    } else {
+        const VkPipelineVertexInputStateCreateInfo *vi =
+            info->pVertexInputState;
+
+        pf_log(fail_id, "vertex_input bindings=%u attributes=%u",
+               vi->vertexBindingDescriptionCount,
+               vi->vertexAttributeDescriptionCount);
+        if (vi->vertexBindingDescriptionCount &&
+            !vi->pVertexBindingDescriptions) {
+            pf_log(fail_id, "vertex_binding array null");
+        } else {
+            for (i = 0; i < vi->vertexBindingDescriptionCount; ++i) {
+                const VkVertexInputBindingDescription *b =
+                    &vi->pVertexBindingDescriptions[i];
+                pf_log(fail_id, "vertex_binding[%u] binding=%u stride=%u "
+                                "inputRate=%s",
+                       i, b->binding, b->stride,
+                       input_rate_name(b->inputRate));
+            }
+        }
+        if (vi->vertexAttributeDescriptionCount &&
+            !vi->pVertexAttributeDescriptions) {
+            pf_log(fail_id, "vertex_attribute array null");
+        } else {
+            for (i = 0; i < vi->vertexAttributeDescriptionCount; ++i) {
+                const VkVertexInputAttributeDescription *a =
+                    &vi->pVertexAttributeDescriptions[i];
+                pf_log(fail_id, "vertex_attribute[%u] location=%u binding=%u "
+                                "format=%d (%s) offset=%u",
+                       i, a->location, a->binding, (int)a->format,
+                       format_name(a->format), a->offset);
+            }
+        }
+    }
+
+    if (!info->pInputAssemblyState) {
+        pf_log(fail_id, "input_assembly=null");
+    } else {
+        const VkPipelineInputAssemblyStateCreateInfo *ia =
+            info->pInputAssemblyState;
+        pf_log(fail_id, "input_assembly topology=%s (%d) "
+                        "primitiveRestart=%u",
+               topology_name(ia->topology), (int)ia->topology,
+               ia->primitiveRestartEnable);
+    }
+
+    if (info->pTessellationState) {
+        pf_log(fail_id, "tessellation patchControlPoints=%u",
+               info->pTessellationState->patchControlPoints);
+    }
+
+    if (!info->pViewportState) {
+        pf_log(fail_id, "viewport_state=null");
+    } else {
+        const VkPipelineViewportStateCreateInfo *vp = info->pViewportState;
+
+        pf_log(fail_id, "viewport viewports=%u scissors=%u",
+               vp->viewportCount, vp->scissorCount);
+        if (vp->pViewports) {
+            for (i = 0; i < vp->viewportCount; ++i) {
+                const VkViewport *v = &vp->pViewports[i];
+                pf_log(fail_id, "viewport[%u] x=%f y=%f w=%f h=%f "
+                                "minDepth=%f maxDepth=%f",
+                       i, v->x, v->y, v->width, v->height, v->minDepth,
+                       v->maxDepth);
+            }
+        } else {
+            pf_log(fail_id, "viewport array null");
+        }
+        if (vp->pScissors) {
+            for (i = 0; i < vp->scissorCount; ++i) {
+                const VkRect2D *s = &vp->pScissors[i];
+                pf_log(fail_id, "scissor[%u] offset=%d,%d extent=%u,%u",
+                       i, s->offset.x, s->offset.y, s->extent.width,
+                       s->extent.height);
+            }
+        } else {
+            pf_log(fail_id, "scissor array null");
+        }
+    }
+
+    if (!info->pRasterizationState) {
+        pf_log(fail_id, "rasterization=null");
+    } else {
+        const VkPipelineRasterizationStateCreateInfo *rs =
+            info->pRasterizationState;
+        pf_log(fail_id, "rasterization depthClamp=%u rasterDiscard=%u "
+                        "polygonMode=%s cullMode=%s frontFace=%s "
+                        "depthBiasEnable=%u depthBiasConstant=%f "
+                        "depthBiasClamp=%f depthBiasSlope=%f lineWidth=%f",
+               rs->depthClampEnable, rs->rasterizerDiscardEnable,
+               polygon_mode_name(rs->polygonMode),
+               cull_mode_name(rs->cullMode), front_face_name(rs->frontFace),
+               rs->depthBiasEnable, rs->depthBiasConstantFactor,
+               rs->depthBiasClamp, rs->depthBiasSlopeFactor, rs->lineWidth);
+    }
+
+    if (!info->pMultisampleState) {
+        pf_log(fail_id, "multisample=null");
+    } else {
+        const VkPipelineMultisampleStateCreateInfo *ms =
+            info->pMultisampleState;
+        pf_log(fail_id, "multisample rasterizationSamples=%u "
+                        "sampleShading=%u minSampleShading=%f sampleMask=%p "
+                        "alphaToCoverage=%u alphaToOne=%u",
+               ms->rasterizationSamples, ms->sampleShadingEnable,
+               ms->minSampleShading, (const void *)ms->pSampleMask,
+               ms->alphaToCoverageEnable, ms->alphaToOneEnable);
+        if (ms->pSampleMask)
+            pf_log(fail_id, "multisample sampleMask0=0x%x",
+                   ms->pSampleMask[0]);
+    }
+
+    if (!info->pDepthStencilState) {
+        pf_log(fail_id, "depth_stencil=null");
+    } else {
+        const VkPipelineDepthStencilStateCreateInfo *ds =
+            info->pDepthStencilState;
+        pf_log(fail_id, "depth_stencil depthTest=%u depthWrite=%u "
+                        "depthCompare=%s depthBoundsTest=%u "
+                        "minDepthBounds=%f maxDepthBounds=%f "
+                        "stencilTest=%u",
+               ds->depthTestEnable, ds->depthWriteEnable,
+               compare_op_name(ds->depthCompareOp),
+               ds->depthBoundsTestEnable, ds->minDepthBounds,
+               ds->maxDepthBounds, ds->stencilTestEnable);
+        pf_log(fail_id, "depth_stencil front fail=%s pass=%s depthFail=%s "
+                        "compare=%s compareMask=0x%x writeMask=0x%x "
+                        "reference=0x%x",
+               stencil_op_name(ds->front.failOp),
+               stencil_op_name(ds->front.passOp),
+               stencil_op_name(ds->front.depthFailOp),
+               compare_op_name(ds->front.compareOp),
+               ds->front.compareMask, ds->front.writeMask,
+               ds->front.reference);
+        pf_log(fail_id, "depth_stencil back fail=%s pass=%s depthFail=%s "
+                        "compare=%s compareMask=0x%x writeMask=0x%x "
+                        "reference=0x%x",
+               stencil_op_name(ds->back.failOp),
+               stencil_op_name(ds->back.passOp),
+               stencil_op_name(ds->back.depthFailOp),
+               compare_op_name(ds->back.compareOp),
+               ds->back.compareMask, ds->back.writeMask,
+               ds->back.reference);
+    }
+
+    if (!info->pColorBlendState) {
+        pf_log(fail_id, "color_blend=null");
+    } else {
+        const VkPipelineColorBlendStateCreateInfo *cb =
+            info->pColorBlendState;
+        pf_log(fail_id, "color_blend logicOpEnable=%u logicOp=%s "
+                        "attachments=%u blendConstants=%f,%f,%f,%f",
+               cb->logicOpEnable, logic_op_name(cb->logicOp),
+               cb->attachmentCount, cb->blendConstants[0],
+               cb->blendConstants[1], cb->blendConstants[2],
+               cb->blendConstants[3]);
+        if (cb->attachmentCount && !cb->pAttachments) {
+            pf_log(fail_id, "color_blend attachment array null");
+        } else {
+            for (i = 0; i < cb->attachmentCount; ++i) {
+                const VkPipelineColorBlendAttachmentState *a =
+                    &cb->pAttachments[i];
+                pf_log(fail_id, "color_blend[%u] blendEnable=%u "
+                                "srcColor=%s dstColor=%s colorOp=%s "
+                                "srcAlpha=%s dstAlpha=%s alphaOp=%s "
+                                "writeMask=0x%x",
+                       i, a->blendEnable,
+                       blend_factor_name(a->srcColorBlendFactor),
+                       blend_factor_name(a->dstColorBlendFactor),
+                       blend_op_name(a->colorBlendOp),
+                       blend_factor_name(a->srcAlphaBlendFactor),
+                       blend_factor_name(a->dstAlphaBlendFactor),
+                       blend_op_name(a->alphaBlendOp), a->colorWriteMask);
+            }
+        }
+    }
+
+    if (!info->pDynamicState) {
+        pf_log(fail_id, "dynamic_state=null");
+    } else {
+        const VkPipelineDynamicStateCreateInfo *dyn = info->pDynamicState;
+        pf_log(fail_id, "dynamic_state count=%u", dyn->dynamicStateCount);
+        if (dyn->dynamicStateCount && !dyn->pDynamicStates) {
+            pf_log(fail_id, "dynamic_state array null");
+        } else {
+            for (i = 0; i < dyn->dynamicStateCount; ++i) {
+                pf_log(fail_id, "dynamic_state[%u] %s (%d)", i,
+                       dynamic_state_name(dyn->pDynamicStates[i]),
+                       (int)dyn->pDynamicStates[i]);
+            }
+        }
+    }
+}
+
+struct PipelineOverrides {
+    const VkPipelineVertexInputStateCreateInfo *vertex_input = nullptr;
+    const VkPipelineInputAssemblyStateCreateInfo *input_assembly = nullptr;
+    const VkPipelineRasterizationStateCreateInfo *rasterization = nullptr;
+    const VkPipelineMultisampleStateCreateInfo *multisample = nullptr;
+    const VkPipelineDepthStencilStateCreateInfo *depth_stencil = nullptr;
+    const VkPipelineColorBlendStateCreateInfo *color_blend = nullptr;
+};
+
+void run_pipeline_variant(
+    uint32_t fail_id, VkDevice device, VkPipelineCache cache,
+    const VkGraphicsPipelineCreateInfo *base,
+    const VkAllocationCallbacks *allocator, const char *name,
+    const PipelineOverrides &overrides, VkPipeline *fallback)
+{
+    VkGraphicsPipelineCreateInfo ci;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkResult result;
+    bool selected = false;
+
+    if (!base || !g_real_vkCreateGraphicsPipelines) {
+        trace_log_force("PIPELINE_RETRY[%u] variant=%s skipped: no entry "
+                        "point", fail_id, name);
+        return;
+    }
+
+    ci = *base;
+    if (ci.basePipelineHandle != VK_NULL_HANDLE ||
+        ci.basePipelineIndex >= 0 ||
+        (ci.flags & VK_PIPELINE_CREATE_DERIVATIVE_BIT)) {
+        trace_log_force("PIPELINE_RETRY[%u] variant=%s derivative dependency "
+                        "cleared", fail_id, name);
+        ci.flags &= ~VK_PIPELINE_CREATE_DERIVATIVE_BIT;
+        ci.basePipelineHandle = VK_NULL_HANDLE;
+        ci.basePipelineIndex = -1;
+    }
+    if (overrides.vertex_input)
+        ci.pVertexInputState = overrides.vertex_input;
+    if (overrides.input_assembly)
+        ci.pInputAssemblyState = overrides.input_assembly;
+    if (overrides.rasterization)
+        ci.pRasterizationState = overrides.rasterization;
+    if (overrides.multisample)
+        ci.pMultisampleState = overrides.multisample;
+    if (overrides.depth_stencil)
+        ci.pDepthStencilState = overrides.depth_stencil;
+    if (overrides.color_blend)
+        ci.pColorBlendState = overrides.color_blend;
+
+    result = g_real_vkCreateGraphicsPipelines(
+        device, cache, 1, &ci, allocator, &pipeline);
+    trace_log_force("PIPELINE_RETRY[%u] variant=%s result=%s (%d) "
+                    "pipeline=%p", fail_id, name, result_name(result),
+                    (int)result, (void *)pipeline);
+    if (result == VK_SUCCESS && pipeline != VK_NULL_HANDLE &&
+        fallback && *fallback == VK_NULL_HANDLE) {
+        *fallback = pipeline;
+        selected = true;
+        trace_log_force("PIPELINE_RETRY[%u] variant=%s selected as "
+                        "diagnostic fallback", fail_id, name);
+    }
+    if (!selected && pipeline != VK_NULL_HANDLE && g_real_vkDestroyPipeline)
+        g_real_vkDestroyPipeline(device, pipeline, allocator);
+}
+
+void diagnose_pipeline_failure(
+    uint32_t fail_id, VkDevice device, VkPipelineCache cache,
+    const VkGraphicsPipelineCreateInfo *info,
+    const VkAllocationCallbacks *allocator, VkPipeline *fallback)
+{
+    VkPipelineVertexInputStateCreateInfo used_vin = {};
+    VkPipelineVertexInputStateCreateInfo zero_vin = {};
+    VkPipelineVertexInputStateCreateInfo empty_vin = {};
+    VkPipelineInputAssemblyStateCreateInfo default_ia = {};
+    VkPipelineRasterizationStateCreateInfo default_rs = {};
+    VkPipelineMultisampleStateCreateInfo default_ms = {};
+    VkPipelineDepthStencilStateCreateInfo default_ds = {};
+    VkPipelineColorBlendStateCreateInfo default_cb = {};
+    std::vector<VkVertexInputBindingDescription> used_bindings;
+    std::vector<VkVertexInputAttributeDescription> used_attributes;
+    std::vector<VkVertexInputBindingDescription> zero_bindings;
+    std::vector<VkVertexInputAttributeDescription> zero_attributes;
+    std::vector<VkPipelineColorBlendAttachmentState> default_blend_attachments;
+    bool have_used_vin = false;
+    bool have_zero_vin = false;
+    bool have_empty_vin = false;
+    bool have_default_ia = false;
+    bool have_default_rs = false;
+    bool have_default_ms = false;
+    bool have_default_ds = false;
+    bool have_default_cb = false;
+
+    if (!info)
+        return;
+
+    if (!info->pVertexInputState) {
+        trace_log_force("PIPELINE_RETRY[%u] vertex input variants skipped: "
+                        "pVertexInputState=null", fail_id);
+    } else {
+        const VkPipelineVertexInputStateCreateInfo *orig =
+            info->pVertexInputState;
+
+        /* 1. Keep only the attributes the vertex shader actually declares. */
+        {
+            ShaderModuleRecord vs_record = {};
+
+            if (find_vs_record(info, &vs_record) && vs_record.valid) {
+                if (vs_record.input_count == 0) {
+                    empty_vin = *orig;
+                    empty_vin.vertexBindingDescriptionCount = 0;
+                    empty_vin.pVertexBindingDescriptions = nullptr;
+                    empty_vin.vertexAttributeDescriptionCount = 0;
+                    empty_vin.pVertexAttributeDescriptions = nullptr;
+                    used_vin = empty_vin;
+                    have_used_vin = true;
+                    trace_log_force("PIPELINE_RETRY[%u] used_inputs_only: "
+                                    "VS declares no inputs; using empty "
+                                    "input", fail_id);
+                } else if (vs_record.input_mask != 0) {
+                    std::vector<uint32_t> kept_bindings;
+                    std::vector<VkVertexInputBindingDescription>
+                        matched_bindings;
+                    uint32_t i;
+
+                    if (orig->vertexAttributeDescriptionCount &&
+                        orig->pVertexAttributeDescriptions) {
+                        for (i = 0;
+                             i < orig->vertexAttributeDescriptionCount; ++i) {
+                            const VkVertexInputAttributeDescription *a =
+                                &orig->pVertexAttributeDescriptions[i];
+                            if (a->location < 64 &&
+                                (vs_record.input_mask &
+                                 (1ull << a->location))) {
+                                used_attributes.push_back(*a);
+                                if (std::find(kept_bindings.begin(),
+                                              kept_bindings.end(),
+                                              a->binding) ==
+                                    kept_bindings.end())
+                                    kept_bindings.push_back(a->binding);
+                            }
+                        }
+                    }
+                    if (orig->vertexBindingDescriptionCount &&
+                        orig->pVertexBindingDescriptions) {
+                        for (i = 0;
+                             i < orig->vertexBindingDescriptionCount; ++i) {
+                            const VkVertexInputBindingDescription *b =
+                                &orig->pVertexBindingDescriptions[i];
+                            if (std::find(kept_bindings.begin(),
+                                          kept_bindings.end(),
+                                          b->binding) !=
+                                kept_bindings.end())
+                                matched_bindings.push_back(*b);
+                        }
+                    }
+                    used_bindings.swap(matched_bindings);
+                    used_vin = *orig;
+                    used_vin.vertexBindingDescriptionCount =
+                        static_cast<uint32_t>(used_bindings.size());
+                    used_vin.pVertexBindingDescriptions =
+                        used_bindings.empty()
+                            ? nullptr : used_bindings.data();
+                    used_vin.vertexAttributeDescriptionCount =
+                        static_cast<uint32_t>(used_attributes.size());
+                    used_vin.pVertexAttributeDescriptions =
+                        used_attributes.empty()
+                            ? nullptr : used_attributes.data();
+                    have_used_vin = true;
+                    trace_log_force("PIPELINE_RETRY[%u] used_inputs_only: "
+                                    "VS inputMask=0x%llx keeps %zu/%u "
+                                    "attributes, %zu/%u bindings",
+                                    fail_id,
+                                    (unsigned long long)vs_record.input_mask,
+                                    used_attributes.size(),
+                                    orig->vertexAttributeDescriptionCount,
+                                    used_bindings.size(),
+                                    orig->vertexBindingDescriptionCount);
+                } else {
+                    trace_log_force("PIPELINE_RETRY[%u] used_inputs_only "
+                                    "skipped: VS declares %u inputs but no "
+                                    "located mask", fail_id,
+                                    vs_record.input_count);
+                }
+            } else {
+                trace_log_force("PIPELINE_RETRY[%u] used_inputs_only "
+                                "skipped: VS reflection unavailable",
+                                fail_id);
+            }
+        }
+
+        /* 2. Drop bindings with stride 0 and attributes that reference them. */
+        {
+            std::vector<uint32_t> dropped_bindings;
+            uint32_t i;
+
+            if (orig->vertexBindingDescriptionCount &&
+                orig->pVertexBindingDescriptions) {
+                for (i = 0; i < orig->vertexBindingDescriptionCount; ++i) {
+                    const VkVertexInputBindingDescription *b =
+                        &orig->pVertexBindingDescriptions[i];
+                    if (b->stride == 0)
+                        dropped_bindings.push_back(b->binding);
+                    else
+                        zero_bindings.push_back(*b);
+                }
+            }
+            if (!dropped_bindings.empty()) {
+                if (orig->vertexAttributeDescriptionCount &&
+                    orig->pVertexAttributeDescriptions) {
+                    for (i = 0;
+                         i < orig->vertexAttributeDescriptionCount; ++i) {
+                        const VkVertexInputAttributeDescription *a =
+                            &orig->pVertexAttributeDescriptions[i];
+                        if (std::find(dropped_bindings.begin(),
+                                      dropped_bindings.end(),
+                                      a->binding) == dropped_bindings.end())
+                            zero_attributes.push_back(*a);
+                    }
+                }
+                zero_vin = *orig;
+                zero_vin.vertexBindingDescriptionCount =
+                    static_cast<uint32_t>(zero_bindings.size());
+                zero_vin.pVertexBindingDescriptions =
+                    zero_bindings.empty() ? nullptr : zero_bindings.data();
+                zero_vin.vertexAttributeDescriptionCount =
+                    static_cast<uint32_t>(zero_attributes.size());
+                zero_vin.pVertexAttributeDescriptions =
+                    zero_attributes.empty() ? nullptr : zero_attributes.data();
+                have_zero_vin = true;
+                trace_log_force("PIPELINE_RETRY[%u] drop_zero_stride: "
+                                "dropped %zu bindings, keeps %zu/%u "
+                                "attributes, %zu/%u bindings",
+                                fail_id, dropped_bindings.size(),
+                                zero_attributes.size(),
+                                orig->vertexAttributeDescriptionCount,
+                                zero_bindings.size(),
+                                orig->vertexBindingDescriptionCount);
+            } else {
+                trace_log_force("PIPELINE_RETRY[%u] drop_zero_stride "
+                                "skipped: no zero-stride bindings", fail_id);
+            }
+        }
+
+        /* 3. Remove the vertex input state entirely. */
+        if (!(have_used_vin &&
+              used_vin.vertexBindingDescriptionCount == 0 &&
+              used_vin.vertexAttributeDescriptionCount == 0)) {
+            empty_vin = *orig;
+            empty_vin.vertexBindingDescriptionCount = 0;
+            empty_vin.pVertexBindingDescriptions = nullptr;
+            empty_vin.vertexAttributeDescriptionCount = 0;
+            empty_vin.pVertexAttributeDescriptions = nullptr;
+            have_empty_vin = true;
+            trace_log_force("PIPELINE_RETRY[%u] empty_vertex_input prepared",
+                            fail_id);
+        }
+    }
+
+    if (info->pInputAssemblyState && !info->pTessellationState) {
+        default_ia = *info->pInputAssemblyState;
+        default_ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        default_ia.primitiveRestartEnable = VK_FALSE;
+        have_default_ia = true;
+    } else if (info->pTessellationState) {
+        trace_log_force("PIPELINE_RETRY[%u] default_input_assembly skipped: "
+                        "tessellation pipeline", fail_id);
+    }
+
+    if (info->pRasterizationState) {
+        default_rs = *info->pRasterizationState;
+        default_rs.depthClampEnable = VK_FALSE;
+        default_rs.rasterizerDiscardEnable = VK_FALSE;
+        default_rs.polygonMode = VK_POLYGON_MODE_FILL;
+        default_rs.cullMode = VK_CULL_MODE_NONE;
+        default_rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        default_rs.depthBiasEnable = VK_FALSE;
+        default_rs.depthBiasConstantFactor = 0.0f;
+        default_rs.depthBiasClamp = 0.0f;
+        default_rs.depthBiasSlopeFactor = 0.0f;
+        default_rs.lineWidth = 1.0f;
+        have_default_rs = true;
+    }
+
+    if (info->pMultisampleState) {
+        default_ms = *info->pMultisampleState;
+        default_ms.sampleShadingEnable = VK_FALSE;
+        default_ms.minSampleShading = 1.0f;
+        default_ms.pSampleMask = nullptr;
+        default_ms.alphaToCoverageEnable = VK_FALSE;
+        default_ms.alphaToOneEnable = VK_FALSE;
+        have_default_ms = true;
+    }
+
+    if (info->pDepthStencilState) {
+        default_ds = *info->pDepthStencilState;
+        default_ds.depthTestEnable = VK_FALSE;
+        default_ds.depthWriteEnable = VK_FALSE;
+        default_ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+        default_ds.depthBoundsTestEnable = VK_FALSE;
+        default_ds.minDepthBounds = 0.0f;
+        default_ds.maxDepthBounds = 1.0f;
+        default_ds.stencilTestEnable = VK_FALSE;
+        default_ds.front.failOp = VK_STENCIL_OP_KEEP;
+        default_ds.front.passOp = VK_STENCIL_OP_KEEP;
+        default_ds.front.depthFailOp = VK_STENCIL_OP_KEEP;
+        default_ds.front.compareOp = VK_COMPARE_OP_ALWAYS;
+        default_ds.front.compareMask = 0xFF;
+        default_ds.front.writeMask = 0xFF;
+        default_ds.front.reference = 0;
+        default_ds.back = default_ds.front;
+        have_default_ds = true;
+    }
+
+    if (info->pColorBlendState) {
+        const VkPipelineColorBlendStateCreateInfo *orig_cb =
+            info->pColorBlendState;
+
+        if (!orig_cb->attachmentCount || orig_cb->pAttachments) {
+            default_cb = *orig_cb;
+            default_cb.logicOpEnable = VK_FALSE;
+            default_cb.logicOp = VK_LOGIC_OP_COPY;
+            if (orig_cb->attachmentCount) {
+                default_blend_attachments.assign(
+                    orig_cb->pAttachments,
+                    orig_cb->pAttachments + orig_cb->attachmentCount);
+            }
+            for (auto &a : default_blend_attachments) {
+                a.blendEnable = VK_FALSE;
+                a.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                a.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+                a.colorBlendOp = VK_BLEND_OP_ADD;
+                a.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                a.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+                a.alphaBlendOp = VK_BLEND_OP_ADD;
+                a.colorWriteMask = 0xF;
+            }
+            default_cb.pAttachments =
+                default_blend_attachments.empty()
+                    ? nullptr : default_blend_attachments.data();
+            have_default_cb = true;
+        } else {
+            trace_log_force("PIPELINE_RETRY[%u] no_blend skipped: attachment "
+                            "array null", fail_id);
+        }
+    }
+
+    if (have_used_vin) {
+        PipelineOverrides ov;
+        ov.vertex_input = &used_vin;
+        run_pipeline_variant(fail_id, device, cache, info, allocator,
+                             "used_inputs_only", ov, fallback);
+    }
+    if (have_zero_vin) {
+        PipelineOverrides ov;
+        ov.vertex_input = &zero_vin;
+        run_pipeline_variant(fail_id, device, cache, info, allocator,
+                             "drop_zero_stride", ov, nullptr);
+    }
+    if (have_empty_vin) {
+        PipelineOverrides ov;
+        ov.vertex_input = &empty_vin;
+        run_pipeline_variant(fail_id, device, cache, info, allocator,
+                             "empty_vertex_input", ov, nullptr);
+    }
+    if (have_default_ia) {
+        PipelineOverrides ov;
+        ov.input_assembly = &default_ia;
+        run_pipeline_variant(fail_id, device, cache, info, allocator,
+                             "default_input_assembly", ov, nullptr);
+    }
+    if (have_default_rs) {
+        PipelineOverrides ov;
+        ov.rasterization = &default_rs;
+        run_pipeline_variant(fail_id, device, cache, info, allocator,
+                             "default_rasterization", ov, nullptr);
+    }
+    if (have_default_ms) {
+        PipelineOverrides ov;
+        ov.multisample = &default_ms;
+        run_pipeline_variant(fail_id, device, cache, info, allocator,
+                             "default_multisample", ov, nullptr);
+    }
+    if (have_default_ds) {
+        PipelineOverrides ov;
+        ov.depth_stencil = &default_ds;
+        run_pipeline_variant(fail_id, device, cache, info, allocator,
+                             "no_depth_stencil", ov, nullptr);
+    }
+    if (have_default_cb) {
+        PipelineOverrides ov;
+        ov.color_blend = &default_cb;
+        run_pipeline_variant(fail_id, device, cache, info, allocator,
+                             "no_blend", ov, nullptr);
+    }
+
+    {
+        PipelineOverrides ov;
+
+        if (have_used_vin)
+            ov.vertex_input = &used_vin;
+        else if (have_zero_vin)
+            ov.vertex_input = &zero_vin;
+        else if (have_empty_vin)
+            ov.vertex_input = &empty_vin;
+        if (have_default_ia)
+            ov.input_assembly = &default_ia;
+        if (have_default_rs)
+            ov.rasterization = &default_rs;
+        if (have_default_ms)
+            ov.multisample = &default_ms;
+        if (have_default_ds)
+            ov.depth_stencil = &default_ds;
+        if (have_default_cb)
+            ov.color_blend = &default_cb;
+
+        if (ov.vertex_input || ov.input_assembly || ov.rasterization ||
+            ov.multisample || ov.depth_stencil || ov.color_blend) {
+            run_pipeline_variant(fail_id, device, cache, info, allocator,
+                                 "all_defaults", ov, nullptr);
+        }
+    }
+
+    trace_log_force("PIPELINE_RETRY[%u] done", fail_id);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL trace_vkCreateGraphicsPipelines(
     VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
     const VkGraphicsPipelineCreateInfo *pCreateInfos,
@@ -2108,10 +3480,80 @@ static VKAPI_ATTR VkResult VKAPI_CALL trace_vkCreateGraphicsPipelines(
     VkResult r = g_real_vkCreateGraphicsPipelines(
         device, pipelineCache, createInfoCount, pCreateInfos, pAllocator,
         pPipelines);
+    uint32_t i;
+    uint32_t failed = 0;
+    bool fallback_allowed;
 
-    if (r != VK_SUCCESS)
-        trace_log("vkCreateGraphicsPipelines failed result=%s count=%u",
-                  result_name(r), createInfoCount);
+    if (r == VK_SUCCESS)
+        return r;
+    fallback_allowed = pipeline_fallback_enabled();
+    if (!pCreateInfos && createInfoCount) {
+        trace_log_force("PIPELINE_FAIL result=%s count=%u but create-info "
+                        "array is null", result_name(r), createInfoCount);
+        return r;
+    }
+
+    log_pipeline_limits_once();
+    trace_log_force("PIPELINE_FAIL summary result=%s (%d) count=%u "
+                    "device=%p cache=%p allocator=%p fallback=%s",
+                    result_name(r), (int)r, createInfoCount, (void *)device,
+                    (void *)pipelineCache, (const void *)pAllocator,
+                    fallback_allowed ? "enabled" : "disabled");
+
+    for (i = 0; i < createInfoCount; ++i) {
+        uint32_t fail_id;
+        VkPipeline pipeline = pPipelines ? pPipelines[i] : VK_NULL_HANDLE;
+
+        if (pipeline != VK_NULL_HANDLE)
+            continue;
+        ++failed;
+        fail_id = g_pipeline_fail_count.fetch_add(
+                      1, std::memory_order_relaxed) + 1;
+        trace_log_force("PIPELINE_FAIL[%u] index=%u/%u overall=%s (%d)",
+                        fail_id, i, createInfoCount, result_name(r),
+                        (int)r);
+        if (fail_id <= 32)
+            log_pipeline_state(fail_id, &pCreateInfos[i]);
+        if (fail_id <= 8) {
+            VkPipeline fallback = VK_NULL_HANDLE;
+
+            diagnose_pipeline_failure(
+                fail_id, device, pipelineCache, &pCreateInfos[i], pAllocator,
+                fallback_allowed ? &fallback : nullptr);
+            if (fallback != VK_NULL_HANDLE && pPipelines) {
+                pPipelines[i] = fallback;
+                trace_log_force("PIPELINE_FALLBACK[%u] index=%u installed "
+                                "diagnostic pipeline in place of the failed "
+                                "pipeline", fail_id, i);
+            }
+        }
+    }
+
+    if (failed == 0) {
+        trace_log_force("PIPELINE_FAIL summary result=%s but no null "
+                        "pipeline handle was observed", result_name(r));
+        return r;
+    }
+
+    /* Return success only when every requested slot now has a pipeline.  In
+     * the normal DXVK path createInfoCount is one; the loop also handles a
+     * batch where each failed slot received its own fallback. */
+    if (pPipelines) {
+        bool all_present = true;
+
+        for (i = 0; i < createInfoCount; ++i) {
+            if (pPipelines[i] == VK_NULL_HANDLE) {
+                all_present = false;
+                break;
+            }
+        }
+        if (all_present) {
+            trace_log_force("PIPELINE_FALLBACK summary all %u pipelines "
+                            "present after diagnostics", createInfoCount);
+            return VK_SUCCESS;
+        }
+    }
+
     return r;
 }
 
@@ -2136,23 +3578,67 @@ static VKAPI_ATTR VkResult VKAPI_CALL trace_vkCreateShaderModule(
 {
     VkResult r = g_real_vkCreateShaderModule(device, pCreateInfo, pAllocator,
                                              pShaderModule);
+    uint32_t hash = 2166136261u;
+    uint32_t input_count = 0;
+    uint32_t unlocated_count = 0;
+    uint64_t input_mask = 0;
+    bool valid_spirv = false;
+    size_t code_size = pCreateInfo ? pCreateInfo->codeSize : 0;
 
     if (r == VK_SUCCESS && pCreateInfo && pCreateInfo->pCode &&
-        g_shader_log_count++ < 12) {
-        uint32_t hash = 2166136261u;
-        size_t i;
+        pShaderModule) {
         const uint8_t *bytes = reinterpret_cast<const uint8_t *>(
             pCreateInfo->pCode);
-        for (i = 0; i < pCreateInfo->codeSize; ++i)
+        size_t i;
+
+        for (i = 0; i < code_size; ++i)
             hash = (hash ^ bytes[i]) * 16777619u;
-        trace_log("vkCreateShaderModule shader=%p codeSize=%zu hash=%08x "
-                  "result=%s", pShaderModule ? (void *)*pShaderModule : nullptr,
-                  pCreateInfo->codeSize, hash, result_name(r));
+        if (code_size >= 5 * sizeof(uint32_t) && (code_size & 3) == 0) {
+            const uint32_t *words =
+                reinterpret_cast<const uint32_t *>(pCreateInfo->pCode);
+            valid_spirv = words[0] == 0x07230203u;
+        }
+        if (valid_spirv) {
+            input_mask = spirv_input_mask(
+                pCreateInfo->pCode, code_size, &input_count,
+                &unlocated_count);
+        }
+        remember_shader_module(*pShaderModule, valid_spirv, input_mask,
+                               input_count, unlocated_count,
+                               static_cast<uint32_t>(code_size), hash);
+    }
+
+    if (r == VK_SUCCESS && pCreateInfo && pCreateInfo->pCode &&
+        pShaderModule) {
+        if (g_shader_log_count++ < 32) {
+            trace_log_force("vkCreateShaderModule shader=%p codeSize=%zu "
+                            "hash=%08x spirv=%u inputs=0x%llx inputCount=%u "
+                            "unlocated=%u result=%s",
+                            (void *)*pShaderModule, code_size, hash,
+                            valid_spirv ? 1u : 0u,
+                            (unsigned long long)input_mask, input_count,
+                            unlocated_count, result_name(r));
+        }
     } else if (r != VK_SUCCESS) {
-        trace_log("vkCreateShaderModule failed result=%s codeSize=%zu",
-                  result_name(r), pCreateInfo ? pCreateInfo->codeSize : 0);
+        trace_log_force("vkCreateShaderModule failed result=%s codeSize=%zu",
+                        result_name(r), code_size);
     }
     return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL trace_vkDestroyShaderModule(
+    VkDevice device, VkShaderModule shaderModule,
+    const VkAllocationCallbacks *pAllocator)
+{
+    forget_shader_module(shaderModule);
+    g_real_vkDestroyShaderModule(device, shaderModule, pAllocator);
+}
+
+static VKAPI_ATTR void VKAPI_CALL trace_vkDestroyPipeline(
+    VkDevice device, VkPipeline pipeline,
+    const VkAllocationCallbacks *pAllocator)
+{
+    g_real_vkDestroyPipeline(device, pipeline, pAllocator);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL trace_vkWaitForFences(
@@ -2744,8 +4230,10 @@ static PFN_vkVoidFunction wrap_device_proc(VkInstance instance, VkDevice device,
     TRACE_WRAP_DEVICE_PROC(vkCreateRenderPass)
     TRACE_WRAP_DEVICE_PROC(vkCreateRenderPass2)
     TRACE_WRAP_DEVICE_PROC(vkCreateGraphicsPipelines)
+    TRACE_WRAP_DEVICE_PROC(vkDestroyPipeline)
     TRACE_WRAP_DEVICE_PROC(vkCreateComputePipelines)
     TRACE_WRAP_DEVICE_PROC(vkCreateShaderModule)
+    TRACE_WRAP_DEVICE_PROC(vkDestroyShaderModule)
     TRACE_WRAP_DEVICE_PROC(vkWaitForFences)
     TRACE_WRAP_DEVICE_PROC(vkAllocateMemory)
     TRACE_WRAP_DEVICE_PROC(vkBindImageMemory)
@@ -2859,6 +4347,9 @@ extern "C" PFN_vkGetInstanceProcAddr wc3_dxvk_trace_wrap_gipa(
     if (real_gipa == trace_vkGetInstanceProcAddr)
         return g_real_gipa ? g_real_gipa : real_gipa;
     g_real_gipa = real_gipa;
+    trace_log_force("==== DXVK Vulkan boundary installed: verbose=%s "
+                    "pipeline-failure diagnostics=on ====",
+                    trace_verbose_enabled() ? "on" : "off");
     return trace_vkGetInstanceProcAddr;
 }
 
@@ -2867,15 +4358,28 @@ extern "C" void wc3_dxvk_trace_set_version(const char *version)
     if (!version || !version[0])
         version = "?";
     snprintf(g_version, sizeof g_version, "%s", version);
-    trace_log("==== DXVK Vulkan boundary trace: archive %s ====", g_version);
+    trace_log_force("==== DXVK Vulkan boundary trace: archive %s ====",
+                    g_version);
 }
 
 extern "C" void wc3_dxvk_trace_mark(const char *what)
 {
-    trace_log("mark %s", what && what[0] ? what : "");
+    trace_log_force("mark %s", what && what[0] ? what : "");
 }
 
-#else /* WC3_DEBUG && WC3_DEBUG_DXVK_DEBUG */
+extern "C" void wc3_dxvk_trace_set_verbose(int enabled)
+{
+    g_trace_verbose_override.store(enabled ? 1 : 0,
+                                   std::memory_order_relaxed);
+}
+
+extern "C" void wc3_dxvk_trace_set_pipeline_fallback(int enabled)
+{
+    g_pipeline_fallback_override.store(enabled ? 1 : 0,
+                                       std::memory_order_relaxed);
+}
+
+#else /* WC3_DEBUG && (WC3_DEBUG_DXVK_DEBUG || WC3_DEBUG_GRAPHICS) */
 
 extern "C" PFN_vkGetInstanceProcAddr wc3_dxvk_trace_wrap_gipa(
     PFN_vkGetInstanceProcAddr real_gipa)
@@ -2887,4 +4391,8 @@ extern "C" void wc3_dxvk_trace_set_version(const char *) {}
 
 extern "C" void wc3_dxvk_trace_mark(const char *) {}
 
-#endif /* WC3_DEBUG && WC3_DEBUG_DXVK_DEBUG */
+extern "C" void wc3_dxvk_trace_set_verbose(int) {}
+
+extern "C" void wc3_dxvk_trace_set_pipeline_fallback(int) {}
+
+#endif /* WC3_DEBUG && (WC3_DEBUG_DXVK_DEBUG || WC3_DEBUG_GRAPHICS) */
