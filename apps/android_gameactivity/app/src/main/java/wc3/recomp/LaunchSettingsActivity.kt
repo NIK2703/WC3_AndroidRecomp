@@ -1535,7 +1535,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
             dxvkConfig = readDxvkConfig(),
             gestureMode = gestureModeOptions
                 .getOrNull(gestureModeSpinner.selectedItemPosition)?.mode
-                ?: GestureMode.DOUBLE_TAP,
+                ?: GestureMode.DIRECT_TOUCH,
             doubleTapTimeoutMs = progressToDelay(doubleTapDelaySlider.progress),
             longPressTimeoutMs = progressToDelay(longPressDelaySlider.progress),
             selectionCap = selectionCapValues[

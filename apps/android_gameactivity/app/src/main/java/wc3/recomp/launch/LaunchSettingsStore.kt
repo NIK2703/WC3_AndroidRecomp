@@ -48,17 +48,23 @@ class LaunchSettingsStore(context: Context) {
         } else {
             LaunchContract.DEFAULT_SELECTION_CAP
         }
-        /* Three mutually exclusive schemes.  Direct touch is a new key; the
-         * legacy boolean still distinguishes the two overlay variants, so a
-         * settings file written by an older build migrates without a reset. */
+        /* Three mutually exclusive schemes.  A file written by a build that
+         * has the direct-touch key keeps its explicit three-way choice.  In a
+         * file that predates the key, the legacy boolean false is an explicit
+         * single-tap choice and stays; the legacy true value was the old
+         * default and is indistinguishable from no choice, so it moves to the
+         * new adaptive default. */
         val gestureMode = when {
-            prefs.getBoolean(
-                KEY_DIRECT_TOUCH_ENABLED,
-                LaunchContract.DEFAULT_DIRECT_TOUCH_ENABLED
-            ) -> GestureMode.DIRECT_TOUCH
-            prefs.getBoolean(KEY_DOUBLE_TAP_GESTURES, true) ->
-                GestureMode.DOUBLE_TAP
-            else -> GestureMode.SINGLE_TAP
+            prefs.contains(KEY_DIRECT_TOUCH_ENABLED) -> when {
+                prefs.getBoolean(KEY_DIRECT_TOUCH_ENABLED, false) ->
+                    GestureMode.DIRECT_TOUCH
+                prefs.getBoolean(KEY_DOUBLE_TAP_GESTURES, true) ->
+                    GestureMode.DOUBLE_TAP
+                else -> GestureMode.SINGLE_TAP
+            }
+            !prefs.getBoolean(KEY_DOUBLE_TAP_GESTURES, true) ->
+                GestureMode.SINGLE_TAP
+            else -> GestureMode.DIRECT_TOUCH
         }
         return LaunchSettings(
             mode = mode,
@@ -77,7 +83,8 @@ class LaunchSettingsStore(context: Context) {
              * must stay empty. */
             dxvkConfig = prefs.getString(KEY_DXVK_CONFIG, null)
                 ?: LaunchContract.DEFAULT_DXVK_CONFIG,
-            /* An absent preference is the existing double-tap scheme. */
+            /* A file that predates both gesture keys gets the adaptive
+             * direct-touch scheme. */
             gestureMode = gestureMode,
             doubleTapTimeoutMs = prefs.getInt(
                 KEY_DOUBLE_TAP_TIMEOUT_MS,

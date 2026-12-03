@@ -26,11 +26,11 @@ data class LaunchSettings(
      * android_main; both 1.10.3 and 3.1.1 read that contract.  The default is
      * the 60 FPS cap; an explicitly empty string means "no DXVK overrides". */
     val dxvkConfig: String = LaunchContract.DEFAULT_DXVK_CONFIG,
-    /* One of the three product schemes: authored double tap, single tap with
-     * no double-tap wait, or semantic direct touch.  The enum is the single
-     * discriminator; the bundle publishes the legacy overlay boolean and the
-     * direct-touch flag from it. */
-    val gestureMode: GestureMode = GestureMode.DOUBLE_TAP,
+    /* One of the three product schemes: adaptive semantic direct touch (the
+     * product default), authored double tap, or single tap with no double-tap
+     * wait.  The enum is the single discriminator; the bundle publishes the
+     * legacy overlay boolean and the direct-touch flag from it. */
+    val gestureMode: GestureMode = GestureMode.DIRECT_TOUCH,
     /* Gesture timers in milliseconds.  The settings UI clamps them to
      * 50..200 in 10 ms steps; the native product helper repeats the clamp. */
     val doubleTapTimeoutMs: Int = LaunchContract.DEFAULT_DOUBLE_TAP_TIMEOUT_MS,

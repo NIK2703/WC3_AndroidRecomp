@@ -382,7 +382,8 @@ public class Wc3GameActivity extends GameActivity {
                 settings.getString(LaunchContract.KEY_EXTRA_ARGS),
                 driverId, driverRoot, hookDir, dxvkVersion, dxvkConfigPath,
                 settings.getBoolean(
-                        LaunchContract.KEY_DOUBLE_TAP_GESTURES, true),
+                        LaunchContract.KEY_DOUBLE_TAP_GESTURES,
+                        !LaunchContract.DEFAULT_DIRECT_TOUCH_ENABLED),
                 settings.getBoolean(
                         LaunchContract.KEY_DIRECT_TOUCH_ENABLED,
                         LaunchContract.DEFAULT_DIRECT_TOUCH_ENABLED),
