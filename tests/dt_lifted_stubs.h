@@ -160,6 +160,11 @@ extern uint32_t dt_lifted_source_desc_answer;
 extern uint32_t dt_lifted_source_desc_flag;
 extern uint32_t dt_lifted_source_concrete_answer;
 extern uint32_t dt_lifted_source_move_answer;
+/* Concrete low-order answers are separate in the live trace: move and patrol
+ * refuse with 0xDD while rally accepts with 0.  UINT32_MAX means "not set";
+ * those scenarios keep using dt_lifted_source_concrete_answer. */
+extern uint32_t dt_lifted_source_rally_answer;
+extern uint32_t dt_lifted_source_patrol_answer;
 extern uint32_t dt_lifted_desc_answer;
 extern uint32_t dt_lifted_capacity_answer;
 /* Incremented when production calls one of the three real CargoHold/Meat/
@@ -198,6 +203,11 @@ extern uint32_t dt_lifted_holder_flags;
 extern uint32_t dt_lifted_replenish_arg;
 extern uint32_t dt_lifted_replenish_target;
 extern uint32_t dt_lifted_replenish_sentinel;
+/* Non-zero models the native ability's target-order getter when the HLE
+ * probes +0x308 through its nested-call sentinel.  Native calls on the same
+ * slot still see dt_lifted_replenish_sentinel, so the real validator branch
+ * is unchanged. */
+extern uint32_t dt_lifted_replenish_order_answer;
 /* Optional +0x308 sequence for a branch that reads the same slot twice. */
 extern uint32_t dt_lifted_replenish_sentinel_seq[DT_LIFTED_SEQ_MAX];
 extern int dt_lifted_replenish_sentinel_seq_len;
@@ -276,5 +286,11 @@ extern uint32_t dt_lifted_last_order;
 extern uint32_t dt_lifted_last_player;
 extern uint32_t dt_lifted_last_source;
 extern uint32_t dt_lifted_last_ability_arg;
+/* Native CUnit::GetAbilityByClass stub.  The production gold-mine path must
+ * ask for CAbilityGoldMineBase, not one of the five concrete vtables. */
+extern int dt_lifted_gold_mine_calls;
+extern uint32_t dt_lifted_gold_mine_this;
+extern uint32_t dt_lifted_gold_mine_args[5];
+extern uint32_t dt_lifted_gold_mine_result;
 
 #endif

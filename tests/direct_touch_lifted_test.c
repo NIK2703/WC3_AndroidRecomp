@@ -109,6 +109,8 @@ typedef struct {
     uint32_t capacity_answer;
     int cargo_facts_present;
     Wc3DtCargoFacts cargo_facts;
+    int replenish_ok;
+    uint32_t replenish_answer;
 } Wc3DtTargetAnswer;
 
 static Wc3DtNativeTargetSnapshot target_snapshot_from_raw(
@@ -120,9 +122,11 @@ static Wc3DtNativeTargetSnapshot target_snapshot_from_raw(
     snapshot.unit_status = WC3_DT_ADAPTER_NOT_APPLICABLE;
     snapshot.descriptor_status = WC3_DT_ADAPTER_NOT_APPLICABLE;
     snapshot.cargo_status = WC3_DT_ADAPTER_NOT_APPLICABLE;
+    snapshot.replenish_status = WC3_DT_ADAPTER_NOT_APPLICABLE;
     snapshot.unit_answer = UINT32_MAX;
     snapshot.descriptor_answer = UINT32_MAX;
     snapshot.cargo_answer = UINT32_MAX;
+    snapshot.replenish_answer = UINT32_MAX;
     if (raw && raw->attempted) {
         snapshot.unit_status = raw->query_ok ? WC3_DT_ADAPTER_OK
                                             : WC3_DT_ADAPTER_FAILED;
@@ -145,7 +149,28 @@ static Wc3DtNativeTargetSnapshot target_snapshot_from_raw(
             snapshot.cargo_facts.slot_out = dt_lifted_cargo_slot_answer;
         }
     }
+    if (raw && raw->replenish_ok) {
+        snapshot.replenish_status = WC3_DT_ADAPTER_OK;
+        snapshot.replenish_answer = raw->replenish_answer;
+    }
     return snapshot;
+}
+
+/* The target oracle's raw answer is not enough to label a target Replenish:
+ * the production walk also checks the ability's native order.  These
+ * scenarios already know the target is the replenish family, so model that
+ * named adapter explicitly while keeping the native answer untouched. */
+static Wc3DtNativeTargetSnapshot replenish_snapshot(int called,
+                                                    uint32_t answer)
+{
+    Wc3DtTargetAnswer raw;
+    memset(&raw, 0, sizeof raw);
+    raw.attempted = called;
+    raw.query_ok = called && answer != UINT32_MAX;
+    raw.answer = answer;
+    raw.replenish_ok = 1;
+    raw.replenish_answer = answer;
+    return target_snapshot_from_raw(&raw);
 }
 
 static Wc3DtSelectionVerdict selection_verdict_from_raw(
@@ -448,7 +473,7 @@ static Wc3DtTargetAnswer cargo_target_split(uint32_t target_answer,
                                             uint32_t slot_ret,
                                             uint32_t slot_out)
 {
-    Wc3DtTargetAnswer target;
+    Wc3DtTargetAnswer target = {0};
     memset(&target, 0, sizeof target);
     target.attempted = 1;
     target.query_ok = 1;
@@ -499,7 +524,7 @@ static int target_accepts(int selection_ok, int selection_low,
                           uint32_t selection_result, int called,
                           uint32_t answer)
 {
-    Wc3DtTargetAnswer target;
+    Wc3DtTargetAnswer target = {0};
     target.attempted = called;
     target.query_ok = called && answer != UINT32_MAX;
     target.answer = answer;
@@ -516,7 +541,7 @@ static Wc3DtSmartPriority decide_from_answer(int selection_ok,
                                              uint32_t selection_result,
                                              int called, uint32_t answer)
 {
-    Wc3DtTargetAnswer target;
+    Wc3DtTargetAnswer target = {0};
     target.attempted = called;
     target.query_ok = called && answer != UINT32_MAX;
     target.answer = answer;
@@ -924,7 +949,7 @@ static void scenario_descriptor(const char *name, uint32_t desc_answer,
         CHECK(tgt_called, "%s target query failed", name);
     }
 
-    Wc3DtTargetAnswer target;
+    Wc3DtTargetAnswer target = {0};
     target.attempted = tgt_called;
     target.query_ok = tgt_called && tgt != UINT32_MAX;
     target.answer = tgt;
@@ -1009,7 +1034,7 @@ static void scenario_live_target(const char *name,
         CHECK(tgt_ok, "%s target oracle failed", name);
     }
 
-    Wc3DtTargetAnswer target;
+    Wc3DtTargetAnswer target = {0};
     target.attempted = tgt_ok;
     target.query_ok = tgt_ok && tgt != UINT32_MAX;
     target.answer = tgt;
@@ -1158,10 +1183,16 @@ static void scenario_replenish(const char *name, uint32_t organic,
         CHECK(tgt_called, "%s target query failed", name);
     }
 
-    const int accepts = target_accepts(sel_ok, low, sel, tgt_called,
-                                       tgt);
-    const Wc3DtSmartPriority priority = decide_from_answer(
-        sel_ok, low, sel, tgt_called, tgt);
+    const Wc3DtNativeTargetSnapshot snap =
+        replenish_snapshot(tgt_called, tgt);
+    const Wc3DtTargetVerdict target_verdict =
+        wc3_dt_target_verdict(sel, &snap);
+    const int accepts =
+        target_verdict == WC3_DT_TARGET_ACCEPT_EXECUTION;
+    const Wc3DtDecision decision = wc3_dt_gesture_decision(
+        1, selection_verdict_from_raw(sel_ok, low), target_verdict,
+        WC3_DT_FIELD_TARGET_UNIT);
+    const Wc3DtSmartPriority priority = decision.priority;
     const Wc3DtUnitGesturePolicy policy =
         wc3_dt_unit_gesture_policy(1, priority);
 
@@ -2353,7 +2384,9 @@ int main(void)
     /* LOW selection: a generic 0 on the 0xDC unit-target marker is a
      * building ability (Return Resources) and must select; 0x52 is the
      * Cargo Hold accept and must order.  A generic 0 on the 0xDD ground path
-     * is the Replenish target-initiated accept and must order. */
+     * is not execution proof either: the farm + Town Hall Rally can return
+     * it without the source being able to rally, so it must select too.
+     * Named Cargo/Replenish scenarios below carry their own adapter. */
     scenario_low_target("building_answer_zero", 0xDCu, 1u, 0u,
                         WC3_DT_SMART_LOW,
                         WC3_DT_INTENT_SELECT_UNIT,
@@ -2367,9 +2400,9 @@ int main(void)
                         WC3_DT_INTENT_SELECT_UNIT,
                         WC3_DT_INTENT_ORDER_UNIT);
     scenario_low_target("ground_answer_zero", 0xDDu, 0u, 0u,
-                        WC3_DT_SMART_HIGH,
-                        WC3_DT_INTENT_ORDER_UNIT,
-                        WC3_DT_INTENT_SELECT_UNIT);
+                        WC3_DT_SMART_LOW,
+                        WC3_DT_INTENT_SELECT_UNIT,
+                        WC3_DT_INTENT_ORDER_UNIT);
     /* Nonzero HIGH with the flag set is an unambiguous ability order and
      * must not pay for a target query. */
     scenario_ability_high("ordered_unit", 0x10u, 1u);

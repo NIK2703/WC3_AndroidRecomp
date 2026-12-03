@@ -1506,9 +1506,11 @@ static void test_smart_target_verdict(void)
     assert(wc3_dt_target_verdict(0xDCu, &snapshot) ==
            WC3_DT_TARGET_UNKNOWN);
 
-    /* Unit-target execution evidence: 0x52 is an accept, and raw 0 is an
-     * accept only on the ground Replenish path (selection_result 0xDD).
-     * Raw 0 on 0xDC and every other 0/0xDC/0xDD is a refusal. */
+    /* Unit-target execution evidence: 0x52 is an explicit accept.  Raw 0 is
+     * never generic execution proof: the target oracle only says that some
+     * target ability accepted, and a Town Hall Rally can return the same 0
+     * for a farm.  The named Cargo/Replenish adapters are the only raw-zero
+     * execution lifts. */
     snapshot = make_target_snapshot();
     snapshot.unit_status = WC3_DT_ADAPTER_OK;
     snapshot.unit_answer = 0x52u;
@@ -1518,13 +1520,32 @@ static void test_smart_target_verdict(void)
     assert(wc3_dt_target_verdict(0xDCu, &snapshot) ==
            WC3_DT_TARGET_REFUSE);
     assert(wc3_dt_target_verdict(0xDDu, &snapshot) ==
-           WC3_DT_TARGET_ACCEPT_EXECUTION);
+           WC3_DT_TARGET_REFUSE);
     snapshot.unit_answer = 0xDDu;
     assert(wc3_dt_target_verdict(0xDDu, &snapshot) ==
            WC3_DT_TARGET_REFUSE);
     snapshot.unit_status = WC3_DT_ADAPTER_FAILED;
     snapshot.unit_answer = UINT32_MAX;
     assert(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+           WC3_DT_TARGET_UNKNOWN);
+
+    /* A named Replenish adapter is specific execution authority.  It accepts
+     * raw 0/0x52 and refuses 0xDD even when the generic unit answer is 0. */
+    snapshot = make_target_snapshot();
+    snapshot.unit_status = WC3_DT_ADAPTER_OK;
+    snapshot.unit_answer = 0u;
+    snapshot.replenish_status = WC3_DT_ADAPTER_OK;
+    snapshot.replenish_answer = 0u;
+    assert(wc3_dt_target_verdict(0xDDu, &snapshot) ==
+           WC3_DT_TARGET_ACCEPT_EXECUTION);
+    assert(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+           WC3_DT_TARGET_ACCEPT_EXECUTION);
+    snapshot.replenish_answer = 0xDDu;
+    assert(wc3_dt_target_verdict(0xDDu, &snapshot) ==
+           WC3_DT_TARGET_REFUSE);
+    snapshot.replenish_status = WC3_DT_ADAPTER_FAILED;
+    snapshot.replenish_answer = UINT32_MAX;
+    assert(wc3_dt_target_verdict(0xDDu, &snapshot) ==
            WC3_DT_TARGET_UNKNOWN);
 
     /* Descriptor evidence is capability-only.  It is a candidate for the

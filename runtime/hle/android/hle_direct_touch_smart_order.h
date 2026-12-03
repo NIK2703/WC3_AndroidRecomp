@@ -40,8 +40,19 @@ typedef enum {
     WC3_DT_REASON_SELECTION_HIGH,
     WC3_DT_REASON_TARGET_ACTION,
     WC3_DT_REASON_TARGET_CANDIDATE,
+    WC3_DT_REASON_RALLY_TO_GOLD_MINE,
     WC3_DT_REASON_FALLBACK
 } Wc3DtDecisionReason;
+
+/*
+ * A gesture intent is a native-fact exception to the normal priority table.
+ * It does not raise priority or change target verdicts: it only selects an
+ * alternate tap/long-tap layout for an exactly identified source/target pair.
+ */
+typedef enum {
+    WC3_DT_INTENT_NONE = 0,
+    WC3_DT_INTENT_RALLY_TO_GOLD_MINE
+} Wc3DtGestureIntent;
 
 typedef enum {
     WC3_DT_SELECTION_LOW = 0,
@@ -488,6 +499,10 @@ typedef struct {
      * always fills this; legacy and policy-only fixtures may leave it clear. */
     int cargo_facts_present;
     Wc3DtCargoFacts cargo_facts;
+    /* Native CAbilityGoldMineBase classification, resolved by the game's own
+     * GetAbilityByClass query only after the narrow source gate.  The normal
+     * target verdict ignores this fact; only RALLY_TO_GOLD_MINE reads it. */
+    int gold_mine;
 } Wc3DtNativeTargetSnapshot;
 
 static inline Wc3DtTargetEvidence wc3_dt_evidence_make(
@@ -504,8 +519,15 @@ static inline Wc3DtTargetEvidence wc3_dt_evidence_make(
     return evidence;
 }
 
+/*
+ * Generic unit evidence is never execution proof for raw 0.  The target
+ * oracle returns the minimum code from every target-side ability; 0 only
+ * says that some ability accepted, not that the target initiated an action.
+ * A Town Hall accepting a farm through CAbilityRally is the counterexample.
+ * Only the named Cargo/Replenish adapters may lift raw 0.
+ */
 static inline Wc3DtTargetEvidence wc3_dt_evidence_unit(
-    uint32_t selection_result, Wc3DtAdapterStatus status, uint32_t answer)
+    Wc3DtAdapterStatus status, uint32_t answer)
 {
     if (status == WC3_DT_ADAPTER_NOT_APPLICABLE)
         return (Wc3DtTargetEvidence){0};
@@ -515,11 +537,6 @@ static inline Wc3DtTargetEvidence wc3_dt_evidence_unit(
             WC3_DT_EVIDENCE_EXECUTION, WC3_DT_EVIDENCE_UNKNOWN, answer);
     }
     if (answer == 0x52u) {
-        return wc3_dt_evidence_make(
-            WC3_DT_ADAPTER_UNIT, WC3_DT_AUTHORITY_GENERIC,
-            WC3_DT_EVIDENCE_EXECUTION, WC3_DT_EVIDENCE_ACCEPT, answer);
-    }
-    if (answer == 0u && selection_result == 0xDDu) {
         return wc3_dt_evidence_make(
             WC3_DT_ADAPTER_UNIT, WC3_DT_AUTHORITY_GENERIC,
             WC3_DT_EVIDENCE_EXECUTION, WC3_DT_EVIDENCE_ACCEPT, answer);
@@ -681,7 +698,7 @@ static inline void wc3_dt_target_evidence_build(
     if (!set) return;
     *set = (Wc3DtTargetEvidenceSet){0};
     if (!snapshot) return;
-    set->unit = wc3_dt_evidence_unit(selection_result, snapshot->unit_status,
+    set->unit = wc3_dt_evidence_unit(snapshot->unit_status,
                                      snapshot->unit_answer);
     set->descriptor = wc3_dt_evidence_descriptor(
         snapshot->descriptor_status, snapshot->descriptor_answer);
@@ -783,6 +800,45 @@ static inline Wc3DtTargetVerdict wc3_dt_target_verdict(
 }
 
 /*
+ * Source gate for the single narrow rally-to-gold-mine exception.  These are
+ * all facts already computed by the native selection query:
+ *
+ *   - one controlled unit is selected and its verdict is LOW;
+ *   - all three concrete low-list answers were queried successfully;
+ *   - move and patrol are refused (nonzero);
+ *   - rally is accepted (zero).
+ *
+ * The native TOWNHALL bit and the target's gold-mine base class are separate
+ * native facts and cannot be inferred from this answer alone.  The source bit
+ * is read only after this gate; only a Town Hall then asks the game's ability
+ * classifier for CAbilityGoldMineBase, so the general target path never pays
+ * that walk.
+ */
+static inline int wc3_dt_rally_to_gold_mine_source_ok(
+    int selection_controlled, uint32_t selection_count,
+    Wc3DtSelectionVerdict selection_verdict, int concrete_queried,
+    int concrete_ok, uint32_t move, uint32_t rally, uint32_t patrol)
+{
+    return selection_controlled &&
+           selection_count == 1u &&
+           selection_verdict == WC3_DT_SELECTION_LOW &&
+           concrete_queried &&
+           concrete_ok &&
+           move != 0u &&
+           rally == 0u &&
+           patrol != 0u;
+}
+
+/* The exception exists only when both native object facts agree. */
+static inline Wc3DtGestureIntent wc3_dt_rally_to_gold_mine_intent(
+    int source_ok, int source_townhall, int target_gold_mine)
+{
+    return source_ok && source_townhall && target_gold_mine
+               ? WC3_DT_INTENT_RALLY_TO_GOLD_MINE
+               : WC3_DT_INTENT_NONE;
+}
+
+/*
  * Gesture action lookup.  This is the only tap/long-tap table.  A controlled
  * unit FALLBACK is deliberately safe: tap selects, long orders.
  */
@@ -812,6 +868,29 @@ static inline Wc3DtGestureAction wc3_dt_action_for_gesture(
     if (gesture == WC3_DT_GESTURE_LONG_TAP)
         return WC3_DT_ACTION_ATTACK_MOVE;
     return WC3_DT_ACTION_NATIVE_RIGHT;
+}
+
+/*
+ * Intent-aware action lookup.  RALLY_TO_GOLD_MINE applies only to a
+ * controlled UNIT target whose priority remains LOW.  In that exact shape the
+ * native smart order resolves to set-rally, so tap sends the order and long
+ * tap selects the mine.  Every other shape falls through to the unchanged
+ * table above.
+ */
+static inline Wc3DtGestureAction wc3_dt_action_for_gesture_intent(
+    Wc3DtGesture gesture, Wc3DtFieldTarget target, int selection_controlled,
+    Wc3DtPriority priority, Wc3DtGestureIntent intent)
+{
+    if (intent == WC3_DT_INTENT_RALLY_TO_GOLD_MINE &&
+        selection_controlled &&
+        target == WC3_DT_FIELD_TARGET_UNIT &&
+        priority == WC3_DT_PRIORITY_LOW) {
+        return gesture == WC3_DT_GESTURE_TAP
+                   ? WC3_DT_ACTION_SMART_ORDER
+                   : WC3_DT_ACTION_NATIVE_LEFT;
+    }
+    return wc3_dt_action_for_gesture(gesture, target, selection_controlled,
+                                     priority);
 }
 
 static inline Wc3DtDecision wc3_dt_gesture_decision(
@@ -852,6 +931,43 @@ static inline Wc3DtDecision wc3_dt_gesture_decision(
     decision.long_action = wc3_dt_action_for_gesture(
         WC3_DT_GESTURE_LONG_TAP, target_kind, selection_controlled,
         decision.priority);
+    return decision;
+}
+
+/*
+ * Intent-aware decision.  Priority, selection verdict and target verdict stay
+ * byte-for-byte the base decision.  The intent can only replace the reason and
+ * the two actions, and only in the exact LOW controlled-unit layout that
+ * wc3_dt_action_for_gesture_intent() recognizes.
+ */
+static inline Wc3DtDecision wc3_dt_gesture_decision_intent(
+    int selection_controlled, Wc3DtSelectionVerdict selection,
+    Wc3DtTargetVerdict target, Wc3DtFieldTarget target_kind,
+    Wc3DtGestureIntent intent)
+{
+    Wc3DtDecision decision = wc3_dt_gesture_decision(
+        selection_controlled, selection, target, target_kind);
+    /* The common no-intent path returns the base decision untouched.  This
+     * keeps the exception out of the ordinary tap/long-tap work. */
+    if (intent != WC3_DT_INTENT_RALLY_TO_GOLD_MINE)
+        return decision;
+
+    const int applies =
+        decision.selection_controlled &&
+        decision.selection_verdict == WC3_DT_SELECTION_LOW &&
+        decision.priority == WC3_DT_PRIORITY_LOW &&
+        decision.reason == WC3_DT_REASON_LOW_ORDER &&
+        target_kind == WC3_DT_FIELD_TARGET_UNIT;
+    if (!applies)
+        return decision;
+
+    decision.reason = WC3_DT_REASON_RALLY_TO_GOLD_MINE;
+    decision.tap_action = wc3_dt_action_for_gesture_intent(
+        WC3_DT_GESTURE_TAP, target_kind, selection_controlled,
+        decision.priority, intent);
+    decision.long_action = wc3_dt_action_for_gesture_intent(
+        WC3_DT_GESTURE_LONG_TAP, target_kind, selection_controlled,
+        decision.priority, intent);
     return decision;
 }
 

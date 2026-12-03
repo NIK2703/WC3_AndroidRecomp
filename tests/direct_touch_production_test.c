@@ -51,6 +51,9 @@
 Wc3DtDecision wc3_dt_test_smart_decide(
     CPU *c, uint32_t selection_id, uint32_t primary,
     int nonempty, int controlled, uint32_t target_unit);
+Wc3DtDecision wc3_dt_test_smart_decide_count(
+    CPU *c, uint32_t selection_id, uint32_t primary,
+    int nonempty, int controlled, uint32_t count, uint32_t target_unit);
 uint32_t wc3_dt_test_tap_unit_order(CPU *c, uint32_t mode, uint32_t scratch,
                                     uint32_t object, uint32_t candidate);
 int wc3_dt_test_tap_unit_uses_native_fallback(uint32_t accepted);
@@ -667,7 +670,7 @@ static void scenario_descriptor_accept(void)
  */
 static void scenario_replenish(const char *name, uint32_t validator,
                                uint32_t organic, uint32_t damaged,
-                               uint32_t mana_low,
+                               uint32_t mana_low, uint32_t target_order,
                                Wc3DtSmartPriority want_priority,
                                Wc3DtGestureAction want_tap,
                                Wc3DtGestureAction want_long)
@@ -693,6 +696,11 @@ static void scenario_replenish(const char *name, uint32_t validator,
 
     dt_lifted_replenish_arg = rd32(DT_SMART_ORDER_GLOBAL);
     dt_lifted_replenish_sentinel = dt_lifted_replenish_arg;
+    /* Core Replenish is identified by its target order, not by the shared
+     * 0x6F3FE3F0 validator.  The HLE probe sees this order; native calls on
+     * the same +0x308 slot keep the sentinel that drives the real branch. */
+    dt_lifted_replenish_order_answer =
+        validator == DT_VA_REPLENISH_VALIDATOR ? target_order : 0u;
 
     /* The game raises the ability's "target unsuitable" flag for a unit that
      * must not be replenished (healthy/full mana or non-organic).  The real
@@ -716,9 +724,12 @@ static void scenario_replenish(const char *name, uint32_t validator,
 
     CHECK(priority == want_priority, "%s priority=%d, want %d", name,
           (int)priority, (int)want_priority);
-    CHECK(dt_lifted_replenish_meta_calls == (unsuitable ? 1 : 3),
+    const int probe_calls =
+        validator == DT_VA_REPLENISH_VALIDATOR && !unsuitable ? 1 : 0;
+    const int want_meta_calls = (unsuitable ? 1 : 3) + probe_calls;
+    CHECK(dt_lifted_replenish_meta_calls == want_meta_calls,
           "%s native metadata calls=%d, want %d", name,
-          dt_lifted_replenish_meta_calls, unsuitable ? 1 : 3);
+          dt_lifted_replenish_meta_calls, want_meta_calls);
     CHECK(dt_lifted_replenish_issue_calls == (unsuitable ? 0 : 1),
           "%s native order-issuer calls=%d, want %d", name,
           dt_lifted_replenish_issue_calls, unsuitable ? 0 : 1);
@@ -1498,6 +1509,264 @@ static void scenario_ambiguous_target_owner_matrix(void)
 }
 
 /*
+ * Town Hall + gold mine.  This is the exact selection shape from the live
+ * Town Hall trace: result 0/flag 0, concrete move 0xDD, rally 0, patrol 0xDD.
+ * The source has the native TOWNHALL bit (0x40) and the target carries a
+ * native gold-mine ability vtable.  The fixture keeps all five concrete
+ * classes to prove the production path does not match them: it must ask the
+ * game for the shared CAbilityGoldMineBase class id.  The exception must keep
+ * priority LOW and the target verdict REFUSE, but swap the tap/long-tap
+ * layout.
+ */
+static const uint32_t kGoldMineAbilityClasses[] = {
+    0x6FB5F84Cu, /* CAbilityGoldMine */
+    0x6FAF06B8u, /* CAbilityGoldMineBase */
+    0x6FAF0D4Cu, /* CAbilityBlightedGoldMine */
+    0x6FB25350u, /* CAbilityEntangledGoldMine */
+    0x6FAF0A38u, /* CAbilityPossessedGoldMine */
+};
+
+static int rally_mine_scene(Scene *s, uint32_t source_flags,
+                            uint32_t target_ability_class, uint32_t target_owner,
+                            uint32_t move, uint32_t rally, uint32_t patrol,
+                            int has_gold_mine)
+{
+    if (!scene_init(s))
+        return 0;
+    if (!scene_source_vtable(s))
+        return 0;
+
+    wr32(DT_SMART_ORDER_GLOBAL, 0xD0003u);
+    /* Source selection: native ability branch 0/0. */
+    dt_lifted_source_answer = 0u;
+    dt_lifted_source_flag = 0u;
+    dt_lifted_source_move_answer = move;
+    dt_lifted_source_rally_answer = rally;
+    dt_lifted_source_patrol_answer = patrol;
+    /* Target snapshot: generic unit/descriptor refusals, as on the live mine. */
+    dt_lifted_unit_answer = 0xDDu;
+    dt_lifted_unit_flag = 0u;
+    dt_lifted_desc_answer = 0xDDu;
+
+    wr32(s->source + 0x248u, source_flags);
+    wr16(s->target + 0x58u, (uint16_t)target_owner);
+    wr32(s->target_ability, target_ability_class);
+    /* A real ability's first dword points at a native vtable.  The host maps
+     * the whole arena, so give the named class address a small safe vtable
+     * too; otherwise the lifted target query would dispatch slot zero. */
+    wr32(target_ability_class + 0xA0u, DT_STUB_VT_A0);
+    wr32(target_ability_class + 0x250u, DT_STUB_VT_250);
+    wr32(target_ability_class + 0x260u, DT_STUB_VT_260);
+    wr32(target_ability_class + 0x2FCu, 0u);
+    wr32(target_ability_class + 0x308u, 0u);
+    /* The native classifier is stubbed for the production path.  A positive
+     * scene returns the target ability for the CAbilityGoldMineBase query;
+     * the negative ordinary-target scene returns zero. */
+    dt_lifted_gold_mine_result = has_gold_mine ? s->target_ability : 0u;
+    /* Health is deliberately populated but must never be read by the rule. */
+    dt_lifted_unit_life_bits = 0x42480000u;     /* 50.0f */
+    dt_lifted_unit_max_life_bits = 0x42C80000u; /* 100.0f */
+    return 1;
+}
+
+/* The production path must ask the game for the CAbilityGoldMineBase class,
+ * not for any of the five concrete vtables.  These checks make the old
+ * per-class allowlist fail even though the decision would otherwise match. */
+static void check_gold_mine_query(const char *name, const Scene *s)
+{
+    CHECK(dt_lifted_gold_mine_calls == 1,
+          "%s gold-mine queries=%d, want 1", name,
+          dt_lifted_gold_mine_calls);
+    CHECK(dt_lifted_gold_mine_this == s->target,
+          "%s gold-mine query this=%08X, want target %08X", name,
+          dt_lifted_gold_mine_this, s->target);
+    CHECK(dt_lifted_gold_mine_args[0] == 0x41676D62u,
+          "%s gold-mine class=%08X, want CAbilityGoldMineBase 41676D62", name,
+          dt_lifted_gold_mine_args[0]);
+    CHECK(dt_lifted_gold_mine_args[1] == 1u,
+          "%s gold-mine subclass flag=%u, want 1", name,
+          dt_lifted_gold_mine_args[1]);
+    CHECK(dt_lifted_gold_mine_args[2] == 0u,
+          "%s gold-mine stored-class flag=%u, want 0", name,
+          dt_lifted_gold_mine_args[2]);
+    CHECK(dt_lifted_gold_mine_args[3] == 1u,
+          "%s gold-mine include flag=%u, want 1", name,
+          dt_lifted_gold_mine_args[3]);
+    CHECK(dt_lifted_gold_mine_args[4] == 1u,
+          "%s gold-mine include flag=%u, want 1", name,
+          dt_lifted_gold_mine_args[4]);
+}
+
+static void check_no_gold_mine_query(const char *name)
+{
+    CHECK(dt_lifted_gold_mine_calls == 0,
+          "%s gold-mine queries=%d, want 0", name,
+          dt_lifted_gold_mine_calls);
+}
+
+static void check_rally_mine_decision(const char *name,
+                                      const Wc3DtDecision *decision,
+                                      int want_intent)
+{
+    CHECK(decision->priority == WC3_DT_SMART_LOW,
+          "%s priority=%d, want LOW", name, (int)decision->priority);
+    CHECK(decision->target_verdict == WC3_DT_TARGET_REFUSE,
+          "%s target_verdict=%d, want REFUSE", name,
+          (int)decision->target_verdict);
+    if (want_intent) {
+        CHECK(decision->reason == WC3_DT_REASON_RALLY_TO_GOLD_MINE,
+              "%s reason=%d, want rally-to-gold-mine", name,
+              (int)decision->reason);
+        CHECK(decision->tap_action == WC3_DT_ACTION_SMART_ORDER,
+              "%s tap=%d, want SMART_ORDER", name,
+              (int)decision->tap_action);
+        CHECK(decision->long_action == WC3_DT_ACTION_NATIVE_LEFT,
+              "%s long=%d, want NATIVE_LEFT", name,
+              (int)decision->long_action);
+    } else {
+        CHECK(decision->reason != WC3_DT_REASON_RALLY_TO_GOLD_MINE,
+              "%s reason=%d, unexpected rally-to-gold-mine", name,
+              (int)decision->reason);
+        CHECK(decision->tap_action == WC3_DT_ACTION_NATIVE_LEFT,
+              "%s tap=%d, want NATIVE_LEFT", name,
+              (int)decision->tap_action);
+        CHECK(decision->long_action == WC3_DT_ACTION_SMART_ORDER,
+              "%s long=%d, want SMART_ORDER", name,
+              (int)decision->long_action);
+    }
+}
+
+static void scenario_rally_mine_all_classes(void)
+{
+    for (size_t i = 0;
+         i < sizeof kGoldMineAbilityClasses /
+                 sizeof kGoldMineAbilityClasses[0]; i++) {
+        Scene s;
+        /* 0x48 is the live htow mask: TOWNHALL (0x40) plus MECHANICAL
+         * (0x08).  Extra classification bits must not change the decision. */
+        if (!rally_mine_scene(&s, 0x48u, kGoldMineAbilityClasses[i], 0u,
+                              0xDDu, 0u, 0xDDu, 1))
+            return;
+        CPU c;
+        dt_lifted_cpu_init(&c);
+        const Wc3DtDecision decision = wc3_dt_test_smart_decide(
+            &c, s.selection, s.source, 1, 1, s.target);
+        char name[64];
+        snprintf(name, sizeof name, "rally_mine_class_%zu", i);
+        print_row(name, decision.priority, decision.tap_action,
+                  decision.long_action, dt_lifted_target_calls,
+                  dt_lifted_old_calls);
+        check_rally_mine_decision(name, &decision, 1);
+        check_gold_mine_query(name, &s);
+        CHECK(dt_lifted_unit_state_calls == 0,
+              "%s state calls=%d, want 0 (health is not an input)", name,
+              dt_lifted_unit_state_calls);
+        CHECK(dt_lifted_unknown_calls == 0,
+              "%s unknown dispatch %08X", name, dt_lifted_unknown_target);
+    }
+}
+
+static void scenario_rally_mine_owner_matrix(void)
+{
+    for (uint32_t owner = 0u; owner < 16u; owner++) {
+        Scene s;
+        if (!rally_mine_scene(&s, 0x40u, 0x6FB5F84Cu, owner, 0xDDu, 0u,
+                              0xDDu, 1))
+            return;
+        CPU c;
+        dt_lifted_cpu_init(&c);
+        const Wc3DtDecision decision = wc3_dt_test_smart_decide(
+            &c, s.selection, s.source, 1, 1, s.target);
+        char name[64];
+        snprintf(name, sizeof name, "rally_mine_owner_%u", owner);
+        CHECK(decision.reason == WC3_DT_REASON_RALLY_TO_GOLD_MINE,
+              "%s owner=%u reason=%d, want rally-to-gold-mine", name, owner,
+              (int)decision.reason);
+        CHECK(decision.priority == WC3_DT_SMART_LOW,
+              "%s owner=%u priority=%d, want LOW", name, owner,
+              (int)decision.priority);
+        CHECK(decision.tap_action == WC3_DT_ACTION_SMART_ORDER,
+              "%s owner=%u tap=%d, want SMART_ORDER", name, owner,
+              (int)decision.tap_action);
+        CHECK(decision.long_action == WC3_DT_ACTION_NATIVE_LEFT,
+              "%s owner=%u long=%d, want NATIVE_LEFT", name, owner,
+              (int)decision.long_action);
+        check_gold_mine_query(name, &s);
+    }
+}
+
+static void scenario_rally_mine_negatives(void)
+{
+    Scene s;
+    if (!rally_mine_scene(&s, 0u, 0x6FB5F84Cu, 0u, 0xDDu, 0u, 0xDDu, 1))
+        return;
+    CPU c;
+    dt_lifted_cpu_init(&c);
+    const Wc3DtDecision barracks = wc3_dt_test_smart_decide(
+        &c, s.selection, s.source, 1, 1, s.target);
+    check_rally_mine_decision("rally_mine_barracks_source", &barracks, 0);
+    check_no_gold_mine_query("rally_mine_barracks_source");
+
+    /* 0x80 is ANCIENT, not TOWNHALL.  An Ancient of War beside a gold mine
+     * must keep the normal tap/long-tap layout. */
+    if (!rally_mine_scene(&s, 0x80u, 0x6FB5F84Cu, 0u, 0xDDu, 0u, 0xDDu, 1))
+        return;
+    dt_lifted_cpu_init(&c);
+    const Wc3DtDecision ancient = wc3_dt_test_smart_decide(
+        &c, s.selection, s.source, 1, 1, s.target);
+    check_rally_mine_decision("rally_mine_ancient_source", &ancient, 0);
+    check_no_gold_mine_query("rally_mine_ancient_source");
+
+    if (!rally_mine_scene(&s, 0x40u, 0x6FAD71CCu, 0u, 0xDDu, 0u, 0xDDu, 0))
+        return;
+    dt_lifted_cpu_init(&c);
+    const Wc3DtDecision ordinary = wc3_dt_test_smart_decide(
+        &c, s.selection, s.source, 1, 1, s.target);
+    check_rally_mine_decision("rally_mine_ordinary_target", &ordinary, 0);
+    /* The source is a Town Hall and the native gate passes, so the generic
+     * query runs; its zero answer is what keeps the ordinary target out. */
+    check_gold_mine_query("rally_mine_ordinary_target", &s);
+
+    if (!rally_mine_scene(&s, 0x40u, 0x6FB5F84Cu, 0u, 0u, 0u, 0xDDu, 1))
+        return;
+    dt_lifted_cpu_init(&c);
+    const Wc3DtDecision move_accepted = wc3_dt_test_smart_decide(
+        &c, s.selection, s.source, 1, 1, s.target);
+    CHECK(move_accepted.reason != WC3_DT_REASON_RALLY_TO_GOLD_MINE,
+          "rally_mine_move_accepted reason=%d, want no rally intent",
+          (int)move_accepted.reason);
+    check_no_gold_mine_query("rally_mine_move_accepted");
+
+    if (!rally_mine_scene(&s, 0x40u, 0x6FB5F84Cu, 0u, 0xDDu, 0u, 0u, 1))
+        return;
+    dt_lifted_cpu_init(&c);
+    const Wc3DtDecision patrol_accepted = wc3_dt_test_smart_decide(
+        &c, s.selection, s.source, 1, 1, s.target);
+    CHECK(patrol_accepted.reason != WC3_DT_REASON_RALLY_TO_GOLD_MINE,
+          "rally_mine_patrol_accepted reason=%d, want no rally intent",
+          (int)patrol_accepted.reason);
+    check_no_gold_mine_query("rally_mine_patrol_accepted");
+
+    if (!rally_mine_scene(&s, 0x40u, 0x6FB5F84Cu, 0u, 0xDDu, 0xDDu, 0xDDu, 1))
+        return;
+    dt_lifted_cpu_init(&c);
+    const Wc3DtDecision rally_refused = wc3_dt_test_smart_decide(
+        &c, s.selection, s.source, 1, 1, s.target);
+    CHECK(rally_refused.reason != WC3_DT_REASON_RALLY_TO_GOLD_MINE,
+          "rally_mine_rally_refused reason=%d, want no rally intent",
+          (int)rally_refused.reason);
+    check_no_gold_mine_query("rally_mine_rally_refused");
+
+    if (!rally_mine_scene(&s, 0x40u, 0x6FB5F84Cu, 0u, 0xDDu, 0u, 0xDDu, 1))
+        return;
+    dt_lifted_cpu_init(&c);
+    const Wc3DtDecision grouped = wc3_dt_test_smart_decide_count(
+        &c, s.selection, s.source, 1, 1, 2u, s.target);
+    check_rally_mine_decision("rally_mine_group_count_2", &grouped, 0);
+    check_no_gold_mine_query("rally_mine_group_count_2");
+}
+
+/*
  * LOW selection with a target answer.  The 0xDC unit-target marker plus a
  * generic 0 is ambiguous: a building ability (Return Resources) answers 0
  * with a descriptor accept, while an empty transport answers 0 with a
@@ -1601,11 +1870,14 @@ static void scenario_low_target_owner_matrix(void)
  * when the pure helper and the executor agree with each other.
  *
  *   any LOW + target answer 0x52                     -> execution accept
- *   0xDD + target answer 0                           -> Replenish/ground
- *   everything else                                  -> select
+ *   everything else, including generic raw 0         -> select
  *
- * A target descriptor answer is capability evidence only.  In particular a
- * descriptor 0x52 or a descriptorless transport pair does not lift LOW.
+ * A generic 0 only means that some target ability accepted; a Town Hall
+ * Rally can return it for a farm without the source being able to rally.
+ * Named Cargo/Replenish adapters are the only raw-zero execution lifts and
+ * are covered by their own scenarios.  A target descriptor answer is
+ * capability evidence only.  In particular a descriptor 0x52 or a
+ * descriptorless transport pair does not lift LOW.
  */
 static void scenario_low_target_matrix(void)
 {
@@ -1624,9 +1896,7 @@ static void scenario_low_target_matrix(void)
                 const uint32_t selection = selection_answers[s];
                 const uint32_t answer = target_answers[a];
                 const uint32_t target_desc = target_desc_answers[d];
-                const int lifts =
-                    answer == 0x52u ||
-                    (selection == 0xDDu && answer == 0u);
+                const int lifts = answer == 0x52u;
                 char name[96];
                 snprintf(name, sizeof name,
                          "low_matrix_sel_%02X_ans_%02X_desc_%02X",
@@ -2776,23 +3046,29 @@ int main(void)
     /* Real CAbilityReplenish validator: damaged/organic or low mana accepts,
      * healthy/full-mana and mechanical units are refused by native code. */
     scenario_replenish("replenish_damaged_organic", DT_VA_REPLENISH_VALIDATOR,
-                       1u, 1u, 0u,
+                       1u, 1u, 0u, 0xD023Fu,
                        WC3_DT_SMART_HIGH, WC3_DT_ACTION_SMART_ORDER,
                        WC3_DT_ACTION_NATIVE_LEFT);
     scenario_replenish("replenish_low_mana", DT_VA_REPLENISH_VALIDATOR,
-                       1u, 0u, 1u,
+                       1u, 0u, 1u, 0xD023Fu,
                        WC3_DT_SMART_HIGH, WC3_DT_ACTION_SMART_ORDER,
                        WC3_DT_ACTION_NATIVE_LEFT);
     scenario_replenish("replenish_healthy_full_mana",
-                       DT_VA_REPLENISH_VALIDATOR, 1u, 0u, 0u,
+                       DT_VA_REPLENISH_VALIDATOR, 1u, 0u, 0u, 0xD023Fu,
                        WC3_DT_SMART_LOW, WC3_DT_ACTION_NATIVE_LEFT,
                        WC3_DT_ACTION_SMART_ORDER);
     scenario_replenish("replenish_mechanical_full_mana",
-                       DT_VA_REPLENISH_VALIDATOR, 0u, 0u, 0u,
+                       DT_VA_REPLENISH_VALIDATOR, 0u, 0u, 0u, 0xD023Fu,
                        WC3_DT_SMART_LOW, WC3_DT_ACTION_NATIVE_LEFT,
                        WC3_DT_ACTION_SMART_ORDER);
     scenario_replenish("replenish_mechanical_damaged",
-                       DT_VA_REPLENISH_VALIDATOR, 0u, 1u, 0u,
+                       DT_VA_REPLENISH_VALIDATOR, 0u, 1u, 0u, 0xD023Fu,
+                       WC3_DT_SMART_LOW, WC3_DT_ACTION_NATIVE_LEFT,
+                       WC3_DT_ACTION_SMART_ORDER);
+    /* The shared generic validator alone is not Replenish.  A Purge order on
+     * the same slot must not lift a generic raw-zero target. */
+    scenario_replenish("replenish_core_purge_order",
+                       DT_VA_REPLENISH_VALIDATOR, 1u, 1u, 0u, 0xD008Fu,
                        WC3_DT_SMART_LOW, WC3_DT_ACTION_NATIVE_LEFT,
                        WC3_DT_ACTION_SMART_ORDER);
 
@@ -2802,11 +3078,11 @@ int main(void)
      * walk must recognize the wrapper and lift the captured 0/0xDD unit
      * answer. */
     scenario_replenish("replenish_wrapper_damaged",
-                       DT_VA_REPLENISH_WRAPPER, 1u, 1u, 0u,
+                       DT_VA_REPLENISH_WRAPPER, 1u, 1u, 0u, 0u,
                        WC3_DT_SMART_HIGH, WC3_DT_ACTION_SMART_ORDER,
                        WC3_DT_ACTION_NATIVE_LEFT);
     scenario_replenish("replenish_wrapper_healthy_full_mana",
-                       DT_VA_REPLENISH_WRAPPER, 1u, 0u, 0u,
+                       DT_VA_REPLENISH_WRAPPER, 1u, 0u, 0u, 0u,
                        WC3_DT_SMART_LOW, WC3_DT_ACTION_NATIVE_LEFT,
                        WC3_DT_ACTION_SMART_ORDER);
 
@@ -2827,11 +3103,16 @@ int main(void)
                             WC3_DT_ACTION_SMART_ORDER,
                             WC3_DT_ACTION_NATIVE_LEFT);
     scenario_ambiguous_target_owner_matrix();
+    /* One controlled Town Hall plus a gold-mine ability class keeps priority
+     * LOW and REFUSE, but tap orders rally and long tap selects the mine. */
+    scenario_rally_mine_all_classes();
+    scenario_rally_mine_owner_matrix();
+    scenario_rally_mine_negatives();
     /* LOW selection: a generic 0 on the 0xDC unit-target marker with a
      * descriptor accept (0) is a building ability (Return Resources) and
      * must select; 0x52 is the Cargo Hold accept and must order.  A generic
-     * 0 on the 0xDD ground path is the Replenish target-initiated accept
-     * and must order. */
+     * 0 on the 0xDD ground path is not execution proof either: it is the
+     * farm + Town Hall Rally shape and must select. */
     scenario_low_target("building_answer_zero", 0xDCu, 1u, 0u, 0u,
                         WC3_DT_SMART_LOW,
                         WC3_DT_ACTION_NATIVE_LEFT,
@@ -2853,9 +3134,9 @@ int main(void)
                         WC3_DT_ACTION_NATIVE_LEFT,
                         WC3_DT_ACTION_SMART_ORDER);
     scenario_low_target("ground_answer_zero", 0xDDu, 0u, 0u, 0xDCu,
-                        WC3_DT_SMART_HIGH,
-                        WC3_DT_ACTION_SMART_ORDER,
-                        WC3_DT_ACTION_NATIVE_LEFT);
+                        WC3_DT_SMART_LOW,
+                        WC3_DT_ACTION_NATIVE_LEFT,
+                        WC3_DT_ACTION_SMART_ORDER);
 
     /* Full integration matrix: every low marker and target answer pair must
      * produce the exact priority/tap/long-tap layout. */

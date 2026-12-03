@@ -464,6 +464,12 @@
 #define DT_FN_SMART_TARGET_UNIT 0x6F69DF70u
 #define DT_FN_SMART_TARGET_DESC 0x6F69E040u
 #define DT_FN_ABILITY_ITER      0x6F061320u
+/* CUnit::GetAbilityByClass.  The game itself calls 0x6F48CB80 with the
+ * CAbilityGoldMineBase class id and the subclass flag set; the helper walks
+ * the unit's ability list and 0x6F04CDD0 checks the class registry.  This is
+ * the native general classification for every gold-mine variant, not a
+ * vtable allowlist.  The return is a borrowed pointer. */
+#define DT_FN_UNIT_GET_ABILITY  0x6F48CB80u
 /* Validation-only cargo and replenish bodies.  The live ability list also
  * contains abilities whose +0x2FC slot is an unrelated function; calling
  * those reaches an unknown dispatch target and aborts.  The Cargo adapter
@@ -479,6 +485,16 @@
 #define DT_FN_CAPACITY_CHECK     0x6F4968E0u
 #define DT_FN_CAPACITY_REPLENISH 0x6F3FE3F0u
 #define DT_FN_REPLENISH_WRAPPER  0x6F6261F0u
+/* Native target-side order ids for the target-initiated replenish family.
+ * The core 0x6F3FE3F0 validator is generic (Purge exposes it too), so it
+ * cannot identify Replenish by itself.  The ability's own +0x308 order is
+ * the native identity: replenishon/replenishlifeon/replenishmanaon.  The
+ * ManaBattery wrapper is already keyed by 0x6F6261F0; rechargeon is kept
+ * here for the equivalent core-bodied variant. */
+#define DT_ORDER_REPLENISH       0xD023Fu
+#define DT_ORDER_REPLENISH_LIFE  0xD0242u
+#define DT_ORDER_REPLENISH_MANA  0xD0245u
+#define DT_ORDER_MANA_BATTERY    0xD00BEu
 #define DT_FN_SMART_LOCK        0x6F3774E0u
 #define DT_FN_SMART_UNLOCK      0x6F3760D0u
 #define DT_SMART_FLAG_GLOBAL    0x6FD707E8u
@@ -498,6 +514,20 @@
  * order, and the target's own answer decides. */
 #define DT_SMART_ORDER_CARGO_LOAD 0xD000Fu
 #define DT_SMART_DESC_SIZE         0x18u
+
+/* Native IsUnitType(TOWNHALL) facts.  Type 18 resolves through
+ * 0x6FA94214 to mask 0x40 and tests [CUnit+0x248].  This covers Town Hall,
+ * Keep, Castle, Great Hall, Stronghold, Fortress, Tree of Life, Ages,
+ * Necropolis, Halls and Black Citadel; it is a native class, not a rawcode
+ * allowlist.  Mask 0x80 is ANCIENT, not TOWNHALL. */
+#define DT_UNIT_FLAG_TOWNHALL       0x00000040u
+
+/* Native class id returned by CAbilityGoldMineBase's vtable +0x1C slot.
+ * CAbilityGoldMine, CAbilityBlightedGoldMine, CAbilityEntangledGoldMine and
+ * CAbilityPossessedGoldMine all list CAbilityGoldMineBase in their RTTI base
+ * arrays, so one subclass query covers the whole native family.  The id is
+ * not a rawcode and not an object address. */
+#define DT_CLASS_ABILITY_GOLD_MINE_BASE 0x41676D62u
 
 /* Concrete low-list orders.  These are the three outcomes the selection-side
  * smart order may resolve into: move, patrol and rally point.  All three are
@@ -4522,6 +4552,41 @@ static uint32_t dt_unit_type_id(uint32_t unit)
     return wc3_rd32g(unit + 0x30u);
 }
 
+/* Native TOWNHALL classification.  The JASS native resolves the unit's
+ * handle through a table and tests [CUnit+0x248] & 0x40.  The validated
+ * CUnit is already in hand, so read that same field directly; resolving the
+ * handle again is both unnecessary and unreliable for buildings.  This is a
+ * native classification bit, not a rawcode list.  It runs only after the
+ * native source gate, so the general path pays nothing. */
+static int dt_unit_is_townhall(uint32_t unit)
+{
+    if (!unit || !dt_guest_readable(unit + 0x248u, 4u)) return 0;
+    return (wc3_rd32g(unit + 0x248u) & DT_UNIT_FLAG_TOWNHALL) != 0u;
+}
+
+/*
+ * Ask the game's own ability classifier for the CAbilityGoldMineBase family.
+ * The five native gold-mine abilities are subclasses of that base, so this
+ * single query replaces the old per-vtable allowlist.  Arguments mirror the
+ * game's call at 0x6F3FC7D6: class id, subclass matching on, compare the
+ * vtable's class id, include both ability-flag states.  The function returns
+ * a borrowed ability pointer and only its presence matters here.  It runs
+ * only on the narrow rally gate, so ordinary targets never pay this walk.
+ */
+static int dt_unit_has_gold_mine(CPU *c, uint32_t unit)
+{
+    if (!c || !unit) return 0;
+    if (!dt_guest_readable(unit + 0x1DCu, 8u)) return 0;
+    const uint32_t args[5] = {
+        DT_CLASS_ABILITY_GOLD_MINE_BASE,
+        1u, /* walk the class registry for subclasses */
+        0u, /* compare the vtable +0x1C class id */
+        1u, /* include abilities without flag 0x20 */
+        1u  /* include abilities with flag 0x20 */
+    };
+    return dt_call_thiscall(c, unit, DT_FN_UNIT_GET_ABILITY, 5, args) != 0;
+}
+
 /* Smart-order probe context.  The target descriptor and the two globals are
  * read once per gesture and shared by the native branch query and the
  * ability walk.  The descriptor is guest memory owned by the scratch arena;
@@ -4826,6 +4891,18 @@ static int dt_replenish_validator_known(uint32_t validator)
     return validator == DT_FN_REPLENISH_WRAPPER;
 }
 
+/* The core validator is shared by the generic target-unit ability family, so
+ * it is not a Replenish identity.  The target order id is.  This check is
+ * only reached when the generic unit answer is 0 and no wrapper was found;
+ * the order getter is never called on the ordinary 0x52/0xDD paths. */
+static int dt_replenish_target_order_known(uint32_t order)
+{
+    return order == DT_ORDER_REPLENISH ||
+           order == DT_ORDER_REPLENISH_LIFE ||
+           order == DT_ORDER_REPLENISH_MANA ||
+           order == DT_ORDER_MANA_BATTERY;
+}
+
 /*
  * Run one Cargo Hold capacity query through the validation-only cargo-list
  * helper L_6F4968E0, guarded by the named +0x2FC Cargo Hold validator, with
@@ -5040,9 +5117,18 @@ static const char *dt_cargo_capacity_name(Wc3DtCargoCapacityState state)
  * query and cannot change the unit answer.
  *
  * The ability list also contains unrelated +0x2FC slots; calling those
- * aborts.  No ability is selected by rawcode, class, vtable id or
+ * aborts.  Adapter selection is not made by rawcode, class, vtable id or
  * building-vs-other: the allowlists are callee safety checks, and only the
- * native answer codes decide.
+ * native answer codes decide.  The gold-mine family is classified separately
+ * by the game's own CAbilityGoldMineBase query, only after the narrow source
+ * gate; this walk no longer records it.
+ *
+ * The core 0x6F3FE3F0 validator is the generic target-unit body, not a
+ * Replenish identity (Purge exposes it too).  When the unit answer is raw 0
+ * and no named wrapper was found, the walk may ask the ability's +0x308
+ * order getter and accept only the native replenish/recharge order ids.
+ * That probe is deliberately limited to the ambiguous raw-zero case; the
+ * ordinary 0x52/0xDD paths do not pay for it.
  *
  * The status is part of the contract:
  *   NOT_APPLICABLE - no named validator on this target;
@@ -5051,7 +5137,7 @@ static const char *dt_cargo_capacity_name(Wc3DtCargoCapacityState state)
  */
 static int dt_native_target_specific_answers(
     CPU *c, uint32_t target_unit, uint32_t source_unit, uint32_t order,
-    Wc3DtNativeTargetSnapshot *out)
+    int probe_replenish_order, Wc3DtNativeTargetSnapshot *out)
 {
     if (!c || !target_unit || !source_unit || !out) return 0;
     if (!dt_guest_readable(target_unit + 0x1DCu, 8u)) return 0;
@@ -5073,15 +5159,19 @@ static int dt_native_target_specific_answers(
             const uint32_t validator = wc3_rd32g(vt + 0x2FCu);
             const int cargo_known = dt_cargo_validator_known(validator);
             const int replenish_known = dt_replenish_validator_known(validator);
+            const int replenish_core =
+                validator == DT_FN_CAPACITY_REPLENISH;
             uint32_t target_type = UINT32_MAX;
             if (target_type_fn && hle_android_guest_ok(target_type_fn, 4u))
                 target_type = dt_call_thiscall(c, ability, target_type_fn,
                                                0, NULL);
             if (target_type == 0u && validator) {
                 dt_log("cargo ability=%08X vt=%08X validator=%08X "
-                       "known=%d replenish=%d smart=%08X source=%08X",
+                       "known=%d replenish=%d replenish_core=%d "
+                       "order_probe=%d smart=%08X source=%08X",
                        ability, vt, validator, cargo_known, replenish_known,
-                       order, source_unit);
+                       replenish_core, probe_replenish_order, order,
+                       source_unit);
                 if (!cargo_known && validator == DT_FN_CAPACITY_ATTACK &&
                     out->cargo_class == WC3_DT_CARGO_CLASS_UNKNOWN) {
                     /* Trace the negative class; the policy never sees a
@@ -5133,6 +5223,42 @@ static int dt_native_target_specific_answers(
                            ability, validator, out->unit_answer,
                            (int)out->replenish_status);
                     found = 1;
+                } else if (replenish_core && probe_replenish_order &&
+                           out->replenish_status ==
+                               WC3_DT_ADAPTER_NOT_APPLICABLE) {
+                    /* The core validator is shared with Purge and the rest
+                     * of the generic target-unit family.  Ask the ability's
+                     * own target order before treating the raw-zero unit
+                     * answer as a replenish execution.  The order getter is
+                     * a pure id accessor; the validator/order issuer is not
+                     * called again. */
+                    uint32_t target_order = 0;
+                    if (dt_guest_readable(vt, 0x30Cu)) {
+                        const uint32_t order_fn = wc3_rd32g(vt + 0x308u);
+                        if (order_fn &&
+                            hle_android_guest_ok(order_fn, 4u))
+                            target_order = dt_call_thiscall(
+                                c, ability, order_fn, 0, NULL);
+                    }
+                    if (dt_replenish_target_order_known(target_order)) {
+                        out->replenish_answer = out->unit_answer;
+                        out->replenish_status =
+                            out->unit_status == WC3_DT_ADAPTER_OK
+                                ? WC3_DT_ADAPTER_OK
+                                : WC3_DT_ADAPTER_FAILED;
+                        dt_log("replenish order adapter ability=%08X "
+                               "validator=%08X target_order=%08X "
+                               "unit_answer=%08X status=%d",
+                               ability, validator, target_order,
+                               out->unit_answer,
+                               (int)out->replenish_status);
+                        found = 1;
+                    } else {
+                        dt_log("replenish order probe ability=%08X "
+                               "validator=%08X target_order=%08X "
+                               "accepted=0",
+                               ability, validator, target_order);
+                    }
                 }
             }
         }
@@ -5147,7 +5273,9 @@ static int dt_native_target_specific_answers(
  * are kept in separate fields.  The function never merges an accepted
  * descriptor into the unit answer: descriptor is capability evidence, Cargo
  * and Replenish are named specific execution adapters, and only their
- * execution answers (or a generic unit execution accept) can lift LOW.
+ * execution answers can lift LOW.  A generic unit 0 is never execution
+ * proof; it only triggers the narrow core-Replenish order probe when the
+ * named wrapper is absent.
  */
 static int dt_native_target_snapshot(
     CPU *c, uint32_t target_unit, uint32_t source_unit, uint32_t player_id,
@@ -5207,9 +5335,13 @@ static int dt_native_target_snapshot(
 
     /* Cargo and Replenish (+0x2FC): specific execution evidence.
      * Applicability is the presence of the named validator, not a pair of
-     * generic answers and not capacity_ok. */
+     * generic answers and not capacity_ok.  The optional core-Replenish
+     * order probe runs only for the ambiguous raw-zero unit answer; the
+     * wrapper path never needs it. */
+    const int probe_replenish_order =
+        out->unit_status == WC3_DT_ADAPTER_OK && out->unit_answer == 0u;
     (void)dt_native_target_specific_answers(
-        c, target_unit, source_unit, order, out);
+        c, target_unit, source_unit, order, probe_replenish_order, out);
 
     const Wc3DtCargoCapacityState cargo_capacity =
         wc3_dt_cargo_capacity_state(&out->cargo_facts);
@@ -5219,7 +5351,7 @@ static int dt_native_target_snapshot(
            "cargo_status=%d cargo_answer=%08X cargo_raw=%08X "
            "cargo_slot_ret=%08X cargo_slot_out=%08X cargo_slot_queried=%d "
            "cargo_source_gate=%d/%08X cargo_capacity=%s "
-           "replenish_status=%d replenish_answer=%08X",
+           "replenish_probe=%d replenish_status=%d replenish_answer=%08X",
            target_unit, source_unit, order, player_id, selection_result,
            (int)out->unit_status, out->unit_answer, out->unit_flag,
            (int)out->descriptor_status, out->descriptor_answer,
@@ -5229,7 +5361,8 @@ static int dt_native_target_snapshot(
            out->cargo_facts.source_gate_known,
            out->cargo_facts.source_gate_answer,
            dt_cargo_capacity_name(cargo_capacity),
-           (int)out->replenish_status, out->replenish_answer);
+           probe_replenish_order, (int)out->replenish_status,
+           out->replenish_answer);
     return 1;
 }
 
@@ -5252,16 +5385,30 @@ static const char *dt_reason_name(Wc3DtDecisionReason reason)
     case WC3_DT_REASON_SELECTION_HIGH: return "selection-high";
     case WC3_DT_REASON_TARGET_ACTION: return "target-action";
     case WC3_DT_REASON_TARGET_CANDIDATE: return "target-candidate";
+    case WC3_DT_REASON_RALLY_TO_GOLD_MINE: return "rally-to-gold-mine";
     case WC3_DT_REASON_FALLBACK: return "fallback";
+    default: return "unknown";
+    }
+}
+
+static const char *dt_intent_name(Wc3DtGestureIntent intent)
+{
+    switch (intent) {
+    case WC3_DT_INTENT_NONE: return "none";
+    case WC3_DT_INTENT_RALLY_TO_GOLD_MINE: return "rally-to-gold-mine";
     default: return "unknown";
     }
 }
 
 /* Resolve one unit target into the single gesture decision.  The selection
  * side is authoritative for LOW/HIGH/FALLBACK; the target snapshot is asked
- * only for LOW.  The target is owner-invariant and is never classified by
- * rawcode, class, vtable, ability list or owner.  The snapshot owns the
- * selection and primary, so this function never re-reads the live selection. */
+ * only for LOW.  The normal target verdict is owner-invariant and is not
+ * selected by rawcode, class, vtable, ability list or owner.  The decision
+ * records one ability-class fact for the narrow RALLY_TO_GOLD_MINE intent
+ * below; that intent changes only the tap/long-tap layout, never priority or
+ * target verdicts, and only after a native Town Hall + gold-mine proof.  The
+ * snapshot owns the selection and primary, so this function never re-reads
+ * the live selection. */
 static Wc3DtDecision dt_smart_decide(
     CPU *c, const DtSelectionSnapshot *selection, uint32_t target_unit)
 {
@@ -5326,11 +5473,54 @@ static Wc3DtDecision dt_smart_decide(
         target.attempted
             ? wc3_dt_target_verdict(answer.result, &target)
             : WC3_DT_TARGET_UNKNOWN;
-    const Wc3DtDecision decision = wc3_dt_gesture_decision(
-        1, selection_verdict, target_verdict, WC3_DT_FIELD_TARGET_UNIT);
+
+    /* Native-fact exception: one controlled Town Hall plus a target in the
+     * native CAbilityGoldMineBase family.  The source gate is checked first,
+     * so ordinary selections and accepted target orders never pay either
+     * object read.  Only the narrow rally shape reads the source TOWNHALL
+     * bit, and only a Town Hall asks the game's ability classifier for the
+     * gold-mine base class.  That query covers all five native mine variants
+     * through the class registry; there is no per-vtable allowlist.  The
+     * native rally answer must be the only accepted low order; move and
+     * patrol are refused. */
+    const int intent_target_fits =
+        target_verdict == WC3_DT_TARGET_REFUSE ||
+        target_verdict == WC3_DT_TARGET_UNKNOWN;
+    const int rally_source_ok =
+        intent_target_fits &&
+        wc3_dt_rally_to_gold_mine_source_ok(
+            selection->controlled, selection->count, selection_verdict,
+            answer.concrete_queried, answer.concrete_ok, answer.move,
+            answer.rally, answer.patrol);
+    int source_townhall = 0;
+    int target_gold_mine = 0;
+    if (rally_source_ok) {
+        source_townhall = dt_unit_is_townhall(selection->primary);
+        if (source_townhall) {
+            target_gold_mine = dt_unit_has_gold_mine(c, target_unit);
+            dt_log("smart mine-class target=%08X base=%08X answer=%d",
+                   target_unit, DT_CLASS_ABILITY_GOLD_MINE_BASE,
+                   target_gold_mine);
+        }
+    }
+    target.gold_mine = target_gold_mine;
+    const Wc3DtGestureIntent intent = wc3_dt_rally_to_gold_mine_intent(
+        rally_source_ok, source_townhall, target_gold_mine);
+    const Wc3DtDecision decision = wc3_dt_gesture_decision_intent(
+        1, selection_verdict, target_verdict, WC3_DT_FIELD_TARGET_UNIT,
+        intent);
     const Wc3DtCargoCapacityState cargo_capacity =
         wc3_dt_cargo_capacity_state(&target.cargo_facts);
 
+    if (target_gold_mine) {
+        dt_log("smart rally-mine source=%08X townhall=%d target=%08X "
+               "gold_mine=%d count=%u concrete=%d/%d move=%08X rally=%08X "
+               "patrol=%08X intent=%s",
+               selection->primary, source_townhall, target_unit,
+               target_gold_mine, selection->count, answer.concrete_queried,
+               answer.concrete_ok, answer.move, answer.rally, answer.patrol,
+               dt_intent_name(intent));
+    }
     dt_log("smart decision selection=%08X primary=%08X target=%08X "
            "query_ok=%d result=%08X flag=%u concrete_ok=%d low=%d "
            "ambiguous=%d selection_verdict=%d target_attempted=%d "
@@ -5339,7 +5529,7 @@ static Wc3DtDecision dt_smart_decide(
            "cargo_raw=%08X cargo_slot_ret=%08X cargo_slot_out=%08X "
            "cargo_slot_queried=%d cargo_source_gate=%d/%08X "
            "cargo_capacity=%s target_verdict=%d priority=%s reason=%s "
-           "tap=%d long=%d",
+           "intent=%s tap=%d long=%d",
            selection_id, selection->primary, target_unit, ok, answer.result,
            answer.flag, answer.concrete_ok, answer.low, ambiguous_high,
            (int)selection_verdict, target.attempted,
@@ -5352,8 +5542,8 @@ static Wc3DtDecision dt_smart_decide(
            target.cargo_facts.source_gate_answer,
            dt_cargo_capacity_name(cargo_capacity),
            (int)target_verdict, dt_priority_name(decision.priority),
-           dt_reason_name(decision.reason), (int)decision.tap_action,
-           (int)decision.long_action);
+           dt_reason_name(decision.reason), dt_intent_name(intent),
+           (int)decision.tap_action, (int)decision.long_action);
     dt_smart_probe_end(&probe);
     return decision;
 }
@@ -11311,20 +11501,30 @@ void wc3_dt_test_camera_scroll_targets(float baseline_aoa,
  * DtSelectionSnapshot layout, then runs the same dt_smart_decide() the tap and
  * long-tap executors call.  Compiled only into the host test.
  */
-Wc3DtDecision wc3_dt_test_smart_decide(
+Wc3DtDecision wc3_dt_test_smart_decide_count(
     CPU *c, uint32_t selection_id, uint32_t primary,
-    int nonempty, int controlled, uint32_t target_unit)
+    int nonempty, int controlled, uint32_t count, uint32_t target_unit)
 {
     /* Each host scenario resets the guest bump allocator, so a scratch area
      * cached by an earlier scenario can overlap the new scene.  Drop it here;
      * the next allocation is placed after the scene's own objects. */
     dt_scratch_invalidate();
     DtSelectionSnapshot selection;
+    memset(&selection, 0, sizeof selection);
     selection.selection = selection_id;
     selection.primary = primary;
     selection.nonempty = nonempty;
     selection.controlled = controlled;
+    selection.count = count;
     return dt_smart_decide(c, &selection, target_unit);
+}
+
+Wc3DtDecision wc3_dt_test_smart_decide(
+    CPU *c, uint32_t selection_id, uint32_t primary,
+    int nonempty, int controlled, uint32_t target_unit)
+{
+    return wc3_dt_test_smart_decide_count(
+        c, selection_id, primary, nonempty, controlled, 1u, target_unit);
 }
 
 /*

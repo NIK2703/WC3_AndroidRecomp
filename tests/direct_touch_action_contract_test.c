@@ -322,6 +322,164 @@ static void test_action_table(void)
     }
 }
 
+/*
+ * The rally-to-gold-mine intent is a source/target fact, not a priority.  It
+ * must be impossible to trigger it without all of: one controlled Town Hall
+ * selection, the native concrete rally answer 0, move/patrol refusals, and a
+ * target gold-mine ability class.  The pure source gate is tested here; the
+ * production fake-guest tests prove the two native object probes.
+ */
+static void test_rally_to_gold_mine_policy(void)
+{
+    typedef Wc3DtGestureAction (*DtGestureIntentActionFn)(
+        Wc3DtGesture, Wc3DtFieldTarget, int, Wc3DtPriority,
+        Wc3DtGestureIntent);
+    typedef Wc3DtDecision (*DtGestureIntentDecisionFn)(
+        int, Wc3DtSelectionVerdict, Wc3DtTargetVerdict,
+        Wc3DtFieldTarget, Wc3DtGestureIntent);
+    static DtGestureIntentActionFn const intent_action_fn =
+        wc3_dt_action_for_gesture_intent;
+    static DtGestureIntentDecisionFn const intent_decision_fn =
+        wc3_dt_gesture_decision_intent;
+    (void)intent_action_fn;
+    (void)intent_decision_fn;
+
+    const uint32_t refused = 0xDDu;
+    const uint32_t accepted = 0u;
+    CHECK(wc3_dt_rally_to_gold_mine_source_ok(
+              1, 1u, WC3_DT_SELECTION_LOW, 1, 1, refused, accepted, refused),
+          "the live Town Hall/mine shape must pass the source gate");
+    CHECK(!wc3_dt_rally_to_gold_mine_source_ok(
+              0, 1u, WC3_DT_SELECTION_LOW, 1, 1, refused, accepted, refused),
+          "an uncontrolled selection must not pass the source gate");
+    CHECK(!wc3_dt_rally_to_gold_mine_source_ok(
+              1, 2u, WC3_DT_SELECTION_LOW, 1, 1, refused, accepted, refused),
+          "a grouped selection must not pass the source gate");
+    CHECK(!wc3_dt_rally_to_gold_mine_source_ok(
+              1, 1u, WC3_DT_SELECTION_HIGH, 1, 1, refused, accepted, refused),
+          "HIGH selection must not pass the source gate");
+    CHECK(!wc3_dt_rally_to_gold_mine_source_ok(
+              1, 1u, WC3_DT_SELECTION_FALLBACK, 1, 1, refused, accepted,
+              refused),
+          "FALLBACK selection must not pass the source gate");
+    CHECK(!wc3_dt_rally_to_gold_mine_source_ok(
+              1, 1u, WC3_DT_SELECTION_LOW, 0, 1, refused, accepted, refused),
+          "unqueried concrete orders must not pass the source gate");
+    CHECK(!wc3_dt_rally_to_gold_mine_source_ok(
+              1, 1u, WC3_DT_SELECTION_LOW, 1, 0, refused, accepted, refused),
+          "failed concrete orders must not pass the source gate");
+    CHECK(!wc3_dt_rally_to_gold_mine_source_ok(
+              1, 1u, WC3_DT_SELECTION_LOW, 1, 1, accepted, accepted, refused),
+          "an accepted move must not pass the source gate");
+    CHECK(!wc3_dt_rally_to_gold_mine_source_ok(
+              1, 1u, WC3_DT_SELECTION_LOW, 1, 1, refused, refused, refused),
+          "a refused rally must not pass the source gate");
+    CHECK(!wc3_dt_rally_to_gold_mine_source_ok(
+              1, 1u, WC3_DT_SELECTION_LOW, 1, 1, refused, accepted, accepted),
+          "an accepted patrol must not pass the source gate");
+
+    CHECK(wc3_dt_rally_to_gold_mine_intent(1, 1, 1) ==
+              WC3_DT_INTENT_RALLY_TO_GOLD_MINE,
+          "all three native facts must produce the rally intent");
+    CHECK(wc3_dt_rally_to_gold_mine_intent(0, 1, 1) ==
+              WC3_DT_INTENT_NONE,
+          "a failed source gate must not produce the rally intent");
+    CHECK(wc3_dt_rally_to_gold_mine_intent(1, 0, 1) ==
+              WC3_DT_INTENT_NONE,
+          "a non-Town-Hall source must not produce the rally intent");
+    CHECK(wc3_dt_rally_to_gold_mine_intent(1, 1, 0) ==
+              WC3_DT_INTENT_NONE,
+          "a non-mine target must not produce the rally intent");
+
+    const Wc3DtGestureAction tap = wc3_dt_action_for_gesture_intent(
+        WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
+        WC3_DT_PRIORITY_LOW, WC3_DT_INTENT_RALLY_TO_GOLD_MINE);
+    const Wc3DtGestureAction long_tap = wc3_dt_action_for_gesture_intent(
+        WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
+        WC3_DT_PRIORITY_LOW, WC3_DT_INTENT_RALLY_TO_GOLD_MINE);
+    CHECK(tap == WC3_DT_ACTION_SMART_ORDER,
+          "rally intent tap=%s, want SMART_ORDER", action_name(tap));
+    CHECK(long_tap == WC3_DT_ACTION_NATIVE_LEFT,
+          "rally intent long=%s, want NATIVE_LEFT", action_name(long_tap));
+    CHECK(wc3_dt_action_for_gesture_intent(
+              WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
+              WC3_DT_PRIORITY_LOW, WC3_DT_INTENT_NONE) ==
+              WC3_DT_ACTION_NATIVE_LEFT,
+          "no intent must keep the LOW tap selection");
+    CHECK(wc3_dt_action_for_gesture_intent(
+              WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
+              WC3_DT_PRIORITY_FALLBACK, WC3_DT_INTENT_RALLY_TO_GOLD_MINE) ==
+              WC3_DT_ACTION_NATIVE_LEFT,
+          "FALLBACK must keep its safe tap selection");
+    CHECK(wc3_dt_action_for_gesture_intent(
+              WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_TERRAIN, 1,
+              WC3_DT_PRIORITY_LOW, WC3_DT_INTENT_RALLY_TO_GOLD_MINE) ==
+              WC3_DT_ACTION_ATTACK_MOVE,
+          "terrain must keep its attack-move long tap");
+    CHECK(wc3_dt_action_for_gesture_intent(
+              WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 0,
+              WC3_DT_PRIORITY_LOW, WC3_DT_INTENT_RALLY_TO_GOLD_MINE) ==
+              WC3_DT_ACTION_NATIVE_LEFT,
+          "an uncontrolled selection must keep its selection tap");
+
+    Wc3DtDecision decision = wc3_dt_gesture_decision_intent(
+        1, WC3_DT_SELECTION_LOW, WC3_DT_TARGET_REFUSE,
+        WC3_DT_FIELD_TARGET_UNIT, WC3_DT_INTENT_RALLY_TO_GOLD_MINE);
+    CHECK(decision.priority == WC3_DT_PRIORITY_LOW,
+          "rally intent changed priority=%d", (int)decision.priority);
+    CHECK(decision.reason == WC3_DT_REASON_RALLY_TO_GOLD_MINE,
+          "rally intent reason=%d, want RALLY_TO_GOLD_MINE",
+          (int)decision.reason);
+    CHECK(decision.tap_action == WC3_DT_ACTION_SMART_ORDER,
+          "rally intent decision tap=%s, want SMART_ORDER",
+          action_name(decision.tap_action));
+    CHECK(decision.long_action == WC3_DT_ACTION_NATIVE_LEFT,
+          "rally intent decision long=%s, want NATIVE_LEFT",
+          action_name(decision.long_action));
+
+    decision = wc3_dt_gesture_decision_intent(
+        1, WC3_DT_SELECTION_FALLBACK, WC3_DT_TARGET_UNKNOWN,
+        WC3_DT_FIELD_TARGET_UNIT, WC3_DT_INTENT_RALLY_TO_GOLD_MINE);
+    CHECK(decision.priority == WC3_DT_PRIORITY_FALLBACK,
+          "FALLBACK plus intent changed priority=%d",
+          (int)decision.priority);
+    CHECK(decision.reason == WC3_DT_REASON_FALLBACK,
+          "FALLBACK plus intent reason=%d, want FALLBACK",
+          (int)decision.reason);
+    CHECK(decision.tap_action == WC3_DT_ACTION_NATIVE_LEFT &&
+              decision.long_action == WC3_DT_ACTION_SMART_ORDER,
+          "FALLBACK plus intent must keep select/order");
+
+    decision = wc3_dt_gesture_decision_intent(
+        1, WC3_DT_SELECTION_LOW, WC3_DT_TARGET_ACCEPT_CAPABILITY,
+        WC3_DT_FIELD_TARGET_UNIT, WC3_DT_INTENT_RALLY_TO_GOLD_MINE);
+    CHECK(decision.priority == WC3_DT_PRIORITY_LOW &&
+              decision.reason == WC3_DT_REASON_TARGET_CANDIDATE,
+          "capability accept must keep its candidate reason and priority");
+    CHECK(decision.tap_action == WC3_DT_ACTION_NATIVE_LEFT &&
+              decision.long_action == WC3_DT_ACTION_SMART_ORDER,
+          "capability accept must keep select/order");
+
+    decision = wc3_dt_gesture_decision_intent(
+        1, WC3_DT_SELECTION_LOW, WC3_DT_TARGET_ACCEPT_EXECUTION,
+        WC3_DT_FIELD_TARGET_UNIT, WC3_DT_INTENT_RALLY_TO_GOLD_MINE);
+    CHECK(decision.priority == WC3_DT_PRIORITY_HIGH &&
+              decision.reason == WC3_DT_REASON_TARGET_ACTION,
+          "execution accept must remain HIGH target-action");
+    CHECK(decision.tap_action == WC3_DT_ACTION_SMART_ORDER &&
+              decision.long_action == WC3_DT_ACTION_NATIVE_LEFT,
+          "execution accept must keep the HIGH layout");
+
+    decision = wc3_dt_gesture_decision_intent(
+        1, WC3_DT_SELECTION_LOW, WC3_DT_TARGET_REFUSE,
+        WC3_DT_FIELD_TARGET_TERRAIN, WC3_DT_INTENT_RALLY_TO_GOLD_MINE);
+    CHECK(decision.reason == WC3_DT_REASON_LOW_ORDER,
+          "terrain plus intent must keep the LOW_ORDER reason");
+    CHECK(decision.tap_action == WC3_DT_ACTION_SMART_ORDER &&
+              decision.long_action == WC3_DT_ACTION_ATTACK_MOVE,
+          "terrain plus intent must keep smart-order/attack-move");
+}
+
 static Wc3DtDecision decision_for(const DtActionScenario *scenario)
 {
     const Wc3DtTargetVerdict target =
@@ -401,6 +559,7 @@ static int same_evidence(const DtActionScenario *a,
            a->selection_result == b->selection_result &&
            a->target_kind == b->target_kind &&
            a->target.attempted == b->target.attempted &&
+           a->target.gold_mine == b->target.gold_mine &&
            a->target.unit_status == b->target.unit_status &&
            a->target.unit_answer == b->target.unit_answer &&
            a->target.unit_flag == b->target.unit_flag &&
@@ -448,6 +607,7 @@ int main(void)
 {
     test_cargo_fact_mapping();
     test_action_table();
+    test_rally_to_gold_mine_policy();
     test_identifiability();
 
     for (unsigned i = 0; i < kDtActionScenarioCount; i++)

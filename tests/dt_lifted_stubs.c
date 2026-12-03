@@ -65,6 +65,8 @@ uint32_t dt_lifted_source_desc_answer;
 uint32_t dt_lifted_source_desc_flag;
 uint32_t dt_lifted_source_concrete_answer;
 uint32_t dt_lifted_source_move_answer;
+uint32_t dt_lifted_source_rally_answer;
+uint32_t dt_lifted_source_patrol_answer;
 uint32_t dt_lifted_desc_answer;
 uint32_t dt_lifted_capacity_answer;
 int dt_lifted_cargo_kind_real_calls;
@@ -84,6 +86,7 @@ uint32_t dt_lifted_holder_flags;
 uint32_t dt_lifted_replenish_arg;
 uint32_t dt_lifted_replenish_target;
 uint32_t dt_lifted_replenish_sentinel;
+uint32_t dt_lifted_replenish_order_answer;
 uint32_t dt_lifted_replenish_sentinel_seq[DT_LIFTED_SEQ_MAX];
 int dt_lifted_replenish_sentinel_seq_len;
 int dt_lifted_replenish_sentinel_seq_pos;
@@ -145,6 +148,10 @@ uint32_t dt_lifted_last_order;
 uint32_t dt_lifted_last_player;
 uint32_t dt_lifted_last_source;
 uint32_t dt_lifted_last_ability_arg;
+int dt_lifted_gold_mine_calls;
+uint32_t dt_lifted_gold_mine_this;
+uint32_t dt_lifted_gold_mine_args[5];
+uint32_t dt_lifted_gold_mine_result;
 
 /* Unique lifted bodies reached by the current test process.  The hit log
  * is intentionally larger than any current fixture; overflow is a test bug. */
@@ -329,6 +336,7 @@ static const DtStubSpec kStubs[] = {
      * add a call adjustment; the stub performs the complete ret 8 epilogue. */
     { 0x6F62622Fu, -1, "replenish wrapper accept epilogue" },
     { 0x6F061320u, 0, "ability-list iterator" },
+    { 0x6F48CB80u, 5, "unit get-ability-by-class" },
     { 0x6F3760D0u, 0, "selection unlock" },
     { 0x6F3774E0u, 0, "selection lock" },
     { 0x6F055CC0u, 0, "owner resolver" },
@@ -507,6 +515,14 @@ static void stub_call(CPU *c, uint32_t target)
         c->esi = (uint32_t)(pop32(c));
         c->ebp = (uint32_t)(pop32(c));
         c->esp += 12u;
+        break;
+    case 0x6F48CB80u:
+        dt_lifted_gold_mine_calls++;
+        dt_lifted_gold_mine_this = c->ecx;
+        for (int i = 0; i < 5; i++)
+            dt_lifted_gold_mine_args[i] =
+                rd32(c->esp + 4u + (uint32_t)i * 4u);
+        c->eax = dt_lifted_gold_mine_result;
         break;
     case 0x6F061320u:
         if ((dt_lifted_cargo_list && c->ecx == dt_lifted_cargo_list) ||
@@ -698,6 +714,16 @@ static void stub_call(CPU *c, uint32_t target)
             /* Concrete move answer: the real trace's ambiguous shape is
              * move 0 with rally/patrol 0xDD. */
             c->eax = dt_lifted_source_move_answer;
+        } else if (dt_lifted_last_order == 0xD000Cu) {
+            /* Concrete rally answer.  UINT32_MAX means "not set by this
+             * scenario"; keep the legacy shared concrete answer then. */
+            c->eax = dt_lifted_source_rally_answer != UINT32_MAX
+                         ? dt_lifted_source_rally_answer
+                         : dt_lifted_source_concrete_answer;
+        } else if (dt_lifted_last_order == 0xD0016u) {
+            c->eax = dt_lifted_source_patrol_answer != UINT32_MAX
+                         ? dt_lifted_source_patrol_answer
+                         : dt_lifted_source_concrete_answer;
         } else {
             c->eax = dt_lifted_source_concrete_answer;
         }
@@ -737,6 +763,15 @@ static void stub_call(CPU *c, uint32_t target)
         break;
     case DT_STUB_VT_308:
         dt_lifted_replenish_meta_calls++;
+        /* The HLE order probe is a nested HLE->guest call and uses the
+         * 0x7EFFFFF6 return sentinel.  Native validator calls use their own
+         * return addresses and must keep the sentinel value that drives the
+         * real accept/refuse branch. */
+        if (rd32(c->esp) == 0x7EFFFFF6u &&
+            dt_lifted_replenish_order_answer != 0u) {
+            c->eax = dt_lifted_replenish_order_answer;
+            break;
+        }
         if (dt_lifted_replenish_sentinel_seq_len > 0) {
             c->eax = dt_lifted_replenish_sentinel_seq_pos <
                              dt_lifted_replenish_sentinel_seq_len
@@ -947,6 +982,8 @@ void dt_lifted_guest_reset(void)
     dt_lifted_source_desc_flag = 0;
     dt_lifted_source_concrete_answer = 0xDDu;
     dt_lifted_source_move_answer = 0xDDu;
+    dt_lifted_source_rally_answer = UINT32_MAX;
+    dt_lifted_source_patrol_answer = UINT32_MAX;
     dt_lifted_desc_answer = 0xDCu;
     dt_lifted_capacity_answer = 1;
     dt_lifted_cargo_kind_real_calls = 0;
@@ -976,6 +1013,7 @@ void dt_lifted_guest_reset(void)
     dt_lifted_replenish_arg = 0;
     dt_lifted_replenish_target = 0xD00C0u;
     dt_lifted_replenish_sentinel = 0u;
+    dt_lifted_replenish_order_answer = 0u;
     memset(dt_lifted_replenish_sentinel_seq, 0,
            sizeof(dt_lifted_replenish_sentinel_seq));
     dt_lifted_replenish_sentinel_seq_len = 0;
@@ -1051,6 +1089,10 @@ void dt_lifted_guest_reset(void)
     dt_lifted_last_player = 0;
     dt_lifted_last_source = 0;
     dt_lifted_last_ability_arg = 0;
+    dt_lifted_gold_mine_calls = 0;
+    dt_lifted_gold_mine_this = 0;
+    memset(dt_lifted_gold_mine_args, 0, sizeof(dt_lifted_gold_mine_args));
+    dt_lifted_gold_mine_result = 0;
 
     wr32(DT_SEH_COOKIE_GLOBAL, 0u);
     wr32(DT_SMART_FLAG_GLOBAL, 0u);
