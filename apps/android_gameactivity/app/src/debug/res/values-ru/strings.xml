@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dxvk_debug_title">Диагностика DXVK</string>
+    <string name="dxvk_debug_intro">Только для debug-сборки. Значения применяются перед следующим запуском игры.</string>
+    <string name="dxvk_debug_verbose_label">Подробная трасса Vulkan</string>
+    <string name="dxvk_debug_verbose_hint">Писать каждый вызов Vulkan в игровой лог. Включено по умолчанию; выключите для короткого лога.</string>
+    <string name="dxvk_debug_fallback_label">Fallback пайплайна</string>
+    <string name="dxvk_debug_fallback_hint">Заменять упавший graphics pipeline вариантом с сокращённым vertex input. Только диагностика.</string>
+    <string name="dxvk_debug_reset">Сбросить настройки</string>
+    <string name="dxvk_debug_note">Игровой лог выгружается в Download/wc3_log_debug.txt после обычного выхода.</string>
+    <string name="dxvk_debug_applied">Применено при следующем запуске игры</string>
+
+    <string name="shortcut_dxvk_debug_short">DXVK debug</string>
+    <string name="shortcut_dxvk_debug_long">Диагностика DXVK</string>
+</resources>
