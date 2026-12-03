@@ -1085,6 +1085,81 @@ int main(int argc, char **argv)
     }
     assert(slow_group_count == 1);
 
+    /* Two close, fast FIELD contacts are the legacy Sd2 camera-scroll pair.
+     * The pair consumes no semantic direct-touch event; it drives the same
+     * key action sink as the legacy overlay.  These timestamps are after the
+     * slow-swipe check so every path stays chronological. */
+    controls_set_direct_touch_route_gate(route_field, NULL);
+    actions_clear();
+    direct_clear();
+    assert(controls_touch(WC3_TOUCH_DOWN, 0, 500.0f, 600.0f, 8700) == 0);
+    assert(controls_touch(WC3_TOUCH_DOWN, 1, 540.0f, 600.0f, 8710) == 0);
+    assert(g_direct_count == 0);
+    assert(g_action_count == 0);
+
+    /* Vertical centroid movement sends the authored tilt key as a fresh
+     * press/release notch.  The guest treats Page Up/Down as discrete
+     * camera steps; latching the key down would only produce one notch. */
+    assert(controls_touch(WC3_TOUCH_MOVE, 0, 500.0f, 569.0f, 8720) == 0);
+    assert(g_action_count == 0);
+    assert(controls_touch(WC3_TOUCH_MOVE, 1, 540.0f, 569.0f, 8730) == 0);
+    assert(has_key(117, 1));
+    assert(has_key(117, 0));
+    assert(!has_key(112, 1));
+    assert(g_direct_count == 0);
+
+    /* Reversing the centroid pulses KEY_PG_UP instead. */
+    actions_clear();
+    assert(controls_touch(WC3_TOUCH_MOVE, 0, 500.0f, 661.0f, 8740) == 0);
+    assert(controls_touch(WC3_TOUCH_MOVE, 1, 540.0f, 661.0f, 8750) == 0);
+    assert(has_key(112, 1));
+    assert(has_key(112, 0));
+    assert(!has_key(117, 1));
+    assert(!has_key(117, 0));
+
+    /* The pulses already released the keys; lifting either finger just ends
+     * the pair without a second key-up. */
+    actions_clear();
+    assert(controls_touch(WC3_TOUCH_UP, 0, 500.0f, 661.0f, 8760) == 0);
+    assert(!has_key(117, 1));
+    assert(!has_key(112, 1));
+    assert(controls_touch(WC3_TOUCH_UP, 1, 540.0f, 661.0f, 8770) == 0);
+    assert(g_direct_count == 0);
+
+    /* Horizontal movement uses the Sd2 hold axis: crossing the hold
+     * threshold presses KEY_INSERT, returning inside releases it, and a
+     * reversal to the left presses KEY_DEL.  The C profile loader reads
+     * scrollHoldThreshold from the top level (default 100), so the effective
+     * legacy threshold is 100 px even though this asset nests 30. */
+    actions_clear();
+    direct_clear();
+    assert(controls_touch(WC3_TOUCH_DOWN, 0, 500.0f, 600.0f, 8780) == 0);
+    assert(controls_touch(WC3_TOUCH_DOWN, 1, 540.0f, 600.0f, 8790) == 0);
+    assert(controls_touch(WC3_TOUCH_MOVE, 0, 620.0f, 600.0f, 8800) == 0);
+    assert(g_action_count == 0);
+    assert(controls_touch(WC3_TOUCH_MOVE, 1, 660.0f, 600.0f, 8810) == 0);
+    assert(has_key(118, 1));
+    assert(g_direct_count == 0);
+
+    actions_clear();
+    assert(controls_touch(WC3_TOUCH_MOVE, 0, 560.0f, 600.0f, 8820) == 0);
+    assert(has_key(118, 0));
+    assert(controls_touch(WC3_TOUCH_MOVE, 1, 580.0f, 600.0f, 8830) == 0);
+    assert(g_action_count == 1);
+    assert(controls_touch(WC3_TOUCH_MOVE, 0, 400.0f, 600.0f, 8840) == 0);
+    assert(controls_touch(WC3_TOUCH_MOVE, 1, 400.0f, 600.0f, 8850) == 0);
+    assert(has_key(119, 1));
+    assert(!has_key(118, 1));
+
+    actions_clear();
+    assert(controls_touch(WC3_TOUCH_MOVE, 0, 460.0f, 600.0f, 8860) == 0);
+    assert(controls_touch(WC3_TOUCH_MOVE, 1, 470.0f, 600.0f, 8870) == 0);
+    assert(has_key(119, 0));
+    assert(g_action_count == 1);
+    assert(controls_touch(WC3_TOUCH_UP, 0, 460.0f, 600.0f, 8880) == 0);
+    assert(controls_touch(WC3_TOUCH_UP, 1, 470.0f, 600.0f, 8890) == 0);
+    assert(g_direct_count == 0);
+
     controls_set_direct_touch_enabled(false);
     controls_set_direct_touch_sink(NULL, NULL);
     controls_set_direct_touch_route_gate(NULL, NULL);

@@ -1168,6 +1168,21 @@ static void direct_touch_cancel_for_menu(void) {
     wc3_direct_touch_reset(&g_direct_touch);
 }
 
+/* Deliver one camera-scroll key on the input thread.  It uses the same
+ * filtered action sink as the legacy overlay key path, so the keycode reaches
+ * the guest through wc3_legacy_key_event() without a new IPC queue. */
+static void direct_camera_key_action(int keycode, int down, void *user) {
+    (void)user;
+    if (keycode <= 0) return;
+    TouchActionResult result;
+    memset(&result, 0, sizeof(result));
+    result.count = 1;
+    result.actions[0].type = down ? ACT_KEY_PRESS : ACT_KEY_RELEASE;
+    result.actions[0].key.keycode = keycode;
+    result.actions[0].key.is_down = down ? 1 : 0;
+    emit_actions(&result);
+}
+
 static void direct_touch_configure(int width, int height,
                                    const ProfileData *profile) {
     /* The battlefield gestures mirror the authored legacy profile: one drag
@@ -1196,6 +1211,46 @@ static void direct_touch_configure(int width, int height,
                                 g_direct_touch_haptic_sink,
                                 g_direct_touch_haptic_user,
                                 g_direct_touch_haptic_effect);
+
+    Wc3DirectTouchCameraScrollConfig camera;
+    memset(&camera, 0, sizeof(camera));
+    if (profile) {
+        const ProfileBind *bind = NULL;
+        bind = &profile->gesture_settings.scroll_bindings[
+            PROFILE_SCROLL_SLOT_SD2][PROFILE_SCROLL_DIR_UP];
+        if (bind->category == PROFILE_BIND_CAT_KEYBOARD)
+            camera.up_keycode = bind->key_value;
+        bind = &profile->gesture_settings.scroll_bindings[
+            PROFILE_SCROLL_SLOT_SD2][PROFILE_SCROLL_DIR_DOWN];
+        if (bind->category == PROFILE_BIND_CAT_KEYBOARD)
+            camera.down_keycode = bind->key_value;
+        bind = &profile->gesture_settings.scroll_bindings[
+            PROFILE_SCROLL_SLOT_SD2][PROFILE_SCROLL_DIR_LEFT];
+        if (bind->category == PROFILE_BIND_CAT_KEYBOARD)
+            camera.left_keycode = bind->key_value;
+        bind = &profile->gesture_settings.scroll_bindings[
+            PROFILE_SCROLL_SLOT_SD2][PROFILE_SCROLL_DIR_RIGHT];
+        if (bind->category == PROFILE_BIND_CAT_KEYBOARD)
+            camera.right_keycode = bind->key_value;
+        camera.step_px = profile->gesture_settings.scroll_threshold_px > 0
+            ? (float)profile->gesture_settings.scroll_threshold_px : 30.0f;
+        camera.hold_step_px = profile->scroll_hold_threshold_px > 0
+            ? (float)profile->scroll_hold_threshold_px : camera.step_px;
+        camera.hold_vertical =
+            profile->gesture_settings.scroll_hold_v[PROFILE_SCROLL_SLOT_SD2]
+            ? 1u : 0u;
+        camera.hold_horizontal =
+            profile->gesture_settings.scroll_hold_h[PROFILE_SCROLL_SLOT_SD2]
+            ? 1u : 0u;
+    }
+    WC3_CTRL_LOG("dt camera-scroll keys=%d,%d,%d,%d step=%.1f hold=%.1f "
+                 "hold_v=%d hold_h=%d",
+                 camera.up_keycode, camera.down_keycode,
+                 camera.left_keycode, camera.right_keycode,
+                 camera.step_px, camera.hold_step_px,
+                 (int)camera.hold_vertical, (int)camera.hold_horizontal);
+    wc3_direct_touch_set_camera_scroll(&g_direct_touch, &camera,
+                                       direct_camera_key_action, NULL);
 }
 
 void controls_set_direct_touch_haptic_sink(Wc3DirectTouchHapticSink sink,
