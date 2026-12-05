@@ -1,0 +1,43 @@
+{
+  "schema": "wc3.dt.action_scenario.v1",
+  "id": "burrow_peon_full_tap",
+  "expected": {
+    "priority": "LOW",
+    "tap": "SELECT",
+    "long": "ORDER"
+  },
+  "observed": {
+    "priority": "HIGH",
+    "tap": "ORDER",
+    "long": "SELECT"
+  },
+  "provenance": {
+    "kind": "device",
+    "complete": true,
+    "missing": [],
+    "required_facts": ["cargo_raw", "cargo_slot_ret", "cargo_slot_out", "cargo_slot_queried"],
+    "trace_excerpt": "traces/burrow_peon_full_tap.txt",
+    "trace_excerpt_sha256": "c65c787b3421660d8a052a991cf105f8cc01396b5c0cf9b81940e5ac3b22c8bf",
+    "source_trace": "build/device_dt_trace_current_20261130.txt",
+    "source_sha256": "f0247e5be1e25d8608e89844cac0c9465aa493f1b05befbf1ab076a3e35572c4",
+    "source_lines": [1589, 1590, 1591, 1592],
+    "app_sha256": "e1d1ec968fe992e7e1c6973388ef5224997bd47b80d414500de87950105108ee"
+  },
+  "evidence": {
+    "controlled": 1,
+    "selection": "LOW",
+    "selection_result": 220,
+    "target_kind": "UNIT",
+    "unit_status": "OK",
+    "unit_answer": 221,
+    "unit_flag": 0,
+    "descriptor_status": "OK",
+    "descriptor_answer": 221,
+    "cargo_status": "OK",
+    "cargo_answer": 0,
+    "cargo_raw": 0,
+    "cargo_slot_ret": 0,
+    "cargo_slot_out": 0,
+    "cargo_slot_queried": 1
+  }
+}

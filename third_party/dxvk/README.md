@@ -86,6 +86,15 @@ returns the failures real hardware without those capabilities would.  1.10.3
 is the only usable backend on this device because 3.1.1 requires Vulkan 1.3.
 `docs/GRAPHICS_DECISION.md` owns the backend decision.
 
+The 1.10.3 tree also filters vertex-declaration attributes that the vertex
+shader does not read when the declaration exceeds the physical device's
+`maxVertexInputAttributes` (`patches/dxvk-1.10.3-vertex-input-limit.patch`).
+Maleoon 910 reports a limit of 16 and rejected an 18-attribute declaration
+with `VK_ERROR_OUT_OF_HOST_MEMORY`; DXVK 3.1.1 already performed this filter.
+Bindings, strides, offsets and divisors are unchanged, and a shader that
+genuinely reads more attributes than the device supports keeps the original
+layout and fails as before.
+
 ## Low-latency fork
 
 `low-latency/` is the `netborg-afps/dxvk-low-latency` fork at tag

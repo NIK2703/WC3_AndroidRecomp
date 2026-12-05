@@ -1,0 +1,33 @@
+{
+  "schema": "wc3.dt.action_scenario.v1",
+  "id": "policy_fallback_unit",
+  "expected": {
+    "priority": "FALLBACK",
+    "tap": "SELECT",
+    "long": "ORDER"
+  },
+  "provenance": {
+    "kind": "policy",
+    "complete": true,
+    "missing": [],
+    "required_facts": [],
+    "note": "Pure table case: a failed selection query keeps tap safe and lets long tap try the order."
+  },
+  "evidence": {
+    "controlled": 1,
+    "selection": "FALLBACK",
+    "selection_result": 0,
+    "target_kind": "UNIT",
+    "unit_status": "NOT_APPLICABLE",
+    "unit_answer": null,
+    "unit_flag": 0,
+    "descriptor_status": "NOT_APPLICABLE",
+    "descriptor_answer": null,
+    "cargo_status": "NOT_APPLICABLE",
+    "cargo_answer": null,
+    "cargo_raw": null,
+    "cargo_slot_ret": null,
+    "cargo_slot_out": null,
+    "cargo_slot_queried": 0
+  }
+}

@@ -35,7 +35,7 @@
     <string name="launch_gesture_mode_label">Touchscreen control gestures</string>
     <string name="launch_gesture_mode_double">Double tap, single tap with delay</string>
     <string name="launch_gesture_mode_single">No double tap, single tap without delay</string>
-    <string name="launch_gesture_mode_direct">Adaptive (game conditions)</string>
+    <string name="launch_gesture_mode_direct">Adaptive</string>
     <!-- Mirrors the authored Warcraft 3.icp touchscreenGestures and
          wc3_profile_apply_gesture_mode(): the no-double-tap mode clears every
          double-tap package and maps the long press to the right button.  The
@@ -43,12 +43,13 @@
          bound to the Sd2 camera scroll keys. -->
     <string name="launch_gesture_hint_double">• Single tap — LMB (with delay)\n• Double tap — RMB\n• Long press — A + LMB\n• Single-finger drag — MMB\n• Long-press drag — LMB\n• Double-tap drag — LMB\n• Two-finger swipe up/down — camera tilt\n• Two-finger swipe left/right — camera rotation</string>
     <string name="launch_gesture_hint_single">• Single tap — LMB (immediately)\n• Long press — RMB\n• Single-finger drag — MMB\n• Long-press drag — LMB\n• Two-finger swipe up/down — camera tilt\n• Two-finger swipe left/right — camera rotation</string>
-    <string name="launch_gesture_hint_direct">• If no units are selected or a non-controlled unit is selected: tap/long-press — select the unit\n• If controlled units are selected:\n– tap the ground — order, long-press the ground — attack-move\n– if the target is a controlled unit (except mine/transport): tap — select, long-press — order\n– if the target is a non-controlled unit or mine/transport: tap — order, long-press — select\n• Long-press and drag — select units\n• Drag a command-card order and release over a target/ground — execute the order for that target/point\n• Drag an inventory item and release over ground/target — drop/give the item</string>
+    <string name="launch_gesture_hint_direct">• If no units are selected or a non-controlled unit is selected: tap/long-press — select the unit\n• If controlled units are selected:\n– tap the ground — order, long-press the ground — attack-move\n– if the smart order for the target resolves to Move, Patrol or Rally Point, tap selects and long-press orders;\n– if the smart order for the target resolves to an order on the unit receiving the order (for example a transport or a Moon Well), then depending on the conditions: tap orders, long-press selects;\n– otherwise tap orders and long-press selects;\n– exception: if a race main building is selected and the target is a gold mine, tap orders (sets the rally point), long-press selects\n• Long-press and drag — select units\n• Drag a command-card order and release over a target/ground — execute the order for that target/point\n• Drag an inventory item and release over ground/target — drop/give the item\n• Two-finger swipe up/down — camera tilt\n• Two-finger swipe left/right — camera rotation</string>
     <string name="launch_double_tap_delay_label">Double-tap delay</string>
     <string name="launch_long_press_delay_label">Long-press delay</string>
     <string name="launch_gesture_delay_value">%1$d ms</string>
     <string name="launch_overlay_opacity_label">Control overlay opacity</string>
     <string name="launch_overlay_opacity_value">%1$d %%</string>
+    <string name="launch_show_dpad_label">Show D-pad</string>
     <string name="launch_grid_darken_label">Grid darken</string>
     <string name="launch_grid_darken_value">%1$d %%</string>
     <string name="launch_grid_cycle_label">Grid cycle interval (OLED)</string>
@@ -63,6 +64,7 @@
     <string name="launch_present_buffers_min">0</string>
     <string name="launch_present_buffers_plus_one">1</string>
     <string name="launch_present_buffers_plus_two">2</string>
+    <string name="launch_direct_upload_label">Direct texture upload</string>
     <string name="launch_driver_label">Vulkan driver</string>
     <string name="launch_driver_system">System Vulkan driver (recommended)</string>
     <string name="launch_driver_import">Install ZIP</string>

@@ -320,6 +320,11 @@ int hle_android_resolve_path(const char *guest, char *out, size_t cap);
  * GetModuleHandleA and GetProcAddress see it. */
 void hle_register_module(const char *name, uint32_t base, const void *img);
 
+/* Static guest-layout overlap check used by the runtime image allocator.
+ * Returns 1 for any overlap or invalid range, 0 when the range is outside the
+ * fixed layout. */
+int hle_android_static_guest_range(uint32_t base, uint32_t size);
+
 #if WC3_DEBUG
 /* Same flag the generated dispatcher reads. */
 extern int g_dispatch_diag;

@@ -48,17 +48,23 @@ class LaunchSettingsStore(context: Context) {
         } else {
             LaunchContract.DEFAULT_SELECTION_CAP
         }
-        /* Three mutually exclusive schemes.  Direct touch is a new key; the
-         * legacy boolean still distinguishes the two overlay variants, so a
-         * settings file written by an older build migrates without a reset. */
+        /* Three mutually exclusive schemes.  A file written by a build that
+         * has the direct-touch key keeps its explicit three-way choice.  In a
+         * file that predates the key, the legacy boolean false is an explicit
+         * single-tap choice and stays; the legacy true value was the old
+         * default and is indistinguishable from no choice, so it moves to the
+         * new adaptive default. */
         val gestureMode = when {
-            prefs.getBoolean(
-                KEY_DIRECT_TOUCH_ENABLED,
-                LaunchContract.DEFAULT_DIRECT_TOUCH_ENABLED
-            ) -> GestureMode.DIRECT_TOUCH
-            prefs.getBoolean(KEY_DOUBLE_TAP_GESTURES, true) ->
-                GestureMode.DOUBLE_TAP
-            else -> GestureMode.SINGLE_TAP
+            prefs.contains(KEY_DIRECT_TOUCH_ENABLED) -> when {
+                prefs.getBoolean(KEY_DIRECT_TOUCH_ENABLED, false) ->
+                    GestureMode.DIRECT_TOUCH
+                prefs.getBoolean(KEY_DOUBLE_TAP_GESTURES, true) ->
+                    GestureMode.DOUBLE_TAP
+                else -> GestureMode.SINGLE_TAP
+            }
+            !prefs.getBoolean(KEY_DOUBLE_TAP_GESTURES, true) ->
+                GestureMode.SINGLE_TAP
+            else -> GestureMode.DIRECT_TOUCH
         }
         return LaunchSettings(
             mode = mode,
@@ -77,7 +83,8 @@ class LaunchSettingsStore(context: Context) {
              * must stay empty. */
             dxvkConfig = prefs.getString(KEY_DXVK_CONFIG, null)
                 ?: LaunchContract.DEFAULT_DXVK_CONFIG,
-            /* An absent preference is the existing double-tap scheme. */
+            /* A file that predates both gesture keys gets the adaptive
+             * direct-touch scheme. */
             gestureMode = gestureMode,
             doubleTapTimeoutMs = prefs.getInt(
                 KEY_DOUBLE_TAP_TIMEOUT_MS,
@@ -107,6 +114,9 @@ class LaunchSettingsStore(context: Context) {
                     LaunchContract.DEFAULT_OVERLAY_OPACITY_PERCENT
                 }
             },
+            showDpad = prefs.getBoolean(
+                KEY_SHOW_DPAD, LaunchContract.DEFAULT_SHOW_DPAD
+            ),
             /* There is no separate switch: two or more selected cores enable
              * the parallel paths, one core keeps them sequential.  This also
              * overrides an old preference that still contains the removed
@@ -150,6 +160,11 @@ class LaunchSettingsStore(context: Context) {
             ).coerceIn(
                 LaunchContract.MIN_PRESENT_BUFFERS,
                 LaunchContract.MAX_PRESENT_BUFFERS
+            ),
+            /* An absent preference keeps the placement path, the product
+             * default; the staging fallback is an explicit opt-out. */
+            directUpload = prefs.getBoolean(
+                KEY_DIRECT_UPLOAD, LaunchContract.DEFAULT_DIRECT_UPLOAD
             )
         )
     }
@@ -197,6 +212,7 @@ class LaunchSettingsStore(context: Context) {
             .putInt(KEY_SELECTION_CAP, selectionCap)
             .remove(LEGACY_KEY_SELECTION_24)
             .putBoolean(KEY_HIDE_CURSOR, settings.hideCursor)
+            .putBoolean(KEY_SHOW_DPAD, settings.showDpad)
             .putBoolean(KEY_PARALLEL_EXECUTION, workerCpus.size >= 2)
             .putString(KEY_WORKER_CPUS, workerCpus.joinToString(","))
             .putBoolean(KEY_GRID_ENABLED, settings.gridEnabled)
@@ -228,6 +244,7 @@ class LaunchSettingsStore(context: Context) {
                     LaunchContract.MAX_PRESENT_BUFFERS
                 )
             )
+            .putBoolean(KEY_DIRECT_UPLOAD, settings.directUpload)
             .putInt(
                 KEY_OVERLAY_OPACITY_PERCENT,
                 settings.overlayOpacityPercent.coerceIn(
@@ -256,6 +273,7 @@ class LaunchSettingsStore(context: Context) {
         const val LEGACY_KEY_SELECTION_24 = "selection_24"
         const val KEY_HIDE_CURSOR = "hide_cursor"
         const val KEY_OVERLAY_OPACITY_PERCENT = "overlay_opacity_percent"
+        const val KEY_SHOW_DPAD = "show_dpad"
         const val KEY_PARALLEL_EXECUTION = "parallel_execution"
         const val KEY_WORKER_CPUS = "worker_cpus"
         const val KEY_GRID_ENABLED = "grid_enabled"
@@ -263,6 +281,7 @@ class LaunchSettingsStore(context: Context) {
         const val KEY_GRID_CYCLE_SECONDS = "grid_cycle_seconds"
         const val KEY_PRESENT_MODE = "present_mode"
         const val KEY_PRESENT_BUFFERS = "present_buffers"
+        const val KEY_DIRECT_UPLOAD = "direct_upload"
 
         private fun parseWorkerCpus(raw: String?): List<Int> =
             normalizedWorkerCpus(

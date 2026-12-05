@@ -1,0 +1,69 @@
+{
+  "schema": "wc3.dt.action_scenario.v1",
+  "id": "airship_nzep_boarding_source_d_invalid_selection_zero_tap_20261201",
+  "expected": {
+    "priority": "LOW",
+    "tap": "SELECT",
+    "long": "ORDER"
+  },
+  "observed": {
+    "priority": "HIGH",
+    "tap": "ORDER",
+    "long": "SELECT"
+  },
+  "provenance": {
+    "kind": "device",
+    "complete": true,
+    "missing": [],
+    "row": "D",
+    "required_facts": [
+      "target_type",
+      "unit_flag",
+      "cargo_raw",
+      "cargo_slot_ret",
+      "cargo_slot_out",
+      "cargo_slot_queried",
+      "cargo_source_gate_known",
+      "cargo_source_gate_answer"
+    ],
+    "trace_excerpt": "traces/airship_nzep_boarding_source_d_invalid_selection_zero_tap_20261201.txt",
+    "trace_excerpt_sha256": "926c6944e0154a1e908e33d40b2aa4fd027b90d71388e01e72fb4c66092660f3",
+    "source_trace": "build/device_dt_trace_airship_invalid_20261201.txt",
+    "source_sha256": "83468fa3784c9f12742a7d2e51ac8fe10705152cee2e16e56afd247c73bfd262",
+    "source_lines": [
+      5522, 5523, 5524, 5525, 5526, 5527, 5528, 5529, 5530, 5531,
+      5532, 5533, 5534, 5535, 5536, 5537, 5538, 5539, 5540, 5541,
+      5542, 5543, 5544, 5545, 5546, 5547, 5548, 5549, 5550, 5551,
+      5552, 5553, 5554, 5555, 5556, 5557, 5558, 5559, 5560, 5561,
+      5562
+    ],
+    "app_sha256": "c3381131c03fc68e2f45ff392bb1244ded9791102ed56657448c44dd1022d540",
+    "selected_source": "64DB6354",
+    "selected_unit_cls": "00009802",
+    "selected_unit_flags": "00011201",
+    "source_mask": "00200606"
+  },
+  "evidence": {
+    "controlled": 1,
+    "selection": "LOW",
+    "selection_result": 0,
+    "target_kind": "UNIT",
+    "target_type": 1853515120,
+    "unit_status": "OK",
+    "unit_answer": 220,
+    "unit_flag": 1,
+    "descriptor_status": "OK",
+    "descriptor_answer": 220,
+    "cargo_status": "OK",
+    "cargo_answer": 0,
+    "cargo_class": "HOLD",
+    "cargo_raw": 221,
+    "cargo_slot_ret": 221,
+    "cargo_slot_out": 4294967295,
+    "cargo_slot_queried": 1,
+    "cargo_source_gate_known": 1,
+    "cargo_source_gate_answer": 0,
+    "replenish_status": "NOT_APPLICABLE",
+    "replenish_answer": 4294967295
+  }
+}

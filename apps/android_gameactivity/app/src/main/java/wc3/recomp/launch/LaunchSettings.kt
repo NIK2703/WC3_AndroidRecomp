@@ -26,11 +26,11 @@ data class LaunchSettings(
      * android_main; both 1.10.3 and 3.1.1 read that contract.  The default is
      * the 60 FPS cap; an explicitly empty string means "no DXVK overrides". */
     val dxvkConfig: String = LaunchContract.DEFAULT_DXVK_CONFIG,
-    /* One of the three product schemes: authored double tap, single tap with
-     * no double-tap wait, or semantic direct touch.  The enum is the single
-     * discriminator; the bundle publishes the legacy overlay boolean and the
-     * direct-touch flag from it. */
-    val gestureMode: GestureMode = GestureMode.DOUBLE_TAP,
+    /* One of the three product schemes: adaptive semantic direct touch (the
+     * product default), authored double tap, or single tap with no double-tap
+     * wait.  The enum is the single discriminator; the bundle publishes the
+     * legacy overlay boolean and the direct-touch flag from it. */
+    val gestureMode: GestureMode = GestureMode.DIRECT_TOUCH,
     /* Gesture timers in milliseconds.  The settings UI clamps them to
      * 50..200 in 10 ms steps; the native product helper repeats the clamp. */
     val doubleTapTimeoutMs: Int = LaunchContract.DEFAULT_DOUBLE_TAP_TIMEOUT_MS,
@@ -49,6 +49,9 @@ data class LaunchSettings(
      * exposes 10..50; the native controls layer clamps the same range and
      * replaces the authored per-element opacity. */
     val overlayOpacityPercent: Int = LaunchContract.DEFAULT_OVERLAY_OPACITY_PERCENT,
+    /* Show the authored D-pad in the on-screen overlay.  Off removes its
+     * visual and touch region from the engine layout for the next launch. */
+    val showDpad: Boolean = LaunchContract.DEFAULT_SHOW_DPAD,
     /* Derived from workerCpus: two or more selected cores enable the
      * deterministic chunked raycast/vertex/triangle paths, one core keeps
      * every wrapper on the original sequential guest function.  There is no
@@ -74,6 +77,10 @@ data class LaunchSettings(
      * minimum (0..2). */
     val presentMode: String = LaunchContract.DEFAULT_PRESENT_MODE,
     val presentBuffers: Int = LaunchContract.DEFAULT_PRESENT_BUFFERS,
+    /* Direct guest uploads.  On (the product default) is the placed-mapping
+     * path; off copies through the staging arena.  Applied on the next game
+     * launch. */
+    val directUpload: Boolean = LaunchContract.DEFAULT_DIRECT_UPLOAD,
     /* Presentation scaling is not a setting.  The grid needs the exact-2x
      * half-surface path; every other case stays on the compositor. */
 ) {
@@ -164,6 +171,7 @@ data class LaunchSettings(
         )
         putBoolean(LaunchContract.KEY_HIDE_CURSOR, hideCursor)
         putInt(LaunchContract.KEY_OVERLAY_OPACITY_PERCENT, overlayOpacityPercent)
+        putBoolean(LaunchContract.KEY_SHOW_DPAD, showDpad)
         putBoolean(LaunchContract.KEY_PARALLEL_EXECUTION, effectiveParallel)
         /* One core is the sequential product path: publish no worker list,
          * so the native side cannot mistake the caller's core for a pool. */
@@ -177,6 +185,7 @@ data class LaunchSettings(
         putInt(LaunchContract.KEY_GRID_CYCLE_SECONDS, gridCycleSeconds)
         putString(LaunchContract.KEY_PRESENT_MODE, presentMode)
         putInt(LaunchContract.KEY_PRESENT_BUFFERS, presentBuffers)
+        putBoolean(LaunchContract.KEY_DIRECT_UPLOAD, directUpload)
         putString(
             LaunchContract.KEY_PRESENT_SCALE,
             if (gridEnabled) {

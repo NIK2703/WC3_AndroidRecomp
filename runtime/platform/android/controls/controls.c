@@ -26,6 +26,7 @@
 #include "profile/convert.h"
 #include "profile/loader.h"
 #include "direct_touch.h"
+#include "direct_touch_names.h"
 #include "overlay_mode.h"
 #include "profile_mode.h"
 
@@ -83,6 +84,10 @@ static int g_tap_click_delay_ms;
  * 0 means "keep the authored profile opacity".
  */
 static int g_opacity_percent;
+/* The authored D-pad is part of the product layout by default.  When the
+ * setting is off, controls_apply_profile() drops D_PAD elements so the
+ * control is neither drawn nor hit-tested. */
+static bool g_show_dpad = true;
 static char g_error[256];
 static bool g_key_down[256];
 static bool g_button_down[8];
@@ -93,7 +98,7 @@ static bool g_button_down[8];
  * feature is disabled stays on the vendored path.  The ownership table is
  * touched only by the Android input thread.
  */
-#define DIRECT_OWNER_SLOTS 16
+#define DIRECT_OWNER_SLOTS WC3_DIRECT_TOUCH_MAX_POINTERS
 #define DIRECT_OWNER_NONE 0
 #define DIRECT_OWNER_VENDOR 1
 #define DIRECT_OWNER_FIELD 2
@@ -150,20 +155,17 @@ static void *g_direct_touch_haptic_user;
 /* Legacy profile default; direct_touch_configure() replaces it with the
  * authored gestureLongPressHaptic value. */
 static int g_direct_touch_haptic_effect = 3;
+/* 1 = semantic direct camera, 0 = legacy Sd2 key pulses.  -1 means "read the
+ * WC3_CAMERA_SCROLL_DIRECT environment override once"; the public setter can
+ * still change it at runtime.  Keeping this outside Wc3DirectTouch lets a
+ * resize reapply the same mode without losing an explicit choice. */
+static int g_camera_scroll_direct = -1;
 static Wc3DirectTouch g_direct_touch;
 static DirectOwner g_direct_owners[DIRECT_OWNER_SLOTS];
 
 #if WC3_DEBUG && WC3_DEBUG_INPUT
 static const char *direct_route_name(Wc3DirectTouchRoute route) {
-    switch (route) {
-    case WC3_DIRECT_TOUCH_ROUTE_LEGACY: return "LEGACY";
-    case WC3_DIRECT_TOUCH_ROUTE_FIELD: return "FIELD";
-    case WC3_DIRECT_TOUCH_ROUTE_NATIVE: return "NATIVE";
-    case WC3_DIRECT_TOUCH_ROUTE_PORTRAIT: return "PORTRAIT";
-    case WC3_DIRECT_TOUCH_ROUTE_MINIMAP: return "MINIMAP";
-    case WC3_DIRECT_TOUCH_ROUTE_MENU: return "MENU";
-    default: return "?";
-    }
+    return wc3_dt_route_name((uint32_t)route);
 }
 
 static const char *direct_owner_name(int owner) {
@@ -265,6 +267,14 @@ void controls_set_opacity_percent(int percent) {
 
 int controls_opacity_percent(void) {
     return g_opacity_percent;
+}
+
+void controls_set_show_dpad(bool show) {
+    g_show_dpad = show;
+}
+
+bool controls_show_dpad(void) {
+    return g_show_dpad;
 }
 
 /* A move delivered by the engine, but not yet followed by an LMB press. */
@@ -573,6 +583,37 @@ static void apply_profile_labels(const ProfileData *profile,
     }
 }
 
+/* profile_to_elements() stores the per-element long-press and gesture
+ * packages in g_state arrays indexed by the authored profile index.  Hidden
+ * D-pad removal compacts the TouchElement list, so the arrays must follow the
+ * same mapping.  Otherwise every element after the removed D-pad inherits its
+ * predecessor's long-press/gesture bindings. */
+static int compact_hidden_dpad(TouchElement *elements, int count) {
+    int kept = 0;
+    for (int i = 0; i < count; i++) {
+        if (elements[i].type == D_PAD) continue;
+        if (kept != i) {
+            elements[kept] = elements[i];
+            memcpy(g_state.g_element_long_press[kept],
+                   g_state.g_element_long_press[i],
+                   sizeof(g_state.g_element_long_press[0]));
+            memcpy(g_state.g_element_gesture[kept],
+                   g_state.g_element_gesture[i],
+                   sizeof(g_state.g_element_gesture[0]));
+            g_state.g_element_long_press_count[kept] =
+                g_state.g_element_long_press_count[i];
+            g_state.g_element_gesture_count[kept] =
+                g_state.g_element_gesture_count[i];
+        }
+        kept++;
+    }
+    for (int i = kept; i < count; i++) {
+        g_state.g_element_long_press_count[i] = 0;
+        g_state.g_element_gesture_count[i] = 0;
+    }
+    return kept;
+}
+
 static void capture_engine_transform(float *xform_x, float *xform_y,
                                      float *view_x, float *view_y) {
     *xform_x = 1.0f;
@@ -696,39 +737,56 @@ static int controls_apply_profile(const ProfileData *profile, int width,
     config->view_offset_x = view_x;
     config->view_offset_y = view_y;
 
-    /* Convert and validate before touching the live engine.  A bad profile
-     * leaves the current mode and its input state intact.  An empty element
-     * list is valid: the menu SIMPLE variant has no on-screen controls. */
+    /* Validate the authored element list before touching the live engine so a
+     * bad profile leaves the current mode and its input state intact.  An empty
+     * element list is valid: the menu SIMPLE variant has no on-screen
+     * controls. */
+    if (profile->element_count < 0 ||
+        profile->element_count > WC3_OVERLAY_MAX_ELEMENTS) {
+        set_error("profile has %d elements; overlay supports %d",
+                  profile->element_count, WC3_OVERLAY_MAX_ELEMENTS);
+        goto out;
+    }
+    int visible_count = 0;
+    for (int i = 0; i < profile->element_count; i++) {
+        ProfileElementType type = profile->elements[i].type;
+        if (type != PROFILE_ELEM_BUTTON && type != PROFILE_ELEM_DPAD) {
+            set_error("unsupported element type %u at index %d",
+                      (unsigned)type, i);
+            goto out;
+        }
+        if (g_show_dpad || type != PROFILE_ELEM_DPAD) visible_count++;
+    }
+
+    /* touch_processor_set_elements() treats count 0 as "leave the current
+     * elements alone", so an empty variant is installed through init(): it
+     * clears the previous FULL layout even without cancelling it there.  The
+     * switch and resize paths have already cancelled all input.
+     *
+     * Init must run before profile_to_elements(): the vendored initializer
+     * clears the whole processor state, including the per-element long-press
+     * and gesture arrays that profile_to_elements() fills. */
+    if (initial || visible_count == 0) {
+        touch_processor_init(config);
+    } else {
+        touch_processor_update_config(config);
+    }
+    reset_action_filter();
+
     count = profile_to_elements(profile, width, height, elements,
                                 MAX_ELEMENTS);
     if (count < 0) {
         set_error("profile element conversion failed");
         goto out;
     }
-    if (count > WC3_OVERLAY_MAX_ELEMENTS) {
-        set_error("profile has %d elements; overlay supports %d", count,
-                  WC3_OVERLAY_MAX_ELEMENTS);
-        goto out;
-    }
-    for (int i = 0; i < count; i++) {
-        if (elements[i].type != BUTTON && elements[i].type != D_PAD) {
-            set_error("unsupported element type %u at index %d",
-                      (unsigned)elements[i].type, i);
-            goto out;
-        }
-    }
     apply_profile_labels(profile, elements, count);
 
-    /* touch_processor_set_elements() treats count 0 as "leave the current
-     * elements alone", so an empty variant is installed through init(): it
-     * clears the previous FULL layout even without cancelling it there.  The
-     * switch and resize paths have already cancelled all input. */
-    if (initial || count == 0) {
-        touch_processor_init(config);
-    } else {
-        touch_processor_update_config(config);
-    }
-    reset_action_filter();
+    /* The D-pad is the only product element with a visibility switch.  Remove
+     * it after labels are resolved so the remaining elements keep their
+     * profile labels and bindings; the vendored engine then neither draws nor
+     * hit-tests the hidden control.  The per-element bindings are compacted
+     * with the same mapping. */
+    if (!g_show_dpad) count = compact_hidden_dpad(elements, count);
 
     int snap = width / 100;
     if (snap <= 0) snap = 10;
@@ -1168,6 +1226,30 @@ static void direct_touch_cancel_for_menu(void) {
     wc3_direct_touch_reset(&g_direct_touch);
 }
 
+/* Deliver one camera-scroll key on the input thread.  It uses the same
+ * filtered action sink as the legacy overlay key path, so the keycode reaches
+ * the guest through wc3_legacy_key_event() without a new IPC queue. */
+static void direct_camera_key_action(int keycode, int down, void *user) {
+    (void)user;
+    if (keycode <= 0) return;
+    TouchActionResult result;
+    memset(&result, 0, sizeof(result));
+    result.count = 1;
+    result.actions[0].type = down ? ACT_KEY_PRESS : ACT_KEY_RELEASE;
+    result.actions[0].key.keycode = keycode;
+    result.actions[0].key.is_down = down ? 1 : 0;
+    emit_actions(&result);
+}
+
+static int camera_scroll_direct_mode(void) {
+    if (g_camera_scroll_direct < 0) {
+        g_camera_scroll_direct = 1;
+        const char *env = getenv("WC3_CAMERA_SCROLL_DIRECT");
+        if (env && *env) g_camera_scroll_direct = atoi(env) != 0;
+    }
+    return g_camera_scroll_direct;
+}
+
 static void direct_touch_configure(int width, int height,
                                    const ProfileData *profile) {
     /* The battlefield gestures mirror the authored legacy profile: one drag
@@ -1196,6 +1278,62 @@ static void direct_touch_configure(int width, int height,
                                 g_direct_touch_haptic_sink,
                                 g_direct_touch_haptic_user,
                                 g_direct_touch_haptic_effect);
+
+    Wc3DirectTouchCameraScrollConfig camera;
+    memset(&camera, 0, sizeof(camera));
+    if (profile) {
+        const ProfileBind *bind = NULL;
+        bind = &profile->gesture_settings.scroll_bindings[
+            PROFILE_SCROLL_SLOT_SD2][PROFILE_SCROLL_DIR_UP];
+        if (bind->category == PROFILE_BIND_CAT_KEYBOARD)
+            camera.up_keycode = bind->key_value;
+        bind = &profile->gesture_settings.scroll_bindings[
+            PROFILE_SCROLL_SLOT_SD2][PROFILE_SCROLL_DIR_DOWN];
+        if (bind->category == PROFILE_BIND_CAT_KEYBOARD)
+            camera.down_keycode = bind->key_value;
+        bind = &profile->gesture_settings.scroll_bindings[
+            PROFILE_SCROLL_SLOT_SD2][PROFILE_SCROLL_DIR_LEFT];
+        if (bind->category == PROFILE_BIND_CAT_KEYBOARD)
+            camera.left_keycode = bind->key_value;
+        bind = &profile->gesture_settings.scroll_bindings[
+            PROFILE_SCROLL_SLOT_SD2][PROFILE_SCROLL_DIR_RIGHT];
+        if (bind->category == PROFILE_BIND_CAT_KEYBOARD)
+            camera.right_keycode = bind->key_value;
+        camera.step_px = profile->gesture_settings.scroll_threshold_px > 0
+            ? (float)profile->gesture_settings.scroll_threshold_px : 30.0f;
+        camera.hold_step_px = profile->scroll_hold_threshold_px > 0
+            ? (float)profile->scroll_hold_threshold_px : camera.step_px;
+        camera.hold_vertical =
+            profile->gesture_settings.scroll_hold_v[PROFILE_SCROLL_SLOT_SD2]
+            ? 1u : 0u;
+        camera.hold_horizontal =
+            profile->gesture_settings.scroll_hold_h[PROFILE_SCROLL_SLOT_SD2]
+            ? 1u : 0u;
+    }
+    /* The authored profile has no pair-distance/window controls.  0 selects
+     * the recognizer's 35%-of-short-side radius; 300 ms is the pair window,
+     * further capped by the two contacts' own long-press deadlines. */
+    camera.pair_max_px = 0.0f;
+    camera.pair_window_ms = 300u;
+    WC3_CTRL_LOG("dt camera-scroll keys=%d,%d,%d,%d step=%.1f hold=%.1f "
+                 "hold_v=%d hold_h=%d direct=%d",
+                 camera.up_keycode, camera.down_keycode,
+                 camera.left_keycode, camera.right_keycode,
+                 camera.step_px, camera.hold_step_px,
+                 (int)camera.hold_vertical, (int)camera.hold_horizontal,
+                 camera_scroll_direct_mode());
+    wc3_direct_touch_set_camera_scroll(&g_direct_touch, &camera,
+                                       direct_camera_key_action, NULL);
+    wc3_direct_touch_set_camera_scroll_direct(
+        &g_direct_touch, camera_scroll_direct_mode());
+}
+
+void controls_set_camera_scroll_direct(bool direct) {
+    g_camera_scroll_direct = direct ? 1 : 0;
+    if (g_initialized) {
+        wc3_direct_touch_set_camera_scroll_direct(&g_direct_touch,
+                                                  g_camera_scroll_direct);
+    }
 }
 
 void controls_set_direct_touch_haptic_sink(Wc3DirectTouchHapticSink sink,

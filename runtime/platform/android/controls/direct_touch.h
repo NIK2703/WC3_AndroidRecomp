@@ -25,7 +25,10 @@ extern "C" {
 void wc3_direct_touch_debug_log(const char *fmt, ...);
 #endif
 
-#define WC3_DIRECT_TOUCH_MAX_POINTERS 4
+/* One slot per owner slot in controls.c.  Android usually reports at most ten
+ * contacts; 16 keeps the recognizer and router tables the same size so a
+ * valid fifth contact is never silently dropped. */
+#define WC3_DIRECT_TOUCH_MAX_POINTERS 16
 
 /* Field gesture state.  A quick move before the long-press deadline becomes
  * a camera drag; a move after the deadline becomes a selection drag.  The
@@ -43,7 +46,11 @@ typedef enum {
     WC3_DIRECT_TOUCH_FIELD_SELECT,
     WC3_DIRECT_TOUCH_HERO_PENDING,
     WC3_DIRECT_TOUCH_HERO_NATIVE,
-    WC3_DIRECT_TOUCH_HERO_HOLD
+    WC3_DIRECT_TOUCH_HERO_HOLD,
+    /* Two close FIELD contacts that arrived together and drive the legacy
+     * Sd2 tilt/rotate bindings instead of the camera cursor.  This mode owns
+     * no mouse button and emits no semantic pointer events. */
+    WC3_DIRECT_TOUCH_FIELD_CAMERA_SCROLL
 } Wc3DirectTouchFieldMode;
 
 /*
@@ -58,7 +65,8 @@ typedef enum {
     WC3_DT_CONTACT_UNASSIGNED = 0,
     WC3_DT_CONTACT_ACTION     = 1,
     WC3_DT_CONTACT_CAMERA     = 2,
-    WC3_DT_CONTACT_IGNORED    = 3
+    WC3_DT_CONTACT_IGNORED    = 3,
+    WC3_DT_CONTACT_CAMERA_SCROLL = 4
 } Wc3DirectTouchContactRole;
 
 typedef struct {
@@ -76,8 +84,6 @@ typedef struct {
     uint32_t route;      /* Wc3DirectTouchRoute that owns the gesture */
     uint32_t gesture_id; /* monotonic id of the claimed camera gesture */
     uint8_t active;
-    uint8_t moved;
-    uint8_t multi;
     uint8_t long_fired;
     uint8_t mode;        /* Wc3DirectTouchFieldMode */
     uint8_t role;        /* Wc3DirectTouchContactRole */
@@ -90,6 +96,34 @@ typedef struct {
  * gestureLongPressHaptic value (3 in the authored Warcraft 3 profile). */
 typedef void (*Wc3DirectTouchHaptic)(int effect, void *user);
 
+/* Legacy fast key callback for the two-finger camera-scroll gesture.  The
+ * default direct-camera path does not call it; the step-based fallback does.
+ * It runs on the Android input thread and delivers the key through the same
+ * legacy action path as an overlay key.  keycode is an X11 keycode, down is 1
+ * for press and 0 for release. */
+typedef void (*Wc3DirectTouchKey)(int keycode, int down, void *user);
+
+/* Legacy Sd2 scroll configuration used by the two-finger tilt/rotate
+ * gesture.  The four keycodes are X11 keycodes; <= 0 means that direction has
+ * no usable keyboard binding.  If all four are <= 0, the pair is not claimed.
+ * The direct-camera path uses the bindings only as the enable gate; step_px,
+ * hold_step_px and the hold flags stay in the profile for compatibility with
+ * the legacy key route.  A pair_max_px <= 0 selects 35% of the short surface
+ * side (minimum 64 px).  A pair_window_ms of 0 selects the 300 ms product
+ * default. */
+typedef struct {
+    int up_keycode;
+    int down_keycode;
+    int left_keycode;
+    int right_keycode;
+    float step_px;
+    float hold_step_px;
+    float pair_max_px;
+    uint32_t pair_window_ms;
+    uint8_t hold_vertical;
+    uint8_t hold_horizontal;
+} Wc3DirectTouchCameraScrollConfig;
+
 typedef struct {
     float width;
     float height;
@@ -100,6 +134,32 @@ typedef struct {
     void *user;
     Wc3DirectTouchHaptic haptic;
     void *haptic_user;
+    Wc3DirectTouchKey camera_key;
+    void *camera_key_user;
+    Wc3DirectTouchCameraScrollConfig camera_scroll;
+    uint8_t camera_scroll_configured;
+    uint8_t camera_scroll_enabled;
+    /* 1 = publish FIELD_CAMERA centroid events for the guest-side direct
+     * camera adjuster.  0 = legacy Sd2 key pulses.  Initialised to 1.  The
+     * legacy path is reachable at runtime through
+     * wc3_direct_touch_set_camera_scroll_direct() and the controls adapter. */
+    uint8_t camera_scroll_direct;
+    uint8_t camera_scroll_active;
+    int camera_scroll_a;
+    int camera_scroll_b;
+    float camera_scroll_origin_x;
+    float camera_scroll_origin_y;
+    /* Last centroid published to the guest-side camera executor.  Every move
+     * publishes the current centroid; the executor coalesces the queued
+     * points and applies one field delta per pump. */
+    float camera_scroll_last_x;
+    float camera_scroll_last_y;
+    /* Legacy key-pulse origin and latched direction.  Used only when
+     * camera_scroll_direct is 0. */
+    float camera_scroll_step_x;
+    float camera_scroll_step_y;
+    int camera_scroll_held_dir[2];
+    uint32_t camera_scroll_gesture_id;
     uint32_t g_camera_seq;       /* monotonic camera gesture id */
     Wc3DirectTouchPointer pointers[WC3_DIRECT_TOUCH_MAX_POINTERS];
 } Wc3DirectTouch;
@@ -127,6 +187,23 @@ void wc3_direct_touch_set_haptic(Wc3DirectTouch *dt,
 
 void wc3_direct_touch_set_size(Wc3DirectTouch *dt, float width, float height);
 
+/* Install the two-finger camera-scroll gesture.  A NULL config disables it.
+ * In direct mode it needs a sink, not the authored Sd2 keycodes: the
+ * recognizer publishes FIELD_CAMERA BEGIN/MOVE/END with
+ * WC3_DT_OWNER_CAMERA_SCROLL and the guest executor converts centroid travel
+ * to camera-field values.  The key callback and bindings are used only by the
+ * legacy key-pulse fallback.  The setter releases a live camera-scroll pair
+ * before replacing the config, so callers should still install it only at an
+ * input boundary. */
+void wc3_direct_touch_set_camera_scroll(
+    Wc3DirectTouch *dt, const Wc3DirectTouchCameraScrollConfig *config,
+    Wc3DirectTouchKey key, void *user);
+
+/* Switch between the semantic direct camera path (1, default) and the legacy
+ * Sd2 key-pulse fallback (0).  Safe at an input boundary; a live pair is
+ * ended with its current mode before the switch. */
+void wc3_direct_touch_set_camera_scroll_direct(Wc3DirectTouch *dt, int direct);
+
 /* Feed one pointer.  x,y are surface pixels.  The route is attached to every
  * semantic event the pointer produces; wc3_direct_touch_down() is the FIELD
  * shorthand.  A PORTRAIT down emits FOLLOW_START immediately and keeps that
@@ -147,7 +224,17 @@ void wc3_direct_touch_set_size(Wc3DirectTouch *dt, float width, float height);
  * each MOVE into a native mouse move, and END into the matching UP, the smart
  * order, or the native fallback click.  A hover is emitted immediately before
  * an action click, never for the camera.  Raw pointer phases carry the
- * ACTION role and either NATIVE or MINIMAP as their physical owner. */
+ * ACTION role and either NATIVE or MINIMAP as their physical owner.
+ *
+ * Two close FIELD contacts form the camera-scroll pair instead when the
+ * second arrives within the pair window and before either long-press
+ * deadline, and both contacts are still unassigned.  ANOTHER active contact
+ * only blocks the pair when it is itself an eligible unassigned FIELD
+ * contact; an ACTION cursor, portrait follow or raw NATIVE/MINIMAP contact is
+ * ignored.  The pair's centroid drives the camera fields directly and owns no
+ * mouse button.  The second DOWN suppresses its hover.  Lifting either
+ * contact ends the pair; the remaining contact stays inert until its own UP
+ * so it cannot become a tap, pan, or selection. */
 void wc3_direct_touch_down_route(Wc3DirectTouch *dt, int pointer_id,
                                  float x, float y, uint64_t now_ms,
                                  uint32_t route);
@@ -159,8 +246,9 @@ void wc3_direct_touch_up(Wc3DirectTouch *dt, int pointer_id,
                          float x, float y, uint64_t now_ms);
 
 /* Cancel every active pointer.  A PORTRAIT pointer emits HOLD_RELEASE, and a
- * FIELD camera/selection drag emits its END event, so no native mouse button
- * can stay latched. */
+ * FIELD camera/selection drag emits its END event.  A camera-scroll pair
+ * emits one final FIELD_CAMERA_END with its last centroid; no native mouse
+ * button can stay latched. */
 void wc3_direct_touch_reset(Wc3DirectTouch *dt);
 
 /*

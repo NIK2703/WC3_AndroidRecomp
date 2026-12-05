@@ -21,11 +21,11 @@ object LaunchContract {
     const val KEY_DXVK_VERSION = "dxvk_version"
     const val KEY_DXVK_CONFIG = "dxvk_config"
     const val KEY_DOUBLE_TAP_GESTURES = "double_tap_gestures"
-    /* The third variant.  False keeps the authored overlay path; true also
-     * requires the native guest sink, otherwise the controls layer falls back
-     * to the legacy path for every touch. */
+    /* The adaptive variant and the product default.  False keeps the authored
+     * overlay path; true also requires the native guest sink, otherwise the
+     * controls layer cannot use the semantic field path. */
     const val KEY_DIRECT_TOUCH_ENABLED = "direct_touch_enabled"
-    const val DEFAULT_DIRECT_TOUCH_ENABLED = false
+    const val DEFAULT_DIRECT_TOUCH_ENABLED = true
     const val KEY_DOUBLE_TAP_TIMEOUT_MS = "double_tap_timeout_ms"
     const val KEY_LONG_PRESS_TIMEOUT_MS = "long_press_timeout_ms"
     const val KEY_TAP_CLICK_DELAY_MS = "tap_click_delay_ms"
@@ -36,6 +36,7 @@ object LaunchContract {
     const val KEY_SELECTION_CAP = "selection_cap"
     const val KEY_HIDE_CURSOR = "hide_cursor"
     const val KEY_OVERLAY_OPACITY_PERCENT = "overlay_opacity_percent"
+    const val KEY_SHOW_DPAD = "show_dpad"
     /* Derived from the selected CPU cores: two or more cores enable the
      * deterministic parallel guest paths for the next launch. */
     const val KEY_PARALLEL_EXECUTION = "parallel_execution"
@@ -80,17 +81,22 @@ object LaunchContract {
         else -> DEFAULT_SELECTION_CAP
     }
 
-    /* The guest draws its own CCursorFrame sprite.  Off keeps the original
-     * behavior; on skips that render without changing touch input. */
-    const val DEFAULT_HIDE_CURSOR = false
+    /* The guest draws its own CCursorFrame sprite.  The product default skips
+     * that render; touch input is unchanged. */
+    const val DEFAULT_HIDE_CURSOR = true
 
     /* Opacity of the on-screen control overlay, in percent of the alpha
      * channel.  10 is nearly invisible, 50 is half solid; the value replaces
      * the authored per-element opacity of the .icp profile.  The native
      * controls layer clamps the same range. */
-    const val DEFAULT_OVERLAY_OPACITY_PERCENT = 40
+    const val DEFAULT_OVERLAY_OPACITY_PERCENT = 30
     const val MIN_OVERLAY_OPACITY_PERCENT = 10
     const val MAX_OVERLAY_OPACITY_PERCENT = 50
+
+    /* The authored profile's D-pad.  The product default keeps it visible;
+     * hiding it removes both the visual and its touch region for the next
+     * launch. */
+    const val DEFAULT_SHOW_DPAD = true
 
     /* Half-resolution grid presentation: one pixel of every 2x2 screen cell
      * stays untouched and the other three are dimmed by the darken percent.
@@ -144,6 +150,15 @@ object LaunchContract {
     const val DEFAULT_PRESENT_BUFFERS = 0
     const val MIN_PRESENT_BUFFERS = 0
     const val MAX_PRESENT_BUFFERS = 2
+
+    /* Direct guest uploads.  On places DXVK's host-visible memory inside the
+     * guest window and hands the guest the driver pointer, so a lock writes
+     * straight into the buffer DXVK reads.  Off keeps the ordinary high
+     * mapping and copies through the staging arena, the pre-placement
+     * behavior.  On is the product default; staging is an explicit opt-out.
+     * Applied on the next game launch. */
+    const val KEY_DIRECT_UPLOAD = "direct_upload"
+    const val DEFAULT_DIRECT_UPLOAD = true
 
     /* Parallel guest gameplay loops are derived from the CPU-core table, not
      * a separate switch: two or more selected cores enable the deterministic

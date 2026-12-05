@@ -1,0 +1,33 @@
+{
+  "schema": "wc3.dt.action_scenario.v1",
+  "id": "policy_low_unit",
+  "expected": {
+    "priority": "LOW",
+    "tap": "SELECT",
+    "long": "ORDER"
+  },
+  "provenance": {
+    "kind": "policy",
+    "complete": true,
+    "missing": [],
+    "required_facts": [],
+    "note": "Pure table case: controlled selection, LOW target evidence, complementary tap/long actions."
+  },
+  "evidence": {
+    "controlled": 1,
+    "selection": "LOW",
+    "selection_result": 220,
+    "target_kind": "UNIT",
+    "unit_status": "OK",
+    "unit_answer": 221,
+    "unit_flag": 0,
+    "descriptor_status": "OK",
+    "descriptor_answer": 221,
+    "cargo_status": "NOT_APPLICABLE",
+    "cargo_answer": null,
+    "cargo_raw": null,
+    "cargo_slot_ret": null,
+    "cargo_slot_out": null,
+    "cargo_slot_queried": 0
+  }
+}

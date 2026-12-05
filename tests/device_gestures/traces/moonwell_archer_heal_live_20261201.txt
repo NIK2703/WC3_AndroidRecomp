@@ -1,0 +1,12 @@
+[dt] t=106828630 sel[tap-pre] unit[0]=44122AF4 node=40260300 cls=00001D7C owner=0 flags=00000241 can=1
+[dt] t=106828630 controlled selection=40670088 primary=44122AF4 owner=0 native_controllable=1 can_order=1 count=1 hash=55F64796
+[dt] t=106828630 tap target kind=unit object=4412CA34 unit=4412CA34 type=656D6F77 controlled=1 r=1
+[dt] t=106828630 target-descriptor query=6F69E040 target=4412CA34 source=44122AF4 source_desc=3A05CC50 order=000D0003 player=0 selection_result=000000DC answer=00000000 flag=0 ok=1
+[dt] t=106828630 smart native branch kind=0 query=6F293F10 arg=4412CA34 result=000000DC flag=1 branch_low=1 concrete=skipped concrete_ok=1 move_auth=1 move=FFFFFFFF rally=FFFFFFFF patrol=FFFFFFFF low=1
+[dt] t=106828631 cargo ability=63E30CF4 vt=6FAC4150 validator=72616C41 known=0 smart=000D0003 source=44122AF4
+[dt] t=106828631 cargo ability=640104FC vt=6FAD664C validator=6F41D310 known=0 smart=000D0003 source=44122AF4
+[dt] t=106828631 cargo ability=44B9009C vt=6FB6BF40 validator=6F6261F0 known=0 smart=000D0003 source=44122AF4
+[dt] t=106828631 target-native target=4412CA34 source=44122AF4 order=000D0003 player=0 selection_result=000000DC unit_status=1 unit_answer=00000000 unit_flag=0 descriptor_status=1 descriptor_answer=00000000 cargo_status=0 cargo_answer=FFFFFFFF cargo_raw=00000000 cargo_slot_ret=00000000 cargo_slot_out=00000000 cargo_slot_queried=0
+[dt] t=106828631 smart decision selection=40670088 primary=44122AF4 target=4412CA34 query_ok=1 result=000000DC flag=1 concrete_ok=1 low=1 ambiguous=0 selection_verdict=0 target_attempted=1 unit_status=1 unit_answer=00000000 descriptor_status=1 descriptor_answer=00000000 cargo_status=0 cargo_answer=FFFFFFFF cargo_raw=00000000 cargo_slot_ret=00000000 cargo_slot_out=00000000 cargo_slot_queried=0 target_verdict=0 priority=low reason=low-order tap=1 long=3
+[dt] t=106828631 tap target object=4412CA34 unit=4412CA34 is_unit=1 target_type=656D6F77 target_controlled=1 controlled=1 field_target=3 priority=low reason=low-order action=1
+[dt] t=106828631 [direct] tap-select-unit-native a=4412CA34 b=00000000

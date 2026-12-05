@@ -80,11 +80,17 @@ typedef struct {
 
 #pragma pack(pop)
 
-#define PE_DIR_EXPORT    0
-#define PE_DIR_IMPORT    1
-#define PE_DIR_RESOURCE  2
-#define PE_DIR_BASERELOC 5
-#define PE_REL_HIGHLOW   3
-#define PE_ORDINAL_FLAG  0x80000000u
+#define PE_DIR_EXPORT      0
+#define PE_DIR_IMPORT      1
+#define PE_DIR_RESOURCE    2
+#define PE_DIR_EXCEPTION   3
+#define PE_DIR_BASERELOC   5
+#define PE_DIR_TLS         9
+#define PE_DIR_DELAY_IMPORT 13
+#define PE_REL_ABSOLUTE    0
+#define PE_REL_HIGHLOW     3
+#define PE_ORDINAL_FLAG    0x80000000u
+#define PE32_MACHINE_I386  0x014cu
+#define PE32_MAGIC         0x10bu
 
 #endif

@@ -54,6 +54,14 @@ void controls_set_direct_touch_enabled(bool enabled);
 void controls_set_direct_touch_sink(Wc3DirectTouchSink sink, void *user);
 
 /*
+ * Select the two-finger camera implementation.  true (default) publishes the
+ * semantic FIELD_CAMERA events and drives the native camera fields; false
+ * restores the legacy Sd2 key-pulse fallback.  The choice survives resize and
+ * can also be seeded once from WC3_CAMERA_SCROLL_DIRECT=0/1.
+ */
+void controls_set_camera_scroll_direct(bool direct);
+
+/*
  * Legacy long-press haptic for the battlefield.  The direct recognizer runs
  * on the input thread and cannot call the guest, so it delivers the haptic
  * directly through this sink when the profile's gesture long-press timer
@@ -247,6 +255,15 @@ uint32_t controls_layout_id(void);
  */
 void controls_set_opacity_percent(int percent);
 int controls_opacity_percent(void);
+
+/*
+ * Show the authored D-pad.  false removes every D_PAD element from the
+ * engine layout, so it is neither drawn nor hit-tested.  The host sets this
+ * before the first profile apply; a later resize or mode switch reuses the
+ * same value.  true is the diagnostic default.
+ */
+void controls_set_show_dpad(bool show);
+bool controls_show_dpad(void);
 
 /* Rebuild the current layout at a new size.  Returns 0 on success. */
 int controls_resize(int width, int height);

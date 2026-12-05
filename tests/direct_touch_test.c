@@ -10,7 +10,7 @@
  */
 #include "direct_touch.h"
 #include "direct_touch_event.h"
-#include "hle_direct_touch_intent.h"
+#include "direct_touch/hle_direct_touch_intent.h"
 
 #include <assert.h>
 #include <math.h>
@@ -24,6 +24,27 @@ static int g_hover_count;
 static int g_wake_count;
 static int g_haptic_count;
 static int g_haptic_effect;
+
+#define CAMERA_KEYS_RECORDED 32
+static struct {
+    int keycode;
+    int down;
+} g_camera_keys[CAMERA_KEYS_RECORDED];
+static int g_camera_key_count;
+
+static void camera_keys_clear(void)
+{
+    g_camera_key_count = 0;
+}
+
+static void camera_key(int keycode, int down, void *user)
+{
+    (void)user;
+    assert(g_camera_key_count < CAMERA_KEYS_RECORDED);
+    g_camera_keys[g_camera_key_count].keycode = keycode;
+    g_camera_keys[g_camera_key_count].down = down;
+    g_camera_key_count++;
+}
 
 static void sink(const Wc3DirectTouchEvent *event, void *user)
 {
@@ -58,6 +79,7 @@ static void events_clear(void)
     g_hover_count = 0;
     g_haptic_count = 0;
     g_haptic_effect = 0;
+    camera_keys_clear();
 }
 
 static void expect_near(const char *name, float got, float want)
@@ -66,6 +88,15 @@ static void expect_near(const char *name, float got, float want)
         fprintf(stderr, "FAIL: %s: got %.6f want %.6f\n", name, got, want);
         assert(0);
     }
+}
+
+static void expect_camera_scroll_event(int index, Wc3DirectTouchKind kind)
+{
+    assert(index >= 0 && index < g_event_count);
+    assert(g_events[index].kind == kind);
+    assert(g_events[index].owner_role == WC3_DT_OWNER_CAMERA_SCROLL);
+    assert(g_events[index].route == WC3_DIRECT_TOUCH_ROUTE_FIELD);
+    assert(g_events[index].gesture_id != 0);
 }
 
 static void test_queue(void)
@@ -118,6 +149,36 @@ static Wc3DirectTouch make_recognizer(void)
                           sink, NULL);
     wc3_direct_touch_set_haptic(&dt, haptic, NULL, 3);
     return dt;
+}
+
+static Wc3DirectTouch make_camera_recognizer_thresholds(int long_press_ms,
+                                                       float step_px,
+                                                       float hold_step_px)
+{
+    Wc3DirectTouch dt;
+    wc3_direct_touch_init(&dt, 1000.0f, 1000.0f, 20.0f, long_press_ms,
+                          sink, NULL);
+    wc3_direct_touch_set_haptic(&dt, haptic, NULL, 3);
+
+    Wc3DirectTouchCameraScrollConfig config;
+    memset(&config, 0, sizeof(config));
+    config.up_keycode = 117;    /* KEY_PG_DOWN */
+    config.down_keycode = 112;  /* KEY_PG_UP */
+    config.left_keycode = 119;  /* KEY_DEL */
+    config.right_keycode = 118; /* KEY_INSERT */
+    config.step_px = step_px;
+    config.hold_step_px = hold_step_px;
+    config.pair_max_px = 100.0f;
+    config.pair_window_ms = 300;
+    config.hold_vertical = 0;
+    config.hold_horizontal = 1;
+    wc3_direct_touch_set_camera_scroll(&dt, &config, camera_key, NULL);
+    return dt;
+}
+
+static Wc3DirectTouch make_camera_recognizer(int long_press_ms)
+{
+    return make_camera_recognizer_thresholds(long_press_ms, 30.0f, 30.0f);
 }
 
 static void test_tap(void)
@@ -493,6 +554,581 @@ static void test_two_finger_camera_and_action(void)
     assert(wc3_direct_touch_active_count(&dt) == 0);
 }
 
+static void test_camera_scroll_pair_gate_close_and_fast(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(120);
+    events_clear();
+
+    wc3_direct_touch_down(&dt, 80, 500.0f, 600.0f, 1000);
+    wc3_direct_touch_down(&dt, 81, 540.0f, 600.0f, 1010);
+
+    assert(wc3_direct_touch_active_count(&dt) == 2);
+    assert(wc3_direct_touch_contact_role(&dt, 80) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(wc3_direct_touch_contact_role(&dt, 81) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(wc3_direct_touch_camera_pointer(&dt) == -1);
+    assert(wc3_direct_touch_action_pointer(&dt) == -1);
+    /* Only the first DOWN published a field hover; pairing suppresses the
+     * second one and publishes the camera-scroll BEGIN at the centroid. */
+    assert(g_hover_count == 1);
+    assert(g_event_count == 1);
+    expect_camera_scroll_event(0, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    expect_near("pair begin x", g_events[0].x, 0.52f);
+    expect_near("pair begin y", g_events[0].y, 0.6f);
+    assert(g_camera_key_count == 0);
+
+    /* A pair owns no long-press deadline. */
+    assert(wc3_direct_touch_tick(&dt, 1200) == 0);
+    assert(wc3_direct_touch_next_deadline_ms(&dt) == 0);
+    assert(g_haptic_count == 0);
+    assert(g_event_count == 1);
+
+    wc3_direct_touch_up(&dt, 80, 500.0f, 600.0f, 1300);
+    assert(g_event_count == 2);
+    expect_camera_scroll_event(1, WC3_DIRECT_TOUCH_FIELD_CAMERA_END);
+    wc3_direct_touch_up(&dt, 81, 540.0f, 600.0f, 1310);
+    assert(wc3_direct_touch_active_count(&dt) == 0);
+    assert(g_event_count == 2);
+    assert(g_camera_key_count == 0);
+}
+
+static void test_camera_scroll_pair_ignores_nonfield_contacts(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(120);
+    events_clear();
+
+    /* A raw NATIVE contact is alive, but it is not an eligible FIELD partner
+     * and must not prevent the two field fingers from pairing. */
+    wc3_direct_touch_down_route(&dt, 70, 100.0f, 100.0f, 1000,
+                                WC3_DIRECT_TOUCH_ROUTE_NATIVE);
+    wc3_direct_touch_down(&dt, 71, 500.0f, 600.0f, 1010);
+    wc3_direct_touch_down(&dt, 72, 540.0f, 600.0f, 1020);
+
+    assert(wc3_direct_touch_active_count(&dt) == 3);
+    assert(wc3_direct_touch_contact_role(&dt, 71) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(wc3_direct_touch_contact_role(&dt, 72) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(g_event_count == 1);
+    expect_camera_scroll_event(0, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    wc3_direct_touch_reset(&dt);
+
+    /* The portrait follow owns its pointer and is not a pair partner either. */
+    events_clear();
+    wc3_direct_touch_down_route(&dt, 73, 100.0f, 100.0f, 2000,
+                                WC3_DIRECT_TOUCH_ROUTE_PORTRAIT);
+    wc3_direct_touch_down(&dt, 74, 500.0f, 600.0f, 2010);
+    wc3_direct_touch_down(&dt, 75, 540.0f, 600.0f, 2020);
+
+    assert(wc3_direct_touch_active_count(&dt) == 3);
+    assert(wc3_direct_touch_contact_role(&dt, 73) == WC3_DT_CONTACT_ACTION);
+    assert(wc3_direct_touch_contact_role(&dt, 74) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(wc3_direct_touch_contact_role(&dt, 75) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(g_event_count == 2);
+    assert(g_events[0].kind == WC3_DIRECT_TOUCH_FOLLOW_START);
+    expect_camera_scroll_event(1, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    wc3_direct_touch_reset(&dt);
+}
+
+static void test_camera_scroll_pair_ignores_action_contact(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(120);
+    events_clear();
+
+    /* The first finger is already an ACTION selection.  The next two field
+     * fingers are still an unassigned pair. */
+    wc3_direct_touch_down(&dt, 76, 100.0f, 100.0f, 1000);
+    assert(wc3_direct_touch_tick(&dt, 1121) == 1);
+    assert(wc3_direct_touch_contact_role(&dt, 76) ==
+           WC3_DT_CONTACT_ACTION);
+    events_clear();
+
+    wc3_direct_touch_down(&dt, 77, 500.0f, 600.0f, 1130);
+    wc3_direct_touch_down(&dt, 78, 540.0f, 600.0f, 1140);
+
+    assert(wc3_direct_touch_contact_role(&dt, 76) ==
+           WC3_DT_CONTACT_ACTION);
+    assert(wc3_direct_touch_contact_role(&dt, 77) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(wc3_direct_touch_contact_role(&dt, 78) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(g_event_count == 1);
+    expect_camera_scroll_event(0, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    wc3_direct_touch_reset(&dt);
+}
+
+static void test_camera_scroll_three_eligible_is_ambiguous(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(500);
+    events_clear();
+
+    /* The first two are too far apart to pair, so both stay eligible.  A
+     * third finger close to one of them must not guess a partner. */
+    wc3_direct_touch_down(&dt, 79, 100.0f, 100.0f, 0);
+    wc3_direct_touch_down(&dt, 80, 500.0f, 500.0f, 10);
+    wc3_direct_touch_down(&dt, 81, 140.0f, 100.0f, 20);
+
+    assert(wc3_direct_touch_contact_role(&dt, 79) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(wc3_direct_touch_contact_role(&dt, 80) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(wc3_direct_touch_contact_role(&dt, 81) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(g_event_count == 0);
+    wc3_direct_touch_reset(&dt);
+}
+
+static void test_camera_scroll_resize_ends_pair(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(120);
+    events_clear();
+
+    wc3_direct_touch_down(&dt, 82, 500.0f, 600.0f, 1000);
+    wc3_direct_touch_down(&dt, 83, 540.0f, 600.0f, 1010);
+    assert(g_event_count == 1);
+
+    wc3_direct_touch_set_size(&dt, 900.0f, 1000.0f);
+    assert(g_event_count == 2);
+    expect_camera_scroll_event(1, WC3_DIRECT_TOUCH_FIELD_CAMERA_END);
+
+    /* The pointers still finish normally, but the pair is already closed. */
+    wc3_direct_touch_up(&dt, 83, 540.0f, 600.0f, 1050);
+    wc3_direct_touch_up(&dt, 82, 500.0f, 600.0f, 1060);
+    assert(g_event_count == 2);
+}
+
+static void test_camera_scroll_direct_without_sd2_keys(void)
+{
+    Wc3DirectTouch dt = make_recognizer();
+    Wc3DirectTouchCameraScrollConfig config;
+    memset(&config, 0, sizeof(config));
+    config.pair_max_px = 100.0f;
+    config.pair_window_ms = 300;
+    wc3_direct_touch_set_camera_scroll(&dt, &config, NULL, NULL);
+    events_clear();
+
+    /* Direct mode is an event producer: the authored Sd2 keycodes are not a
+     * prerequisite.  Only the sink is. */
+    wc3_direct_touch_down(&dt, 0, 500.0f, 600.0f, 1000);
+    wc3_direct_touch_down(&dt, 1, 540.0f, 600.0f, 1010);
+    assert(wc3_direct_touch_contact_role(&dt, 0) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(wc3_direct_touch_contact_role(&dt, 1) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(g_event_count == 1);
+    expect_camera_scroll_event(0, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    wc3_direct_touch_reset(&dt);
+
+    /* Switching to the key-pulse fallback without a key callback disables
+     * the pair instead of consuming two FIELD contacts silently. */
+    wc3_direct_touch_set_camera_scroll_direct(&dt, 0);
+    events_clear();
+    wc3_direct_touch_down(&dt, 2, 500.0f, 600.0f, 2000);
+    wc3_direct_touch_down(&dt, 3, 540.0f, 600.0f, 2010);
+    assert(wc3_direct_touch_contact_role(&dt, 2) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(wc3_direct_touch_contact_role(&dt, 3) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(g_event_count == 0);
+    wc3_direct_touch_reset(&dt);
+
+    /* And back to direct. */
+    wc3_direct_touch_set_camera_scroll_direct(&dt, 1);
+    events_clear();
+    wc3_direct_touch_down(&dt, 4, 500.0f, 600.0f, 3000);
+    wc3_direct_touch_down(&dt, 5, 540.0f, 600.0f, 3010);
+    assert(wc3_direct_touch_contact_role(&dt, 4) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(wc3_direct_touch_contact_role(&dt, 5) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(g_event_count == 1);
+    wc3_direct_touch_reset(&dt);
+}
+
+static void test_camera_scroll_far_keeps_two_finger_pan(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(120);
+    events_clear();
+
+    wc3_direct_touch_down(&dt, 82, 100.0f, 100.0f, 0);
+    wc3_direct_touch_down(&dt, 83, 500.0f, 500.0f, 10);
+    assert(wc3_direct_touch_contact_role(&dt, 82) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(wc3_direct_touch_contact_role(&dt, 83) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(g_hover_count == 2);
+    assert(g_event_count == 0);
+    assert(g_camera_key_count == 0);
+
+    wc3_direct_touch_move(&dt, 82, 130.0f, 100.0f, 50);
+    assert(g_event_count == 1);
+    assert(g_events[0].kind == WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    assert(wc3_direct_touch_camera_pointer(&dt) == 82);
+    assert(g_camera_key_count == 0);
+
+    wc3_direct_touch_reset(&dt);
+}
+
+static void test_camera_scroll_default_pair_radius(void)
+{
+    Wc3DirectTouch dt;
+    wc3_direct_touch_init(&dt, 1000.0f, 1000.0f, 20.0f, 120,
+                          sink, NULL);
+    wc3_direct_touch_set_haptic(&dt, haptic, NULL, 3);
+    Wc3DirectTouchCameraScrollConfig config;
+    memset(&config, 0, sizeof(config));
+    config.up_keycode = 117;
+    config.down_keycode = 112;
+    config.left_keycode = 119;
+    config.right_keycode = 118;
+    config.step_px = 30.0f;
+    config.hold_step_px = 30.0f;
+    config.pair_max_px = 0.0f;   /* 35% of the 1000 px short side */
+    config.pair_window_ms = 300;
+    config.hold_horizontal = 1;
+    wc3_direct_touch_set_camera_scroll(&dt, &config, camera_key, NULL);
+    events_clear();
+
+    /* A normal two-finger camera grip is about 300 px apart here. */
+    wc3_direct_touch_down(&dt, 86, 500.0f, 500.0f, 1000);
+    wc3_direct_touch_down(&dt, 87, 800.0f, 500.0f, 1010);
+    assert(wc3_direct_touch_contact_role(&dt, 86) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(wc3_direct_touch_contact_role(&dt, 87) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(g_event_count == 1);
+    expect_camera_scroll_event(0, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    assert(g_camera_key_count == 0);
+    wc3_direct_touch_reset(&dt);
+
+    /* A deliberately widespread pair still takes the legacy two-finger
+     * camera/selection path. */
+    events_clear();
+    wc3_direct_touch_down(&dt, 88, 100.0f, 100.0f, 2000);
+    wc3_direct_touch_down(&dt, 89, 500.0f, 500.0f, 2010);
+    assert(wc3_direct_touch_contact_role(&dt, 88) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(wc3_direct_touch_contact_role(&dt, 89) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(g_hover_count == 2);
+    wc3_direct_touch_move(&dt, 88, 130.0f, 100.0f, 2050);
+    assert(g_event_count == 1);
+    assert(g_events[0].kind == WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    wc3_direct_touch_reset(&dt);
+}
+
+static void test_camera_scroll_late_second_keeps_pending(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(500);
+    events_clear();
+
+    wc3_direct_touch_down(&dt, 84, 500.0f, 600.0f, 0);
+    wc3_direct_touch_down(&dt, 85, 540.0f, 600.0f, 301);
+    assert(wc3_direct_touch_contact_role(&dt, 84) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(wc3_direct_touch_contact_role(&dt, 85) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(g_event_count == 0);
+    assert(g_hover_count == 2);
+    assert(g_camera_key_count == 0);
+
+    wc3_direct_touch_reset(&dt);
+}
+
+static void test_camera_scroll_first_hold_wins_without_delay(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(120);
+    events_clear();
+
+    wc3_direct_touch_down(&dt, 86, 500.0f, 600.0f, 0);
+    assert(wc3_direct_touch_tick(&dt, 120) == 1);
+    assert(wc3_direct_touch_contact_role(&dt, 86) ==
+           WC3_DT_CONTACT_ACTION);
+    assert(g_event_count == 1);
+    assert(g_events[0].kind == WC3_DIRECT_TOUCH_FIELD_SELECT_BEGIN);
+    assert(g_haptic_count == 1);
+
+    wc3_direct_touch_down(&dt, 87, 540.0f, 600.0f, 130);
+    assert(wc3_direct_touch_contact_role(&dt, 86) ==
+           WC3_DT_CONTACT_ACTION);
+    assert(wc3_direct_touch_contact_role(&dt, 87) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(g_event_count == 1);
+    assert(g_camera_key_count == 0);
+
+    wc3_direct_touch_reset(&dt);
+}
+
+static void test_camera_scroll_first_moved_blocks_pair(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(500);
+    events_clear();
+
+    wc3_direct_touch_down(&dt, 88, 500.0f, 600.0f, 0);
+    wc3_direct_touch_move(&dt, 88, 521.0f, 600.0f, 10);
+    assert(g_event_count == 1);
+    assert(g_events[0].kind == WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    assert(wc3_direct_touch_contact_role(&dt, 88) ==
+           WC3_DT_CONTACT_CAMERA);
+
+    wc3_direct_touch_down(&dt, 89, 540.0f, 600.0f, 20);
+    assert(wc3_direct_touch_contact_role(&dt, 88) ==
+           WC3_DT_CONTACT_CAMERA);
+    assert(wc3_direct_touch_contact_role(&dt, 89) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(g_event_count == 1);
+    assert(g_camera_key_count == 0);
+
+    wc3_direct_touch_reset(&dt);
+}
+
+static void test_camera_scroll_vertical_direction_and_release(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(120);
+    events_clear();
+
+    wc3_direct_touch_down(&dt, 90, 500.0f, 600.0f, 1000);
+    wc3_direct_touch_down(&dt, 91, 540.0f, 600.0f, 1010);
+    assert(g_event_count == 1);
+    expect_camera_scroll_event(0, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    assert(g_camera_key_count == 0);
+
+    /* Every MOVE publishes the live centroid; the guest turns the net travel
+     * into tilt deltas.  The first finger moves half the centroid, the second
+     * completes it. */
+    wc3_direct_touch_move(&dt, 90, 500.0f, 569.0f, 1020);
+    assert(g_event_count == 2);
+    expect_camera_scroll_event(1, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_near("tilt half y", g_events[1].y, 0.5845f);
+    wc3_direct_touch_move(&dt, 91, 540.0f, 569.0f, 1030);
+    assert(g_event_count == 3);
+    expect_camera_scroll_event(2, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_near("tilt full y", g_events[2].y, 0.569f);
+
+    /* More travel keeps producing moves, with no threshold or key pulse. */
+    wc3_direct_touch_move(&dt, 90, 500.0f, 539.0f, 1040);
+    wc3_direct_touch_move(&dt, 91, 540.0f, 539.0f, 1050);
+    assert(g_event_count == 5);
+    expect_camera_scroll_event(3, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_camera_scroll_event(4, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_near("tilt deeper y", g_events[4].y, 0.539f);
+
+    /* Reversal is just more centroid travel in the other direction. */
+    wc3_direct_touch_move(&dt, 90, 500.0f, 661.0f, 1060);
+    assert(g_event_count == 6);
+    expect_camera_scroll_event(5, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_near("tilt reverse y", g_events[5].y, 0.6f);
+
+    /* Lifting either finger ends the pair. */
+    wc3_direct_touch_up(&dt, 90, 500.0f, 661.0f, 1080);
+    assert(g_event_count == 7);
+    expect_camera_scroll_event(6, WC3_DIRECT_TOUCH_FIELD_CAMERA_END);
+
+    /* The remaining finger is inert until its own UP. */
+    wc3_direct_touch_move(&dt, 91, 540.0f, 700.0f, 1090);
+    wc3_direct_touch_up(&dt, 91, 540.0f, 700.0f, 1100);
+    assert(g_event_count == 7);
+    assert(g_camera_key_count == 0);
+    assert(g_haptic_count == 0);
+    assert(wc3_direct_touch_active_count(&dt) == 0);
+}
+
+static void test_camera_scroll_horizontal_move(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(120);
+    events_clear();
+
+    wc3_direct_touch_down(&dt, 92, 500.0f, 600.0f, 2000);
+    wc3_direct_touch_down(&dt, 93, 540.0f, 600.0f, 2010);
+    assert(g_event_count == 1);
+
+    /* Each finger move publishes the new centroid, including small
+     * reversals; no hold threshold latches a key. */
+    wc3_direct_touch_move(&dt, 92, 540.0f, 600.0f, 2020);
+    wc3_direct_touch_move(&dt, 93, 580.0f, 600.0f, 2030);
+    assert(g_event_count == 3);
+    expect_camera_scroll_event(1, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_camera_scroll_event(2, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_near("rotate right x", g_events[2].x, 0.56f);
+
+    wc3_direct_touch_move(&dt, 92, 510.0f, 600.0f, 2040);
+    wc3_direct_touch_move(&dt, 93, 550.0f, 600.0f, 2050);
+    assert(g_event_count == 5);
+    expect_near("rotate back x", g_events[4].x, 0.53f);
+
+    /* A reversal to the left is continuous travel too. */
+    wc3_direct_touch_move(&dt, 92, 460.0f, 600.0f, 2060);
+    wc3_direct_touch_move(&dt, 93, 460.0f, 600.0f, 2070);
+    assert(g_event_count == 7);
+    expect_near("rotate left x", g_events[6].x, 0.46f);
+
+    wc3_direct_touch_move(&dt, 92, 490.0f, 600.0f, 2080);
+    wc3_direct_touch_move(&dt, 93, 500.0f, 600.0f, 2090);
+    assert(g_event_count == 9);
+    expect_near("rotate settle x", g_events[8].x, 0.495f);
+
+    wc3_direct_touch_up(&dt, 92, 490.0f, 600.0f, 2100);
+    assert(g_event_count == 10);
+    expect_camera_scroll_event(9, WC3_DIRECT_TOUCH_FIELD_CAMERA_END);
+    wc3_direct_touch_up(&dt, 93, 500.0f, 600.0f, 2110);
+    assert(g_event_count == 10);
+    assert(g_camera_key_count == 0);
+    assert(wc3_direct_touch_active_count(&dt) == 0);
+}
+
+static void test_camera_scroll_continuous_below_legacy_thresholds(void)
+{
+    /* The profile still supplies a 30 px normal threshold and a 100 px hold
+     * threshold, but the direct-camera path must not wait for either.  A
+     * sub-pixel centroid change is already published. */
+    Wc3DirectTouch dt = make_camera_recognizer_thresholds(120, 30.0f, 100.0f);
+    events_clear();
+
+    wc3_direct_touch_down(&dt, 102, 500.0f, 600.0f, 0);
+    wc3_direct_touch_down(&dt, 103, 540.0f, 600.0f, 10);
+    assert(g_event_count == 1);
+
+    wc3_direct_touch_move(&dt, 102, 500.0f, 599.0f, 20);
+    assert(g_event_count == 2);
+    expect_camera_scroll_event(1, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_near("below-threshold tilt y", g_events[1].y, 0.5995f);
+
+    wc3_direct_touch_move(&dt, 103, 541.0f, 600.0f, 30);
+    assert(g_event_count == 3);
+    expect_camera_scroll_event(2, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_near("below-threshold rotate x", g_events[2].x, 0.5205f);
+
+    wc3_direct_touch_up(&dt, 102, 500.0f, 599.0f, 40);
+    assert(g_event_count == 4);
+    expect_camera_scroll_event(3, WC3_DIRECT_TOUCH_FIELD_CAMERA_END);
+    wc3_direct_touch_up(&dt, 103, 541.0f, 600.0f, 50);
+    assert(g_camera_key_count == 0);
+    assert(wc3_direct_touch_active_count(&dt) == 0);
+}
+
+static void test_camera_scroll_one_finger_lift(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(120);
+    events_clear();
+
+    wc3_direct_touch_down(&dt, 94, 500.0f, 600.0f, 3000);
+    wc3_direct_touch_down(&dt, 95, 540.0f, 600.0f, 3010);
+    wc3_direct_touch_move(&dt, 94, 500.0f, 560.0f, 3020);
+    wc3_direct_touch_move(&dt, 95, 540.0f, 560.0f, 3030);
+    assert(g_event_count == 3);
+    expect_camera_scroll_event(1, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_camera_scroll_event(2, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+
+    wc3_direct_touch_up(&dt, 94, 500.0f, 560.0f, 3040);
+    assert(g_event_count == 4);
+    expect_camera_scroll_event(3, WC3_DIRECT_TOUCH_FIELD_CAMERA_END);
+
+    /* The remaining finger must not turn into a tap, camera pan, or a
+     * second camera-scroll gesture. */
+    wc3_direct_touch_move(&dt, 95, 700.0f, 400.0f, 3050);
+    assert(g_event_count == 4);
+    assert(wc3_direct_touch_active_count(&dt) == 1);
+
+    wc3_direct_touch_up(&dt, 95, 700.0f, 400.0f, 3060);
+    assert(g_event_count == 4);
+    assert(g_camera_key_count == 0);
+    assert(wc3_direct_touch_active_count(&dt) == 0);
+}
+
+static void test_camera_scroll_reset_releases(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer_thresholds(120, 30.0f, 100.0f);
+    events_clear();
+
+    wc3_direct_touch_down(&dt, 96, 500.0f, 600.0f, 4000);
+    wc3_direct_touch_down(&dt, 97, 540.0f, 600.0f, 4010);
+    wc3_direct_touch_move(&dt, 96, 540.0f, 560.0f, 4020);
+    wc3_direct_touch_move(&dt, 97, 580.0f, 560.0f, 4030);
+    assert(g_event_count == 3);
+    expect_camera_scroll_event(1, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_camera_scroll_event(2, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+
+    wc3_direct_touch_move(&dt, 96, 640.0f, 560.0f, 4040);
+    wc3_direct_touch_move(&dt, 97, 680.0f, 560.0f, 4050);
+    assert(g_event_count == 5);
+
+    wc3_direct_touch_reset(&dt);
+    assert(g_event_count == 6);
+    expect_camera_scroll_event(5, WC3_DIRECT_TOUCH_FIELD_CAMERA_END);
+    assert(g_camera_key_count == 0);
+    assert(wc3_direct_touch_active_count(&dt) == 0);
+    assert(wc3_direct_touch_next_deadline_ms(&dt) == 0);
+}
+
+static void test_camera_scroll_disabled_keeps_close_two_finger_pan(void)
+{
+    Wc3DirectTouch dt = make_recognizer();
+    events_clear();
+
+    wc3_direct_touch_down(&dt, 98, 500.0f, 600.0f, 5000);
+    wc3_direct_touch_down(&dt, 99, 540.0f, 600.0f, 5010);
+    assert(wc3_direct_touch_contact_role(&dt, 98) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(wc3_direct_touch_contact_role(&dt, 99) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(g_hover_count == 2);
+    assert(g_camera_key_count == 0);
+
+    wc3_direct_touch_move(&dt, 98, 530.0f, 600.0f, 5020);
+    assert(g_event_count == 1);
+    assert(g_events[0].kind == WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    assert(wc3_direct_touch_camera_pointer(&dt) == 98);
+    assert(g_camera_key_count == 0);
+
+    wc3_direct_touch_reset(&dt);
+}
+
+static void test_camera_scroll_pair_does_not_arm_hold(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(120);
+    events_clear();
+
+    wc3_direct_touch_down(&dt, 100, 500.0f, 600.0f, 6000);
+    wc3_direct_touch_down(&dt, 101, 540.0f, 600.0f, 6010);
+    assert(wc3_direct_touch_tick(&dt, 6120) == 0);
+    assert(wc3_direct_touch_tick(&dt, 7000) == 0);
+    assert(wc3_direct_touch_next_deadline_ms(&dt) == 0);
+    assert(g_event_count == 1);
+    expect_camera_scroll_event(0, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    assert(g_haptic_count == 0);
+
+    wc3_direct_touch_reset(&dt);
+    assert(g_event_count == 2);
+    expect_camera_scroll_event(1, WC3_DIRECT_TOUCH_FIELD_CAMERA_END);
+}
+
+static void test_camera_scroll_legacy_key_fallback(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(120);
+    wc3_direct_touch_set_camera_scroll_direct(&dt, 0);
+    events_clear();
+
+    wc3_direct_touch_down(&dt, 110, 500.0f, 600.0f, 7100);
+    wc3_direct_touch_down(&dt, 111, 540.0f, 600.0f, 7110);
+    assert(g_event_count == 0);
+
+    /* The fallback keeps the old 30 px discrete tilt pulse. */
+    wc3_direct_touch_move(&dt, 110, 500.0f, 569.0f, 7120);
+    wc3_direct_touch_move(&dt, 111, 540.0f, 569.0f, 7130);
+    assert(g_camera_key_count == 2);
+    assert(g_camera_keys[0].keycode == 117);
+    assert(g_camera_keys[0].down == 1);
+    assert(g_camera_keys[1].keycode == 117);
+    assert(g_camera_keys[1].down == 0);
+
+    wc3_direct_touch_reset(&dt);
+    assert(g_camera_key_count == 2);
+    assert(g_event_count == 0);
+}
+
 static void test_action_first_second_finger_camera(void)
 {
     Wc3DirectTouch dt = make_recognizer();
@@ -761,202 +1397,711 @@ static void test_native_smart_branch(void)
     assert(wc3_dt_concrete_low(0u, 0u, 0xDDu, 0u, 0xDDu) == 1);
     assert(wc3_dt_concrete_low(0u, 0u, 0xDDu, 0xDDu, 0u) == 1);
     assert(wc3_dt_concrete_low(0u, 0u, 0xDDu, 0xDDu, 0xDDu) == 0);
+
+    /* Result 0 with the flag clear is the shared move/ability code.  It is
+     * the only HIGH that must ask the target before issuing an order. */
+    assert(wc3_dt_native_smart_is_ambiguous_high(0u, 0u));
+    assert(!wc3_dt_native_smart_is_ambiguous_high(0u, 1u));
+    assert(!wc3_dt_native_smart_is_ambiguous_high(0x10u, 1u));
+    assert(!wc3_dt_native_smart_is_ambiguous_high(0xDCu, 1u));
 }
 
-static void test_smart_priority(void)
+static Wc3DtNativeSelectionSnapshot make_selection_snapshot(void)
 {
-    /* The three-state priority keeps LOW separate and maps HIGH and UNKNOWN
-     * to the high layout. */
-    assert(wc3_dt_smart_is_low(WC3_DT_SMART_LOW));
-    assert(!wc3_dt_smart_is_low(WC3_DT_SMART_HIGH));
-    assert(!wc3_dt_smart_is_low(WC3_DT_SMART_UNKNOWN));
+    Wc3DtNativeSelectionSnapshot snapshot;
+    memset(&snapshot, 0, sizeof snapshot);
+    snapshot.query_ok = 1;
+    snapshot.concrete_ok = 1;
+    return snapshot;
 }
 
-static void test_smart_answer_ok(void)
+static Wc3DtNativeTargetSnapshot make_target_snapshot(void)
 {
-    /* Concrete low-list queries are needed only for branch result 0.  If any
-     * move/patrol/rally query fails, the low answer is unknown, not HIGH: the
-     * caller must apply the controllable-target fallback. */
-    assert(wc3_dt_smart_answer_ok(0, 0));
-    assert(wc3_dt_smart_answer_ok(0, 1));
-    assert(wc3_dt_smart_answer_ok(1, 1));
-    assert(!wc3_dt_smart_answer_ok(1, 0));
+    Wc3DtNativeTargetSnapshot snapshot;
+    memset(&snapshot, 0, sizeof snapshot);
+    snapshot.attempted = 1;
+    snapshot.unit_status = WC3_DT_ADAPTER_NOT_APPLICABLE;
+    snapshot.descriptor_status = WC3_DT_ADAPTER_NOT_APPLICABLE;
+    snapshot.cargo_status = WC3_DT_ADAPTER_NOT_APPLICABLE;
+    snapshot.unit_answer = UINT32_MAX;
+    snapshot.descriptor_answer = UINT32_MAX;
+    snapshot.cargo_answer = UINT32_MAX;
+    return snapshot;
 }
 
-static void test_native_target_accepted(void)
+/*
+ * Compile-time owner/health-free contract.  The verdict may consume only the
+ * native selection snapshot.  Adding a target owner or target health argument
+ * fails to compile here before a runtime test can silently ignore it.
+ */
+typedef Wc3DtSelectionVerdict (*DtSelectionVerdictFn)(
+    const Wc3DtNativeSelectionSnapshot *);
+
+static void test_smart_selection_verdict(void)
 {
-    /* The game's unit-target validator answers 0 for an ordinary accepted
-     * order and 0x52 for the Cargo Hold validator.  The 0xDC/0xDD codes are
-     * no-ability markers, and a failed query is not an acceptance. */
-    assert(wc3_dt_native_target_accepted(0u));
-    assert(wc3_dt_native_target_accepted(0x52u));
-    assert(!wc3_dt_native_target_accepted(0xDCu));
-    assert(!wc3_dt_native_target_accepted(0xDDu));
-    assert(!wc3_dt_native_target_accepted(0x10u));
-    assert(!wc3_dt_native_target_accepted(UINT32_MAX));
+    DtSelectionVerdictFn const verdict = wc3_dt_selection_verdict;
+    Wc3DtNativeSelectionSnapshot snapshot = make_selection_snapshot();
+
+    /* A failed or missing selection query is the safe fallback, never HIGH
+     * and never a silent LOW. */
+    assert(verdict(NULL) == WC3_DT_SELECTION_FALLBACK);
+    snapshot.query_ok = 0;
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_FALLBACK);
+
+    /* Without concrete queries the native branch alone decides. */
+    snapshot = make_selection_snapshot();
+    snapshot.result = 0u;
+    snapshot.flag = 0u;
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_HIGH);
+    snapshot.result = 0x10u;
+    snapshot.flag = 1u;
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_HIGH);
+    snapshot.result = 0xDCu;
+    snapshot.flag = 1u;
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_LOW);
+    snapshot.result = 0xDDu;
+    snapshot.flag = 0u;
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_LOW);
+
+    /* Only branch result 0 asks the concrete low-list orders.  A failed
+     * concrete query is FALLBACK rather than a guessed branch. */
+    snapshot = make_selection_snapshot();
+    snapshot.result = 0u;
+    snapshot.flag = 0u;
+    snapshot.concrete_queried = 1;
+    snapshot.concrete_ok = 0;
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_FALLBACK);
+
+    /* Result 0/flag 0 with a concrete move accept is the native ability path:
+     * the move answer is not authoritative there and must not demote HIGH.
+     * The 2026-12-02 live neutral gold mine trace is exactly this shape:
+     * result 0/flag 0, move 0, rally/patrol 0xDD, full-health repairable
+     * target, target unit/descriptor 0xDD.  Target ownership and target
+     * health are not inputs, so tap orders harvest and long tap selects. */
+    snapshot.concrete_ok = 1;
+    snapshot.move = 0u;
+    snapshot.rally = 0xDDu;
+    snapshot.patrol = 0xDDu;
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_HIGH);
+
+    /* On the unit path the concrete accept is authoritative LOW. */
+    snapshot.flag = 1u;
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_LOW);
+    snapshot.move = 0xDDu;
+    snapshot.rally = 0u;
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_LOW);
+    snapshot.rally = 0xDDu;
+    snapshot.patrol = 0u;
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_LOW);
+    snapshot.patrol = 0xDDu;
+    assert(verdict(&snapshot) == WC3_DT_SELECTION_HIGH);
 }
 
-static void test_smart_priority_rule(void)
+static void test_smart_target_verdict(void)
 {
-    /* A native target acceptance always uses the high layout, even when the
-     * target is not owned/controllable by the selecting player.  Target
-     * ownership is not an input to this rule. */
-    assert(wc3_dt_smart_priority(1, 1, 1, 1) == WC3_DT_SMART_HIGH);
-    assert(wc3_dt_smart_priority(1, 1, 1, 0) == WC3_DT_SMART_HIGH);
+    Wc3DtNativeTargetSnapshot snapshot = make_target_snapshot();
 
-    /* Without target acceptance, the selection-side answer is authoritative:
-     * LOW stays low, HIGH stays high.  Target acceptance never demotes a HIGH
-     * selection answer. */
-    assert(wc3_dt_smart_priority(1, 1, 0, 1) == WC3_DT_SMART_LOW);
-    assert(wc3_dt_smart_priority(1, 1, 0, 0) == WC3_DT_SMART_LOW);
-    assert(wc3_dt_smart_priority(1, 0, 0, 1) == WC3_DT_SMART_HIGH);
-    assert(wc3_dt_smart_priority(1, 0, 0, 0) == WC3_DT_SMART_HIGH);
-    assert(wc3_dt_smart_priority(1, 0, 1, 1) == WC3_DT_SMART_HIGH);
+    assert(wc3_dt_target_verdict(0xDCu, NULL) == WC3_DT_TARGET_UNKNOWN);
+    snapshot.attempted = 0;
+    assert(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+           WC3_DT_TARGET_UNKNOWN);
 
-    /* A failed selection query keeps the native-controllable-target
-     * fallback; the owner slot is not part of this decision.  Target
-     * acceptance is meaningless when the selection query failed: it is only
-     * consulted after a successful query, so it cannot manufacture HIGH. */
-    assert(wc3_dt_smart_priority(0, 0, 0, 1) == WC3_DT_SMART_LOW);
-    assert(wc3_dt_smart_priority(0, 0, 0, 0) == WC3_DT_SMART_UNKNOWN);
-    assert(wc3_dt_smart_priority(0, 0, 1, 1) == WC3_DT_SMART_LOW);
-    assert(wc3_dt_smart_priority(0, 0, 1, 0) == WC3_DT_SMART_UNKNOWN);
+    /* Unit-target execution evidence: 0x52 is an explicit accept.  Raw 0 is
+     * never generic execution proof: the target oracle only says that some
+     * target ability accepted, and a Town Hall Rally can return the same 0
+     * for a farm.  The named Cargo/Replenish adapters are the only raw-zero
+     * execution lifts. */
+    snapshot = make_target_snapshot();
+    snapshot.unit_status = WC3_DT_ADAPTER_OK;
+    snapshot.unit_answer = 0x52u;
+    assert(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+           WC3_DT_TARGET_ACCEPT_EXECUTION);
+    snapshot.unit_answer = 0u;
+    assert(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+           WC3_DT_TARGET_REFUSE);
+    assert(wc3_dt_target_verdict(0xDDu, &snapshot) ==
+           WC3_DT_TARGET_REFUSE);
+    snapshot.unit_answer = 0xDDu;
+    assert(wc3_dt_target_verdict(0xDDu, &snapshot) ==
+           WC3_DT_TARGET_REFUSE);
+    snapshot.unit_status = WC3_DT_ADAPTER_FAILED;
+    snapshot.unit_answer = UINT32_MAX;
+    assert(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+           WC3_DT_TARGET_UNKNOWN);
+
+    /* A named Replenish adapter is specific execution authority.  It accepts
+     * raw 0/0x52 and refuses 0xDD even when the generic unit answer is 0. */
+    snapshot = make_target_snapshot();
+    snapshot.unit_status = WC3_DT_ADAPTER_OK;
+    snapshot.unit_answer = 0u;
+    snapshot.replenish_status = WC3_DT_ADAPTER_OK;
+    snapshot.replenish_answer = 0u;
+    assert(wc3_dt_target_verdict(0xDDu, &snapshot) ==
+           WC3_DT_TARGET_ACCEPT_EXECUTION);
+    assert(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+           WC3_DT_TARGET_ACCEPT_EXECUTION);
+    snapshot.replenish_answer = 0xDDu;
+    assert(wc3_dt_target_verdict(0xDDu, &snapshot) ==
+           WC3_DT_TARGET_REFUSE);
+    snapshot.replenish_status = WC3_DT_ADAPTER_FAILED;
+    snapshot.replenish_answer = UINT32_MAX;
+    assert(wc3_dt_target_verdict(0xDDu, &snapshot) ==
+           WC3_DT_TARGET_UNKNOWN);
+
+    /* Descriptor evidence is capability-only.  It is a candidate for the
+     * gesture table, but cannot lift LOW to HIGH by itself. */
+    snapshot = make_target_snapshot();
+    snapshot.unit_status = WC3_DT_ADAPTER_OK;
+    snapshot.unit_answer = 0xDDu;
+    snapshot.descriptor_status = WC3_DT_ADAPTER_OK;
+    snapshot.descriptor_answer = 0x52u;
+    assert(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+           WC3_DT_TARGET_ACCEPT_CAPABILITY);
+    snapshot.unit_status = WC3_DT_ADAPTER_NOT_APPLICABLE;
+    snapshot.unit_answer = UINT32_MAX;
+    assert(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+           WC3_DT_TARGET_ACCEPT_CAPABILITY);
+    snapshot.descriptor_status = WC3_DT_ADAPTER_FAILED;
+    snapshot.descriptor_answer = UINT32_MAX;
+    assert(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+           WC3_DT_TARGET_UNKNOWN);
+
+    /* Empty descriptorless transport shape is capability-only too. */
+    snapshot = make_target_snapshot();
+    snapshot.unit_status = WC3_DT_ADAPTER_OK;
+    snapshot.unit_answer = 0u;
+    snapshot.descriptor_status = WC3_DT_ADAPTER_OK;
+    snapshot.descriptor_answer = 0xDCu;
+    assert(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+           WC3_DT_TARGET_ACCEPT_CAPABILITY);
+
+    /* A named Cargo validator is specific execution authority.  It wins
+     * over generic evidence in both directions: 0x52 accepts even when the
+     * generic unit oracle refuses, and 0xDD refuses even when the generic
+     * oracle accepts. */
+    snapshot = make_target_snapshot();
+    snapshot.unit_status = WC3_DT_ADAPTER_OK;
+    snapshot.unit_answer = 0xDDu;
+    snapshot.cargo_status = WC3_DT_ADAPTER_OK;
+    snapshot.cargo_answer = 0x52u;
+    assert(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+           WC3_DT_TARGET_ACCEPT_EXECUTION);
+    snapshot.unit_answer = 0x52u;
+    snapshot.cargo_answer = 0xDDu;
+    assert(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+           WC3_DT_TARGET_REFUSE);
+
+    /* A specific failure is UNKNOWN, not a fallback to generic refusal. */
+    snapshot.cargo_status = WC3_DT_ADAPTER_FAILED;
+    snapshot.cargo_answer = UINT32_MAX;
+    snapshot.unit_answer = 0x52u;
+    assert(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+           WC3_DT_TARGET_UNKNOWN);
+    snapshot.unit_answer = 0xDDu;
+    assert(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+           WC3_DT_TARGET_UNKNOWN);
+
+    /* 0xB8 remains a strong explicit Cargo accept for the legacy entry. */
+    snapshot.cargo_status = WC3_DT_ADAPTER_OK;
+    snapshot.cargo_answer = 0xB8u;
+    snapshot.unit_answer = 0xDDu;
+    assert(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+           WC3_DT_TARGET_ACCEPT_EXECUTION);
+
+    /* DIRECT_TOUCH_TARGET_ACTION_GESTURE_SYSTEM §14: the named validator is
+     * asked the resolved load 0xD000F.  Raw 0 is reached on the real
+     * capacity branch after the generic validators already answered 0xDD,
+     * so it is a specific execution accept even with unit/descriptor 0xDD. */
+    snapshot.cargo_answer = 0u;
+    snapshot.unit_answer = 0xDDu;
+    assert(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+           WC3_DT_TARGET_ACCEPT_EXECUTION);
+
+    /* A control unit with no target adapter evidence is unknown, not an
+     * accidental accept. */
+    snapshot = make_target_snapshot();
+    assert(wc3_dt_target_verdict(0xDCu, &snapshot) ==
+           WC3_DT_TARGET_UNKNOWN);
 }
 
-/* The executor and the host tests must compose the target snapshot the same
- * way.  Exhaust the attempted/query_ok/answer/controllable space so a target
- * acceptance can never lift a failed query, a non-low selection answer, or a
- * missing snapshot. */
-static void test_smart_decide_policy(void)
+static void check_decision(const char *name, Wc3DtDecision decision,
+                           Wc3DtPriority priority,
+                           Wc3DtDecisionReason reason,
+                           Wc3DtGestureAction tap,
+                           Wc3DtGestureAction long_action)
 {
-    static const uint32_t answers[] = {
-        0u, 0x52u, 0xDCu, 0xDDu, UINT32_MAX
-    };
-
-    assert(!wc3_dt_target_accepts_for_selection(1, 1, NULL));
-
-    for (int selection_ok = 0; selection_ok <= 1; selection_ok++) {
-        for (int selection_low = 0; selection_low <= 1; selection_low++) {
-            for (int attempted = 0; attempted <= 1; attempted++) {
-                for (int query_ok = 0; query_ok <= 1; query_ok++) {
-                    for (size_t i = 0; i < sizeof(answers) / sizeof(answers[0]);
-                         i++) {
-                        Wc3DtTargetAnswer target;
-                        target.attempted = attempted;
-                        target.query_ok = query_ok;
-                        target.answer = answers[i];
-
-                        const int accepts =
-                            wc3_dt_target_accepts_for_selection(
-                                selection_ok, selection_low, &target);
-                        int want_accepts = 0;
-                        if (selection_ok && selection_low &&
-                            attempted && query_ok)
-                            want_accepts =
-                                wc3_dt_native_target_accepted(answers[i]);
-                        assert(accepts == want_accepts);
-
-                        for (int controllable = 0; controllable <= 1;
-                             controllable++) {
-                            const Wc3DtSmartPriority got =
-                                wc3_dt_smart_decide_policy(
-                                    selection_ok, selection_low, &target,
-                                    controllable);
-                            const Wc3DtSmartPriority want =
-                                wc3_dt_smart_priority(
-                                    selection_ok, selection_low,
-                                    want_accepts, controllable);
-                            assert(got == want);
-                        }
-                    }
-                }
-            }
-        }
+    if (decision.priority != priority || decision.reason != reason ||
+        decision.tap_action != tap || decision.long_action != long_action) {
+        fprintf(stderr,
+                "FAIL: %s got priority=%d reason=%d tap=%d long=%d "
+                "want priority=%d reason=%d tap=%d long=%d\n",
+                name, (int)decision.priority, (int)decision.reason,
+                (int)decision.tap_action, (int)decision.long_action,
+                (int)priority, (int)reason, (int)tap, (int)long_action);
+        assert(0);
     }
 }
 
-static void test_tap_unit_intent(void)
+static void test_smart_gesture_decision(void)
 {
-    static const Wc3DtSmartPriority priorities[] = {
-        WC3_DT_SMART_UNKNOWN,
-        WC3_DT_SMART_LOW,
-        WC3_DT_SMART_HIGH,
-    };
+    /* No controlled source: no selection verdict and no policy priority.
+     * Both gestures use the native left click. */
+    Wc3DtDecision decision = wc3_dt_gesture_decision(
+        0, WC3_DT_SELECTION_FALLBACK, WC3_DT_TARGET_UNKNOWN,
+        WC3_DT_FIELD_TARGET_UNIT);
+    check_decision("uncontrolled", decision, WC3_DT_PRIORITY_NONE,
+                   WC3_DT_REASON_NONE, WC3_DT_ACTION_NATIVE_LEFT,
+                   WC3_DT_ACTION_NATIVE_LEFT);
 
-    for (unsigned i = 0; i < sizeof priorities / sizeof priorities[0]; ++i) {
-        const Wc3DtSmartPriority priority = priorities[i];
-        /* No controlled selection: both gestures select. */
-        assert(wc3_dt_tap_unit_intent(0, priority) ==
-               WC3_DT_INTENT_SELECT_UNIT);
-        assert(wc3_dt_long_tap_unit_intent(0, priority) ==
-               WC3_DT_INTENT_SELECT_UNIT);
-    }
+    /* A controlled failed selection is the safe fallback: tap selects and
+     * long tap orders, for a unit target. */
+    decision = wc3_dt_gesture_decision(
+        1, WC3_DT_SELECTION_FALLBACK, WC3_DT_TARGET_UNKNOWN,
+        WC3_DT_FIELD_TARGET_UNIT);
+    check_decision("fallback", decision, WC3_DT_PRIORITY_FALLBACK,
+                   WC3_DT_REASON_FALLBACK, WC3_DT_ACTION_NATIVE_LEFT,
+                   WC3_DT_ACTION_SMART_ORDER);
 
-    /* Smart-low: tap selects, long tap orders. */
-    assert(wc3_dt_tap_unit_intent(1, WC3_DT_SMART_LOW) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_long_tap_unit_intent(1, WC3_DT_SMART_LOW) ==
-           WC3_DT_INTENT_ORDER_UNIT);
+    /* HIGH is final and keeps the tap-order layout regardless of the
+     * target verdict. */
+    decision = wc3_dt_gesture_decision(
+        1, WC3_DT_SELECTION_HIGH, WC3_DT_TARGET_REFUSE,
+        WC3_DT_FIELD_TARGET_UNIT);
+    check_decision("selection-high", decision, WC3_DT_PRIORITY_HIGH,
+                   WC3_DT_REASON_SELECTION_HIGH, WC3_DT_ACTION_SMART_ORDER,
+                   WC3_DT_ACTION_NATIVE_LEFT);
 
-    /* High and unknown share the swapped high layout. */
-    assert(wc3_dt_tap_unit_intent(1, WC3_DT_SMART_HIGH) ==
-           WC3_DT_INTENT_ORDER_UNIT);
-    assert(wc3_dt_tap_unit_intent(1, WC3_DT_SMART_UNKNOWN) ==
-           WC3_DT_INTENT_ORDER_UNIT);
-    assert(wc3_dt_long_tap_unit_intent(1, WC3_DT_SMART_HIGH) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_long_tap_unit_intent(1, WC3_DT_SMART_UNKNOWN) ==
-           WC3_DT_INTENT_SELECT_UNIT);
+    /* LOW with refusal or unknown target keeps the safe select/order pair. */
+    decision = wc3_dt_gesture_decision(
+        1, WC3_DT_SELECTION_LOW, WC3_DT_TARGET_REFUSE,
+        WC3_DT_FIELD_TARGET_UNIT);
+    check_decision("low-refuse", decision, WC3_DT_PRIORITY_LOW,
+                   WC3_DT_REASON_LOW_ORDER, WC3_DT_ACTION_NATIVE_LEFT,
+                   WC3_DT_ACTION_SMART_ORDER);
+    decision = wc3_dt_gesture_decision(
+        1, WC3_DT_SELECTION_LOW, WC3_DT_TARGET_UNKNOWN,
+        WC3_DT_FIELD_TARGET_UNIT);
+    check_decision("low-unknown", decision, WC3_DT_PRIORITY_LOW,
+                   WC3_DT_REASON_LOW_ORDER, WC3_DT_ACTION_NATIVE_LEFT,
+                   WC3_DT_ACTION_SMART_ORDER);
+
+    /* Capability evidence is a candidate only: same safe LOW pair. */
+    decision = wc3_dt_gesture_decision(
+        1, WC3_DT_SELECTION_LOW, WC3_DT_TARGET_ACCEPT_CAPABILITY,
+        WC3_DT_FIELD_TARGET_UNIT);
+    check_decision("low-candidate", decision, WC3_DT_PRIORITY_LOW,
+                   WC3_DT_REASON_TARGET_CANDIDATE,
+                   WC3_DT_ACTION_NATIVE_LEFT,
+                   WC3_DT_ACTION_SMART_ORDER);
+
+    /* Only execution truth lifts LOW. */
+    decision = wc3_dt_gesture_decision(
+        1, WC3_DT_SELECTION_LOW, WC3_DT_TARGET_ACCEPT_EXECUTION,
+        WC3_DT_FIELD_TARGET_UNIT);
+    check_decision("low-execution", decision, WC3_DT_PRIORITY_HIGH,
+                   WC3_DT_REASON_TARGET_ACTION,
+                   WC3_DT_ACTION_SMART_ORDER,
+                   WC3_DT_ACTION_NATIVE_LEFT);
+
+    /* Terrain and non-unit objects keep their own symmetric action pair. */
+    decision = wc3_dt_gesture_decision(
+        1, WC3_DT_SELECTION_LOW, WC3_DT_TARGET_UNKNOWN,
+        WC3_DT_FIELD_TARGET_TERRAIN);
+    check_decision("terrain", decision, WC3_DT_PRIORITY_LOW,
+                   WC3_DT_REASON_LOW_ORDER, WC3_DT_ACTION_SMART_ORDER,
+                   WC3_DT_ACTION_ATTACK_MOVE);
+    decision = wc3_dt_gesture_decision(
+        1, WC3_DT_SELECTION_LOW, WC3_DT_TARGET_UNKNOWN,
+        WC3_DT_FIELD_TARGET_OBJECT_INVALID);
+    check_decision("object", decision, WC3_DT_PRIORITY_LOW,
+                   WC3_DT_REASON_LOW_ORDER, WC3_DT_ACTION_SMART_ORDER,
+                   WC3_DT_ACTION_SMART_ORDER);
+
+    /* A controlled miss is a native right click on tap and attack-move on
+     * long tap; without a source both select. */
+    decision = wc3_dt_gesture_decision(
+        1, WC3_DT_SELECTION_LOW, WC3_DT_TARGET_UNKNOWN,
+        WC3_DT_FIELD_TARGET_NONE);
+    check_decision("miss", decision, WC3_DT_PRIORITY_LOW,
+                   WC3_DT_REASON_LOW_ORDER, WC3_DT_ACTION_NATIVE_RIGHT,
+                   WC3_DT_ACTION_ATTACK_MOVE);
+    decision = wc3_dt_gesture_decision(
+        0, WC3_DT_SELECTION_FALLBACK, WC3_DT_TARGET_UNKNOWN,
+        WC3_DT_FIELD_TARGET_NONE);
+    check_decision("miss-uncontrolled", decision, WC3_DT_PRIORITY_NONE,
+                   WC3_DT_REASON_NONE, WC3_DT_ACTION_NATIVE_LEFT,
+                   WC3_DT_ACTION_NATIVE_LEFT);
 }
 
-static void test_unit_gesture_policy(void)
+static Wc3DtSelectionIdentity make_selection_identity(uint32_t selection,
+                                                     uint32_t primary,
+                                                     uint32_t count,
+                                                     uint32_t hash)
 {
-    static const Wc3DtSmartPriority priorities[] = {
-        WC3_DT_SMART_UNKNOWN,
-        WC3_DT_SMART_LOW,
-        WC3_DT_SMART_HIGH,
-    };
-    Wc3DtUnitGesturePolicy policy;
-
-    for (unsigned i = 0; i < sizeof priorities / sizeof priorities[0]; ++i) {
-        const Wc3DtSmartPriority priority = priorities[i];
-        /* Without a controlled selection both gestures are selection/clear;
-         * the executor does not defer the native press in this case. */
-        policy = wc3_dt_unit_gesture_policy(0, priority);
-        assert(policy.tap == WC3_DT_INTENT_SELECT_UNIT);
-        assert(policy.long_tap == WC3_DT_INTENT_SELECT_UNIT);
-
-        /* Architecture invariant: with a controlled selection every unit
-         * target has exactly one select and one order gesture. */
-        policy = wc3_dt_unit_gesture_policy(1, priority);
-        if (priority == WC3_DT_SMART_LOW) {
-            assert(policy.tap == WC3_DT_INTENT_SELECT_UNIT);
-            assert(policy.long_tap == WC3_DT_INTENT_ORDER_UNIT);
-        } else {
-            assert(policy.tap == WC3_DT_INTENT_ORDER_UNIT);
-            assert(policy.long_tap == WC3_DT_INTENT_SELECT_UNIT);
-        }
-    }
+    Wc3DtSelectionIdentity id;
+    memset(&id, 0, sizeof id);
+    id.selection = selection;
+    id.primary = primary;
+    id.nonempty = 1;
+    id.controlled = 1;
+    id.count = count;
+    id.hash = hash;
+    return id;
 }
 
-static void test_long_tap_unit_intent(void)
+/* Fake-native temporal harness for the Phase 6 deadline/release contract.
+ * It models the executor surface instead of guest memory: the deadline
+ * creates one cache, time advances, and release reports what the cache chose,
+ * not what the live pointer would have chosen. */
+typedef struct {
+    Wc3DtSelectionIdentity live_selection;
+    int target_alive;
+    int execute_count;
+    int release_count;
+    uint32_t executed_unit;
+    uint32_t executed_ghost;
+    float executed_x;
+    float executed_y;
+    uint32_t released_handle;
+    uint32_t released_ghost;
+} DtFakeNative;
+
+static DtFakeNative g_fake_native;
+
+static Wc3DtGestureContext fake_deadline(uint32_t selection,
+                                         uint32_t primary,
+                                         Wc3DtCachedTargetKind kind,
+                                         uint32_t unit,
+                                         float hold_x, float hold_y)
 {
-    /* Smart-low: tap selects, long tap orders. */
-    assert(wc3_dt_long_tap_unit_intent(1, WC3_DT_SMART_LOW) ==
-           WC3_DT_INTENT_ORDER_UNIT);
+    Wc3DtGestureContext context;
+    memset(&context, 0, sizeof context);
+    context.active = 1;
+    context.pointer = 1;
+    context.selection = make_selection_identity(selection, primary, 2u,
+                                                0x5151u);
+    context.plan.action = WC3_DT_ACTION_SMART_ORDER;
+    context.plan.target.kind = kind;
+    context.plan.target.unit = unit;
+    context.plan.target.wx = 1u;
+    context.plan.target.wy = 2u;
+    context.plan.target.wz = 3u;
+    context.plan.x = hold_x;
+    context.plan.y = hold_y;
+    return context;
+}
 
-    /* High and unknown: tap orders, long tap selects. */
-    assert(wc3_dt_long_tap_unit_intent(1, WC3_DT_SMART_HIGH) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_long_tap_unit_intent(1, WC3_DT_SMART_UNKNOWN) ==
-           WC3_DT_INTENT_SELECT_UNIT);
+static void fake_release_handle(Wc3DtGestureContext *context)
+{
+    if (!context->active) return;
+    if (context->plan.target.unit) {
+        g_fake_native.release_count++;
+        g_fake_native.released_handle = context->plan.target.unit;
+        context->plan.target.unit = 0;
+    }
+    if (context->plan.target.ghost) {
+        g_fake_native.release_count++;
+        g_fake_native.released_ghost = context->plan.target.ghost;
+        context->plan.target.ghost = 0;
+    }
+    context->active = 0;
+}
 
-    /* Without a controlled selection the executor never defers; the native
-     * press selects.  The helper stays consistent for that case. */
-    assert(wc3_dt_long_tap_unit_intent(0, WC3_DT_SMART_LOW) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_long_tap_unit_intent(0, WC3_DT_SMART_UNKNOWN) ==
-           WC3_DT_INTENT_SELECT_UNIT);
+static int fake_release(Wc3DtGestureContext *context)
+{
+    if (!wc3_dt_gesture_context_valid(
+            context, &g_fake_native.live_selection,
+            g_fake_native.target_alive)) {
+        fake_release_handle(context);
+        return 0;
+    }
+    g_fake_native.execute_count++;
+    g_fake_native.executed_unit = context->plan.target.unit;
+    g_fake_native.executed_ghost = context->plan.target.ghost;
+    g_fake_native.executed_x = context->plan.x;
+    g_fake_native.executed_y = context->plan.y;
+    fake_release_handle(context);
+    return 1;
+}
+
+static void test_gesture_temporal_harness(void)
+{
+    memset(&g_fake_native, 0, sizeof g_fake_native);
+    g_fake_native.live_selection =
+        make_selection_identity(0x1000u, 0x2000u, 2u, 0x5151u);
+
+    /* Target moved: release would find 0x4000 under the finger, but the
+     * cached unit 0x3000 and the hold point remain the order. */
+    g_fake_native.target_alive = 1;
+    Wc3DtGestureContext context = fake_deadline(
+        0x1000u, 0x2000u, WC3_DT_CACHED_UNIT, 0x3000u, 0.25f, 0.50f);
+    assert(fake_release(&context) == 1);
+    assert(g_fake_native.execute_count == 1);
+    assert(g_fake_native.executed_unit == 0x3000u);
+    assert(g_fake_native.executed_x == 0.25f);
+    assert(g_fake_native.executed_y == 0.50f);
+    assert(g_fake_native.release_count == 1);
+    assert(context.active == 0);
+
+    /* Double release is a no-op: no second execute and no second ref. */
+    assert(fake_release(&context) == 0);
+    assert(g_fake_native.execute_count == 1);
+    assert(g_fake_native.release_count == 1);
+
+    /* Target died between deadline and release: drop, no new resolve, one
+     * ref release. */
+    memset(&g_fake_native, 0, sizeof g_fake_native);
+    g_fake_native.live_selection =
+        make_selection_identity(0x1000u, 0x2000u, 2u, 0x5151u);
+    g_fake_native.target_alive = 0;
+    context = fake_deadline(0x1000u, 0x2000u, WC3_DT_CACHED_UNIT, 0x3000u,
+                            0.1f, 0.1f);
+    assert(fake_release(&context) == 0);
+    assert(g_fake_native.execute_count == 0);
+    assert(g_fake_native.release_count == 1);
+    g_fake_native.release_count = 0;
+
+    /* Selection changed by hash/count/primary: drop without applying the
+     * order to the new selection. */
+    g_fake_native.target_alive = 1;
+    context = fake_deadline(0x1000u, 0x2000u, WC3_DT_CACHED_UNIT, 0x3000u,
+                            0.1f, 0.1f);
+    g_fake_native.live_selection.count = 3u;
+    assert(fake_release(&context) == 0);
+    assert(g_fake_native.execute_count == 0);
+    assert(g_fake_native.release_count == 1);
+    g_fake_native.release_count = 0;
+
+    /* Drag after ORDER_READY cancels and releases exactly once. */
+    g_fake_native.live_selection.count = 2u;
+    context = fake_deadline(0x1000u, 0x2000u, WC3_DT_CACHED_UNIT, 0x3000u,
+                            0.1f, 0.1f);
+    fake_release_handle(&context);
+    assert(g_fake_native.execute_count == 0);
+    assert(g_fake_native.release_count == 1);
+    g_fake_native.release_count = 0;
+
+    /* Pause/system cancel takes the same release path. */
+    context = fake_deadline(0x1000u, 0x2000u, WC3_DT_CACHED_UNIT, 0x3000u,
+                            0.1f, 0.1f);
+    fake_release_handle(&context);
+    assert(g_fake_native.execute_count == 0);
+    assert(g_fake_native.release_count == 1);
+    g_fake_native.release_count = 0;
+
+    /* Non-unit object: no raw pointer and no ghost, so release executes the
+     * cached hold point even when the live target differs. */
+    context = fake_deadline(0x1000u, 0x2000u,
+                            WC3_DT_CACHED_NONUNIT_POINT, 0, 0.4f, 0.6f);
+    assert(fake_release(&context) == 1);
+    assert(g_fake_native.execute_count == 1);
+    assert(g_fake_native.executed_unit == 0);
+    assert(g_fake_native.executed_x == 0.4f);
+    assert(g_fake_native.executed_y == 0.6f);
+    assert(g_fake_native.release_count == 0);
+
+    /* Cached ghost: the retained ghost handle is the executed target and is
+     * released exactly once. */
+    memset(&g_fake_native, 0, sizeof g_fake_native);
+    g_fake_native.live_selection =
+        make_selection_identity(0x1000u, 0x2000u, 2u, 0x5151u);
+    g_fake_native.target_alive = 1;
+    context = fake_deadline(0x1000u, 0x2000u, WC3_DT_CACHED_GHOST, 0,
+                            0.3f, 0.7f);
+    context.plan.target.ghost = 0x5000u;
+    assert(fake_release(&context) == 1);
+    assert(g_fake_native.execute_count == 1);
+    assert(g_fake_native.executed_unit == 0);
+    assert(g_fake_native.executed_ghost == 0x5000u);
+    assert(g_fake_native.release_count == 1);
+    assert(g_fake_native.released_ghost == 0x5000u);
+    assert(context.active == 0);
+}
+
+static void test_gesture_context(void)
+{
+    Wc3DtSelectionIdentity live =
+        make_selection_identity(0x1000u, 0x2000u, 3u, 0xA5A5u);
+    Wc3DtSelectionIdentity cached = live;
+    assert(wc3_dt_selection_equal(&cached, &live));
+
+    /* Pointer, primary, count and hash are all part of the proof. */
+    Wc3DtSelectionIdentity changed = live;
+    changed.selection = 0x1004u;
+    assert(!wc3_dt_selection_equal(&cached, &changed));
+    changed = live;
+    changed.primary = 0x2004u;
+    assert(!wc3_dt_selection_equal(&cached, &changed));
+    changed = live;
+    changed.count = 4u;
+    assert(!wc3_dt_selection_equal(&cached, &changed));
+    changed = live;
+    changed.hash = 0xA5A6u;
+    assert(!wc3_dt_selection_equal(&cached, &changed));
+    changed = live;
+    changed.controlled = 0;
+    assert(!wc3_dt_selection_equal(&cached, &changed));
+    changed = live;
+    changed.nonempty = 0;
+    assert(!wc3_dt_selection_equal(&cached, &changed));
+
+    /* Generation is used only when both sides publish one. */
+    cached.generation = 7u;
+    live.generation = 7u;
+    assert(wc3_dt_selection_equal(&cached, &live));
+    live.generation = 8u;
+    assert(!wc3_dt_selection_equal(&cached, &live));
+    live.generation = 0u;
+    assert(wc3_dt_selection_equal(&cached, &live));
+
+    Wc3DtGestureContext context;
+    memset(&context, 0, sizeof context);
+    context.active = 1;
+    context.pointer = 2;
+    context.selection = make_selection_identity(0x1000u, 0x2000u, 3u,
+                                                0xA5A5u);
+    context.plan.action = WC3_DT_ACTION_SMART_ORDER;
+    context.plan.target.kind = WC3_DT_CACHED_UNIT;
+    context.plan.target.unit = 0x3000u;
+    context.plan.target.wx = 1u;
+    context.plan.target.wy = 2u;
+    context.plan.target.wz = 3u;
+    context.plan.x = 0.25f;
+    context.plan.y = 0.75f;
+    assert(context.plan.action == WC3_DT_ACTION_SMART_ORDER);
+    assert(context.plan.target.unit == 0x3000u);
+
+    /* A moved unit stays valid: the cached handle is the order recipient,
+     * not the release point. */
+    Wc3DtSelectionIdentity live_again = context.selection;
+    assert(wc3_dt_gesture_context_valid(&context, &live_again, 1));
+    assert(!wc3_dt_gesture_context_valid(&context, &live_again, 0));
+    changed = live_again;
+    changed.hash ^= 1u;
+    assert(!wc3_dt_gesture_context_valid(&context, &changed, 1));
+
+    /* A cached ghost is a ref-owned handle too: it must be alive at release. */
+    context.plan.target.kind = WC3_DT_CACHED_GHOST;
+    context.plan.target.unit = 0;
+    context.plan.target.ghost = 0x4000u;
+    assert(wc3_dt_gesture_context_valid(&context, &live_again, 1));
+    assert(!wc3_dt_gesture_context_valid(&context, &live_again, 0));
+
+    /* A non-unit target stores only the point, so target liveness is not a
+     * pointer dereference and the cached point remains executable. */
+    context.plan.target.kind = WC3_DT_CACHED_NONUNIT_POINT;
+    context.plan.target.unit = 0;
+    context.plan.target.ghost = 0;
+    assert(wc3_dt_gesture_context_valid(&context, &live_again, 0));
+
+    /* Cancel/drop clears active.  A second release cannot execute twice. */
+    context.active = 0;
+    assert(!wc3_dt_gesture_context_valid(&context, &live_again, 1));
+}
+
+static void test_burrow_full_and_validated_empty(void)
+{
+    Wc3DtNativeTargetSnapshot snapshot = make_target_snapshot();
+    snapshot.unit_status = WC3_DT_ADAPTER_OK;
+    snapshot.unit_answer = 0xDDu;
+    snapshot.descriptor_status = WC3_DT_ADAPTER_OK;
+    snapshot.descriptor_answer = 0xDDu;
+
+    /* Explicit native refusal shape: the named Cargo validator answers
+     * 0xDD.  The selected worker must select on tap. */
+    snapshot.cargo_status = WC3_DT_ADAPTER_OK;
+    snapshot.cargo_answer = 0xDDu;
+    Wc3DtTargetVerdict verdict = wc3_dt_target_verdict(0xDCu, &snapshot);
+    assert(verdict == WC3_DT_TARGET_REFUSE);
+    Wc3DtDecision decision = wc3_dt_gesture_decision(
+        1, WC3_DT_SELECTION_LOW, verdict, WC3_DT_FIELD_TARGET_UNIT);
+    check_decision("burrow-full-explicit-refusal", decision,
+                   WC3_DT_PRIORITY_LOW, WC3_DT_REASON_LOW_ORDER,
+                   WC3_DT_ACTION_NATIVE_LEFT,
+                   WC3_DT_ACTION_SMART_ORDER);
+
+    /* Empty Burrow with validated execution: the Cargo validator answers
+     * 0x52.  The load order must be the tap action. */
+    snapshot.cargo_answer = 0x52u;
+    verdict = wc3_dt_target_verdict(0xDCu, &snapshot);
+    assert(verdict == WC3_DT_TARGET_ACCEPT_EXECUTION);
+    decision = wc3_dt_gesture_decision(
+        1, WC3_DT_SELECTION_LOW, verdict, WC3_DT_FIELD_TARGET_UNIT);
+    check_decision("burrow-empty", decision, WC3_DT_PRIORITY_HIGH,
+                   WC3_DT_REASON_TARGET_ACTION,
+                   WC3_DT_ACTION_SMART_ORDER,
+                   WC3_DT_ACTION_NATIVE_LEFT);
+
+    /* 0xB8 remains a strong explicit Cargo accept for the legacy entry. */
+    snapshot.cargo_answer = 0xB8u;
+    verdict = wc3_dt_target_verdict(0xDCu, &snapshot);
+    assert(verdict == WC3_DT_TARGET_ACCEPT_EXECUTION);
+    decision = wc3_dt_gesture_decision(
+        1, WC3_DT_SELECTION_LOW, verdict, WC3_DT_FIELD_TARGET_UNIT);
+    check_decision("burrow-cargo-handled", decision, WC3_DT_PRIORITY_HIGH,
+                   WC3_DT_REASON_TARGET_ACTION,
+                   WC3_DT_ACTION_SMART_ORDER,
+                   WC3_DT_ACTION_NATIVE_LEFT);
+
+    /* Queried capacity accept: the real L_6F4968E0 fast path returns 0 in
+     * raw and slot_ret and writes a nonzero slot to the out argument. */
+    snapshot.cargo_status = WC3_DT_ADAPTER_OK;
+    snapshot.cargo_answer = 0u;
+    snapshot.cargo_facts_present = 1;
+    snapshot.cargo_facts.queried = 1;
+    snapshot.cargo_facts.raw = 0u;
+    snapshot.cargo_facts.slot_ret = 0u;
+    snapshot.cargo_facts.slot_out = 1u;
+    verdict = wc3_dt_target_verdict(0xDCu, &snapshot);
+    assert(verdict == WC3_DT_TARGET_ACCEPT_EXECUTION);
+    assert(wc3_dt_cargo_capacity_state(&snapshot.cargo_facts) ==
+           WC3_DT_CARGO_CAPACITY_ROOMY);
+    decision = wc3_dt_gesture_decision(
+        1, WC3_DT_SELECTION_LOW, verdict, WC3_DT_FIELD_TARGET_UNIT);
+    check_decision("burrow-cargo-raw-zero-slot1", decision,
+                   WC3_DT_PRIORITY_HIGH, WC3_DT_REASON_TARGET_ACTION,
+                   WC3_DT_ACTION_SMART_ORDER,
+                   WC3_DT_ACTION_NATIVE_LEFT);
+
+    /* Full Burrow: the checked capacity path returns 0x36/-1 and must
+     * select, matching the real full-transport shape. */
+    snapshot.cargo_facts.raw = 0x36u;
+    snapshot.cargo_facts.slot_ret = 0x36u;
+    verdict = wc3_dt_target_verdict(0xDCu, &snapshot);
+    assert(verdict == WC3_DT_TARGET_REFUSE);
+    assert(wc3_dt_cargo_capacity_state(&snapshot.cargo_facts) ==
+           WC3_DT_CARGO_CAPACITY_FULL);
+    decision = wc3_dt_gesture_decision(
+        1, WC3_DT_SELECTION_LOW, verdict, WC3_DT_FIELD_TARGET_UNIT);
+    check_decision("burrow-cargo-raw-36-full", decision,
+                   WC3_DT_PRIORITY_LOW, WC3_DT_REASON_LOW_ORDER,
+                   WC3_DT_ACTION_NATIVE_LEFT,
+                   WC3_DT_ACTION_SMART_ORDER);
+
+    /* 0xBC/-1 is the other full-transport refusal. */
+    snapshot.cargo_facts.raw = 0xBCu;
+    snapshot.cargo_facts.slot_ret = 0xBCu;
+    verdict = wc3_dt_target_verdict(0xDCu, &snapshot);
+    assert(verdict == WC3_DT_TARGET_REFUSE);
+    assert(wc3_dt_cargo_capacity_state(&snapshot.cargo_facts) ==
+           WC3_DT_CARGO_CAPACITY_FULL);
+
+    /* The live empty Burrow takes the queried fast path L_6F496D0E and
+     * returns 0/0.  With the fullness requirement retired, that ambiguous
+     * result is accepted so the tap can order the load.  A checked 0/-1
+     * row is not a real B80 shape and stays a refusal. */
+    snapshot.cargo_facts.raw = 0u;
+    snapshot.cargo_facts.slot_ret = 0u;
+    snapshot.cargo_facts.slot_out = 0u;
+    verdict = wc3_dt_target_verdict(0xDCu, &snapshot);
+    assert(verdict == WC3_DT_TARGET_ACCEPT_EXECUTION);
+    assert(wc3_dt_cargo_capacity_state(&snapshot.cargo_facts) ==
+           WC3_DT_CARGO_CAPACITY_ROOMY);
+    snapshot.cargo_facts.slot_out = 0xFFFFFFFFu;
+    verdict = wc3_dt_target_verdict(0xDCu, &snapshot);
+    assert(verdict == WC3_DT_TARGET_REFUSE);
+    assert(wc3_dt_cargo_capacity_state(&snapshot.cargo_facts) ==
+           WC3_DT_CARGO_CAPACITY_UNKNOWN);
 }
 
 static void test_selection_can_order(void)
@@ -964,209 +2109,17 @@ static void test_selection_can_order(void)
     /* Only playable slots 0..11 can be an order source.  Slots 12..15 are
      * neutral: selectable, but not controllable by the local player.  The
      * native predicate alone accepted a selected neutral Goblin Ammo Dump
-     * (ngad, owner 15), so the owner gate is required. */
-    assert(wc3_dt_selection_can_order(0u, 1));
-    assert(wc3_dt_selection_can_order(11u, 1));
-    assert(!wc3_dt_selection_can_order(12u, 1));
-    assert(!wc3_dt_selection_can_order(15u, 1));
+     * (ngad, owner 15), so the owner gate is required.
+     *
+     * This is the only owner rule.  It is applied to the selected source;
+     * target ownership never reaches this helper or the tap/long-tap
+     * decision. */
+    for (uint32_t owner = 0u; owner < 12u; owner++)
+        assert(wc3_dt_selection_can_order(owner, 1));
+    for (uint32_t owner = 12u; owner < 16u; owner++)
+        assert(!wc3_dt_selection_can_order(owner, 1));
     assert(!wc3_dt_selection_can_order(0u, 0));
-
-    /* A neutral target remains selectable; only the selection gate changes.
-     * This locks the behavior that tapping egol with ngad selected selects
-     * egol instead of issuing an order.  The rule is the selection-source
-     * gate only: it is not applied to the target, so a neutral mine remains
-     * a valid order recipient resolved by the target-side answers. */
-    assert(wc3_dt_tap_unit_intent(0, WC3_DT_SMART_UNKNOWN) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-}
-
-static void test_tap_intent_resolution(void)
-{
-    /* A miss has no action. */
-    assert(wc3_dt_field_tap_intent(
-               WC3_DT_FIELD_TARGET_NONE, 0, WC3_DT_SMART_UNKNOWN) ==
-           WC3_DT_INTENT_NONE);
-    assert(wc3_dt_field_tap_intent(
-               WC3_DT_FIELD_TARGET_NONE, 1, WC3_DT_SMART_UNKNOWN) ==
-           WC3_DT_INTENT_NONE);
-
-    /* A non-unit object is the terrain analogue: clear without a controlled
-     * selection, order with one.  Terrain keeps its own ORDER_GROUND under
-     * a controlled selection. */
-    assert(wc3_dt_field_tap_intent(
-               WC3_DT_FIELD_TARGET_OBJECT_INVALID, 0,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_INTENT_CLEAR_SELECTION);
-    assert(wc3_dt_field_tap_intent(
-               WC3_DT_FIELD_TARGET_OBJECT_INVALID, 1,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_INTENT_ORDER_UNIT);
-    assert(wc3_dt_field_tap_intent(
-               WC3_DT_FIELD_TARGET_TERRAIN, 0,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_INTENT_CLEAR_SELECTION);
-    assert(wc3_dt_field_tap_intent(
-               WC3_DT_FIELD_TARGET_TERRAIN, 1,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_INTENT_ORDER_GROUND);
-}
-
-static void test_field_tap_intent(void)
-{
-    static const Wc3DtSmartPriority high_priorities[] = {
-        WC3_DT_SMART_UNKNOWN,
-        WC3_DT_SMART_HIGH,
-    };
-
-    /* Unit leg: the smart class decides the pair; selection controllability
-     * gates it.  No controlled selection selects in every case. */
-    for (unsigned i = 0; i < sizeof high_priorities / sizeof high_priorities[0];
-         ++i) {
-        assert(wc3_dt_field_tap_intent(
-                   WC3_DT_FIELD_TARGET_UNIT, 0, high_priorities[i]) ==
-               WC3_DT_INTENT_SELECT_UNIT);
-        assert(wc3_dt_field_tap_intent(
-                   WC3_DT_FIELD_TARGET_UNIT, 1, high_priorities[i]) ==
-               WC3_DT_INTENT_ORDER_UNIT);
-    }
-    assert(wc3_dt_field_tap_intent(
-               WC3_DT_FIELD_TARGET_UNIT, 1, WC3_DT_SMART_LOW) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-}
-
-static void test_field_long_tap_intent(void)
-{
-    /* Only a validated CUnit can take the SELECT leg.  Terrain, non-unit
-     * objects and a failed pick all use the field order executor. */
-    assert(wc3_dt_field_long_tap_intent(
-               WC3_DT_FIELD_TARGET_UNIT, 1, WC3_DT_SMART_LOW) ==
-           WC3_DT_INTENT_ORDER_UNIT);
-    assert(wc3_dt_field_long_tap_intent(
-               WC3_DT_FIELD_TARGET_UNIT, 1, WC3_DT_SMART_HIGH) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_field_long_tap_intent(
-               WC3_DT_FIELD_TARGET_UNIT, 1, WC3_DT_SMART_UNKNOWN) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_field_long_tap_intent(
-               WC3_DT_FIELD_TARGET_UNIT, 0, WC3_DT_SMART_LOW) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_field_long_tap_intent(
-               WC3_DT_FIELD_TARGET_UNIT, 0, WC3_DT_SMART_UNKNOWN) ==
-           WC3_DT_INTENT_SELECT_UNIT);
-    assert(wc3_dt_field_long_tap_intent(
-               WC3_DT_FIELD_TARGET_TERRAIN, 1, WC3_DT_SMART_UNKNOWN) ==
-           WC3_DT_INTENT_ORDER_UNIT);
-    assert(wc3_dt_field_long_tap_intent(
-               WC3_DT_FIELD_TARGET_OBJECT_INVALID, 1,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_INTENT_ORDER_UNIT);
-    assert(wc3_dt_field_long_tap_intent(
-               WC3_DT_FIELD_TARGET_NONE, 1, WC3_DT_SMART_UNKNOWN) ==
-           WC3_DT_INTENT_ORDER_UNIT);
-}
-
-static void test_gesture_action(void)
-{
-    /* Tap: no-hit is an explicit native right click only when there is a
-     * controlled selection; otherwise there is nothing to do. */
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_NONE, 1,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_NATIVE_RIGHT);
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_NONE, 0,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_NONE);
-
-    /* Tap unit follows the same SELECT/ORDER pair as the intent policy. */
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 0,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_NATIVE_LEFT);
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
-               WC3_DT_SMART_LOW) == WC3_DT_ACTION_NATIVE_LEFT);
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
-               WC3_DT_SMART_HIGH) == WC3_DT_ACTION_SMART_ORDER);
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_SMART_ORDER);
-
-    /* Tap terrain/non-unit clears without a controlled selection and uses
-     * the right-pick smart executor with one. */
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_TERRAIN, 0,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_CLEAR);
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_TERRAIN, 1,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_SMART_ORDER);
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_OBJECT_INVALID, 0,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_CLEAR);
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_OBJECT_INVALID, 1,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_SMART_ORDER);
-
-    /* Long tap: low unit order keeps the legacy attack-move executor;
-     * high/unknown unit and every non-unit target take the native left
-     * click.  A missing controlled selection selects/clears natively. */
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
-               WC3_DT_SMART_LOW) == WC3_DT_ACTION_ATTACK_MOVE);
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
-               WC3_DT_SMART_HIGH) == WC3_DT_ACTION_NATIVE_LEFT);
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_NATIVE_LEFT);
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_TERRAIN, 1,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_ATTACK_MOVE);
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_OBJECT_INVALID, 1,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_ATTACK_MOVE);
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_NONE, 1,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_ATTACK_MOVE);
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_TERRAIN, 0,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_NATIVE_LEFT);
-}
-
-static void test_tap_long_symmetry(void)
-{
-    /* One symmetric policy for both gestures.  There is no third input and no
-     * gesture-specific override: LOW selects on tap and orders on long tap,
-     * HIGH/UNKNOWN does the opposite.  Both gestures go through the same
-     * wc3_dt_gesture_action() entry point. */
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
-               WC3_DT_SMART_LOW) == WC3_DT_ACTION_NATIVE_LEFT);
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
-               WC3_DT_SMART_LOW) == WC3_DT_ACTION_ATTACK_MOVE);
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
-               WC3_DT_SMART_HIGH) == WC3_DT_ACTION_SMART_ORDER);
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
-               WC3_DT_SMART_HIGH) == WC3_DT_ACTION_NATIVE_LEFT);
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_SMART_ORDER);
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_NATIVE_LEFT);
-
-    /* Without a controlled source both gestures select; the policy, not the
-     * executor, owns that branch. */
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 0,
-               WC3_DT_SMART_HIGH) == WC3_DT_ACTION_NATIVE_LEFT);
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_UNIT, 0,
-               WC3_DT_SMART_HIGH) == WC3_DT_ACTION_NATIVE_LEFT);
-
-    /* Terrain keeps its own layout in both gestures. */
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_TERRAIN, 1,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_SMART_ORDER);
-    assert(wc3_dt_gesture_action(
-               WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_TERRAIN, 1,
-               WC3_DT_SMART_UNKNOWN) == WC3_DT_ACTION_ATTACK_MOVE);
+    assert(!wc3_dt_selection_can_order(15u, 0));
 }
 
 static void test_configured_long_press_and_threshold(void)
@@ -1231,32 +2184,6 @@ static void test_smart_order_candidate(void)
     assert(!wc3_dt_smart_order_candidate(1, 1, 0, 1, 0, 0));
     assert(!wc3_dt_smart_order_candidate(1, 1, 0, 0, 1, 0));
     assert(!wc3_dt_smart_order_candidate(1, 1, 0, 0, 0, 1));
-}
-
-static void test_order_route(void)
-{
-    /* A controllable unit comes back from the right pick as a CUnit, and
-     * 0x6F21B730 rejects it.  It is still a unit target: the native right
-     * click, never A + left click on a friendly unit. */
-    assert(wc3_dt_order_route(WC3_DT_PICK_OBJECT, 0, 1) ==
-           WC3_DT_ORDER_ROUTE_FALLBACK);
-    assert(wc3_dt_order_route(WC3_DT_PICK_OBJECT, 0, 0) ==
-           WC3_DT_ORDER_ROUTE_FALLBACK);
-    /* A hostile/neutral unit or a decoration is a validated ghost. */
-    assert(wc3_dt_order_route(WC3_DT_PICK_OBJECT, 1, 1) ==
-           WC3_DT_ORDER_ROUTE_UNIT);
-    assert(wc3_dt_order_route(WC3_DT_PICK_OBJECT, 1, 0) ==
-           WC3_DT_ORDER_ROUTE_UNIT);
-    /* Terrain: tap is a smart move, long tap is attack-move. */
-    assert(wc3_dt_order_route(WC3_DT_PICK_TERRAIN, 0, 0) ==
-           WC3_DT_ORDER_ROUTE_GROUND);
-    assert(wc3_dt_order_route(WC3_DT_PICK_TERRAIN, 0, 1) ==
-           WC3_DT_ORDER_ROUTE_ATTACK_MOVE);
-    /* A failed pick: tap falls back to native, long tap keeps attack-move. */
-    assert(wc3_dt_order_route(WC3_DT_PICK_NONE, 0, 0) ==
-           WC3_DT_ORDER_ROUTE_FALLBACK);
-    assert(wc3_dt_order_route(WC3_DT_PICK_NONE, 0, 1) ==
-           WC3_DT_ORDER_ROUTE_ATTACK_MOVE);
 }
 
 static void test_point_in_rect(void)
@@ -2163,6 +3090,25 @@ int main(void)
     test_raw_routes_never_emit_semantics();
     test_reset_releases_field_drag();
     test_two_finger_camera_and_action();
+    test_camera_scroll_pair_gate_close_and_fast();
+    test_camera_scroll_pair_ignores_nonfield_contacts();
+    test_camera_scroll_pair_ignores_action_contact();
+    test_camera_scroll_three_eligible_is_ambiguous();
+    test_camera_scroll_resize_ends_pair();
+    test_camera_scroll_direct_without_sd2_keys();
+    test_camera_scroll_far_keeps_two_finger_pan();
+    test_camera_scroll_default_pair_radius();
+    test_camera_scroll_late_second_keeps_pending();
+    test_camera_scroll_first_hold_wins_without_delay();
+    test_camera_scroll_first_moved_blocks_pair();
+    test_camera_scroll_vertical_direction_and_release();
+    test_camera_scroll_horizontal_move();
+    test_camera_scroll_continuous_below_legacy_thresholds();
+    test_camera_scroll_one_finger_lift();
+    test_camera_scroll_reset_releases();
+    test_camera_scroll_disabled_keeps_close_two_finger_pan();
+    test_camera_scroll_pair_does_not_arm_hold();
+    test_camera_scroll_legacy_key_fallback();
     test_action_first_second_finger_camera();
     test_camera_first_second_finger_tap();
     test_second_finger_joins_camera();
@@ -2170,23 +3116,15 @@ int main(void)
     test_pointer_snapshot();
     test_coordinate_mapping();
     test_native_smart_branch();
-    test_smart_priority();
-    test_smart_answer_ok();
-    test_native_target_accepted();
-    test_smart_priority_rule();
-    test_smart_decide_policy();
-    test_tap_unit_intent();
-    test_unit_gesture_policy();
-    test_long_tap_unit_intent();
+    test_smart_selection_verdict();
+    test_smart_target_verdict();
+    test_smart_gesture_decision();
+    test_gesture_context();
+    test_gesture_temporal_harness();
+    test_burrow_full_and_validated_empty();
     test_selection_can_order();
-    test_tap_intent_resolution();
-    test_field_tap_intent();
-    test_field_long_tap_intent();
-    test_gesture_action();
-    test_tap_long_symmetry();
     test_configured_long_press_and_threshold();
     test_smart_order_candidate();
-    test_order_route();
     test_point_in_rect();
     test_rect_union();
     test_native_left_busy();

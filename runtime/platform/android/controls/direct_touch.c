@@ -1,5 +1,6 @@
 #include "wc3_debug.h"
 #include "direct_touch.h"
+#include "direct_touch_names.h"
 
 #include <math.h>
 #include <string.h>
@@ -76,41 +77,12 @@ void wc3_direct_touch_debug_log(const char *fmt, ...)
 
 static const char *dt_route_name(uint32_t route)
 {
-    switch (route) {
-    case WC3_DIRECT_TOUCH_ROUTE_LEGACY: return "LEGACY";
-    case WC3_DIRECT_TOUCH_ROUTE_FIELD: return "FIELD";
-    case WC3_DIRECT_TOUCH_ROUTE_NATIVE: return "NATIVE";
-    case WC3_DIRECT_TOUCH_ROUTE_PORTRAIT: return "PORTRAIT";
-    case WC3_DIRECT_TOUCH_ROUTE_MINIMAP: return "MINIMAP";
-    case WC3_DIRECT_TOUCH_ROUTE_MENU: return "MENU";
-    case WC3_DIRECT_TOUCH_ROUTE_HERO: return "HERO";
-    default: return "?";
-    }
+    return wc3_dt_route_name(route);
 }
 
 static const char *dt_kind_name(uint32_t kind)
 {
-    switch (kind) {
-    case WC3_DIRECT_TOUCH_NONE: return "NONE";
-    case WC3_DIRECT_TOUCH_TAP: return "TAP";
-    case WC3_DIRECT_TOUCH_LONG_PRESS: return "LONG_PRESS";
-    case WC3_DIRECT_TOUCH_POINTER_DOWN: return "POINTER_DOWN";
-    case WC3_DIRECT_TOUCH_POINTER_MOVE: return "POINTER_MOVE";
-    case WC3_DIRECT_TOUCH_POINTER_UP: return "POINTER_UP";
-    case WC3_DIRECT_TOUCH_POINTER_CANCEL: return "POINTER_CANCEL";
-    case WC3_DIRECT_TOUCH_HOLD_RELEASE: return "HOLD_RELEASE";
-    case WC3_DIRECT_TOUCH_FOLLOW_START: return "FOLLOW_START";
-    case WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN: return "FIELD_CAMERA_BEGIN";
-    case WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE: return "FIELD_CAMERA_MOVE";
-    case WC3_DIRECT_TOUCH_FIELD_CAMERA_END: return "FIELD_CAMERA_END";
-    case WC3_DIRECT_TOUCH_FIELD_SELECT_BEGIN: return "FIELD_SELECT_BEGIN";
-    case WC3_DIRECT_TOUCH_FIELD_SELECT_MOVE: return "FIELD_SELECT_MOVE";
-    case WC3_DIRECT_TOUCH_FIELD_SELECT_END: return "FIELD_SELECT_END";
-    case WC3_DIRECT_TOUCH_FIELD_SELECT_DRAG_BEGIN:
-        return "FIELD_SELECT_DRAG_BEGIN";
-    case WC3_DIRECT_TOUCH_FIELD_HOVER: return "FIELD_HOVER";
-    default: return "?";
-    }
+    return wc3_dt_kind_name(kind);
 }
 
 static const char *dt_mode_name(uint8_t mode)
@@ -119,6 +91,7 @@ static const char *dt_mode_name(uint8_t mode)
     case WC3_DIRECT_TOUCH_FIELD_PENDING: return "PENDING";
     case WC3_DIRECT_TOUCH_FIELD_CAMERA: return "CAMERA";
     case WC3_DIRECT_TOUCH_FIELD_SELECT: return "SELECT";
+    case WC3_DIRECT_TOUCH_FIELD_CAMERA_SCROLL: return "CAMERA_SCROLL";
     default: return "?";
     }
 }
@@ -130,6 +103,7 @@ static const char *dt_role_name(uint8_t role)
     case WC3_DT_CONTACT_ACTION: return "ACTION";
     case WC3_DT_CONTACT_CAMERA: return "CAMERA";
     case WC3_DT_CONTACT_IGNORED: return "IGNORED";
+    case WC3_DT_CONTACT_CAMERA_SCROLL: return "CAMERA_SCROLL";
     default: return "?";
     }
 }
@@ -312,9 +286,9 @@ static void claim_camera(Wc3DirectTouch *dt, Wc3DirectTouchPointer *pointer,
     pointer->role = WC3_DT_CONTACT_CAMERA;
     pointer->camera_claim = 0;
     pointer->mode = WC3_DIRECT_TOUCH_FIELD_CAMERA;
-    pointer->moved = 1;
-    dt->g_camera_seq++;
-    pointer->gesture_id = dt->g_camera_seq;
+    uint32_t gid = ++dt->g_camera_seq;
+    if (gid == 0) gid = ++dt->g_camera_seq;
+    pointer->gesture_id = gid;
     DT_LOG("move ptr=%d PENDING -> CAMERA gid=%u", pointer->pointer_id,
            pointer->gesture_id);
     emit_pointer_event(dt, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN, pointer,
@@ -349,9 +323,455 @@ static Wc3DirectTouchPointer *find_pointer(Wc3DirectTouch *dt, int pointer_id)
 static Wc3DirectTouchPointer *alloc_pointer(Wc3DirectTouch *dt)
 {
     for (int i = 0; i < WC3_DIRECT_TOUCH_MAX_POINTERS; i++) {
-        if (!dt_pointer_active(&dt->pointers[i])) return &dt->pointers[i];
+        Wc3DirectTouchPointer *pointer = &dt->pointers[i];
+        if (!dt_pointer_active(pointer)) {
+            /* A released slot keeps stale gesture flags.  Clear it before the
+             * new contact fills the fields it owns; a leftover long_fired or
+             * gesture_id would make the next contact ineligible for pairing. */
+            memset(pointer, 0, sizeof(*pointer));
+            return pointer;
+        }
     }
     return NULL;
+}
+
+/* Default threshold used only by the legacy Sd2 key-pulse fallback.  The
+ * direct-camera path ignores step_px and hold_step_px and publishes every
+ * centroid. */
+#define DT_CAMERA_SCROLL_DEFAULT_STEP 30.0f
+#define DT_CAMERA_SCROLL_DEFAULT_WINDOW_MS 300u
+
+static float camera_scroll_pair_max_px(const Wc3DirectTouch *dt)
+{
+    if (dt->camera_scroll.pair_max_px > 0.0f)
+        return dt->camera_scroll.pair_max_px;
+
+    const float short_side = dt->width < dt->height ? dt->width : dt->height;
+    /* Device testing puts a comfortable two-finger camera grip at roughly
+     * 25-30% of the short side.  The old 20% radius rejected those contacts
+     * before the pair could form, so keep a margin above the observed grip
+     * while still leaving clearly widespread two-finger pans unpaired. */
+    float max_px = short_side * 0.35f;
+    if (max_px < 64.0f) max_px = 64.0f;
+    return max_px;
+}
+
+static uint32_t camera_scroll_pair_window_ms(const Wc3DirectTouch *dt)
+{
+    return dt->camera_scroll.pair_window_ms != 0
+        ? dt->camera_scroll.pair_window_ms
+        : DT_CAMERA_SCROLL_DEFAULT_WINDOW_MS;
+}
+
+/*
+ * Legacy Sd2 key-pulse path.  It stays selectable through
+ * Wc3DirectTouch.camera_scroll_direct = 0 so the step gesture remains a
+ * fallback until the guest-side adjuster is proven on a device.  The direct
+ * path below does not use any of this state.
+ */
+enum {
+    DT_CAMERA_AXIS_VERTICAL = 0,
+    DT_CAMERA_AXIS_HORIZONTAL = 1
+};
+
+enum {
+    DT_CAMERA_DIR_UP = 0,
+    DT_CAMERA_DIR_DOWN = 1,
+    DT_CAMERA_DIR_LEFT = 2,
+    DT_CAMERA_DIR_RIGHT = 3
+};
+
+static int camera_scroll_keycode(const Wc3DirectTouch *dt, int dir)
+{
+    switch (dir) {
+    case DT_CAMERA_DIR_UP: return dt->camera_scroll.up_keycode;
+    case DT_CAMERA_DIR_DOWN: return dt->camera_scroll.down_keycode;
+    case DT_CAMERA_DIR_LEFT: return dt->camera_scroll.left_keycode;
+    case DT_CAMERA_DIR_RIGHT: return dt->camera_scroll.right_keycode;
+    default: return 0;
+    }
+}
+
+static void camera_scroll_emit_key(Wc3DirectTouch *dt, int keycode, int down)
+{
+    if (keycode <= 0 || !dt->camera_key) return;
+    DT_LOG("camera-scroll-key keycode=%d down=%d", keycode, down);
+    TOUCH_LOG("camera-scroll-key keycode=%d down=%d", keycode, down);
+    dt->camera_key(keycode, down, dt->camera_key_user);
+}
+
+/* Change one axis to dir, releasing the old direction first.  dir < 0
+ * releases the axis.  A missing binding still updates the logical direction
+ * so a later reversal cannot leave the previous key latched. */
+static void camera_scroll_change_dir(Wc3DirectTouch *dt, int axis, int dir)
+{
+    int old_dir = dt->camera_scroll_held_dir[axis];
+    if (old_dir == dir) return;
+
+    if (old_dir >= 0) {
+        const int old_key = camera_scroll_keycode(dt, old_dir);
+        dt->camera_scroll_held_dir[axis] = -1;
+        camera_scroll_emit_key(dt, old_key, 0);
+    }
+    if (dir >= 0) {
+        dt->camera_scroll_held_dir[axis] = dir;
+        camera_scroll_emit_key(dt, camera_scroll_keycode(dt, dir), 1);
+    }
+}
+
+/* A non-hold scroll axis is a sequence of discrete presses: the guest sees
+ * a fresh key-down for every threshold step.  A latched key-down only
+ * produces the first camera notch on the device. */
+static void camera_scroll_pulse(Wc3DirectTouch *dt, int axis, int dir)
+{
+    camera_scroll_change_dir(dt, axis, dir);
+    camera_scroll_change_dir(dt, axis, -1);
+}
+
+static void camera_scroll_emit(Wc3DirectTouch *dt, Wc3DirectTouchKind kind,
+                               float x, float y, uint64_t now_ms)
+{
+    if (!dt->sink || !dt->camera_scroll_gesture_id) return;
+    emit_event(dt, kind, dt->camera_scroll_a, x, y, now_ms,
+               WC3_DIRECT_TOUCH_ROUTE_FIELD,
+               WC3_DT_OWNER_CAMERA_SCROLL,
+               dt->camera_scroll_gesture_id);
+}
+
+static int camera_scroll_pointer_eligible(const Wc3DirectTouch *dt,
+                                          const Wc3DirectTouchPointer *pointer,
+                                          uint64_t now_ms)
+{
+    return pointer->route == WC3_DIRECT_TOUCH_ROUTE_FIELD &&
+           pointer->mode == WC3_DIRECT_TOUCH_FIELD_PENDING &&
+           pointer->role == WC3_DT_CONTACT_UNASSIGNED &&
+           pointer->camera_claim &&
+           !pointer->long_fired &&
+           now_ms < hold_deadline_ms(dt, pointer) &&
+           !drag_exceeded(dt, pointer->last_x, pointer->last_y,
+                          pointer->down_x, pointer->down_y);
+}
+
+/* End the pair with one final centroid.  The remaining half stays inert until
+ * its own UP so it cannot become a tap, camera pan, or selection. */
+static void camera_scroll_end(Wc3DirectTouch *dt, uint64_t now_ms)
+{
+    if (!dt->camera_scroll_active) return;
+    const int a = dt->camera_scroll_a;
+    const int b = dt->camera_scroll_b;
+    (void)a;
+    (void)b;
+    if (dt->camera_scroll_direct) {
+        camera_scroll_emit(dt, WC3_DIRECT_TOUCH_FIELD_CAMERA_END,
+                           dt->camera_scroll_last_x,
+                           dt->camera_scroll_last_y, now_ms);
+    } else {
+        camera_scroll_change_dir(dt, DT_CAMERA_AXIS_VERTICAL, -1);
+        camera_scroll_change_dir(dt, DT_CAMERA_AXIS_HORIZONTAL, -1);
+    }
+    dt->camera_scroll_active = 0;
+    dt->camera_scroll_a = -1;
+    dt->camera_scroll_b = -1;
+    dt->camera_scroll_gesture_id = 0;
+    dt->camera_scroll_step_x = 0.0f;
+    dt->camera_scroll_step_y = 0.0f;
+    dt->camera_scroll_held_dir[DT_CAMERA_AXIS_VERTICAL] = -1;
+    dt->camera_scroll_held_dir[DT_CAMERA_AXIS_HORIZONTAL] = -1;
+    DT_LOG("camera-scroll-end ptr=%d,%d t=%llu direct=%d", a, b,
+           (unsigned long long)now_ms, dt->camera_scroll_direct);
+    TOUCH_LOG("camera-scroll-end ptr=%d,%d t=%llu direct=%d", a, b,
+              (unsigned long long)now_ms, dt->camera_scroll_direct);
+}
+
+/* Both camera paths need the same two-finger centroid.  A lost half ends the
+ * pair through the one release path, so neither path can leave the other
+ * pointer inert in a different way. */
+static int camera_scroll_centroid(Wc3DirectTouch *dt, uint64_t now_ms,
+                                  float *cx_out, float *cy_out)
+{
+    Wc3DirectTouchPointer *a = find_pointer(dt, dt->camera_scroll_a);
+    Wc3DirectTouchPointer *b = find_pointer(dt, dt->camera_scroll_b);
+    if (!a || !b) {
+        camera_scroll_end(dt, now_ms);
+        return 0;
+    }
+    *cx_out = (a->last_x + b->last_x) * 0.5f;
+    *cy_out = (a->last_y + b->last_y) * 0.5f;
+    return 1;
+}
+
+static int camera_scroll_owns_pointer(const Wc3DirectTouch *dt,
+                                      int pointer_id)
+{
+    return dt->camera_scroll_active &&
+           (pointer_id == dt->camera_scroll_a ||
+            pointer_id == dt->camera_scroll_b);
+}
+
+/* Publish the centroid on every MOVE.  The guest-side executor coalesces the
+ * queued points per pump and turns the net travel into camera-field deltas;
+ * there is no threshold, key pulse, or hold state in this path. */
+static void camera_scroll_process_direct(Wc3DirectTouch *dt, uint64_t now_ms)
+{
+    float cx = 0.0f;
+    float cy = 0.0f;
+    if (!camera_scroll_centroid(dt, now_ms, &cx, &cy)) return;
+    if (fabsf(cx - dt->camera_scroll_last_x) <= 0.01f &&
+        fabsf(cy - dt->camera_scroll_last_y) <= 0.01f) {
+        return;
+    }
+
+    dt->camera_scroll_last_x = cx;
+    dt->camera_scroll_last_y = cy;
+    camera_scroll_emit(dt, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE, cx, cy,
+                       now_ms);
+}
+
+static void camera_scroll_process_legacy(Wc3DirectTouch *dt, uint64_t now_ms)
+{
+    if (!dt->camera_scroll_active) return;
+
+    float cx = 0.0f;
+    float cy = 0.0f;
+    if (!camera_scroll_centroid(dt, now_ms, &cx, &cy)) return;
+    const float dx = cx - dt->camera_scroll_origin_x;
+    const float dy = cy - dt->camera_scroll_origin_y;
+
+    float step = dt->camera_scroll.step_px;
+    if (!(step > 0.0f)) step = DT_CAMERA_SCROLL_DEFAULT_STEP;
+    float hold_step = dt->camera_scroll.hold_step_px;
+    if (!(hold_step > 0.0f)) hold_step = step;
+
+    /* Horizontal rotate.  With scrollHoldH enabled this is a hold gesture:
+     * crossing the hold threshold presses the key, returning inside it
+     * releases it, and a reversal swaps directions.  Without hold mode it
+     * uses the normal scroll threshold and stays latched until reversal/UP. */
+    const int hold_horizontal = dt->camera_scroll.hold_horizontal != 0;
+    const float hstep = hold_horizontal ? hold_step : step;
+    if (hold_horizontal) {
+        if (fabsf(dx) < hstep) {
+            camera_scroll_change_dir(dt, DT_CAMERA_AXIS_HORIZONTAL, -1);
+        } else {
+            camera_scroll_change_dir(dt, DT_CAMERA_AXIS_HORIZONTAL,
+                                     dx < 0.0f ? DT_CAMERA_DIR_LEFT
+                                               : DT_CAMERA_DIR_RIGHT);
+        }
+    } else {
+        const float delta = cx - dt->camera_scroll_step_x;
+        if (fabsf(delta) >= hstep) {
+            camera_scroll_pulse(dt, DT_CAMERA_AXIS_HORIZONTAL,
+                                delta < 0.0f ? DT_CAMERA_DIR_LEFT
+                                             : DT_CAMERA_DIR_RIGHT);
+            dt->camera_scroll_step_x += delta < 0.0f ? -hstep : hstep;
+        }
+    }
+
+    /* Vertical tilt.  The authored profile leaves scrollHoldV disabled, so
+     * this is the normal scroll axis: every scroll_threshold_px of centroid
+     * movement sends one fresh press/release pair.  A profile that enables
+     * hold mode gets the same threshold-return release as the horizontal
+     * axis. */
+    const int hold_vertical = dt->camera_scroll.hold_vertical != 0;
+    const float vstep = hold_vertical ? hold_step : step;
+    if (hold_vertical) {
+        if (fabsf(dy) < vstep) {
+            camera_scroll_change_dir(dt, DT_CAMERA_AXIS_VERTICAL, -1);
+        } else {
+            camera_scroll_change_dir(dt, DT_CAMERA_AXIS_VERTICAL,
+                                     dy < 0.0f ? DT_CAMERA_DIR_UP
+                                               : DT_CAMERA_DIR_DOWN);
+        }
+    } else {
+        const float delta = cy - dt->camera_scroll_step_y;
+        if (fabsf(delta) >= vstep) {
+            camera_scroll_pulse(dt, DT_CAMERA_AXIS_VERTICAL,
+                                delta < 0.0f ? DT_CAMERA_DIR_UP
+                                             : DT_CAMERA_DIR_DOWN);
+            dt->camera_scroll_step_y += delta < 0.0f ? -vstep : vstep;
+        }
+    }
+}
+
+static void camera_scroll_process(Wc3DirectTouch *dt, uint64_t now_ms)
+{
+    if (!dt->camera_scroll_active) return;
+    if (dt->camera_scroll_direct)
+        camera_scroll_process_direct(dt, now_ms);
+    else
+        camera_scroll_process_legacy(dt, now_ms);
+}
+
+/* Recognize the pair synchronously at the second DOWN.  There is no timer and
+ * no deferred first-finger action: if either contact already crossed the
+ * drag threshold or reached its long-press deadline, the pair is rejected and
+ * the normal FIELD behaviour remains in force.  Non-FIELD or already assigned
+ * contacts are ignored rather than counted as a second partner. */
+static int camera_scroll_try_begin(Wc3DirectTouch *dt,
+                                   Wc3DirectTouchPointer *second,
+                                   uint64_t now_ms)
+{
+    if (!dt->camera_scroll_enabled || dt->camera_scroll_active) return 0;
+    if (!second || second->route != WC3_DIRECT_TOUCH_ROUTE_FIELD) return 0;
+
+    /* Count only contacts that can actually become the other half of this
+     * pair.  ACTION/PORTRAIT/NATIVE/MINIMAP/CAMERA contacts and FIELD
+     * contacts that already moved or reached their hold deadline must not
+     * block a valid FIELD pair.  More than one eligible partner is
+     * ambiguous, so leave all of them in the normal state machine. */
+    Wc3DirectTouchPointer *first = NULL;
+    int eligible = 0;
+    for (int i = 0; i < WC3_DIRECT_TOUCH_MAX_POINTERS; i++) {
+        Wc3DirectTouchPointer *p = &dt->pointers[i];
+        if (!dt_pointer_active(p) || p == second) continue;
+        if (!camera_scroll_pointer_eligible(dt, p, now_ms)) continue;
+        first = p;
+        eligible++;
+    }
+    if (eligible != 1) {
+        DT_LOG("camera-scroll-reject eligible=%d", eligible);
+        return 0;
+    }
+    const int second_ok = camera_scroll_pointer_eligible(dt, second, now_ms);
+    if (!second_ok) {
+        DT_LOG("camera-scroll-reject second_eligible=0 second_mode=%s "
+               "second_claim=%d second_long=%d",
+               dt_mode_name(second->mode), second->camera_claim,
+               second->long_fired);
+        return 0;
+    }
+
+    const uint64_t elapsed = now_ms >= first->down_ms
+        ? now_ms - first->down_ms : 0u;
+    const uint32_t window_ms = camera_scroll_pair_window_ms(dt);
+    if (elapsed > window_ms) {
+        DT_LOG("camera-scroll-reject window elapsed=%llu window=%u",
+               (unsigned long long)elapsed, window_ms);
+        return 0;
+    }
+
+    const float max_px = camera_scroll_pair_max_px(dt);
+    const float pair_dist_sq = distance_sq(first->last_x, first->last_y,
+                                           second->down_x, second->down_y);
+    if (pair_dist_sq > max_px * max_px) {
+        DT_LOG("camera-scroll-reject distance=%.1f max=%.1f",
+               sqrtf(pair_dist_sq), max_px);
+        return 0;
+    }
+
+    first->mode = WC3_DIRECT_TOUCH_FIELD_CAMERA_SCROLL;
+    first->role = WC3_DT_CONTACT_CAMERA_SCROLL;
+    first->camera_claim = 0;
+    first->long_fired = 0;
+    first->drag_started = 0;
+    second->mode = WC3_DIRECT_TOUCH_FIELD_CAMERA_SCROLL;
+    second->role = WC3_DT_CONTACT_CAMERA_SCROLL;
+    second->camera_claim = 0;
+    second->long_fired = 0;
+    second->drag_started = 0;
+
+    dt->camera_scroll_active = 1;
+    dt->camera_scroll_a = first->pointer_id;
+    dt->camera_scroll_b = second->pointer_id;
+    dt->camera_scroll_origin_x = (first->last_x + second->down_x) * 0.5f;
+    dt->camera_scroll_origin_y = (first->last_y + second->down_y) * 0.5f;
+    dt->camera_scroll_last_x = dt->camera_scroll_origin_x;
+    dt->camera_scroll_last_y = dt->camera_scroll_origin_y;
+    if (dt->camera_scroll_direct) {
+        uint32_t gid = ++dt->g_camera_seq;
+        if (gid == 0) gid = ++dt->g_camera_seq;
+        dt->camera_scroll_gesture_id = gid;
+        first->gesture_id = gid;
+        second->gesture_id = gid;
+        camera_scroll_emit(dt, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN,
+                           dt->camera_scroll_origin_x,
+                           dt->camera_scroll_origin_y, now_ms);
+    } else {
+        dt->camera_scroll_step_x = dt->camera_scroll_origin_x;
+        dt->camera_scroll_step_y = dt->camera_scroll_origin_y;
+        dt->camera_scroll_held_dir[DT_CAMERA_AXIS_VERTICAL] = -1;
+        dt->camera_scroll_held_dir[DT_CAMERA_AXIS_HORIZONTAL] = -1;
+    }
+    DT_LOG("camera-scroll-begin ptr=%d,%d origin=%.1f,%.1f elapsed=%llu "
+           "max=%.1f direct=%d keys=%d,%d,%d,%d",
+           first->pointer_id, second->pointer_id,
+           dt->camera_scroll_origin_x, dt->camera_scroll_origin_y,
+           (unsigned long long)elapsed, max_px, dt->camera_scroll_direct,
+           dt->camera_scroll.up_keycode, dt->camera_scroll.down_keycode,
+           dt->camera_scroll.left_keycode, dt->camera_scroll.right_keycode);
+    TOUCH_LOG("camera-scroll-begin ptr=%d,%d origin=%.1f,%.1f elapsed=%llu "
+              "max=%.1f direct=%d",
+              first->pointer_id, second->pointer_id,
+              dt->camera_scroll_origin_x, dt->camera_scroll_origin_y,
+              (unsigned long long)elapsed, max_px,
+              dt->camera_scroll_direct);
+    return 1;
+}
+
+static int camera_scroll_has_key(const Wc3DirectTouch *dt)
+{
+    return dt->camera_scroll.up_keycode > 0 ||
+           dt->camera_scroll.down_keycode > 0 ||
+           dt->camera_scroll.left_keycode > 0 ||
+           dt->camera_scroll.right_keycode > 0;
+}
+
+/* The two paths need different prerequisites.  Direct mode is a semantic
+ * event producer and only needs a sink; the authored Sd2 keycodes are legacy
+ * implementation details and must not disable it.  The key-pulse fallback
+ * still needs both the callback and at least one authored binding. */
+static void camera_scroll_refresh_enabled(Wc3DirectTouch *dt)
+{
+    if (!dt->camera_scroll_configured) {
+        dt->camera_scroll_enabled = 0;
+        return;
+    }
+    dt->camera_scroll_enabled = dt->camera_scroll_direct
+        ? dt->sink != NULL
+        : (dt->camera_key != NULL && camera_scroll_has_key(dt));
+}
+
+void wc3_direct_touch_set_camera_scroll_direct(Wc3DirectTouch *dt, int direct)
+{
+    if (!dt) return;
+    direct = direct != 0;
+    if (dt->camera_scroll_direct == direct) return;
+    if (dt->camera_scroll_active) camera_scroll_end(dt, 0);
+    dt->camera_scroll_direct = (uint8_t)direct;
+    camera_scroll_refresh_enabled(dt);
+}
+
+void wc3_direct_touch_set_camera_scroll(
+    Wc3DirectTouch *dt, const Wc3DirectTouchCameraScrollConfig *config,
+    Wc3DirectTouchKey key, void *user)
+{
+    if (!dt) return;
+    if (dt->camera_scroll_active) camera_scroll_end(dt, 0);
+    memset(&dt->camera_scroll, 0, sizeof(dt->camera_scroll));
+    if (config) dt->camera_scroll = *config;
+
+    if (!(dt->camera_scroll.step_px > 0.0f))
+        dt->camera_scroll.step_px = DT_CAMERA_SCROLL_DEFAULT_STEP;
+    if (!(dt->camera_scroll.hold_step_px > 0.0f))
+        dt->camera_scroll.hold_step_px = dt->camera_scroll.step_px;
+    if (dt->camera_scroll.pair_max_px < 0.0f)
+        dt->camera_scroll.pair_max_px = 0.0f;
+    if (dt->camera_scroll.pair_window_ms == 0)
+        dt->camera_scroll.pair_window_ms = DT_CAMERA_SCROLL_DEFAULT_WINDOW_MS;
+
+    dt->camera_key = key;
+    dt->camera_key_user = user;
+    dt->camera_scroll_configured = config != NULL;
+    camera_scroll_refresh_enabled(dt);
+    dt->camera_scroll_active = 0;
+    dt->camera_scroll_a = -1;
+    dt->camera_scroll_b = -1;
+    dt->camera_scroll_gesture_id = 0;
+    dt->camera_scroll_last_x = 0.0f;
+    dt->camera_scroll_last_y = 0.0f;
+    dt->camera_scroll_step_x = 0.0f;
+    dt->camera_scroll_step_y = 0.0f;
+    dt->camera_scroll_held_dir[DT_CAMERA_AXIS_VERTICAL] = -1;
+    dt->camera_scroll_held_dir[DT_CAMERA_AXIS_HORIZONTAL] = -1;
 }
 
 void wc3_direct_touch_init(Wc3DirectTouch *dt, float width, float height,
@@ -367,6 +787,9 @@ void wc3_direct_touch_init(Wc3DirectTouch *dt, float width, float height,
     dt->long_press_ms = long_press_ms;
     dt->sink = sink;
     dt->user = user;
+    dt->camera_scroll_direct = 1;
+    dt->camera_scroll_a = -1;
+    dt->camera_scroll_b = -1;
 }
 
 void wc3_direct_touch_set_haptic(Wc3DirectTouch *dt,
@@ -385,11 +808,19 @@ void wc3_direct_touch_set_sink(Wc3DirectTouch *dt, Wc3DirectTouchSink sink,
     if (!dt) return;
     dt->sink = sink;
     dt->user = user;
+    camera_scroll_refresh_enabled(dt);
 }
 
 void wc3_direct_touch_set_size(Wc3DirectTouch *dt, float width, float height)
 {
     if (!dt) return;
+    if (dt->camera_scroll_active &&
+        (dt->width != width || dt->height != height)) {
+        /* Centroid travel is in old surface pixels.  End the pair before the
+         * surface changes so the guest can apply the final centroid and
+         * restore rotation against the old size. */
+        camera_scroll_end(dt, 0);
+    }
     dt->width = width;
     dt->height = height;
 }
@@ -412,7 +843,12 @@ void wc3_direct_touch_down_route(Wc3DirectTouch *dt, int pointer_id,
 
     Wc3DirectTouchPointer *pointer = find_pointer(dt, pointer_id);
     if (pointer) {
-        /* A duplicate DOWN for the same id starts a new contact. */
+        /* A duplicate DOWN for the same id starts a new contact.  If it is
+         * one half of a live camera-scroll pair, release both held keys
+         * before the slot is reused. */
+        if (camera_scroll_owns_pointer(dt, pointer_id)) {
+            camera_scroll_end(dt, now_ms);
+        }
         memset(pointer, 0, sizeof(*pointer));
     } else {
         pointer = alloc_pointer(dt);
@@ -422,19 +858,12 @@ void wc3_direct_touch_down_route(Wc3DirectTouch *dt, int pointer_id,
         return;
     }
 
-    const int others = active_count(dt);
-    if (others > 0) {
-        for (int i = 0; i < WC3_DIRECT_TOUCH_MAX_POINTERS; i++) {
-            if (dt_pointer_active(&dt->pointers[i]))
-                dt->pointers[i].multi = 1;
-        }
-    }
-
     /* Every FIELD contact is a camera candidate.  A second finger may land
      * while another camera drag is already active: it can still tap or hold,
-     * and a quick swipe of its own must join the camera pan. */
+     * and a quick swipe of its own must join the camera pan.  alloc_pointer()
+     * has already proved a free slot, so there is no ignored-contact branch
+     * here; active contacts never exceed WC3_DIRECT_TOUCH_MAX_POINTERS. */
     const int can_claim_camera = route == WC3_DIRECT_TOUCH_ROUTE_FIELD;
-    const int too_many = others >= WC3_DIRECT_TOUCH_MAX_POINTERS;
 
     pointer->pointer_id = pointer_id;
     pointer->down_x = x;
@@ -444,17 +873,26 @@ void wc3_direct_touch_down_route(Wc3DirectTouch *dt, int pointer_id,
     pointer->down_ms = now_ms;
     pointer->route = route;
     pointer->active = 1;
-    pointer->multi = others > 0 ? 1 : 0;
     pointer->mode = WC3_DIRECT_TOUCH_FIELD_PENDING;
-    pointer->role = too_many ? WC3_DT_CONTACT_IGNORED
-                             : (can_claim_camera ? WC3_DT_CONTACT_UNASSIGNED
-                                                 : WC3_DT_CONTACT_ACTION);
-    pointer->camera_claim = (uint8_t)(can_claim_camera && !too_many);
-    DT_LOG("down-state ptr=%d mode=%s role=%s claim=%d multi=%d others=%d "
-           "down_ms=%llu",
+    pointer->role = can_claim_camera ? WC3_DT_CONTACT_UNASSIGNED
+                                     : WC3_DT_CONTACT_ACTION;
+    pointer->camera_claim = (uint8_t)can_claim_camera;
+    DT_LOG("down-state ptr=%d mode=%s role=%s claim=%d down_ms=%llu",
            pointer_id, dt_mode_name(pointer->mode),
            dt_role_name(pointer->role), pointer->camera_claim,
-           pointer->multi, others, (unsigned long long)now_ms);
+           (unsigned long long)now_ms);
+
+    /* Pairing happens at this DOWN, before the second contact can publish a
+     * hover or arm a long press.  Only a second FIELD contact can form a
+     * pair.  The gate counts eligible FIELD partners, not every active
+     * pointer: an ACTION cursor, portrait follow or raw NATIVE/MINIMAP
+     * contact may be alive at the same time and must not block the pair.
+     * A failed gate leaves the contact in the normal FIELD state machine. */
+    int camera_scroll_paired = 0;
+    if (route == WC3_DIRECT_TOUCH_ROUTE_FIELD) {
+        camera_scroll_paired = camera_scroll_try_begin(dt, pointer, now_ms);
+    }
+
     if (route == WC3_DIRECT_TOUCH_ROUTE_PORTRAIT) {
         /* The portrait is a tracking control, not a long-press gesture.
          * Start the native camera follow as soon as the finger lands on it;
@@ -463,14 +901,15 @@ void wc3_direct_touch_down_route(Wc3DirectTouch *dt, int pointer_id,
         pointer->long_fired = 1;
         emit_pointer_event(dt, WC3_DIRECT_TOUCH_FOLLOW_START, pointer,
                            x, y, now_ms);
-    } else if (route == WC3_DIRECT_TOUCH_ROUTE_FIELD) {
+    } else if (route == WC3_DIRECT_TOUCH_ROUTE_FIELD && !camera_scroll_paired) {
         /* Publish the contact point before the release.  A target/placement
          * mode resolves its confirmation click against the preview it built
          * on the previous frame; with only the release hover the first tap
          * arrives before that preview has moved, so it is rejected and the
          * second tap confirms.  The service gates this hover on a live
          * target/placement mode, so select-mode and camera contacts do not
-         * move the shared cursor. */
+         * move the shared cursor.  A camera-scroll pair owns no cursor, so
+         * the second half never publishes a hover. */
         emit_action_hover(dt, pointer, x, y, now_ms);
     }
 }
@@ -532,6 +971,18 @@ void wc3_direct_touch_move(Wc3DirectTouch *dt, int pointer_id,
         return;
     }
 
+    if (pointer->mode == WC3_DIRECT_TOUCH_FIELD_CAMERA_SCROLL) {
+        if (camera_scroll_owns_pointer(dt, pointer_id)) {
+            camera_scroll_process(dt, now_ms);
+        } else {
+            /* The partner already lifted; this half stays inert until UP so
+             * it cannot turn into a tap, camera pan, or selection. */
+            DT_LOG("move ptr=%d px=%.1f,%.1f CAMERA_SCROLL inert",
+                   pointer_id, x, y);
+        }
+        return;
+    }
+
     /* A MOVE can arrive in the same batch as the deadline but before
      * controls_tick().  Arm the hold here so the gesture below is classified
      * as a selection drag, not as a camera swipe. */
@@ -582,11 +1033,9 @@ void wc3_direct_touch_up(Wc3DirectTouch *dt, int pointer_id,
 
     pointer->last_x = x;
     pointer->last_y = y;
-    DT_LOG("up ptr=%d px=%.1f,%.1f route=%s mode=%s multi=%d "
-           "long_fired=%d",
+    DT_LOG("up ptr=%d px=%.1f,%.1f route=%s mode=%s long_fired=%d",
            pointer_id, x, y, dt_route_name(pointer->route),
-           dt_mode_name(pointer->mode), pointer->multi,
-           pointer->long_fired);
+           dt_mode_name(pointer->mode), pointer->long_fired);
 
     if (pointer->route == WC3_DIRECT_TOUCH_ROUTE_PORTRAIT) {
         /* The follow started on DOWN and is owned by this finger.  Lifting
@@ -606,6 +1055,22 @@ void wc3_direct_touch_up(Wc3DirectTouch *dt, int pointer_id,
         return;
     }
 
+    if (pointer->mode == WC3_DIRECT_TOUCH_FIELD_CAMERA_SCROLL) {
+        if (camera_scroll_owns_pointer(dt, pointer_id)) {
+            /* Publish the final centroid before the END so travel on the
+             * release frame is not lost.  The legacy path keeps its old
+             * release behaviour and only clears the held key. */
+            if (dt->camera_scroll_direct)
+                camera_scroll_process(dt, now_ms);
+            camera_scroll_end(dt, now_ms);
+        }
+        DT_LOG("up ptr=%d camera-scroll end", pointer_id);
+        TOUCH_LOG("up ptr=%d px=%.1f,%.1f camera-scroll end event_t=%llu",
+                  pointer_id, x, y, (unsigned long long)now_ms);
+        memset(pointer, 0, sizeof(*pointer));
+        return;
+    }
+
     const int held_long = now_ms >= hold_deadline_ms(dt, pointer);
     DT_LOG("up-state ptr=%d moved_sq=%.1f threshold_sq=%.1f held_long=%d "
            "drag=%d hold_sq=%.1f",
@@ -613,13 +1078,13 @@ void wc3_direct_touch_up(Wc3DirectTouch *dt, int pointer_id,
            drag_threshold_sq(dt), held_long, pointer->drag_started,
            distance_sq(x, y, pointer->hold_x, pointer->hold_y));
     TOUCH_LOG("up ptr=%d px=%.1f,%.1f n=%.4f,%.4f route=%s mode=%s "
-              "multi=%d long_fired=%d moved_sq=%.1f threshold_sq=%.1f "
+              "long_fired=%d moved_sq=%.1f threshold_sq=%.1f "
               "held_long=%d event_t=%llu",
               pointer_id, x, y,
               normalized_x(dt, x),
               normalized_y(dt, y),
               dt_route_name(pointer->route), dt_mode_name(pointer->mode),
-              pointer->multi, pointer->long_fired,
+              pointer->long_fired,
               distance_sq(x, y, pointer->down_x, pointer->down_y),
               drag_threshold_sq(dt), held_long,
               (unsigned long long)now_ms);
@@ -680,6 +1145,8 @@ void wc3_direct_touch_up(Wc3DirectTouch *dt, int pointer_id,
 void wc3_direct_touch_reset(Wc3DirectTouch *dt)
 {
     if (!dt) return;
+    /* Publish the pair's final centroid before the pointer table disappears. */
+    camera_scroll_end(dt, 0);
     for (int i = 0; i < WC3_DIRECT_TOUCH_MAX_POINTERS; i++) {
         Wc3DirectTouchPointer *pointer = &dt->pointers[i];
         if (!dt_pointer_active(pointer)) continue;

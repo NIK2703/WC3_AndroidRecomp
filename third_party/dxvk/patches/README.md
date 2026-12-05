@@ -6,11 +6,11 @@ the target build.
 
 ## Applied source state
 
-| Tree | Android/static patch | WC3 compatibility | Android debug | WC3 low-memory | Android pacing | Android present | Fixed-function cache |
-|---|---|---|---|---|---|---|---|
-| `3.1.1/` | `dxvk-3.1.1-android.patch` (includes `dxvk-3.1.1-static.patch`) | `dxvk-3.1.1-wc3-d3d9.patch` | `dxvk-3.1.1-android-debug.patch` | `dxvk-3.1.1-lowmem-placed.patch` | `dxvk-3.1.1-android-pacing.patch` | `dxvk-3.1.1-android-present.patch` | `dxvk-3.1.1-ff-cache.patch` |
-| `low-latency/` | same as 3.1.1, plus `dxvk-low-latency-android.patch` | same | same | same | same | same | same |
-| `1.10.3/` | `dxvk-1.10.3-android.patch` (includes `dxvk-1.10.3-static.patch`) | `dxvk-1.10.3-wc3-d3d9.patch` | none | `dxvk-1.10.3-lowmem-placed.patch` | `dxvk-1.10.3-android-pacing.patch` | `dxvk-1.10.3-android-present.patch` | `dxvk-1.10.3-ff-cache.patch` |
+| Tree | Android/static patch | WC3 compatibility | Android debug | WC3 low-memory | Android pacing | Android present | Fixed-function cache | Vertex-input limit |
+|---|---|---|---|---|---|---|---|---|
+| `3.1.1/` | `dxvk-3.1.1-android.patch` (includes `dxvk-3.1.1-static.patch`) | `dxvk-3.1.1-wc3-d3d9.patch` | `dxvk-3.1.1-android-debug.patch` | `dxvk-3.1.1-lowmem-placed.patch` | `dxvk-3.1.1-android-pacing.patch` | `dxvk-3.1.1-android-present.patch` | `dxvk-3.1.1-ff-cache.patch` | upstream filter |
+| `low-latency/` | same as 3.1.1, plus `dxvk-low-latency-android.patch` | same | same | same | same | same | same | upstream filter |
+| `1.10.3/` | `dxvk-1.10.3-android.patch` (includes `dxvk-1.10.3-static.patch`) | `dxvk-1.10.3-wc3-d3d9.patch` | none | `dxvk-1.10.3-lowmem-placed.patch` | `dxvk-1.10.3-android-pacing.patch` | `dxvk-1.10.3-android-present.patch` | `dxvk-1.10.3-ff-cache.patch` | `dxvk-1.10.3-vertex-input-limit.patch` |
 
 The pacing snapshots are deltas on top of the already-patched vendored trees,
 not on the upstream revisions; they are not replayed by the build.  They make
@@ -70,6 +70,18 @@ matrix and the light values.  The cache compares those inputs bitwise, so a
 hit writes the same constants as a recompute.  The rationale and the measured
 profile are in `../../VENDOR_PATCHES.md`.
 
+`dxvk-1.10.3-vertex-input-limit.patch` is a delta on the already-patched
+1.10.3 tree.  It reads the runtime
+`VkPhysicalDeviceLimits::maxVertexInputAttributes` reported by the driver and,
+only when the D3D9 declaration exceeds it, removes attributes whose locations
+are absent from the vertex shader input mask.  The filter is inactive on
+devices whose limit covers the declaration; it is not keyed to a GPU name or
+a fixed limit.  Bindings, strides, offsets and divisors are unchanged, and a
+shader that genuinely reads more attributes than the device supports keeps
+the original layout and fails as before.  3.1.1 already applies the same
+shader-input-mask filter during vertex-input-state construction.  The
+rationale is in `../../VENDOR_PATCHES.md`.
+
 `dxvk-low-latency-android.patch` is specific to the fork.  It is a delta on the
 already-patched low-latency tree, not on the fork commit, like the pacing
 snapshots.  The fork's new `sync_signal.h`/`sync_atomic_signal.h` use
@@ -110,8 +122,8 @@ git -C third_party/dxvk/1.10.3 diff
 
 `tools/android/build_dxvk.ps1` fails if the WC3 compatibility markers
 (`storageBuffer8BitAccess, false`, optional maintenance6, and the command
-fallbacks) for 3.1.1, the 1.10.3 optional-feature fallbacks, either low-memory
-patch marker, either Android pacing marker, or the low-latency sync/`"ll"`
-markers are absent.  The build does not apply
+fallbacks) for 3.1.1, the 1.10.3 optional-feature fallbacks, the 1.10.3
+vertex-input limit marker, either low-memory patch marker, either Android
+pacing marker, or the low-latency sync/`"ll"` markers are absent.  The build does not apply
 patches automatically because the working trees are already in the pinned
 post-patch state.

@@ -27,8 +27,10 @@
 #include <string.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <pthread.h>
 
 #include "host.h"
+#include "guest_image.h"
 #include "guest_window.h"
 #include "hle_android.h"
 #include "wc3_trace.h"
@@ -49,9 +51,38 @@ typedef struct {
  * guest module; the table must be able to hold every mapped image at once. */
 #define PROBE_MOD_MAX 12
 #define PROBE_MOD_PATH_MAX 1024
+#define PROBE_MOD_NAME_MAX 32
 static pe_image g_probe_mods[PROBE_MOD_MAX];
 static char     g_probe_mod_paths[PROBE_MOD_MAX][PROBE_MOD_PATH_MAX];
+static char     g_probe_mod_names[PROBE_MOD_MAX][PROBE_MOD_NAME_MAX];
+static unsigned char g_probe_mod_state[PROBE_MOD_MAX];
 static int      g_probe_mod_count;
+
+/* Loader states.  A static module loaded by the boot probe has state FREE but
+ * a non-NULL path; that is the historical "already published" state.  A
+ * runtime LoadLibrary reserves a slot before touching the file, so a second
+ * thread cannot map the same image twice. */
+enum {
+    PROBE_MOD_FREE = 0,
+    PROBE_MOD_LOADING,
+    PROBE_MOD_ENTERING,
+    PROBE_MOD_READY,
+};
+
+static pthread_mutex_t g_probe_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_probe_cond = PTHREAD_COND_INITIALIZER;
+/* Set only while this host thread runs a module's DllMain.  A DllMain that
+ * asks for its own handle (directly or through a cycle A->B->A) must not wait
+ * for itself. */
+static _Thread_local int g_probe_enter_slots[PROBE_MOD_MAX];
+static _Thread_local unsigned g_probe_enter_depth;
+
+static int probe_self_entering(int slot)
+{
+    for (unsigned i = 0; i < g_probe_enter_depth; i++)
+        if (g_probe_enter_slots[i] == slot) return 1;
+    return 0;
+}
 
 /* pe_load() stores the caller's path pointer in pe_image.path.  The callers
  * below use short-lived stack buffers, and -O2 may reuse the same slot for
@@ -63,6 +94,72 @@ static void probe_own_path(pe_image *m, int index, const char *path)
     snprintf(g_probe_mod_paths[index], sizeof g_probe_mod_paths[index],
              "%s", path ? path : "");
     m->path = g_probe_mod_paths[index];
+}
+
+static const char *probe_slot_name(int i)
+{
+    if (g_probe_mod_names[i][0]) return g_probe_mod_names[i];
+    const char *p = g_probe_mods[i].path;
+    if (!p) return NULL;
+    const char *leaf = p;
+    for (const char *q = p; *q; q++)
+        if (*q == '/' || *q == '\\') leaf = q + 1;
+    return leaf;
+}
+
+static int probe_slot_live(int i)
+{
+    return g_probe_mod_state[i] != PROBE_MOD_FREE ||
+           g_probe_mods[i].path != NULL || g_probe_mod_names[i][0] != 0;
+}
+
+/* Caller holds g_probe_lock.  `include_loading` is used by the loader to find
+ * a slot that another thread is already filling; normal export resolution
+ * only sees published or entering modules. */
+static int probe_find_name_locked(const char *name, int include_loading,
+                                  int include_entering)
+{
+    for (int i = 0; i < g_probe_mod_count; i++) {
+        if (!probe_slot_live(i)) continue;
+        if (!include_loading && g_probe_mod_state[i] == PROBE_MOD_LOADING)
+            continue;
+        if (!include_entering && g_probe_mod_state[i] == PROBE_MOD_ENTERING)
+            continue;
+        const char *slot = probe_slot_name(i);
+        if (slot && !strcasecmp(slot, name)) return i;
+    }
+    return -1;
+}
+
+/* Caller holds g_probe_lock. */
+static int probe_reserve_slot_locked(const char *leaf)
+{
+    int slot = -1;
+    for (int i = 0; i < g_probe_mod_count; i++) {
+        if (!probe_slot_live(i)) { slot = i; break; }
+    }
+    if (slot < 0) {
+        if (g_probe_mod_count >= PROBE_MOD_MAX) return -1;
+        slot = g_probe_mod_count++;
+    }
+    pe_image *m = &g_probe_mods[slot];
+    memset(m, 0, sizeof *m);
+    g_probe_mod_paths[slot][0] = 0;
+    snprintf(g_probe_mod_names[slot], sizeof g_probe_mod_names[slot], "%s",
+             leaf);
+    g_probe_mod_state[slot] = PROBE_MOD_LOADING;
+    return slot;
+}
+
+/* Caller holds g_probe_lock. */
+static void probe_drop_slot_locked(int slot)
+{
+    if (slot < 0 || slot >= PROBE_MOD_MAX) return;
+    g_probe_mod_state[slot] = PROBE_MOD_FREE;
+    g_probe_mod_names[slot][0] = 0;
+    g_probe_mod_paths[slot][0] = 0;
+    memset(&g_probe_mods[slot], 0, sizeof g_probe_mods[slot]);
+    pthread_cond_broadcast(&g_probe_cond);
 }
 
 /* These diagnostics only observe the module table; they must not change a
@@ -80,39 +177,35 @@ static void rdbg_dump_mods(const char *name, int *calls)
     fprintf(stderr, "[rdbg] lookup %s: %d module(s)\n", name, g_probe_mod_count);
     for (int i = 0; i < g_probe_mod_count; i++) {
         const char *p = g_probe_mods[i].path;
-        fprintf(stderr, "[rdbg]   [%d] base=%08X path=%p '%s'\n",
-                i, g_probe_mods[i].base, (const void *)p,
-                p ? p : "(null)");
+        fprintf(stderr, "[rdbg]   [%d] state=%u base=%08X path=%p '%s'\n",
+                i, (unsigned)g_probe_mod_state[i], g_probe_mods[i].base,
+                (const void *)p, p ? p : "(null)");
     }
 }
 #endif
 
 static pe_image *probe_mod_by_name(const char *name)
 {
+    if (!name) return NULL;
+    pthread_mutex_lock(&g_probe_lock);
 #if WC3_DEBUG && WC3_DEBUG_BOOT
-    int rdbg_track = name && (!strcasecmp(name, "Mss32.dll") ||
-                              !strcasecmp(name, "ijl15.dll"));
+    int rdbg_track = !strcasecmp(name, "Mss32.dll") ||
+                     !strcasecmp(name, "ijl15.dll");
     if (rdbg_track)
         rdbg_dump_mods(name, !strcasecmp(name, "Mss32.dll")
                        ? &g_rdbg_mss_lookups : &g_rdbg_ijl_lookups);
 #endif
-    for (int i = 0; i < g_probe_mod_count; i++) {
-        const char *p = g_probe_mods[i].path;
-        if (!p) continue;
-        const char *leaf = strrchr(p, '/');
-        leaf = leaf ? leaf + 1 : p;
-        if (!strcasecmp(leaf, name)) {
+    int i = probe_find_name_locked(name, 0, 1);
+    pe_image *found = i >= 0 ? &g_probe_mods[i] : NULL;
 #if WC3_DEBUG && WC3_DEBUG_BOOT
-            if (rdbg_track)
-                fprintf(stderr, "[rdbg] lookup %s -> idx=%d base=%08X "
-                        "path=%p '%s'\n",
-                        name, i, g_probe_mods[i].base,
-                        (const void *)p, p);
+    if (rdbg_track && found)
+        fprintf(stderr, "[rdbg] lookup %s -> idx=%d base=%08X "
+                "path=%p '%s'\n",
+                name, i, found->base, (const void *)found->path,
+                found->path ? found->path : "(null)");
 #endif
-            return &g_probe_mods[i];
-        }
-    }
-    return NULL;
+    pthread_mutex_unlock(&g_probe_lock);
+    return found;
 }
 
 /* war3.exe imports Storm by ordinal (1.27 exports only the mangled SFile::
@@ -330,15 +423,25 @@ static int resolve_path_case(const char *name, char *out, size_t cap)
     return resolve_case(name, out, cap);
 }
 
+static int probe_is_miles_plugin(const char *leaf)
+{
+    const char *dot = strrchr(leaf, '.');
+    if (!dot) return 0;
+    return !strcasecmp(dot, ".m3d") || !strcasecmp(dot, ".flt") ||
+           !strcasecmp(dot, ".asi");
+}
+
 static int probe_resolve_dll(const char *name, char *out, size_t cap)
 {
     const char *leaf = probe_leaf(name);
-    if (strcasecmp(leaf, "Mssfast.m3d") && strcasecmp(leaf, "Mp3dec.asi"))
+    if (!probe_is_miles_plugin(leaf))
         return resolve_path_case(name, out, cap);
 
     /* Miles calls AIL_set_redist_directory("redist\\miles") and then loads
-     * Mssfast.m3d and Mp3dec.asi by bare name.  The Windows host prepends that
-     * directory; Android has no global DLL search path, so do the same here. */
+     * its codecs and optional plug-ins by bare name.  The Windows host
+     * prepends that directory; Android has no global DLL search path, so do
+     * the same here.  The direct spelling still wins when the caller supplied
+     * a full path. */
     if (resolve_path_case(name, out, cap) == 0) return 0;
     static const char *dirs[] = { "redist/miles", "redist", "." };
     for (unsigned i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
@@ -357,29 +460,53 @@ static int probe_resolve_dll(const char *name, char *out, size_t cap)
 static int probe_load_dll(CPU *c, const char *name, uint32_t *out_base,
                           const void **out_img)
 {
+    if (!name || !out_base || !out_img) return -1;
+    const char *leaf = probe_leaf(name);
+    if (!leaf || !*leaf) return -1;
+
     /* A module may be requested by a full Windows path after it was already
      * loaded (Mss32 is mapped before the game starts).  Re-mapping it at the
      * same preferred address would overwrite the live image and duplicate the
-     * module table entry, so return the existing one. */
-    pe_image *loaded = probe_mod_by_name(probe_leaf(name));
-    if (loaded) {
-        *out_base = loaded->base;
-        *out_img = loaded;
-        return 0;
+     * module table entry, so return the existing one.  A slot reserved by
+     * another thread is waited for without holding a guest lock; DllMain runs
+     * only after this thread owns a fully published image. */
+    int slot = -1;
+    uint32_t dyn_base = 0, dyn_span = 0;
+    pthread_mutex_lock(&g_probe_lock);
+    for (;;) {
+        int i = probe_find_name_locked(leaf, 1, 1);
+        if (i >= 0) {
+            if (g_probe_mod_state[i] == PROBE_MOD_LOADING ||
+                (g_probe_mod_state[i] == PROBE_MOD_ENTERING &&
+                 !probe_self_entering(i))) {
+                pthread_cond_wait(&g_probe_cond, &g_probe_lock);
+                continue;
+            }
+            pe_image *loaded = &g_probe_mods[i];
+            *out_base = loaded->base;
+            *out_img = loaded;
+            pthread_mutex_unlock(&g_probe_lock);
+            return 0;
+        }
+        slot = probe_reserve_slot_locked(leaf);
+        if (slot < 0) {
+            pthread_mutex_unlock(&g_probe_lock);
+            fprintf(stderr, "[host] module table full, cannot load %s\n", name);
+            return -1;
+        }
+        break;
     }
+    pthread_mutex_unlock(&g_probe_lock);
 
-    if (g_probe_mod_count >= PROBE_MOD_MAX) {
-        fprintf(stderr, "[host] module table full, cannot load %s\n", name);
-        return -1;
-    }
     char path[512];
     if (probe_resolve_dll(name, path, sizeof path) != 0) {
         fprintf(stderr, "[host] %s: no such file in the work directory\n", name);
-        return -1;
+        goto fail;
     }
-    const char *leaf = probe_leaf(name);
-    uint32_t preferred = GUEST_IMAGE_GAME;
+
+    uint32_t preferred = 0;
     int relocate = 0;
+    int dynamic = 0;
     if (!strcasecmp(leaf, "Mss32.dll")) {
         preferred = GUEST_IMAGE_MSS;
         relocate = 1;
@@ -396,49 +523,139 @@ static int probe_load_dll(CPU *c, const char *name, uint32_t *out_base,
          * every lifted CheckRevision address would miss the image. */
         preferred = GUEST_IMAGE_VER;
         relocate = 1;
+    } else if (!strcasecmp(leaf, "game.dll")) {
+        /* game.dll is the main lifted module and must stay at its canonical
+         * base; its on-disk ImageBase is already that value, so the historical
+         * no-relocation mapping is preserved. */
+        preferred = GUEST_IMAGE_GAME;
+        relocate = 0;
+    } else if (wc3_guest_image_rule(leaf, &preferred, &relocate)) {
+        dynamic = preferred == 0;
+    } else {
+        /* Optional Miles plug-ins have no lifted or interpreted backend in
+         * this build.  Mapping them at GUEST_IMAGE_GAME (the old fallback)
+         * only overwrote the live game image and then called an unregistered
+         * address.  Fail before allocation, DllMain and provider publication;
+         * Mss32 keeps the working Mssfast.m3d path. */
+#if WC3_DEBUG && WC3_DEBUG_BOOT
+        fprintf(stderr, "[host] optional image %s has no execution backend\n",
+                leaf);
+#endif
+        goto fail;
     }
-    pe_image *m = &g_probe_mods[g_probe_mod_count];
-    memset(m, 0, sizeof *m);
-    if (pe_load(path, preferred, m, relocate) != 0) {
-        fprintf(stderr, "[host] cannot map %s\n", path);
-        return -1;
+
+    pe_image *m = &g_probe_mods[slot];
+    /* probe_reserve_slot_locked() already zeroed the slot under the lock.
+     * Clearing it again here would race with the debug dump, which reads the
+     * slot table under that lock while this loader is still in LOADING. */
+
+    if (dynamic) {
+        pe_info info;
+        if (pe_inspect(path, &info) != 0) {
+            fprintf(stderr, "[host] %s: invalid PE image\n", path);
+            goto fail;
+        }
+        if (wc3_guest_image_alloc(info.span, 0, &dyn_base, &dyn_span) != 0) {
+            fprintf(stderr, "[host] %s: no free guest address range\n", path);
+            goto fail;
+        }
+        if (pe_load_dynamic_at(path, dyn_base, dyn_span, m) != 0) {
+            fprintf(stderr, "[host] cannot map %s\n", path);
+            goto fail;
+        }
+        if (!pe_validate_exports(m)) {
+            fprintf(stderr, "[host] %s: invalid export directory\n", path);
+            goto fail;
+        }
+        if (!pe_validate_resources(m)) {
+            fprintf(stderr, "[host] %s: invalid resource directory\n", path);
+            goto fail;
+        }
+        int missing = pe_bind_imports_strict(m, resolve_import, NULL);
+        if (missing < 0) {
+            fprintf(stderr, "[host] %s: malformed import table\n", path);
+            goto fail;
+        }
+        if (missing != 0) {
+            fprintf(stderr, "[host] %s: %d unresolved import(s)\n",
+                    path, missing);
+            goto fail;
+        }
+        wc3_guest_image_commit(m->base, dyn_span);
+        dyn_base = 0;
+        dyn_span = 0;
+    } else {
+        if (pe_load(path, preferred, m, relocate) != 0) {
+            fprintf(stderr, "[host] cannot map %s\n", path);
+            goto fail;
+        }
+        int missing = pe_bind_imports(m, resolve_import, NULL);
+#if WC3_DEBUG && WC3_DEBUG_BOOT
+        printf("[pe] %s: %d unresolved\n", path, missing);
+        fflush(stdout);
+#else
+        (void)missing;
+#endif
     }
-    probe_own_path(m, g_probe_mod_count, path);
+
+    /* Publish before the entry call: game.dll's initialisers take the module
+     * handle of themselves and resolve their own exports.  The ENTERING state
+     * keeps a second LoadLibrary caller out until this DllMain returns, while
+     * export resolution during the call still sees the module. */
+    pthread_mutex_lock(&g_probe_lock);
+    probe_own_path(m, slot, path);
+    /* Register under the same lock that publishes the slot.  The HLE module
+     * registry is append-mostly; serialising every dynamic registration here
+     * removes the table race without holding a lock across DllMain. */
+    hle_register_module(leaf, m->base, m);
+    g_probe_mod_state[slot] = PROBE_MOD_ENTERING;
+    pthread_cond_broadcast(&g_probe_cond);
+    pthread_mutex_unlock(&g_probe_lock);
+
 #if WC3_DEBUG && WC3_DEBUG_BOOT
     fprintf(stderr, "[rdbg] dynamic %s loaded: path_buffer=%p '%s' "
             "image=%p base=%08X path_ptr=%p '%s'\n",
             name, (const void *)path, path, (const void *)m, m->base,
             (const void *)m->path, m->path ? m->path : "(null)");
 #endif
-    int missing = pe_bind_imports(m, resolve_import, NULL);
-    /* pe_load/pe_bind_imports already log the module; only the entry call and
-     * the unresolved count are worth a second line. */
-#if WC3_DEBUG && WC3_DEBUG_BOOT
-    printf("[pe] %s: %d unresolved\n", path, missing);
-    fflush(stdout);
-#else
-    (void)missing;
-#endif
 
-    /* Publish before the entry call: game.dll's initialisers take the module
-     * handle of themselves and resolve their own exports. */
-    g_probe_mod_count++;
-    hle_register_module(probe_leaf(name), m->base, m);
     *out_base = m->base;
     *out_img = m;
 
-    if (c) {
+    if (c && m->entry) {
 #if WC3_DEBUG && WC3_DEBUG_BOOT
         printf("android boot probe: calling %s DllMain %08X\n", name, m->entry);
         fflush(stdout);
 #endif
+        int pushed = 0;
+        if (g_probe_enter_depth <
+            sizeof g_probe_enter_slots / sizeof g_probe_enter_slots[0]) {
+            g_probe_enter_slots[g_probe_enter_depth++] = slot;
+            pushed = 1;
+        }
         call_dll_entry(c, m, 0x7EFFFFFDu, 0);
+        if (pushed) g_probe_enter_depth--;
 #if WC3_DEBUG && WC3_DEBUG_BOOT
         printf("android boot probe: %s DllMain returned eax=%08X\n", name, c->eax);
         fflush(stdout);
 #endif
     }
+
+    pthread_mutex_lock(&g_probe_lock);
+    g_probe_mod_state[slot] = PROBE_MOD_READY;
+    pthread_cond_broadcast(&g_probe_cond);
+    pthread_mutex_unlock(&g_probe_lock);
     return 0;
+
+fail:
+    if (dyn_base && dyn_span)
+        wc3_guest_image_free(dyn_base, dyn_span);
+    if (slot >= 0) {
+        pthread_mutex_lock(&g_probe_lock);
+        probe_drop_slot_locked(slot);
+        pthread_mutex_unlock(&g_probe_lock);
+    }
+    return -1;
 }
 
 static uint32_t probe_export(const void *img, const char *name, uint16_t ordinal)
