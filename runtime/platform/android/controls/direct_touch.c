@@ -1,5 +1,6 @@
 #include "wc3_debug.h"
 #include "direct_touch.h"
+#include "direct_touch_names.h"
 
 #include <math.h>
 #include <string.h>
@@ -76,41 +77,12 @@ void wc3_direct_touch_debug_log(const char *fmt, ...)
 
 static const char *dt_route_name(uint32_t route)
 {
-    switch (route) {
-    case WC3_DIRECT_TOUCH_ROUTE_LEGACY: return "LEGACY";
-    case WC3_DIRECT_TOUCH_ROUTE_FIELD: return "FIELD";
-    case WC3_DIRECT_TOUCH_ROUTE_NATIVE: return "NATIVE";
-    case WC3_DIRECT_TOUCH_ROUTE_PORTRAIT: return "PORTRAIT";
-    case WC3_DIRECT_TOUCH_ROUTE_MINIMAP: return "MINIMAP";
-    case WC3_DIRECT_TOUCH_ROUTE_MENU: return "MENU";
-    case WC3_DIRECT_TOUCH_ROUTE_HERO: return "HERO";
-    default: return "?";
-    }
+    return wc3_dt_route_name(route);
 }
 
 static const char *dt_kind_name(uint32_t kind)
 {
-    switch (kind) {
-    case WC3_DIRECT_TOUCH_NONE: return "NONE";
-    case WC3_DIRECT_TOUCH_TAP: return "TAP";
-    case WC3_DIRECT_TOUCH_LONG_PRESS: return "LONG_PRESS";
-    case WC3_DIRECT_TOUCH_POINTER_DOWN: return "POINTER_DOWN";
-    case WC3_DIRECT_TOUCH_POINTER_MOVE: return "POINTER_MOVE";
-    case WC3_DIRECT_TOUCH_POINTER_UP: return "POINTER_UP";
-    case WC3_DIRECT_TOUCH_POINTER_CANCEL: return "POINTER_CANCEL";
-    case WC3_DIRECT_TOUCH_HOLD_RELEASE: return "HOLD_RELEASE";
-    case WC3_DIRECT_TOUCH_FOLLOW_START: return "FOLLOW_START";
-    case WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN: return "FIELD_CAMERA_BEGIN";
-    case WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE: return "FIELD_CAMERA_MOVE";
-    case WC3_DIRECT_TOUCH_FIELD_CAMERA_END: return "FIELD_CAMERA_END";
-    case WC3_DIRECT_TOUCH_FIELD_SELECT_BEGIN: return "FIELD_SELECT_BEGIN";
-    case WC3_DIRECT_TOUCH_FIELD_SELECT_MOVE: return "FIELD_SELECT_MOVE";
-    case WC3_DIRECT_TOUCH_FIELD_SELECT_END: return "FIELD_SELECT_END";
-    case WC3_DIRECT_TOUCH_FIELD_SELECT_DRAG_BEGIN:
-        return "FIELD_SELECT_DRAG_BEGIN";
-    case WC3_DIRECT_TOUCH_FIELD_HOVER: return "FIELD_HOVER";
-    default: return "?";
-    }
+    return wc3_dt_kind_name(kind);
 }
 
 static const char *dt_mode_name(uint8_t mode)
@@ -511,22 +483,39 @@ static void camera_scroll_end(Wc3DirectTouch *dt, uint64_t now_ms)
               (unsigned long long)now_ms, dt->camera_scroll_direct);
 }
 
+/* Both camera paths need the same two-finger centroid.  A lost half ends the
+ * pair through the one release path, so neither path can leave the other
+ * pointer inert in a different way. */
+static int camera_scroll_centroid(Wc3DirectTouch *dt, uint64_t now_ms,
+                                  float *cx_out, float *cy_out)
+{
+    Wc3DirectTouchPointer *a = find_pointer(dt, dt->camera_scroll_a);
+    Wc3DirectTouchPointer *b = find_pointer(dt, dt->camera_scroll_b);
+    if (!a || !b) {
+        camera_scroll_end(dt, now_ms);
+        return 0;
+    }
+    *cx_out = (a->last_x + b->last_x) * 0.5f;
+    *cy_out = (a->last_y + b->last_y) * 0.5f;
+    return 1;
+}
+
+static int camera_scroll_owns_pointer(const Wc3DirectTouch *dt,
+                                      int pointer_id)
+{
+    return dt->camera_scroll_active &&
+           (pointer_id == dt->camera_scroll_a ||
+            pointer_id == dt->camera_scroll_b);
+}
+
 /* Publish the centroid on every MOVE.  The guest-side executor coalesces the
  * queued points per pump and turns the net travel into camera-field deltas;
  * there is no threshold, key pulse, or hold state in this path. */
 static void camera_scroll_process_direct(Wc3DirectTouch *dt, uint64_t now_ms)
 {
-    if (!dt->camera_scroll_active) return;
-
-    Wc3DirectTouchPointer *a = find_pointer(dt, dt->camera_scroll_a);
-    Wc3DirectTouchPointer *b = find_pointer(dt, dt->camera_scroll_b);
-    if (!a || !b) {
-        camera_scroll_end(dt, now_ms);
-        return;
-    }
-
-    const float cx = (a->last_x + b->last_x) * 0.5f;
-    const float cy = (a->last_y + b->last_y) * 0.5f;
+    float cx = 0.0f;
+    float cy = 0.0f;
+    if (!camera_scroll_centroid(dt, now_ms, &cx, &cy)) return;
     if (fabsf(cx - dt->camera_scroll_last_x) <= 0.01f &&
         fabsf(cy - dt->camera_scroll_last_y) <= 0.01f) {
         return;
@@ -542,15 +531,9 @@ static void camera_scroll_process_legacy(Wc3DirectTouch *dt, uint64_t now_ms)
 {
     if (!dt->camera_scroll_active) return;
 
-    Wc3DirectTouchPointer *a = find_pointer(dt, dt->camera_scroll_a);
-    Wc3DirectTouchPointer *b = find_pointer(dt, dt->camera_scroll_b);
-    if (!a || !b) {
-        camera_scroll_end(dt, now_ms);
-        return;
-    }
-
-    const float cx = (a->last_x + b->last_x) * 0.5f;
-    const float cy = (a->last_y + b->last_y) * 0.5f;
+    float cx = 0.0f;
+    float cy = 0.0f;
+    if (!camera_scroll_centroid(dt, now_ms, &cx, &cy)) return;
     const float dx = cx - dt->camera_scroll_origin_x;
     const float dy = cy - dt->camera_scroll_origin_y;
 
@@ -863,9 +846,7 @@ void wc3_direct_touch_down_route(Wc3DirectTouch *dt, int pointer_id,
         /* A duplicate DOWN for the same id starts a new contact.  If it is
          * one half of a live camera-scroll pair, release both held keys
          * before the slot is reused. */
-        if (dt->camera_scroll_active &&
-            (pointer_id == dt->camera_scroll_a ||
-             pointer_id == dt->camera_scroll_b)) {
+        if (camera_scroll_owns_pointer(dt, pointer_id)) {
             camera_scroll_end(dt, now_ms);
         }
         memset(pointer, 0, sizeof(*pointer));
@@ -991,9 +972,7 @@ void wc3_direct_touch_move(Wc3DirectTouch *dt, int pointer_id,
     }
 
     if (pointer->mode == WC3_DIRECT_TOUCH_FIELD_CAMERA_SCROLL) {
-        if (dt->camera_scroll_active &&
-            (pointer_id == dt->camera_scroll_a ||
-             pointer_id == dt->camera_scroll_b)) {
+        if (camera_scroll_owns_pointer(dt, pointer_id)) {
             camera_scroll_process(dt, now_ms);
         } else {
             /* The partner already lifted; this half stays inert until UP so
@@ -1077,9 +1056,7 @@ void wc3_direct_touch_up(Wc3DirectTouch *dt, int pointer_id,
     }
 
     if (pointer->mode == WC3_DIRECT_TOUCH_FIELD_CAMERA_SCROLL) {
-        if (dt->camera_scroll_active &&
-            (pointer_id == dt->camera_scroll_a ||
-             pointer_id == dt->camera_scroll_b)) {
+        if (camera_scroll_owns_pointer(dt, pointer_id)) {
             /* Publish the final centroid before the END so travel on the
              * release frame is not lost.  The legacy path keeps its old
              * release behaviour and only clears the held key. */

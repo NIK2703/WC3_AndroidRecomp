@@ -18,6 +18,34 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build" / "host"
+
+# The guest executor is split across the routing core and the extracted
+# camera, grid, hero, inventory, command, portrait, field, minimap, geometry
+# and trace units.  Textual architecture gates read the whole executor, not
+# one file, so a later split cannot hide a wiring regression from the scanner.
+DT_EXECUTOR_SOURCES = (
+    ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch.c",
+    ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_camera_pan.c",
+    ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_camera_scroll.c",
+    ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_grid.c",
+    ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_hero.c",
+    ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_inventory.c",
+    ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_command.c",
+    ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_portrait.c",
+    ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_field.c",
+    ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_minimap.c",
+    ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_rects.c",
+    ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_trace.c",
+)
+
+
+def read_dt_executor() -> str:
+    return "\n".join(
+        source.read_text(encoding="utf-8", errors="replace")
+        .replace("\r\n", "\n")
+        for source in DT_EXECUTOR_SOURCES)
+
+
 _CCACHE = None
 _CCACHE_CANDIDATES = (
     "C:/msys64/usr/bin/ccache.exe",
@@ -1016,6 +1044,61 @@ def test_hle_guest_mem() -> int:
         cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
         *include,
         str(ROOT / "tests" / "hle_guest_mem_test.c"),
+        "-o", str(exe),
+    ])
+    if rc != 0:
+        return rc
+    return run([str(exe)])
+
+
+def test_pe_dynamic() -> int:
+    """T0: strict dynamic PE mapping, relocations and imports."""
+    cc = gcc()
+    if not cc:
+        print("pe dynamic: unavailable (no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    include = [
+        "-I" + str(ROOT / "runtime" / "cpu"),
+        "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "hle" / "android"),
+        "-I" + str(ROOT / "runtime" / "diag"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+    ]
+    exe = BUILD / "pe_dynamic_test.exe"
+    rc = run([
+        cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+        "-DWC3_DEBUG=0",
+        *include,
+        str(ROOT / "tests" / "pe_dynamic_test.c"),
+        "-o", str(exe),
+    ])
+    if rc != 0:
+        return rc
+    return run([str(exe)])
+
+
+def test_guest_image() -> int:
+    """T0: dynamic image placement excludes the static layout and lowmem."""
+    cc = gcc()
+    if not cc:
+        print("guest image: unavailable (no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    include = [
+        "-I" + str(ROOT / "runtime" / "cpu"),
+        "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "hle" / "android"),
+        "-I" + str(ROOT / "runtime" / "diag"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "third_party" / "dxvk" / "shim"),
+    ]
+    exe = BUILD / "guest_image_test.exe"
+    rc = run([
+        cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+        "-DWC3_DEBUG=0",
+        *include,
+        str(ROOT / "tests" / "guest_image_test.c"),
         "-o", str(exe),
     ])
     if rc != 0:
@@ -3707,9 +3790,7 @@ def test_direct_touch_production() -> int:
               "(lifted fixture missing; run direct_touch_lifted)")
         return 2
 
-    prod_src = (ROOT / "runtime" / "hle" / "android" /
-                "hle_direct_touch.c").read_text(
-                    encoding="utf-8", errors="replace")
+    prod_src = read_dt_executor()
     test_src = (ROOT / "tests" / "direct_touch_production_test.c").read_text(
         encoding="utf-8", errors="replace")
     for token in ("WC3_DT_TEST_HOOKS", "wc3_dt_test_smart_decide(",
@@ -3826,7 +3907,18 @@ def test_direct_touch_production() -> int:
         str(ROOT / "tests" / "direct_touch_production_test.c"),
         str(fixture_c),
         str(ROOT / "runtime" / "cpu" / "guest_host.c"),
-        str(ROOT / "runtime" / "hle" / "android" / "hle_direct_touch.c"),
+        str(ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch.c"),
+        str(ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_camera_pan.c"),
+        str(ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_camera_scroll.c"),
+        str(ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_grid.c"),
+        str(ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_hero.c"),
+        str(ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_inventory.c"),
+        str(ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_command.c"),
+        str(ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_portrait.c"),
+        str(ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_field.c"),
+        str(ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_minimap.c"),
+        str(ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_rects.c"),
+        str(ROOT / "runtime" / "hle" / "android" / "direct_touch" / "hle_direct_touch_trace.c"),
     ]
     exe = BUILD / "direct_touch_production_test.exe"
     rc = run([
@@ -4290,15 +4382,13 @@ def test_native_press_barrier() -> int:
         text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
         return re.sub(r"//[^\n]*", "", text)
 
-    dt = strip_comments(
-        (ROOT / "runtime" / "hle" / "android" / "hle_direct_touch.c")
-        .read_text(encoding="utf-8", errors="replace"))
+    dt = strip_comments(read_dt_executor())
     # The host-test hook is compiled only with WC3_DT_TEST_HOOKS.  Keep the
     # production audit on the shipping path so the hook is not mistaken for a
     # second smart-decision entry point.
     dt = re.sub(r"#ifdef WC3_DT_TEST_HOOKS.*?#endif", "", dt, flags=re.S)
     smart_hdr = strip_comments(
-        (ROOT / "runtime" / "hle" / "android"
+        (ROOT / "runtime" / "hle" / "android" / "direct_touch"
          / "hle_direct_touch_smart_order.h")
         .read_text(encoding="utf-8", errors="replace"))
     ha = strip_comments(
@@ -4326,7 +4416,7 @@ def test_native_press_barrier() -> int:
     errors: list[str] = []
     for token in forbidden:
         if token in dt:
-            errors.append(f"hle_direct_touch.c posts a button directly: {token}")
+            errors.append(f"direct-touch core posts a button directly: {token}")
     for token in ("hle_android_mouse_button_ex",
                   "hle_android_mouse_button_down_force",
                   "hle_android_mouse_move_defer_down"):
@@ -4502,7 +4592,7 @@ def test_native_press_barrier() -> int:
         if forbidden in dt:
             errors.append(
                 f"attack-move deferred-click path still present: {forbidden}")
-    order_fn = dt.split("static DtOrderResult dt_execute_plan(", 1)
+    order_fn = dt.split("DtOrderResult dt_execute_plan(", 1)
     if len(order_fn) != 2:
         errors.append("shared plan executor missing")
     else:
@@ -4523,11 +4613,26 @@ def test_native_press_barrier() -> int:
                           "of order")
         for token in (
                 "dt_cached_unit_order(c, ctx, target, target->unit, 0u)",
-                "dt_order_ground(c, ctx, target->wx, target->wy)",
+                "dt_execute_terrain_smart(c, ctx, plan, release,",
                 "if (target->kind != WC3_DT_CACHED_TERRAIN &&",
                 "target->kind != WC3_DT_CACHED_NO_HIT"):
             if token not in block:
                 errors.append(f"plan executor lost target leg: {token}")
+        terrain = dt.split(
+            "static DtOrderResult dt_execute_terrain_smart(", 1)
+        if len(terrain) != 2:
+            errors.append("terrain smart-order helper missing")
+        else:
+            helper_block = terrain[1].split("\n}\n", 1)[0]
+            for token in ("dt_order_ground(",
+                          "dt_native_right_fallback("):
+                if token not in helper_block:
+                    errors.append(
+                        f"terrain smart-order helper lost target leg: {token}")
+            if ("dt_order_ground(c, ctx, plan->target.wx, "
+                    "plan->target.wy)") not in helper_block:
+                errors.append(
+                    "terrain smart-order helper lost the plan target")
         attack = block.split("case WC3_DT_ACTION_ATTACK_MOVE:", 1)
         if len(attack) != 2:
             errors.append("attack-move executor branch missing")
@@ -4628,11 +4733,25 @@ def test_native_press_barrier() -> int:
     # stay deleted.
     for token in ("dt_unit_ability_flags(", "dt_smart_source_facts(",
                   "dt_smart_target_facts(", "dt_collect_smart_sources(",
-                  "wc3_dt_smart_unit_class(", "manual_low", "gold_mine",
+                  "wc3_dt_smart_unit_class(", "manual_low",
                   "transport", "DT_VT_ABILITY_", "DT_ABILITY_"):
         if token in dt:
             errors.append(
                 f"legacy target/ability classifier still present: {token}")
+    # RALLY_TO_GOLD_MINE is the documented narrow exception: it runs only
+    # after the Town Hall source gate and asks the game's own ability
+    # classifier.  Remove those known symbols before the blanket scan so any
+    # other gold-mine target classifier still fails the gate.
+    gold_mine = dt
+    for allowed in ("dt_unit_has_gold_mine",
+                    "wc3_dt_rally_to_gold_mine_source_ok",
+                    "wc3_dt_rally_to_gold_mine_intent",
+                    "target.gold_mine", "target_gold_mine",
+                    '"gold_mine=%d'):
+        gold_mine = gold_mine.replace(allowed, "")
+    if "gold_mine" in gold_mine:
+        errors.append(
+            "legacy target/ability classifier still present: gold_mine")
 
     # Smart probes, target evidence, the one decision point and the long-tap
     # cache are audited by direct_touch_wiring.  Keeping a second rev2 copy
@@ -4643,7 +4762,7 @@ def test_native_press_barrier() -> int:
     # native 0x6F66EC60 predicate accepted it in the 2026-11-27 device log.
     # The selection gate must read the primary owner and apply the pure
     # owner/neutrality rule before any tap can take the order leg.
-    selection_fn = dt.split("static int dt_selection_snapshot(", 1)
+    selection_fn = dt.split("int dt_selection_snapshot(", 1)
     if len(selection_fn) != 2:
         errors.append("selection controllability gate missing")
     else:
@@ -4711,7 +4830,7 @@ def test_native_press_barrier() -> int:
 
 
 def test_direct_touch_wiring() -> int:
-    """T0: guest-executor wiring for reset, grid, long tap and portrait.
+    """T0: guest-executor wiring for reset, grid, field, long tap and portrait.
 
     The pure rules are covered by direct_touch_test.  This gate keeps the
     guest call order that the pure tests cannot see: reset policies must keep
@@ -4724,9 +4843,7 @@ def test_direct_touch_wiring() -> int:
         text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
         return re.sub(r"//[^\n]*", "", text)
 
-    dt = strip_comments(
-        (ROOT / "runtime" / "hle" / "android" / "hle_direct_touch.c")
-        .read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n"))
+    dt = strip_comments(read_dt_executor())
     host = strip_comments(
         (ROOT / "runtime" / "platform" / "android" / "controls"
          / "direct_touch.c").read_text(encoding="utf-8", errors="replace")
@@ -4736,17 +4853,32 @@ def test_direct_touch_wiring() -> int:
          / "controls.c").read_text(encoding="utf-8", errors="replace")
         .replace("\r\n", "\n"))
     intent = strip_comments(
-        (ROOT / "runtime" / "hle" / "android" / "hle_direct_touch_intent.h")
+        (ROOT / "runtime" / "hle" / "android" / "direct_touch"
+         / "hle_direct_touch_intent.h")
         .read_text(encoding="utf-8", errors="replace")
         .replace("\r\n", "\n"))
     # The smart-order policy now lives in its own pure header; both headers
     # are the same logical rule for the wiring audit.
     intent += "\n" + strip_comments(
-        (ROOT / "runtime" / "hle" / "android"
+        (ROOT / "runtime" / "hle" / "android" / "direct_touch"
          / "hle_direct_touch_smart_order.h")
         .read_text(encoding="utf-8", errors="replace")
         .replace("\r\n", "\n"))
+    camera_math = strip_comments(
+        (ROOT / "runtime" / "hle" / "android" / "direct_touch"
+         / "hle_direct_touch_camera_math.h")
+        .read_text(encoding="utf-8", errors="replace")
+        .replace("\r\n", "\n"))
     errors: list[str] = []
+
+    # Camera target math is pure: it may not reach into guest memory or the
+    # dispatcher.  The state machine that owns those calls stays in the core.
+    if re.search(r"\b0x6[0-9A-Fa-f]{7}\b", camera_math):
+        errors.append("pure camera math contains a guest address")
+    for token in ("wc3_rd32g(", "wc3_wr32g(", "dt_call_thiscall("):
+        if token in camera_math:
+            errors.append(
+                f"pure camera math depends on guest state: {token}")
 
     # The rev3 pure rule exposes one selection verdict, one target verdict and
     # one gesture decision.  It must not grow a second tap/long-tap policy or
@@ -4767,7 +4899,7 @@ def test_direct_touch_wiring() -> int:
         errors.append("gesture-specific tap override still in the pure header")
     for token in ("wc3_dt_smart_is_target_action", "WC3_DT_SMART_TARGET_ACTION",
                   "wc3_dt_smart_unit_class", "Wc3DtSmartTargetFacts",
-                  "Wc3DtSmartSourceFacts", "gold_mine",
+                  "Wc3DtSmartSourceFacts",
                   "manual_low", "Wc3DtTapIntent", "Wc3DtSmartPriority",
                   "WC3_DT_ACTION_CLEAR",
                   "wc3_dt_ambiguous_result_is_move",
@@ -4778,6 +4910,19 @@ def test_direct_touch_wiring() -> int:
             errors.append(
                 f"rejected target classifier or legacy API still in the pure "
                 f"header: {token}")
+    # The pure header keeps one documented gold-mine exception: the native
+    # target fact and the two source/target functions.  Any other classifier
+    # spelling still fails the gate.
+    gold_mine = intent
+    for allowed in ("int gold_mine;",
+                    "wc3_dt_rally_to_gold_mine_source_ok",
+                    "wc3_dt_rally_to_gold_mine_intent",
+                    "target_gold_mine"):
+        gold_mine = gold_mine.replace(allowed, "")
+    if "gold_mine" in gold_mine:
+        errors.append(
+            "rejected target classifier or legacy API still in the pure "
+            "header: gold_mine")
     if "wc3_dt_unit_type_tap_order" in intent:
         errors.append("rawcode tap-order exception still in the pure header")
     # 0x6F370DA0 maps only 3..0xDB; codes 1 and 2 are no-ability fallbacks
@@ -4833,8 +4978,7 @@ def test_direct_touch_wiring() -> int:
                  "dt_field_reset", "dt_camera_pan_reset",
                  "g_native_up_pending", "dt_native_abort",
                  "g_field_defer_active", "dt_field_click_reset",
-                 "dt_beacon_cancel", "g_portrait_follow_active",
-                 "g_portrait_release_pending"),
+                 "dt_beacon_cancel", "dt_portrait_request_release_if_active"),
                 "reset PAUSE")
             require_order(
                 stale[1],
@@ -4845,7 +4989,7 @@ def test_direct_touch_wiring() -> int:
 
     # Phase 1 snapshot: the three pump boundaries must publish the same
     # frames in the same order.
-    snapshot = function_body("static void dt_snapshot_all(")
+    snapshot = function_body("void dt_snapshot_all(")
     if not snapshot:
         errors.append("dt_snapshot_all definition missing")
     else:
@@ -4857,10 +5001,27 @@ def test_direct_touch_wiring() -> int:
              "dt_inventory_snapshot"),
             "snapshot all")
 
+    # Start/reset clear the same eight frames through one entry point.  Keep
+    # the order and count pinned so a future publisher cannot be cleared at
+    # only one lifecycle boundary.
+    cleared = function_body("void dt_snapshot_clear_all(")
+    if not cleared:
+        errors.append("dt_snapshot_clear_all definition missing")
+    else:
+        require_order(
+            cleared,
+            ("dt_portrait_publish", "dt_minimap_publish",
+             "dt_minimap_panel_publish", "dt_beacon_publish",
+             "dt_command_publish", "dt_grid_publish",
+             "dt_inventory_publish", "dt_hero_publish"),
+            "snapshot clear all")
+    if dt.count("dt_snapshot_clear_all();") != 2:
+        errors.append("start/reset do not share the snapshot clear")
+
     # Phase 2 grid ownership.  DOWN arms one pointer and resolves target or
     # subgroup once; MOVE switches only after crossing a cell; UP re-tests
     # only a possible tap and always releases the grid state.
-    grid = function_body("static int dt_grid_pointer(")
+    grid = function_body("int dt_grid_pointer(")
     if not grid:
         errors.append("dt_grid_pointer definition missing")
     else:
@@ -4894,7 +5055,7 @@ def test_direct_touch_wiring() -> int:
     # Phase 2/3 long tap: the deadline owns the single resolve and decision.
     # The release adapter validates the cached context and passes a plan to
     # the shared executor; neither path may pick, resolve or re-decide.
-    deadline = function_body("static DtLongDecision dt_long_tap_select_ready(")
+    deadline = function_body("DtLongDecision dt_long_tap_select_ready(")
     if not deadline:
         errors.append("dt_long_tap_select_ready definition missing")
     else:
@@ -4912,18 +5073,38 @@ def test_direct_touch_wiring() -> int:
             errors.append("long tap executes before the release")
         if "dt_smart_order_at(" in deadline:
             errors.append("long tap bypasses the plan executor")
-    executor = function_body("static DtOrderResult dt_execute_plan(")
+    executor = function_body("DtOrderResult dt_execute_plan(")
     if not executor:
         errors.append("dt_execute_plan definition missing")
     else:
         for token in ("plan->action", "plan->target", "dt_cached_unit_order(",
-                      "dt_order_ground(", "dt_native_right_fallback(",
+                      "dt_native_right_fallback(",
                       "dt_order_attack_point(", "dt_attack_selection_allowed(",
                       "DT_ORDER_ATTACK_MOVE", "WC3_DT_CACHED_GHOST"):
             if token not in executor:
                 errors.append(f"plan executor missing: {token}")
         if "hle_android_key_event_synthetic(" in executor:
             errors.append("plan executor still synthesizes a key")
+        # The terrain smart-order leg is its own helper because it needs one
+        # execution-time right pick.  The executor must call it, and the
+        # helper must keep both native legs.
+        terrain_smart = function_body(
+            "static DtOrderResult dt_execute_terrain_smart(")
+        if not terrain_smart:
+            errors.append("terrain smart-order helper missing")
+        else:
+            for token in ("dt_order_ground(",
+                          "dt_native_right_fallback(",
+                          "DT_ORDER_GROUND", "DT_ORDER_NONE"):
+                if token not in terrain_smart:
+                    errors.append(
+                        f"terrain smart-order helper missing: {token}")
+            if ("dt_order_ground(c, ctx, plan->target.wx, "
+                    "plan->target.wy)") not in terrain_smart:
+                errors.append(
+                    "terrain smart-order helper lost the plan target")
+        if "dt_execute_terrain_smart(" not in executor:
+            errors.append("plan executor lost the terrain smart-order leg")
         cached_unit = function_body(
             "static DtOrderResult dt_cached_unit_order(")
         if not cached_unit:
@@ -4951,7 +5132,7 @@ def test_direct_touch_wiring() -> int:
         errors.append("cached executor adapter must not rebuild the plan")
     if "static DtOrderResult dt_long_tap_at(" in dt:
         errors.append("old re-resolving long-tap path is still present")
-    release = function_body("static void dt_field_select_end(")
+    release = function_body("void dt_field_select_end(")
     if not release:
         errors.append("deferred release path missing")
     else:
@@ -4984,7 +5165,7 @@ def test_direct_touch_wiring() -> int:
         errors.append("dispatch does not pass the pump state to tap release")
     if dt.count("static Wc3DtFieldTarget dt_field_target_from_kind(") != 1:
         errors.append("target-kind mapping must have one definition")
-    if dt.count("static DtOrderResult dt_execute_plan(") != 1:
+    if dt.count("DtOrderResult dt_execute_plan(") != 1:
         errors.append("plan executor must have one definition")
     if "dt_plan_allowed(c, ctx, plan)" not in executor:
         errors.append("plan executor lost its world-order guard")
@@ -4993,7 +5174,7 @@ def test_direct_touch_wiring() -> int:
     # long tap resolves and decides once at the deadline.  Both share the
     # resolver and the plan executor, but only the tap executes directly.
     for marker in ("static void dt_tap(",
-                   "static DtLongDecision dt_long_tap_select_ready("):
+                   "DtLongDecision dt_long_tap_select_ready("):
         body = function_body(marker)
         if not body:
             errors.append(f"gesture entry point missing: {marker}")
@@ -5012,12 +5193,29 @@ def test_direct_touch_wiring() -> int:
                 errors.append(f"tap re-resolves before execution: {forbidden}")
     if "static DtOrderResult dt_smart_order_at(" in dt:
         errors.append("old second-pick tap executor is still present")
-    if dt.count("dt_pick_at_execute(c, ctx, &at)") != 1:
+    # The resolver owns the one left-button pick.  The terrain smart-order
+    # helper has a separate right pick, so this check stays on the exact
+    # left-button call rather than every pick invocation.
+    left_pick = "dt_pick_at_execute(c, ctx, &at, 1u)"
+    resolver = function_body("DtPickAtStatus dt_resolve_target_at(")
+    if not resolver:
+        errors.append("target resolver missing")
+    elif left_pick not in resolver:
+        errors.append("left pick resolver lost its left-button pick")
+    if dt.count(left_pick) != 1:
         errors.append("left pick must have one call site in the resolver")
     decide = function_body("static Wc3DtDecision dt_smart_decide(")
     if not decide:
         errors.append("dt_smart_decide definition missing")
     else:
+        source_gate = decide.find("wc3_dt_rally_to_gold_mine_source_ok(")
+        townhall = decide.find("dt_unit_is_townhall(")
+        gold_call = decide.find("dt_unit_has_gold_mine(")
+        if (min(source_gate, townhall, gold_call) < 0 or
+                not (source_gate < townhall < gold_call)):
+            errors.append(
+                "gold-mine ability classifier is not behind the Town Hall "
+                "source gate")
         if "dt_selection_nonempty(" in decide:
             errors.append("dt_smart_decide re-reads the selection count")
         probe_pos = decide.find("dt_native_target_snapshot(")
@@ -5044,7 +5242,7 @@ def test_direct_touch_wiring() -> int:
                     f"dt_smart_decide uses target ownership/health: {forbidden}")
         if "wc3_dt_gesture_decision(" not in decide:
             errors.append("dt_smart_decide lost the one pure gesture decision")
-    decide_target = function_body("static Wc3DtDecision dt_decide_target(")
+    decide_target = function_body("Wc3DtDecision dt_decide_target(")
     if not decide_target:
         errors.append("dt_decide_target definition missing")
     else:
@@ -5150,9 +5348,9 @@ def test_direct_touch_wiring() -> int:
                       "answer", "object"):
             if re.search(r"\b" + field + r"\b", context.group(1)):
                 errors.append(f"gesture context leaks stale field: {field}")
-    if "static void dt_field_deferred_clear(CPU *c)" not in dt:
+    if "void dt_field_deferred_clear(CPU *c)" not in dt:
         errors.append("deferred release does not take a CPU for ref release")
-    snapshot = function_body("static int dt_selection_snapshot(")
+    snapshot = function_body("int dt_selection_snapshot(")
     if not snapshot:
         errors.append("selection snapshot definition missing")
     else:
@@ -5186,8 +5384,8 @@ def test_direct_touch_wiring() -> int:
 
     # Phase 2/3 portrait: the published holder is used for follow; the CUnit
     # is resolved separately for position/target mode.
-    portrait = function_body("static int dt_portrait_lookup(")
-    follow = function_body("static void dt_portrait_follow_start(")
+    portrait = function_body("int dt_portrait_lookup(")
+    follow = function_body("void dt_portrait_follow_start(")
     if not portrait or not follow:
         errors.append("portrait lookup/follow missing")
     else:
@@ -5236,8 +5434,8 @@ def test_direct_touch_wiring() -> int:
 
     # Boundary semantics stay explicit: the field is inclusive, the HUD
     # rectangles are half-open.
-    field = function_body("static int dt_field_contains(")
-    hud = function_body("static int dt_field_hud_contains(")
+    field = function_body("int dt_field_contains(")
+    hud = function_body("int dt_field_hud_contains(")
     if "wc3_dt_rect_contains_inclusive" not in field:
         errors.append("field rectangle does not use the inclusive helper")
     if "wc3_dt_point_in_rect" not in hud:
@@ -5276,6 +5474,33 @@ def test_direct_touch_wiring() -> int:
     if "dt_add_beacon(" not in minimap_place:
         errors.append("minimap beacon does not use dt_add_beacon")
 
+    # The field unit owns the selection/target/deferred state.  The core may
+    # call its entry points and query ownership, but must not reach into the
+    # state or read the native-button globals from the field unit.
+    core_file = strip_comments(
+        (ROOT / "runtime" / "hle" / "android" / "direct_touch"
+         / "hle_direct_touch.c").read_text(encoding="utf-8", errors="replace")
+        .replace("\r\n", "\n"))
+    field_file = strip_comments(
+        (ROOT / "runtime" / "hle" / "android" / "direct_touch"
+         / "hle_direct_touch_field.c").read_text(
+             encoding="utf-8", errors="replace").replace("\r\n", "\n"))
+    if "g_field_drag" in core_file:
+        errors.append("field gesture state leaked into the routing core")
+    if "g_field_drag" not in field_file:
+        errors.append("field gesture state missing from the field unit")
+    for name in ("dt_field_select_begin", "dt_field_select_drag_begin",
+                 "dt_field_select_move", "dt_field_select_end",
+                 "dt_field_target_gesture_begin",
+                 "dt_field_target_gesture_move",
+                 "dt_field_target_gesture_end", "dt_field_reset"):
+        if f"void {name}(" not in field_file:
+            errors.append(f"field entry point missing: {name}")
+    if "dt_field_target_gesture_active()" not in core_file:
+        errors.append("core does not query the field target gesture owner")
+    if "g_native_down" in field_file or "g_native_release.left" in field_file:
+        errors.append("field unit reads native button state directly")
+
     if errors:
         for line in errors:
             print(f"direct-touch-wiring: {line}", file=sys.stderr)
@@ -5287,9 +5512,8 @@ def test_direct_touch_wiring() -> int:
 def test_inventory_gesture() -> int:
     """T0: inventory gate and release stay on the exact native click path."""
     errors: list[str] = []
-    hle = (ROOT / "runtime/hle/android/hle_direct_touch.c").read_text(
-        encoding="utf-8", errors="replace").replace("\r\n", "\n")
-    hle_h = (ROOT / "runtime/hle/android/hle_direct_touch.h").read_text(
+    hle = read_dt_executor()
+    hle_h = (ROOT / "runtime/hle/android/direct_touch/hle_direct_touch.h").read_text(
         encoding="utf-8", errors="replace").replace("\r\n", "\n")
     controls = (ROOT / "runtime/platform/android/controls/controls.c").read_text(
         encoding="utf-8", errors="replace").replace("\r\n", "\n")
@@ -5302,7 +5526,7 @@ def test_inventory_gesture() -> int:
     if hle.count("dt_snapshot_all(") < 4:
         errors.append("inventory snapshot is not published from idle/service/final")
     else:
-        snapshot = hle.split("static void dt_snapshot_all(", 1)
+        snapshot = hle.split("void dt_snapshot_all(", 1)
         snapshot_body = snapshot[1].split("\n}\n", 1)[0] if len(snapshot) == 2 else ""
         if "dt_inventory_snapshot(" not in snapshot_body:
             errors.append("snapshot_all does not publish the inventory rect")
@@ -5313,7 +5537,7 @@ def test_inventory_gesture() -> int:
     if "dt_inventory_publish(0.0f, 0.0f, 0.0f, 0.0f);" not in hle:
         errors.append("inventory snapshot is not cleared")
 
-    finish = hle.split("static void dt_inventory_finish(", 1)
+    finish = hle.split("void dt_inventory_finish(", 1)
     if len(finish) != 2:
         errors.append("inventory finish missing")
     else:
@@ -5325,7 +5549,7 @@ def test_inventory_gesture() -> int:
         if "dt_inventory_hud_contains(" not in body:
             errors.append("inventory finish has no HUD exclusion")
 
-    hud = hle.split("static int dt_inventory_hud_contains(", 1)
+    hud = hle.split("int dt_inventory_hud_contains(", 1)
     if len(hud) != 2:
         errors.append("inventory HUD exclusion missing")
     else:
@@ -5339,7 +5563,7 @@ def test_inventory_gesture() -> int:
             if name in block:
                 errors.append(f"inventory HUD exclusion reads raw snapshot {name}")
 
-    pointer = hle.split("static int dt_inventory_pointer(", 1)
+    pointer = hle.split("int dt_inventory_pointer(", 1)
     if len(pointer) != 2:
         errors.append("inventory pointer handler missing")
     else:
@@ -5378,9 +5602,8 @@ def test_inventory_gesture() -> int:
 def test_hero_target() -> int:
     """T0: hero-bar slots are gated natively and target through 0x50065."""
     errors: list[str] = []
-    hle = (ROOT / "runtime/hle/android/hle_direct_touch.c").read_text(
-        encoding="utf-8", errors="replace").replace("\r\n", "\n")
-    hle_h = (ROOT / "runtime/hle/android/hle_direct_touch.h").read_text(
+    hle = read_dt_executor()
+    hle_h = (ROOT / "runtime/hle/android/direct_touch/hle_direct_touch.h").read_text(
         encoding="utf-8", errors="replace").replace("\r\n", "\n")
     controls = (ROOT / "runtime/platform/android/controls/controls.c").read_text(
         encoding="utf-8", errors="replace").replace("\r\n", "\n")
@@ -5389,7 +5612,7 @@ def test_hero_target() -> int:
     host = (ROOT / "apps/android_gameactivity/src/main/cpp/host_shell.c").read_text(
         encoding="utf-8", errors="replace").replace("\r\n", "\n")
 
-    snapshot = hle.split("static void dt_snapshot_all(", 1)
+    snapshot = hle.split("void dt_snapshot_all(", 1)
     snapshot_body = snapshot[1].split("\n}\n", 1)[0] if len(snapshot) == 2 else ""
     if "dt_hero_snapshot(" not in snapshot_body:
         errors.append("snapshot_all does not publish the hero-bar rect")
@@ -5414,7 +5637,7 @@ def test_hero_target() -> int:
         if "DT_HERO_SLOT_VISIBLE" not in block:
             errors.append("hero hit-test ignores the slot visibility flag")
 
-    pointer = hle.split("static int dt_hero_pointer(", 1)
+    pointer = hle.split("int dt_hero_pointer(", 1)
     if len(pointer) != 2:
         errors.append("hero pointer handler missing")
     else:
@@ -5490,8 +5713,7 @@ def test_group_chord() -> int:
     if "#define SEL_STRUCT_CAP 40u" not in selection:
         errors.append("selection profile no longer has a 40-unit structural cap")
 
-    hle = (ROOT / "runtime/hle/android/hle_direct_touch.c").read_text(
-        encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    hle = read_dt_executor()
     if "#define DT_GROUP_SET_MAX     40u" not in hle:
         errors.append("group merge still uses the original 12-unit cap")
     merge = hle.split("static void dt_group_merge_set(", 1)
@@ -5675,6 +5897,8 @@ TESTS = {
     "platform_headless": test_platform_headless,
     "guest_memory": test_guest_memory,
     "hle_guest_mem": test_hle_guest_mem,
+    "pe_dynamic": test_pe_dynamic,
+    "guest_image": test_guest_image,
     "dxvk_movemask": test_dxvk_movemask,
     "window_settle": test_window_settle,
     "dsound_hle": test_dsound_hle,

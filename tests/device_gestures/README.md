@@ -2,7 +2,7 @@
 
 This directory holds the scenario manifests for the tap/long-tap action
 contract.  The action table itself is pure C in
-`runtime/hle/android/hle_direct_touch_smart_order.h`.  The contract test is
+`runtime/hle/android/direct_touch/hle_direct_touch_smart_order.h`.  The contract test is
 `tests/direct_touch_action_contract_test.c`; `tools/run_tests.py` exposes it as
 `direct_touch_action_contract`.
 

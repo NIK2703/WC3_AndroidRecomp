@@ -39,7 +39,8 @@
 #include "guest_host.h"
 #include "guest_memory.h"
 #include "dt_lifted_stubs.h"
-#include "../runtime/hle/android/hle_direct_touch_smart_order.h"
+#include "../runtime/hle/android/direct_touch/hle_direct_touch_camera_math.h"
+#include "../runtime/hle/android/direct_touch/hle_direct_touch_smart_order.h"
 
 /*
  * This test exercises the shipping decision path.  The capacity query is
@@ -64,15 +65,6 @@ int wc3_dt_test_execute_plan(
     CPU *c, uint32_t ui, uint32_t world, uint32_t manager, uint32_t mode,
     int action, int target_kind, uint32_t target_wx, uint32_t target_wy,
     float x, float y, uint32_t width, uint32_t height);
-float wc3_dt_test_camera_scroll_return_duration(float current, float target,
-                                                 float deg_per_raw);
-void wc3_dt_test_camera_scroll_targets(float baseline_aoa,
-                                        float baseline_rotate,
-                                        float deg_per_raw,
-                                        float total_dx_px,
-                                        float total_dy_px,
-                                        float *aoa_raw, float *rotate_raw,
-                                        int *aoa_clamped);
 
 typedef Wc3DtPriority Wc3DtSmartPriority;
 #define WC3_DT_SMART_UNKNOWN WC3_DT_PRIORITY_NONE
@@ -96,6 +88,19 @@ static void expect_near_float(const char *name, float got, float want,
     }
 }
 
+static void test_camera_scroll_targets(
+    float baseline_aoa, float baseline_rotate, float deg_per_raw,
+    float total_dx_px, float total_dy_px, float *aoa_raw, float *rotate_raw,
+    int *aoa_clamped)
+{
+    const Wc3CameraScrollTarget target = wc3_dt_camera_scroll_targets(
+        baseline_aoa, baseline_rotate, deg_per_raw, total_dx_px,
+        total_dy_px);
+    if (aoa_raw) *aoa_raw = target.aoa_raw;
+    if (rotate_raw) *rotate_raw = target.rotate_raw;
+    if (aoa_clamped) *aoa_clamped = target.aoa_clamped != 0;
+}
+
 static void test_camera_scroll_math(void)
 {
     const float deg_per_rad = 57.2957795f;
@@ -104,25 +109,25 @@ static void test_camera_scroll_math(void)
     int clamped = 0;
 
     /* The stock span is inclusive and never leaves the AoA preset range. */
-    wc3_dt_test_camera_scroll_targets(304.0f, 90.0f, 1.0f, 0.0f, 0.0f,
-                                      &aoa, &rotate, &clamped);
+    test_camera_scroll_targets(304.0f, 90.0f, 1.0f, 0.0f, 0.0f,
+                               &aoa, &rotate, &clamped);
     expect_near_float("degree baseline aoa", aoa, 304.0f, 1e-3f);
     expect_near_float("degree baseline rotate", rotate, 90.0f, 1e-3f);
     assert(!clamped);
 
-    wc3_dt_test_camera_scroll_targets(304.0f, 90.0f, 1.0f, 0.0f, -1000.0f,
-                                      &aoa, &rotate, &clamped);
+    test_camera_scroll_targets(304.0f, 90.0f, 1.0f, 0.0f, -1000.0f,
+                               &aoa, &rotate, &clamped);
     expect_near_float("aoa high clamp", aoa, 335.0f, 1e-3f);
     assert(clamped);
 
-    wc3_dt_test_camera_scroll_targets(304.0f, 90.0f, 1.0f, 0.0f, 1000.0f,
-                                      &aoa, &rotate, &clamped);
+    test_camera_scroll_targets(304.0f, 90.0f, 1.0f, 0.0f, 1000.0f,
+                               &aoa, &rotate, &clamped);
     expect_near_float("aoa low clamp", aoa, 304.0f, 1e-3f);
     assert(clamped);
 
     /* A radian field uses the same degree targets. */
     const float baseline_aoa_rad = 304.0f / deg_per_rad;
-    wc3_dt_test_camera_scroll_targets(
+    test_camera_scroll_targets(
         baseline_aoa_rad, 90.0f / deg_per_rad, deg_per_rad, 1000.0f, 0.0f,
         &aoa, &rotate, &clamped);
     expect_near_float("radian baseline aoa", aoa * deg_per_rad, 304.0f,
@@ -133,41 +138,41 @@ static void test_camera_scroll_math(void)
     assert(!clamped);
 
     /* Crossing 0/360 keeps the equivalent angle in the native range. */
-    wc3_dt_test_camera_scroll_targets(
+    test_camera_scroll_targets(
         baseline_aoa_rad, 350.0f / deg_per_rad, deg_per_rad,
         200.0f, 0.0f, &aoa, &rotate, &clamped);
     expect_near_float("rotate seam", rotate * deg_per_rad, 20.0f, 0.01f);
 
     /* A pure axis changes only its own target. */
-    wc3_dt_test_camera_scroll_targets(
+    test_camera_scroll_targets(
         baseline_aoa_rad, 90.0f / deg_per_rad, deg_per_rad,
         0.0f, -100.0f, &aoa, &rotate, &clamped);
     expect_near_float("vertical keeps rotate", rotate * deg_per_rad, 90.0f,
                       0.01f);
     expect_near_float("vertical aoa", aoa * deg_per_rad, 319.0f, 0.01f);
-    wc3_dt_test_camera_scroll_targets(
+    test_camera_scroll_targets(
         baseline_aoa_rad, 90.0f / deg_per_rad, deg_per_rad,
         100.0f, 0.0f, &aoa, &rotate, &clamped);
     expect_near_float("horizontal keeps aoa", aoa * deg_per_rad, 304.0f,
                       0.01f);
 
     expect_near_float("return min",
-                      wc3_dt_test_camera_scroll_return_duration(
+                      wc3_dt_camera_scroll_return_duration(
                           90.0f / deg_per_rad, 100.0f / deg_per_rad,
                           deg_per_rad),
                       0.12f, 1e-4f);
     expect_near_float("return nominal",
-                      wc3_dt_test_camera_scroll_return_duration(
+                      wc3_dt_camera_scroll_return_duration(
                           90.0f / deg_per_rad, 180.0f / deg_per_rad,
                           deg_per_rad),
                       0.5f, 1e-4f);
     expect_near_float("return max",
-                      wc3_dt_test_camera_scroll_return_duration(
+                      wc3_dt_camera_scroll_return_duration(
                           90.0f / deg_per_rad, 260.0f / deg_per_rad,
                           deg_per_rad),
                       0.6f, 1e-4f);
     expect_near_float("return short way",
-                      wc3_dt_test_camera_scroll_return_duration(
+                      wc3_dt_camera_scroll_return_duration(
                           350.0f / deg_per_rad, 90.0f / deg_per_rad,
                           deg_per_rad),
                       100.0f / 180.0f, 1e-4f);

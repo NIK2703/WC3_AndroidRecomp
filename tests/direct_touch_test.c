@@ -10,7 +10,7 @@
  */
 #include "direct_touch.h"
 #include "direct_touch_event.h"
-#include "hle_direct_touch_intent.h"
+#include "direct_touch/hle_direct_touch_intent.h"
 
 #include <assert.h>
 #include <math.h>

@@ -26,6 +26,7 @@
 #include "profile/convert.h"
 #include "profile/loader.h"
 #include "direct_touch.h"
+#include "direct_touch_names.h"
 #include "overlay_mode.h"
 #include "profile_mode.h"
 
@@ -164,15 +165,7 @@ static DirectOwner g_direct_owners[DIRECT_OWNER_SLOTS];
 
 #if WC3_DEBUG && WC3_DEBUG_INPUT
 static const char *direct_route_name(Wc3DirectTouchRoute route) {
-    switch (route) {
-    case WC3_DIRECT_TOUCH_ROUTE_LEGACY: return "LEGACY";
-    case WC3_DIRECT_TOUCH_ROUTE_FIELD: return "FIELD";
-    case WC3_DIRECT_TOUCH_ROUTE_NATIVE: return "NATIVE";
-    case WC3_DIRECT_TOUCH_ROUTE_PORTRAIT: return "PORTRAIT";
-    case WC3_DIRECT_TOUCH_ROUTE_MINIMAP: return "MINIMAP";
-    case WC3_DIRECT_TOUCH_ROUTE_MENU: return "MENU";
-    default: return "?";
-    }
+    return wc3_dt_route_name((uint32_t)route);
 }
 
 static const char *direct_owner_name(int owner) {

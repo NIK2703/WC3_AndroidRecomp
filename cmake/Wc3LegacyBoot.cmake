@@ -375,8 +375,20 @@ set_target_properties(wc3_hle_modules PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_library(wc3_hle_android STATIC
     "${WC3_ROOT}/runtime/hle/android/boot_probe.c"
     "${WC3_ROOT}/runtime/hle/android/hle_android.c"
-    "${WC3_ROOT}/runtime/hle/android/hle_direct_touch.c"
+    "${WC3_ROOT}/runtime/hle/android/direct_touch/hle_direct_touch.c"
+    "${WC3_ROOT}/runtime/hle/android/direct_touch/hle_direct_touch_camera_pan.c"
+    "${WC3_ROOT}/runtime/hle/android/direct_touch/hle_direct_touch_camera_scroll.c"
+    "${WC3_ROOT}/runtime/hle/android/direct_touch/hle_direct_touch_grid.c"
+    "${WC3_ROOT}/runtime/hle/android/direct_touch/hle_direct_touch_hero.c"
+    "${WC3_ROOT}/runtime/hle/android/direct_touch/hle_direct_touch_inventory.c"
+    "${WC3_ROOT}/runtime/hle/android/direct_touch/hle_direct_touch_command.c"
+    "${WC3_ROOT}/runtime/hle/android/direct_touch/hle_direct_touch_portrait.c"
+    "${WC3_ROOT}/runtime/hle/android/direct_touch/hle_direct_touch_field.c"
+    "${WC3_ROOT}/runtime/hle/android/direct_touch/hle_direct_touch_minimap.c"
+    "${WC3_ROOT}/runtime/hle/android/direct_touch/hle_direct_touch_rects.c"
+    "${WC3_ROOT}/runtime/hle/android/direct_touch/hle_direct_touch_trace.c"
     "${WC3_ROOT}/runtime/hle/android/pe32.c"
+    "${WC3_ROOT}/runtime/hle/android/guest_image.c"
     "${WC3_ROOT}/runtime/hle/android/guest_mem.c"
     "${WC3_ROOT}/runtime/hle/android/hle_cursor127.c"
     "${WC3_ROOT}/runtime/hle/android/hle_widescreen127.c"
@@ -387,7 +399,9 @@ target_include_directories(wc3_hle_android PRIVATE
     "${WC3_ROOT}/runtime/cpu"
     "${WC3_ROOT}/runtime/guest"
     "${WC3_ROOT}/runtime/platform")
-target_link_libraries(wc3_hle_android PUBLIC wc3_platform)
+# guest_image.c publishes a dynamic image to both guest validators; the
+# legacy HLE arena validator lives in this archive, the newer one in wc3_guest.
+target_link_libraries(wc3_hle_android PUBLIC wc3_platform wc3_guest)
 target_compile_definitions(wc3_hle_android PRIVATE
     GVA_DELTA=0
     WC3_FLAGS_FAST_PF_AF=${WC3_FLAGS_FAST_PF_AF_DEFINE}

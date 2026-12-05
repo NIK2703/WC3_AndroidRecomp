@@ -22,7 +22,7 @@
 
 #include "dt_lifted_fixture.h"
 #include "dt_lifted_stubs.h"
-#include "../runtime/hle/android/hle_direct_touch_smart_order.h"
+#include "../runtime/hle/android/direct_touch/hle_direct_touch_smart_order.h"
 
 typedef struct {
     uint32_t target;
