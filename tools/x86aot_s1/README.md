@@ -57,15 +57,19 @@ build without rebuilding anything:
 python tools/x86aot_s1/object_link_smoke.py `
   --emitter <x86-tree>/build/ci_local/src/x86aot_s1emit.exe `
   --helper-object <x86-tree>/build/object_link_smoke_module_2026-12-06_132352/segment_adjust.o `
-  --work-dir build/x86aot_s1_object_link_smoke_prebuilt_2026-12-06
+  --emitter-manifest `
+  --work-dir build/x86aot_s1_object_link_smoke_e2e_2026-12-06
 ```
 
 `--helper-object` validates the helper as an AArch64 ET_REL with a single
 executable `.text` before linking. `--emitter-manifest` requires an emitter
 built with `--manifest-out`; the rebuilt emitter from the x86 tree supports it,
 and the eight-fixture run passed with the emitter sidecar matching the
-object-derived manifest byte for byte. The Python self-tests above do not use
-Unicorn or execute guest code.
+object-derived manifest byte for byte. The same run publishes the generated
+`module_config.json` into a temporary cache root and validates the cache scan,
+entry candidate and host/guest lookups. Evidence:
+`build/x86aot_s1_object_link_smoke_e2e_2026-12-06.log`. The Python self-tests
+above do not use Unicorn or execute guest code.
 
 ## Module ELF verification
 
