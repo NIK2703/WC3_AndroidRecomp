@@ -20,8 +20,8 @@ objects, extracts the program prefix of `.text`, and checks:
 
 With `--emitter-manifest`, the emitter must also write its schema-1
 `--manifest-out` sidecar; the script requires it to equal the manifest built
-from the object before linking.  The canonical emitter binary predates that
-option, so this mode is for the next rebuild.
+from the object before linking.  The emitter must be built from a source
+revision that supports `--manifest-out`.
 
 This is development tooling, not a product build.
 """
@@ -1199,7 +1199,7 @@ def main() -> int:
         "--emitter-manifest",
         action="store_true",
         help="require the emitter's --manifest-out sidecar "
-             "(needs a rebuilt emitter)",
+             "(requires an emitter built with --manifest-out)",
     )
     args = parser.parse_args()
 

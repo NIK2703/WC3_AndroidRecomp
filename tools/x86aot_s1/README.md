@@ -61,10 +61,11 @@ python tools/x86aot_s1/object_link_smoke.py `
 ```
 
 `--helper-object` validates the helper as an AArch64 ET_REL with a single
-executable `.text` before linking. `--emitter-manifest` still requires a
-rebuilt emitter with `--manifest-out`; the current canonical emitter binary
-predates that option. The Python self-tests above do not use Unicorn or execute
-guest code.
+executable `.text` before linking. `--emitter-manifest` requires an emitter
+built with `--manifest-out`; the rebuilt emitter from the x86 tree supports it,
+and the eight-fixture run passed with the emitter sidecar matching the
+object-derived manifest byte for byte. The Python self-tests above do not use
+Unicorn or execute guest code.
 
 ## Module ELF verification
 
