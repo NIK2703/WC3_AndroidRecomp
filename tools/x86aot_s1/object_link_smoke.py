@@ -16,7 +16,9 @@ objects, extracts the program prefix of `.text`, and checks:
   * the object has exactly the expected 4-byte-aligned `R_AARCH64_CALL26`
     records, with the expected symbols and the same offsets as the raw
     external `bl` sites;
-  * the linked ELF has no unresolved `R_AARCH64_*` relocations.
+  * the linked ELF has no unresolved `R_AARCH64_*` relocations;
+  * publishing the generated `module_config.json` produces a validated cache
+    entry whose entry candidate and pc-map lookups agree with the manifest.
 
 With `--emitter-manifest`, the emitter must also write its schema-1
 `--manifest-out` sidecar; the script requires it to equal the manifest built
@@ -44,6 +46,7 @@ sys.dont_write_bytecode = True
 
 import bin_out_resolve_diff as raw_smoke  # noqa: E402
 import link_manifest as link_driver  # noqa: E402
+import module_cache as cache_codec  # noqa: E402
 import module_link as module_assembler  # noqa: E402
 import module_manifest as module_codec  # noqa: E402
 import unit_object as unit_codec  # noqa: E402
@@ -1153,6 +1156,44 @@ def check_module_manifest(
         module=module,
         pcmap=work / "pcmap.bin",
         guest_elf=guest,
+    )
+
+    cache_root = Path(tempfile.mkdtemp(prefix="cache_e2e_", dir=work))
+    cached = cache_codec.publish(config_path, cache_root)
+    require(cached.manifest == assembled.manifest, "cache manifest mismatch")
+    require(cached.module_bytes == module.read_bytes(), "cache module mismatch")
+    require(len(cached.index) == len(assembled.manifest.units), "cache unit count")
+    require(
+        cached.complete.entry_unit_key == assembled.entry_unit.unit.unit_key,
+        "cache entry unit mismatch",
+    )
+    scan = cache_codec.scan_cache_root(cache_root)
+    require(
+        len(scan.caches) == 1 and not scan.skipped,
+        "cache root scan",
+    )
+    candidates = cache_codec.entry_candidates(
+        cached, unit_key=cached.complete.entry_unit_key
+    )
+    require(len(candidates) == 1, "cache entry candidate count")
+    host = cache_codec.lookup_host_pc(cached, candidates[0])
+    require(
+        host is not None
+        and host.guest_pc == cached.manifest.guest.entry_off,
+        "cache entry host lookup",
+    )
+    guest_hits = cache_codec.lookup_guest_pc(
+        cached,
+        cached.manifest.guest.entry_off,
+        unit_key=cached.complete.entry_unit_key,
+    )
+    require(
+        len(guest_hits) == 1 and guest_hits[0].host_start == candidates[0],
+        "cache entry guest lookup",
+    )
+    print(
+        f"PASS: cache publish: {len(cached.index)} units, "
+        f"{len(cached.text_bytes)} text bytes, entry host {candidates[0]:#x}"
     )
 
     bad_report = json.loads(report.read_text(encoding="utf-8"))
