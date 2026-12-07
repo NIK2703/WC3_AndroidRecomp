@@ -116,13 +116,21 @@ licensed image and are not committed.
 
 `tools/android/gen_a64_slice.py` runs the generator, assembles the `.s`,
 compiles the table with the product compiler and writes a CMake fragment.
-`cmake/Wc3X86Aot.cmake` consumes
+`tools/android/build_app_a64_slice.ps1` is the opt-in product wrapper: it
+runs the helper, copies the host emitter to a space-free path (because
+`build_app.ps1` splits `-CMakeArgs` on whitespace), and forwards the three
+definitions through the existing `-CMakeArgs`. It does not modify
+`build_app.ps1`; `-GenerateOnly` stops after the objects and `-DryRun` prints
+the commands. `cmake/Wc3X86Aot.cmake` consumes
 `-DWC3_A64_SLICE_OBJECTS=<obj1>;<obj2>` and links the two objects directly
 into `wc3gameactivity` (or `wc3_headless` when that target exists); without
-the variable the product link graph is unchanged. The product build script
-still has to call the helper and pass the variable; the T1 path assembles
-the same files manually. The hook was checked in a host-only CMake project:
-both objects appeared on the `wc3gameactivity` link line, and
+the variable the product link graph is unchanged. The T1 path assembles the
+same files manually.
+
+The hook and the wrapper were checked with the real NDK 29.0.14206865
+(minSdk 26): the helper produced two `elf64-littleaarch64` objects with
+`L_0040C050`, `L_0040C240` and `wc3_a64_slice_install`; an NDK CMake
+configure put both objects on the `wc3gameactivity` link line, and
 `WC3_WITH_X86AOT=OFF` plus a missing object each failed closed.
 
 Two integration rules follow from the weak/strong pair. Link the generated
