@@ -176,6 +176,22 @@ int wc3_a64_dispatch_set_entries(const Wc3A64Entry *entries, size_t count);
  * guest execution must not continue.  The bridge does not modify eip; the
  * caller owns eip and the next dispatch step. */
 int wc3_a64_try_dispatch(Wc3A64Context *ctx, uint32_t target);
+
+/* Per-host-thread context for the product dispatcher.  Guest threads are
+ * host threads (GUEST_THREAD_MAX is one pthread each), so the C core owns one
+ * context per host thread and never shares it.  The context is created on the
+ * first A64 dispatch; a NULL CPU fails closed.  The RNG stream is per thread,
+ * matching the hidden thread state in Wc3A64ThreadState. */
+Wc3A64Context *wc3_a64_context_for(CPU *cpu);
+
+/* True if the immutable table has this VA.  Allocates nothing, so a build
+ * without a generated slice never creates a context. */
+int wc3_a64_dispatch_contains(uint32_t target);
+
+/* Generated <slice>_table.c provides the strong definition and installs the
+ * table at bootstrap.  The weak default keeps a build without an A64 slice
+ * inert; a negative install result is a configuration error. */
+int wc3_a64_slice_install(void);
 #endif
 
 #endif /* WC3_A64_BRIDGE_H */

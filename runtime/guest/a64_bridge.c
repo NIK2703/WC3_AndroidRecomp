@@ -75,6 +75,43 @@ static const Wc3A64Entry *dispatch_lookup(uint32_t va)
     return NULL;
 }
 
+/* One hidden-state context per host thread.  Guest threads are real host
+ * threads, so this is the same ownership the CPU and dispatcher already have;
+ * no lock is taken and no other thread can observe the block.  The context is
+ * initialised on the first A64 dispatch and reused for the thread lifetime,
+ * which keeps tsc/rng/selector continuity across A64 calls. */
+static _Thread_local Wc3A64Context g_a64_dispatch_ctx;
+static _Thread_local unsigned char g_a64_dispatch_ctx_ready;
+
+Wc3A64Context *wc3_a64_context_for(CPU *cpu)
+{
+    if (cpu == NULL) {
+        return NULL;
+    }
+    if (!g_a64_dispatch_ctx_ready) {
+        wc3_a64_context_init(&g_a64_dispatch_ctx, cpu,
+                             0x9E3779B97F4A7C15ull);
+        g_a64_dispatch_ctx_ready = 1u;
+    } else {
+        /* A host thread can run a copied CPU (parallel_raycast workers), so
+         * bind the persistent context to the CPU that is dispatching now. */
+        g_a64_dispatch_ctx.cpu = cpu;
+    }
+    return &g_a64_dispatch_ctx;
+}
+
+int wc3_a64_dispatch_contains(uint32_t target)
+{
+    return dispatch_lookup(target) != NULL;
+}
+
+/* The generated <slice>_table.c supplies the strong definition.  A build with
+ * no slice links this one and stays on the C corpus path. */
+__attribute__((weak)) int wc3_a64_slice_install(void)
+{
+    return 0;
+}
+
 int wc3_a64_try_dispatch(Wc3A64Context *ctx, uint32_t target)
 {
     if (ctx == NULL || ctx->cpu == NULL) {
