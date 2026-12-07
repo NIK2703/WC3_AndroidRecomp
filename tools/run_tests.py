@@ -810,6 +810,13 @@ def test_atomic_lift() -> int:
     return run(args)
 
 
+def test_a64_slice_table() -> int:
+    """M2: the slice-table generator self-test (VA:SIZE, symbols, guards)."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "x86aot_s1" / "slice_table.py"),
+                "--self-test"])
+
+
 def test_posix_shim() -> int:
     """BP-8.3: every compiled tool source builds in the POSIX branch.
 
@@ -6065,6 +6072,7 @@ TESTS = {
     "vulkan_driver_package": test_vulkan_driver_package,
     "kernel32_file": test_kernel32_file,
     "atomic_lift": test_atomic_lift,
+    "a64_slice_table": test_a64_slice_table,
     "posix_shim": test_posix_shim,
     "dispatch": test_dispatch,
     "imports": test_imports,
