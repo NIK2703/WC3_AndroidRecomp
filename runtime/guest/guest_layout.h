@@ -50,12 +50,27 @@
 #define GUEST_HLE_STRIDE    0x00000010u
 #define GUEST_HLE_MAX       65536u
 
+/* ADR-041: one 4 KiB page for the host-entry pointer, immediately after the
+ * used HLE thunk window and inside VA4.  The runtime maps it and publishes a
+ * single 8-byte host pointer before any guest thread starts; generated A64
+ * loads x11 from [x27 + GUEST_AOT_SLOT_BASE].  It is not a guest object and
+ * does not enter CPU or the frozen guest ABI. */
+#define GUEST_AOT_SLOT_BASE 0x7F100000u
+#define GUEST_AOT_SLOT_SIZE 0x00001000u
+
 #define GUEST_THREAD_MAX        24u
 #define GUEST_THREAD_STACK_BASE 0x31800000u
 #define GUEST_THREAD_STACK_SIZE 0x00200000u
 #define GUEST_THREAD_TEB_BASE   0x3F100000u
 
 _Static_assert((GUEST_HLE_STRIDE % 4u) == 0u, "HLE thunk stride must be aligned");
+_Static_assert(GUEST_AOT_SLOT_BASE ==
+                   GUEST_HLE_BASE + GUEST_HLE_MAX * GUEST_HLE_STRIDE,
+               "AOT slot must follow the used HLE thunk window");
+_Static_assert(GUEST_AOT_SLOT_BASE >= GUEST_VA4_BASE &&
+                   GUEST_AOT_SLOT_BASE + GUEST_AOT_SLOT_SIZE <=
+                       GUEST_VA4_BASE + GUEST_VA4_SIZE,
+               "AOT slot must be inside VA4");
 _Static_assert(GUEST_STACK_SIZE >= GUEST_THREAD_STACK_SIZE,
                "main stack must not be smaller than a worker stack");
 

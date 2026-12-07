@@ -66,6 +66,8 @@ set(WC3_X86AOT_IMPORT_ARGS
     --import-thunk-base 0x7F000000
     --import-thunk-stride 16
     --import-cleanup host
+    --host-entry-mode slot
+    --host-entry-slot 0x7F100000
     CACHE STRING "x86aot import-contract flags for this product")
 
 message(STATUS "[wc3] x86aot: enabled")
