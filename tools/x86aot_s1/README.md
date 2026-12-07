@@ -16,6 +16,7 @@ suite.
 | `module_manifest.py` | schema-1 CBOR module-manifest codec/validator and artifact hash checks |
 | `module_link.py` | development module assembler: module-relative pc-map, `PC_NONE` gaps, unit slices, canonical `manifest.cbor` |
 | `module_cache.py` | development cache publisher/validator: atomic directory, `units.idx`, `COMPLETE`, hash and pc-map checks, module text slices |
+| `slice_table.py` | import-free integer slice: text `--program`, direct-closure guards, `<name>.s`, `<name>_table.c` (`wc3_a64_slice_install`), hashed manifest |
 | `object_link_smoke.py` | eight-fixture object/link smoke; requires the x86 emitter binary and NDK, and accepts a prebuilt helper object |
 | `bin_out_resolve_diff.py` | raw `--bin-out` helper used by `object_link_smoke.py` |
 
@@ -70,6 +71,33 @@ object-derived manifest byte for byte. The same run publishes the generated
 entry candidate and host/guest lookups. Evidence:
 `build/x86aot_s1_object_link_smoke_e2e_2026-12-06.log`. The Python self-tests
 above do not use Unicorn or execute guest code.
+
+## Integer slice table
+
+`slice_table.py` is the small product-facing path for one import-free integer
+closure. It runs the text `--program` backend on the licensed `war3.exe`,
+rejects imports, the unfixed `uxtw` slot load, x87/SSE, indirect `br`/`blr`
+and direct calls outside the emitted set, then writes:
+
+* `<name>.s` - the closed A64 closure;
+* `<name>_table.c` - a strong `wc3_a64_slice_install()` table consumed by
+  `runtime/guest/a64_bridge.c` and the product dispatcher;
+* `<name>_manifest.json` - region, symbols and SHA-256 of the image, emitter,
+  closure and table.
+
+```powershell
+python tools/x86aot_s1/slice_table.py `
+  --image "<licensed>/war3.exe" --emit <x86-tree>/build/ci_local/src/x86aot_s1emit.exe `
+  --entry 0x4146B0:3 --entry 0x4146D0:0x11 `
+  --out-dir build/a64_emit/generated --name war3_pair
+```
+
+The generated table is not a module loader and does not replace the
+Unit/ModuleDesc/cache ABI above. `runtime/boot/dispatch_boot.c` installs it
+through the weak `wc3_a64_slice_install()` and runs a registered VA before
+`find_lifted()`. The `.s` and `_table.c` are build outputs of the user's
+licensed image and are not committed. Build-time wiring into CMake/Gradle is
+still open; the current T1 path assembles them with the host/Android clang.
 
 ## Module ELF verification
 

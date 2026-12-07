@@ -40,7 +40,9 @@ KIND = "x86aot-slice-table"
 INSTALL_FN = "wc3_a64_slice_install"
 GLOBAL_RE = re.compile(r"^\s*\.global\s+(L_([0-9A-Fa-f]{8}))\s*$")
 CALL_RE = re.compile(r"^\s*(bl|b|b\.[a-z]+|cbz|cbnz|tbz|tbnz)\s+(\S+)")
+INDIRECT_RE = re.compile(r"^\s*(br|blr)\s+")
 SLOT_LOAD_RE = re.compile(r"ldr\s+x11,\s*\[x27,\s*w12\]")
+NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 IMPORT_ENTRY = "wc3_a64_host_entry"
 
 
@@ -111,6 +113,11 @@ def validate_asm(asm: str, symbols: Sequence[tuple[int, str]]) -> None:
     if "x86aot_x87_enter" in asm:
         raise SliceError("the slice uses x87/SSE state (M2/ADR-042), not an integer slice")
     for line in asm.splitlines():
+        if INDIRECT_RE.match(line):
+            raise SliceError(
+                "the slice contains an indirect branch/call; only statically "
+                "closed direct calls are accepted"
+            )
         m = CALL_RE.match(line)
         if not m:
             continue
@@ -174,8 +181,12 @@ def run_slice(
     out_dir: Path,
     name: str,
 ) -> dict[str, object]:
+    if not NAME_RE.fullmatch(name):
+        raise SliceError(f"name {name!r} must match [A-Za-z0-9_.-]+")
     if not image.is_file():
         raise SliceError(f"image not found: {image}")
+    if len({entry.va for entry in entries}) != len(entries):
+        raise SliceError("duplicate --entry VA")
     lo, size = region(entries)
     out_dir.mkdir(parents=True, exist_ok=True)
     asm_path = out_dir / f"{name}.s"
@@ -199,6 +210,12 @@ def run_slice(
     symbols = collect_symbols(asm)
     if not symbols:
         raise SliceError("the emitter wrote no .global L_<VA> symbols")
+    outside = [va for va, _ in symbols if not (lo <= va < lo + size)]
+    if outside:
+        raise SliceError(
+            "emitted function(s) outside the declared region: "
+            + ", ".join(f"0x{va:08X}" for va in sorted(outside))
+        )
     requested = {entry.va for entry in entries}
     missing = requested - {va for va, _ in symbols}
     if missing:
@@ -213,7 +230,9 @@ def run_slice(
         "schema": SCHEMA,
         "kind": KIND,
         "image": image.name,
+        "image_sha256": _sha256(image),
         "emitter": Path(emitter).name,
+        "emitter_sha256": _sha256(Path(emitter)),
         "region": {"va": f"0x{lo:08X}", "size": f"0x{size:X}"},
         "entries": [entry.as_json() for entry in entries],
         "symbols": [
@@ -287,6 +306,18 @@ L_004146D0:
         checks += 1
     else:
         raise AssertionError("x87 entry should be rejected")
+
+    for bad in ("    br x8\n", "    blr x8\n"):
+        try:
+            validate_asm(asm + bad, symbols)
+        except SliceError:
+            checks += 1
+        else:
+            raise AssertionError("indirect branch/call should be rejected")
+
+    expect(NAME_RE.fullmatch("war3_pair") is not None, "name accepts a stem")
+    expect(NAME_RE.fullmatch("../war3") is None, "name rejects a path")
+    expect(NAME_RE.fullmatch("a b") is None, "name rejects a space")
 
     try:
         validate_asm(
