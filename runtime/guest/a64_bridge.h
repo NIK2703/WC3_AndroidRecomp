@@ -91,6 +91,39 @@ _Static_assert(offsetof(Wc3A64HostFrame, thunk) == 40,
 _Static_assert(sizeof(Wc3A64HostFrame) == 56,
                "A64 frame size is part of the asm wrapper layout");
 
+/* Host->guest call shell (M2).  It carries the same working copy the import
+ * wrapper sees, plus the emitted function's host address.  x27 gets
+ * guest_base and x15 gets shadow_top; zero shadow_top means the emitted code
+ * does not use the shadow stack.  The entry must return with `ret`. */
+typedef struct Wc3A64GuestCall {
+    uint64_t entry;      /* host address of the emitted A64 function */
+    uint32_t gpr[8];     /* eax, ecx, edx, ebx, esp, ebp, esi, edi */
+    uint32_t flags;      /* CF/PF/AF/DF image from w14, bits 0..3 */
+    uint32_t nzcv;       /* SF/ZF/(unused)/OF */
+    uint32_t fs_base;    /* w28 */
+    uint32_t gs_base;    /* w29 */
+    uint32_t reserved0;
+    uint64_t guest_base; /* x27: host base of guest VA 0 (0 = identity) */
+    uint64_t shadow_top; /* x15: shadow stack top, 0 if unused */
+} Wc3A64GuestCall;
+
+_Static_assert(offsetof(Wc3A64GuestCall, gpr) == 8,
+               "A64 call gpr offset moved");
+_Static_assert(offsetof(Wc3A64GuestCall, flags) == 40,
+               "A64 call flags offset moved");
+_Static_assert(offsetof(Wc3A64GuestCall, nzcv) == 44,
+               "A64 call nzcv offset moved");
+_Static_assert(offsetof(Wc3A64GuestCall, fs_base) == 48,
+               "A64 call fs_base offset moved");
+_Static_assert(offsetof(Wc3A64GuestCall, gs_base) == 52,
+               "A64 call gs_base offset moved");
+_Static_assert(offsetof(Wc3A64GuestCall, guest_base) == 64,
+               "A64 call guest_base offset moved");
+_Static_assert(offsetof(Wc3A64GuestCall, shadow_top) == 72,
+               "A64 call shadow_top offset moved");
+_Static_assert(sizeof(Wc3A64GuestCall) == 80,
+               "A64 call payload must stay 80 bytes");
+
 typedef enum Wc3A64Result {
     WC3_A64_OK = 0,
     WC3_A64_FATAL_NULL = 1,
@@ -118,6 +151,11 @@ extern void wc3_a64_host_entry(void);
 /* Publish &wc3_a64_host_entry into the ADR-041 slot page.  The page must be
  * mapped and the call must happen before the first A64 import. */
 int wc3_a64_bridge_publish_entry(void);
+
+/* Run one emitted A64 guest function with the documented working copy.
+ * Returns 0 on success and -1 on a null context/entry.  The shell does not
+ * dispatch imports itself; they go through the published host entry. */
+int wc3_a64_call_guest(Wc3A64Context *ctx, Wc3A64GuestCall *call);
 #endif
 
 #endif /* WC3_A64_BRIDGE_H */

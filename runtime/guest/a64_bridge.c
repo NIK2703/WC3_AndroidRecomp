@@ -27,6 +27,19 @@ int wc3_a64_bridge_publish_entry(void)
         (uint64_t)(uintptr_t)&wc3_a64_host_entry;
     return 0;
 }
+
+/* The trampoline is the file-scope asm in a64_host_entry.c.  That file stays
+ * header-free, so the C wrapper and its payload validation live here. */
+void wc3_a64_call_guest_asm(Wc3A64Context *ctx, Wc3A64GuestCall *call);
+
+int wc3_a64_call_guest(Wc3A64Context *ctx, Wc3A64GuestCall *call)
+{
+    if (ctx == NULL || call == NULL || call->entry == 0u) {
+        return -1;
+    }
+    wc3_a64_call_guest_asm(ctx, call);
+    return 0;
+}
 #endif
 
 void wc3_a64_context_init(Wc3A64Context *ctx, CPU *cpu, uint64_t rng_seed)
