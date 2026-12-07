@@ -1,4 +1,9 @@
-# WC3 1.27b CPU layout (runtime/cpu/cpu.h), produced by x86aot_layout_dump.
+# WC3 1.27b CPU layout, derived by hand from runtime/cpu/cpu.h for the
+# Android arm64-v8a (LP64) product.  There is no generator yet: keep this file
+# in sync with cpu.h, whose _Static_asserts pin CPU.st == 64 and CPU.xmm == 216.
+# Only the guest-visible prefix (GPR, EIP, flags, x87 slots, XMM) is listed;
+# x87 control/status words and host-only tail fields are not part of the A64
+# guest-state view.  cpu_size is the LP64 sizeof(CPU) incl. tail padding.
 # Format: field <name> <offset> <element_size> <count> <16-byte-slot>
 cpu_size 680
 align 8
