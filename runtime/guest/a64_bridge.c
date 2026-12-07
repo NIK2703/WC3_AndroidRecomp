@@ -1,0 +1,119 @@
+/*
+ * a64_bridge.c - C core of the M1 host entry (ADR-040, ADR-041).
+ *
+ * The A64 wrapper saves the guest working copy, calls this function, then
+ * reloads it.  This core is deliberately plain C: no host locks are held,
+ * no guest memory is touched, and the only call out is the registered HLE
+ * hook.  stack cleanup belongs to hle_call (kHostAll); the bridge must not
+ * adjust esp a second time.
+ */
+#include "a64_bridge.h"
+
+#include <string.h>
+
+static Wc3A64HleCall g_hle_call;
+
+void wc3_a64_bridge_set_hle_call(Wc3A64HleCall fn)
+{
+    g_hle_call = fn;
+}
+
+void wc3_a64_context_init(Wc3A64Context *ctx, CPU *cpu, uint64_t rng_seed)
+{
+    if (ctx == NULL) return;
+    /* Leave x87_reserved untouched: it is an M2 reserve, not M1 state. */
+    memset(ctx, 0, offsetof(Wc3A64Context, x87_reserved));
+    ctx->ts.tsc_step = 1000u;
+    ctx->ts.rng_state = rng_seed != 0u ? rng_seed : 0x9E3779B97F4A7C15ull;
+    ctx->ts.memory_size = 0xFFFFFFFFu;
+    ctx->cpu = cpu;
+    if (cpu == NULL) return;
+    ctx->ts.tsc = cpu->tsc;
+    ctx->ts.selector[0] = cpu->cs;
+    ctx->ts.selector[1] = cpu->ds;
+    ctx->ts.selector[2] = cpu->es;
+    ctx->ts.selector[3] = cpu->fs;
+    ctx->ts.selector[4] = cpu->gs;
+    ctx->ts.selector[5] = cpu->ss;
+    ctx->ts.fs_base = cpu->fs_base;
+    ctx->ts.gs_base = 0u;
+}
+
+static uint32_t flag_bit(uint32_t value, unsigned bit)
+{
+    return (value >> bit) & 1u;
+}
+
+uint32_t wc3_a64_bridge_enter(Wc3A64Context *ctx, Wc3A64HostFrame *frame)
+{
+    if (ctx == NULL || frame == NULL || ctx->cpu == NULL) {
+        return WC3_A64_FATAL_NULL;
+    }
+    /* w14 packs CF/PF/AF/DF in bits 0..3.  CPU has no DF field and the C
+     * corpus/HLE assume DF=0, so a set DF at the boundary is a hard failure. */
+    if (flag_bit(frame->flags, 3) != 0u) {
+        return WC3_A64_FATAL_DF;
+    }
+    if (g_hle_call == NULL) {
+        return WC3_A64_FATAL_NO_HLE;
+    }
+
+    CPU *cpu = ctx->cpu;
+
+    /* frame -> CPU (working copy to canonical state). */
+    cpu->eax = frame->gpr[0];
+    cpu->ecx = frame->gpr[1];
+    cpu->edx = frame->gpr[2];
+    cpu->ebx = frame->gpr[3];
+    cpu->esp = frame->gpr[4];
+    cpu->ebp = frame->gpr[5];
+    cpu->esi = frame->gpr[6];
+    cpu->edi = frame->gpr[7];
+    cpu->cf = flag_bit(frame->flags, 0);
+    cpu->pf = flag_bit(frame->flags, 1);
+    cpu->af = flag_bit(frame->flags, 2);
+    cpu->sf = flag_bit(frame->nzcv, 31);
+    cpu->zf = flag_bit(frame->nzcv, 30);
+    cpu->of = flag_bit(frame->nzcv, 28);
+
+    /* ctx -> CPU: tsc, selectors, fs_base. */
+    cpu->tsc = ctx->ts.tsc;
+    cpu->cs = ctx->ts.selector[0];
+    cpu->ds = ctx->ts.selector[1];
+    cpu->es = ctx->ts.selector[2];
+    cpu->fs = ctx->ts.selector[3];
+    cpu->gs = ctx->ts.selector[4];
+    cpu->ss = ctx->ts.selector[5];
+    cpu->fs_base = ctx->ts.fs_base;
+
+    /* hle_call owns eip=thunk and the kHostAll stack cleanup. */
+    g_hle_call(frame->thunk, cpu);
+
+    /* CPU -> ctx: the handler may have changed tsc, selectors or fs_base. */
+    ctx->ts.tsc = cpu->tsc;
+    ctx->ts.selector[0] = cpu->cs;
+    ctx->ts.selector[1] = cpu->ds;
+    ctx->ts.selector[2] = cpu->es;
+    ctx->ts.selector[3] = cpu->fs;
+    ctx->ts.selector[4] = cpu->gs;
+    ctx->ts.selector[5] = cpu->ss;
+    ctx->ts.fs_base = cpu->fs_base;
+
+    /* CPU -> frame.  esp comes from CPU because hle_call cleaned the frame.
+     * w28/w29 are refreshed here so the continuation cannot see an old base. */
+    frame->gpr[0] = cpu->eax;
+    frame->gpr[1] = cpu->ecx;
+    frame->gpr[2] = cpu->edx;
+    frame->gpr[3] = cpu->ebx;
+    frame->gpr[4] = cpu->esp;
+    frame->gpr[5] = cpu->ebp;
+    frame->gpr[6] = cpu->esi;
+    frame->gpr[7] = cpu->edi;
+    frame->flags = (cpu->cf & 1u) | ((cpu->pf & 1u) << 1) |
+                   ((cpu->af & 1u) << 2);
+    frame->nzcv = ((cpu->sf & 1u) << 31) | ((cpu->zf & 1u) << 30) |
+                  ((cpu->of & 1u) << 28);
+    frame->fs_base = ctx->ts.fs_base;
+    frame->gs_base = ctx->ts.gs_base;
+    return WC3_A64_OK;
+}

@@ -12,7 +12,9 @@
  * WC3_RELIFTED_CORPUS_ROOT is set.  An unknown target is fatal instead of a
  * fabricated return value.
  */
+#include "a64_bridge.h"
 #include "hle_bridge.h"
+#include "host.h"
 #include "dyn_x86.h"
 #include "direct_call.h"
 #include "convert_hle.h"
@@ -162,6 +164,10 @@ void wc3_dispatch_init(void)
      * Wc3Platform.video. */
     WC3_INSTALL_STEP(wc3_hle_ole32_install());
 #undef WC3_INSTALL_STEP
+
+    /* ADR-040/041: the A64 host entry calls the same HLE dispatcher as the
+     * C corpus.  The bridge itself keeps no HLE dependency. */
+    wc3_a64_bridge_set_hle_call(hle_call);
 
 #if WC3_DEBUG && WC3_DEBUG_HLE
     /* Ownership tracing for the registry lock: a frozen guest can show its

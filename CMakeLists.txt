@@ -927,6 +927,7 @@ if(WC3_BUILD_APP)
         message(FATAL_ERROR
             "campaign movie FFmpeg path requires the Android arm64-v8a target")
     endif()
+    "${WC3_ROOT}/runtime/guest/a64_bridge.c"
     set(WC3_FFMPEG_ROOT "${WC3_ROOT}/third_party/ffmpeg")
     foreach(_wc3_ffmpeg_lib avformat avcodec swscale avutil)
         set(_wc3_ffmpeg_archive

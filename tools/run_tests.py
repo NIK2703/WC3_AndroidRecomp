@@ -3554,6 +3554,27 @@ def test_gesture_button_swipe() -> int:
         "-std=gnu11",
         "-O2",
         "-Wall",
+def test_a64_bridge() -> int:
+    """T0: A64 host-entry C core (ADR-040/041)."""
+    cc = gcc()
+    if not cc:
+        print("a64_bridge: unavailable (no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    exe = BUILD / "a64_bridge_test.exe"
+    rc = run([
+        cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+        "-I" + str(ROOT / "runtime" / "cpu"),
+        "-I" + str(ROOT / "runtime" / "guest"),
+        str(ROOT / "runtime" / "guest" / "a64_bridge.c"),
+        str(ROOT / "tests" / "a64_bridge_test.c"),
+        "-o", str(exe),
+    ])
+    if rc != 0:
+        return rc
+    return run([str(exe)])
+
+
         "-Wextra",
         "-Wno-unused-parameter",
         "-Wno-unused-function",
@@ -5991,3 +6012,4 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+    "a64_bridge": test_a64_bridge,
