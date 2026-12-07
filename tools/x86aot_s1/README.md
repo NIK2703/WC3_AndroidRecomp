@@ -92,6 +92,22 @@ python tools/x86aot_s1/slice_table.py `
   --out-dir build/a64_emit/generated --name war3_pair
 ```
 
+A wider real closure, with a stack frame, `[ebp+8]`, `ret 4` and two
+direct calls:
+
+```powershell
+python tools/x86aot_s1/slice_table.py `
+  --image "<licensed>/war3.exe" --emit <x86-tree>/build/ci_local/src/x86aot_s1emit.exe `
+  --entry 0x40C050:0xE --entry 0x40C240:0x3E `
+  --out-dir build/a64_emit/getbyte --name war3_getbyte
+```
+
+T1 on MARBLE: `tests/a64_guest_war3_pair.c` and
+`tests/a64_guest_war3_getbyte.c` enter through `wc3_a64_call_guest`;
+`tests/a64_guest_war3_generated.c` and
+`tests/a64_guest_war3_getbyte_generated.c` install the strong table and
+run through `wc3_a64_dispatch_step`.
+
 The generated table is not a module loader and does not replace the
 Unit/ModuleDesc/cache ABI above. `runtime/boot/dispatch_boot.c` installs it
 through the weak `wc3_a64_slice_install()` and runs a registered VA before
