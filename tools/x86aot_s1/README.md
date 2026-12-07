@@ -106,8 +106,9 @@ python tools/x86aot_s1/slice_table.py `
 the manifest; the generator keeps ownership of `--image`, `--va`, `--size`,
 `--program`, `--entry`, `--out` and `--machine`. For example,
 `--emit-arg=--elide-unused-frame` runs the opt-in frame pass. On the getbyte
-slice it produced the same 193 instructions with zero changed lines, so the
-pass is neutral on that closure.
+slice it is neutral (193 instructions, zero changed lines); on the
+`0x4146D0 -> 0x4146B0` pair it removes the unused 48-byte host frame
+(55 -> 53 instructions), and both T1 entry paths stay green on MARBLE.
 
 T1 on MARBLE: `tests/a64_guest_war3_pair.c` and
 `tests/a64_guest_war3_getbyte.c` enter through `wc3_a64_call_guest`;
@@ -128,7 +129,9 @@ runs the helper, copies the host emitter to a space-free path (because
 `build_app.ps1` splits `-CMakeArgs` on whitespace), and forwards the three
 definitions through the existing `-CMakeArgs`. It does not modify
 `build_app.ps1`; `-GenerateOnly` stops after the objects and `-DryRun` prints
-the commands. `cmake/Wc3X86Aot.cmake` consumes
+the commands. `-EmitArg` forwards one emitter flag, for example
+`--elide-unused-frame`, through the helper and into the manifest.
+`cmake/Wc3X86Aot.cmake` consumes
 `-DWC3_A64_SLICE_OBJECTS=<obj1>;<obj2>` and links the two objects directly
 into `wc3gameactivity` (or `wc3_headless` when that target exists); without
 the variable the product link graph is unchanged. The T1 path assembles the

@@ -100,6 +100,10 @@ def main() -> int:
     parser.add_argument("--asmflag", action="append", default=[],
                         metavar="FLAG",
                         help="extra assembler flag; repeatable")
+    parser.add_argument("--emit-arg", action="append", default=[],
+                        metavar="ARG",
+                        help="extra x86aot_s1emit flag, e.g. "
+                             "--emit-arg=--elide-unused-frame")
     parser.add_argument("--no-compile", action="store_true",
                         help="only run the generator")
     args = parser.parse_args()
@@ -129,6 +133,8 @@ def main() -> int:
         "--out-dir", str(out_dir),
         "--name", args.name,
     ]
+    for arg in args.emit_arg:
+        generator += [f"--emit-arg={arg}"]
     for entry in args.entry:
         generator += ["--entry", entry]
     run(generator, "slice_table")
