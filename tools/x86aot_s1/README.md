@@ -112,8 +112,18 @@ The generated table is not a module loader and does not replace the
 Unit/ModuleDesc/cache ABI above. `runtime/boot/dispatch_boot.c` installs it
 through the weak `wc3_a64_slice_install()` and runs a registered VA before
 `find_lifted()`. The `.s` and `_table.c` are build outputs of the user's
-licensed image and are not committed. Build-time wiring into CMake/Gradle is
-still open; the current T1 path assembles them with the host/Android clang.
+licensed image and are not committed.
+
+`tools/android/gen_a64_slice.py` runs the generator, assembles the `.s`,
+compiles the table with the product compiler and writes a CMake fragment.
+`cmake/Wc3X86Aot.cmake` consumes
+`-DWC3_A64_SLICE_OBJECTS=<obj1>;<obj2>` and links the two objects directly
+into `wc3gameactivity` (or `wc3_headless` when that target exists); without
+the variable the product link graph is unchanged. The product build script
+still has to call the helper and pass the variable; the T1 path assembles
+the same files manually. The hook was checked in a host-only CMake project:
+both objects appeared on the `wc3gameactivity` link line, and
+`WC3_WITH_X86AOT=OFF` plus a missing object each failed closed.
 
 Two integration rules follow from the weak/strong pair. Link the generated
 table object directly into the product target: a lazy static-library member
