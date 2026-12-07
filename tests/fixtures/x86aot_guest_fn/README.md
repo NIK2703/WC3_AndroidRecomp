@@ -12,8 +12,10 @@ pop ebp; ret
 ```
 
 The harness maps the ADR-041 slot page (`0x7F100000`) and a guest stack in
-the low 4 GiB, installs a fake HLE hook, and enters the generated function
-with the documented A64 working copy (`x0` = `Wc3A64Context*`, `w19..w26`,
+the low 4 GiB, publishes the slot with `wc3_a64_bridge_publish_entry()`,
+checks that it contains `&wc3_a64_host_entry`, installs a fake HLE hook, and
+enters the generated function with the documented A64 working copy
+(`x0` = `Wc3A64Context*`, `w19..w26`,
 `w14`, NZCV, `x27` = guest base). It checks that:
 
 * import 1 sees the pushed argument and its guest return VA `0x40100B`;
