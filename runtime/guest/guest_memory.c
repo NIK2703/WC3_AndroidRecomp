@@ -18,6 +18,9 @@
 #ifndef WC3_DEBUG
 #define WC3_DEBUG 0
 #endif
+#ifndef WC3_WITH_X86AOT
+#define WC3_WITH_X86AOT 0
+#endif
 
 #define GUEST_RANGE_MAX 512u
 #define GUEST_PAGE_SHIFT 12u
@@ -128,10 +131,12 @@ static const struct {
     {GUEST_HLE_HEAP_BASE, GUEST_HLE_HEAP_SIZE},
     {GUEST_TEB_BASE, 0x00001000u},
     {GUEST_THREAD_STACK_BASE, GUEST_THREAD_MAX * GUEST_THREAD_STACK_SIZE},
+#if WC3_WITH_X86AOT
     /* ADR-041: one page for the A64 host-entry pointer.  VA4 already covers
      * the address in g_arenas, so this entry only commits the page; adding a
      * second g_arenas row would mark the page as an overlap. */
     {GUEST_AOT_SLOT_BASE, GUEST_AOT_SLOT_SIZE},
+#endif
     {GUEST_THREAD_TEB_BASE, GUEST_THREAD_MAX * 0x00001000u},
 };
 

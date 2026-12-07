@@ -20,6 +20,16 @@ option(WC3_WITH_X86AOT
     "Prepare the x86aot A64 code generator (migration M0; product unchanged)"
     OFF)
 
+# The bridge and the slot page are part of the product only when the A64
+# migration is enabled.  With OFF the existing link graph and behavior stay
+# byte-identical; the bridge sources are still compiled but nothing references
+# them, so the final .so does not change.
+if(WC3_WITH_X86AOT)
+    set(WC3_X86AOT_DEFINE 1)
+else()
+    set(WC3_X86AOT_DEFINE 0)
+endif()
+
 # The submodule mount point.  Kept as a cache path so a checkout can point at
 # a sibling working tree during development without editing the file.
 set(WC3_X86AOT_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tools/recompiler"

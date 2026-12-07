@@ -974,6 +974,7 @@ def test_platform_headless() -> int:
         "-Wall",
         "-Wextra",
         "-Werror",
+        "-DWC3_WITH_X86AOT=1",
         *include,
         str(ROOT / "runtime" / "platform" / "platform.c"),
         str(headless / "headless_mem.c"),
@@ -3577,8 +3578,6 @@ def test_gesture_button_swipe() -> int:
         "-std=gnu11",
         "-O2",
         "-Wall",
-
-
         "-Wextra",
         "-Wno-unused-parameter",
         "-Wno-unused-function",
