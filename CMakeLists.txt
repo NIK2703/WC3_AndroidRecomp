@@ -889,6 +889,8 @@ add_library(wc3_guest STATIC
     "${WC3_ROOT}/runtime/guest/a64_host_entry.c"
     "${WC3_ROOT}/runtime/guest/pe.c")
 target_include_directories(wc3_guest PUBLIC ${WC3_INCLUDES})
+target_compile_definitions(wc3_guest PUBLIC
+    WC3_WITH_X86AOT=${WC3_X86AOT_DEFINE})
 target_link_libraries(wc3_guest PUBLIC wc3_platform)
 if(WC3_PRODUCT_COMPILE_OPTIONS)
     target_compile_options(wc3_guest PRIVATE ${WC3_PRODUCT_COMPILE_OPTIONS})

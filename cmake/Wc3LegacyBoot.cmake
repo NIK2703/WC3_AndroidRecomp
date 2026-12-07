@@ -11,6 +11,10 @@ if(NOT DEFINED WC3_FLAGS_FAST_PF_AF_DEFINE)
     set(WC3_FLAGS_FAST_PF_AF_DEFINE 0)
 endif()
 
+if(NOT DEFINED WC3_X86AOT_DEFINE)
+    set(WC3_X86AOT_DEFINE 0)
+endif()
+
 if(WC3_RELIFTED_CORPUS_ROOT)
     set(_wc3_corpus_kind "relifted")
     set(_wc3_save_list_sites 2)
@@ -174,6 +178,7 @@ target_include_directories(wc3_boot PRIVATE
 target_compile_definitions(wc3_boot PRIVATE
     GVA_DELTA=0
     WC3_FLAGS_FAST_PF_AF=${WC3_FLAGS_FAST_PF_AF_DEFINE}
+    WC3_WITH_X86AOT=${WC3_X86AOT_DEFINE}
     WC3_BUILD_VARIANT=${WC3_BUILD_VARIANT})
 if(WC3_DEBUG)
     target_compile_definitions(wc3_boot PRIVATE WC3_DEBUG=1)
