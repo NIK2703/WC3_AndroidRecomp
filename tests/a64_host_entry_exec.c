@@ -13,7 +13,7 @@
  *
  * Build and run on an AArch64 Linux host (Termux is enough):
  *
- *   clang -std=c11 -O2 -Wall -Wextra -Werror \
+ *   clang -std=c11 -O2 -Wall -Wextra -Werror -pthread \
  *       -Iruntime/cpu -Iruntime/guest \
  *       runtime/guest/a64_bridge.c runtime/guest/a64_host_entry.c \
  *       runtime/cpu/guest_host.c tests/a64_host_entry_exec.c \
@@ -42,6 +42,7 @@ int main(void)
 #else
 
 #include <sys/mman.h>
+#include <pthread.h>
 
 typedef struct Wc3A64CallResult {
     uint32_t gpr[8];   /* eax, ecx, edx, ebx, esp, ebp, esi, edi */
@@ -127,18 +128,51 @@ __asm__(
         }                                                                 \
     } while (0)
 
-static int g_calls;
-static uint32_t g_seen_thunk;
-static uint32_t g_seen_gpr[8];
-static uint32_t g_seen_cf;
-static uint32_t g_seen_pf;
-static uint32_t g_seen_af;
-static uint32_t g_seen_fs_base;
-static uint64_t g_seen_tsc;
-static uint16_t g_seen_cs;
+static _Thread_local int g_calls;
+static _Thread_local uint32_t g_seen_thunk;
+static _Thread_local uint32_t g_seen_gpr[8];
+static _Thread_local uint32_t g_seen_cf;
+static _Thread_local uint32_t g_seen_pf;
+static _Thread_local uint32_t g_seen_af;
+static _Thread_local uint32_t g_seen_fs_base;
+static _Thread_local uint64_t g_seen_tsc;
+static _Thread_local uint16_t g_seen_cs;
+static _Thread_local const CPU *g_expected_cpu;
+static _Thread_local int g_wrong_cpu;
+
+static void fill_input(uint32_t in[8]);
+static void init_thread(CPU *cpu, Wc3A64Context *ctx);
+
+/* Nested entry from the HLE hook.  The nested call uses its own CPU and
+ * context, so it proves the wrapper frame and the bridge state nest. */
+static Wc3A64Context g_reentry_ctx;
+static CPU g_reentry_cpu;
+static Wc3A64CallResult g_reentry_out;
+static int g_reentry_ok;
+static int g_reentry_active;
 
 static void fake_hle(uint32_t thunk, CPU *cpu)
 {
+    if (thunk == 3u && !g_reentry_active) {
+        g_reentry_active = 1;
+        init_thread(&g_reentry_cpu, &g_reentry_ctx);
+        uint32_t rin[8];
+        fill_input(rin);
+        rin[0] = 0x30000000u;
+        rin[4] = 0x00030000u;
+        g_calls = 0;
+        wc3_test_call_wrapper(&g_reentry_ctx, 1u, rin, 0u, 0u, 0u, 0u,
+                              &g_reentry_out);
+        g_reentry_ok = (g_calls == 1) && !g_wrong_cpu &&
+                       g_reentry_out.gpr[0] == rin[0] + 1u &&
+                       g_reentry_out.gpr[4] == rin[4] + 4u;
+        g_reentry_active = 0;
+        g_expected_cpu = cpu;
+        g_wrong_cpu = 0;
+    }
+    if (g_expected_cpu != NULL && cpu != g_expected_cpu) {
+        g_wrong_cpu = 1;
+    }
     ++g_calls;
     g_seen_thunk = thunk;
     g_seen_gpr[0] = cpu->eax;
@@ -194,12 +228,15 @@ static void init_thread(CPU *cpu, Wc3A64Context *ctx)
     cpu->tsc = 0x1122334455667788ull;
     memset(ctx, 0, sizeof *ctx);
     wc3_a64_context_init(ctx, cpu, 0xABCDEF0123456789ull);
+    g_expected_cpu = cpu;
+    g_wrong_cpu = 0;
 }
 
 static int check_round_trip(const uint32_t in[8], const Wc3A64CallResult *out,
                             uint32_t esp_after, const char *where)
 {
     CHECK(g_calls == 1, "wrapper reached the HLE core once");
+    CHECK(!g_wrong_cpu, "the HLE core saw its own CPU");
     CHECK(g_seen_thunk == 1u, "w10 thunk reached the HLE core");
     for (int i = 0; i < 8; ++i) {
         CHECK(g_seen_gpr[i] == in[i], "w19..w26 reached the HLE core");
@@ -222,6 +259,44 @@ static int check_round_trip(const uint32_t in[8], const Wc3A64CallResult *out,
     CHECK(out->gs_base == 0u, "w29 stays zero");
     (void)where;
     return 0;
+}
+
+#define THREAD_ITERS 256u
+
+typedef struct Wc3A64ThreadArg {
+    CPU cpu;
+    Wc3A64Context ctx;
+    uint32_t base;
+    uint32_t done;
+    int bad;
+} Wc3A64ThreadArg;
+
+static void *thread_main(void *opaque)
+{
+    Wc3A64ThreadArg *arg = (Wc3A64ThreadArg *)opaque;
+    init_thread(&arg->cpu, &arg->ctx);
+    for (uint32_t i = 0; i < THREAD_ITERS; ++i) {
+        uint32_t in[8];
+        fill_input(in);
+        in[0] = arg->base + i;
+        in[4] = 0x00020000u + (arg->base & 0xFFFu);
+        Wc3A64CallResult out;
+        memset(&out, 0, sizeof out);
+        g_calls = 0;
+        wc3_test_call_wrapper(&arg->ctx, 1u, in, 1u, 1u << 31, 0u, 0u,
+                              &out);
+        if (g_calls != 1 || g_wrong_cpu ||
+            out.gpr[0] != in[0] + 1u || out.gpr[4] != in[4] + 4u ||
+            out.fs_base != 0x12345000u) {
+            arg->bad = 1;
+            return NULL;
+        }
+        ++arg->done;
+    }
+    if (arg->ctx.ts.tsc != 0x1122334455667788ull + 7ull * THREAD_ITERS) {
+        arg->bad = 1;
+    }
+    return NULL;
 }
 
 int main(void)
@@ -282,7 +357,48 @@ int main(void)
         return 1;
     }
 
-    printf("a64_host_entry_exec: ok\n");
+    /* Callback re-entry: the hook enters the wrapper again with its own
+     * context while the outer helper frame is live. */
+    init_thread(&cpu, &ctx);
+    fill_input(in);
+    memset(&out, 0, sizeof out);
+    g_a64_test_use_slot = 1;
+    g_reentry_ok = 0;
+    g_calls = 0;
+    wc3_test_call_wrapper(&ctx, 3u, in, 0u, 0u, 0u, 0u, &out);
+    CHECK(g_reentry_ok, "nested entry from the HLE hook succeeded");
+    CHECK(out.gpr[0] == in[0] + 1u, "outer eax after nested entry");
+    CHECK(out.gpr[4] == in[4] + 12u, "outer esp after nested entry");
+    CHECK(out.flags == (1u | (1u << 2)), "outer flags after nested entry");
+    CHECK(out.nzcv == ((1u << 30) | (1u << 28)),
+          "outer NZCV after nested entry");
+    CHECK(out.fs_base == 0x12345000u, "outer fs_base after nested entry");
+
+    /* Two guest threads: each context must stay own, with no shared CPU or
+     * thread-local HLE state.  The slot page is shared read-only. */
+    Wc3A64ThreadArg threads[2];
+    memset(threads, 0, sizeof threads);
+    threads[0].base = 0x10000000u;
+    threads[1].base = 0x20000000u;
+    pthread_t tids[2];
+    for (int i = 0; i < 2; ++i) {
+        CHECK(pthread_create(&tids[i], NULL, thread_main, &threads[i]) == 0,
+              "pthread_create");
+    }
+    for (int i = 0; i < 2; ++i) {
+        CHECK(pthread_join(tids[i], NULL) == 0, "pthread_join");
+        CHECK(!threads[i].bad, "thread kept its own CPU and context");
+        CHECK(threads[i].done == THREAD_ITERS, "thread completed every call");
+        CHECK(threads[i].ctx.cpu == &threads[i].cpu,
+              "context points at its own CPU");
+        CHECK(threads[i].ctx.ts.tsc ==
+                  0x1122334455667788ull + 7ull * THREAD_ITERS,
+              "thread tsc is its own");
+        CHECK(threads[i].cpu.tsc == threads[i].ctx.ts.tsc,
+              "thread CPU and context agree");
+    }
+
+    printf("a64_host_entry_exec: ok (wrapper, slot, 2 threads)\n");
     return 0;
 }
 
