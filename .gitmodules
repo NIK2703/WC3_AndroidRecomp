@@ -1,0 +1,3 @@
+[submodule "tools/recompiler"]
+	path = tools/recompiler
+	url = https://github.com/NIK2703/x86toARM64_static_recompiler.git
