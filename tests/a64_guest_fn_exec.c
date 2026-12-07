@@ -9,9 +9,9 @@
  * x86aot lifts it with --host-entry-mode slot and emits the machine object.
  * The harness maps the ADR-041 slot page and a guest stack in the low 4 GiB,
  * publishes the slot with wc3_a64_bridge_publish_entry(), enters the generated
- * function with the documented A64 working copy, and checks that the first
- * import sees the argument, that the continuation sees the first return value,
- * and that the second import sees the add's flags.
+ * function through wc3_a64_call_guest(), and checks that the first import sees
+ * the argument, that the continuation sees the first return value, and that the
+ * second import sees the add's flags.
  *
  * Build on an AArch64 Linux host (Termux is enough):
  *
@@ -45,62 +45,7 @@ int main(void)
 
 #include <sys/mman.h>
 
-typedef struct Wc3A64GuestResult {
-    uint32_t gpr[8];
-    uint32_t flags;
-    uint32_t nzcv;
-    uint32_t fs_base;
-    uint32_t gs_base;
-} Wc3A64GuestResult;
-
 extern void wc3_a64_guest_fn(void);
-
-void wc3_test_call_guest_fn(const Wc3A64Context *ctx, const uint32_t in[8],
-                            uint32_t flags, uint32_t nzcv, uint32_t fs_base,
-                            uint32_t gs_base, Wc3A64GuestResult *out);
-
-__asm__(
-    ".text\n"
-    ".global wc3_test_call_guest_fn\n"
-    ".type wc3_test_call_guest_fn, %function\n"
-    "wc3_test_call_guest_fn:\n"
-    "    sub sp, sp, #128\n"
-    "    stp x19, x20, [sp, #0]\n"
-    "    stp x21, x22, [sp, #16]\n"
-    "    stp x23, x24, [sp, #32]\n"
-    "    stp x25, x26, [sp, #48]\n"
-    "    stp x27, x28, [sp, #64]\n"
-    "    stp x29, x30, [sp, #80]\n"
-    "    str x6, [sp, #96]\n"
-    "    ldp w19, w20, [x1, #0]\n"
-    "    ldp w21, w22, [x1, #8]\n"
-    "    ldp w23, w24, [x1, #16]\n"
-    "    ldp w25, w26, [x1, #24]\n"
-    "    mov w14, w2\n"
-    "    msr nzcv, x3\n"
-    "    mov w28, w4\n"
-    "    mov w29, w5\n"
-    "    mov x27, xzr\n"
-    "    bl wc3_a64_guest_fn\n"
-    "    ldr x8, [sp, #96]\n"
-    "    stp w19, w20, [x8, #0]\n"
-    "    stp w21, w22, [x8, #8]\n"
-    "    stp w23, w24, [x8, #16]\n"
-    "    stp w25, w26, [x8, #24]\n"
-    "    str w14, [x8, #32]\n"
-    "    mrs x9, nzcv\n"
-    "    str w9, [x8, #36]\n"
-    "    str w28, [x8, #40]\n"
-    "    str w29, [x8, #44]\n"
-    "    ldp x19, x20, [sp, #0]\n"
-    "    ldp x21, x22, [sp, #16]\n"
-    "    ldp x23, x24, [sp, #32]\n"
-    "    ldp x25, x26, [sp, #48]\n"
-    "    ldp x27, x28, [sp, #64]\n"
-    "    ldp x29, x30, [sp, #80]\n"
-    "    add sp, sp, #128\n"
-    "    ret\n"
-    ".size wc3_test_call_guest_fn, .-wc3_test_call_guest_fn\n");
 
 #define CHECK(condition, message)                                         \
     do {                                                                  \
@@ -202,11 +147,13 @@ int main(void)
     wc3_a64_context_init(&ctx, &cpu, 0xABCDEF0123456789ull);
     wc3_a64_bridge_set_hle_call(fake_hle);
 
-    uint32_t in[8] = {0, 0, 0, 0, TEST_STACK_TOP, 0, 0, 0};
-    Wc3A64GuestResult out;
-    memset(&out, 0, sizeof out);
+    Wc3A64GuestCall call;
+    memset(&call, 0, sizeof call);
+    call.entry = (uint64_t)(uintptr_t)&wc3_a64_guest_fn;
+    call.gpr[4] = TEST_STACK_TOP;
     g_first = g_second = g_bad_thunk = 0;
-    wc3_test_call_guest_fn(&ctx, in, 0u, 0u, 0u, 0u, &out);
+    CHECK(wc3_a64_call_guest(&ctx, &call) == 0,
+          "the A64 guest-call shell ran");
 
     CHECK(!g_bad_thunk, "only the two declared imports were called");
     CHECK(g_first == 1, "the first import was called once");
@@ -225,11 +172,11 @@ int main(void)
     CHECK(g_second_sf == 0u && g_second_zf == 0u && g_second_of == 0u,
           "the add continuation exposed SF/ZF/OF");
 
-    CHECK(out.gpr[0] == 0xA0u, "eax survived the whole generated function");
-    CHECK(out.gpr[4] == TEST_STACK_TOP + 4u, "the generated ret popped the guest esp");
-    CHECK(out.gpr[5] == 0u, "pop ebp restored the entry ebp");
-    CHECK(out.flags == 0x6u, "CF/PF/AF survived the continuation");
-    CHECK(out.nzcv == 0u, "SF/ZF/OF survived the continuation");
+    CHECK(call.gpr[0] == 0xA0u, "eax survived the whole generated function");
+    CHECK(call.gpr[4] == TEST_STACK_TOP + 4u, "the generated ret popped the guest esp");
+    CHECK(call.gpr[5] == 0u, "pop ebp restored the entry ebp");
+    CHECK(call.flags == 0x6u, "CF/PF/AF survived the continuation");
+    CHECK(call.nzcv == 0u, "SF/ZF/OF survived the continuation");
 
     printf("a64_guest_fn_exec: ok (imports, continuation, generated object)\n");
     return 0;

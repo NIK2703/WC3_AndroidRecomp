@@ -3467,6 +3467,10 @@ def test_a64_host_entry() -> int:
         "restores x30": "ldr x30, [sp, #0x48]" in text or
                         "ldr x30, [sp, #72]" in text,
         "returns": " ret" in text or "\nret" in text,
+        "call shell": "wc3_a64_call_guest_asm" in text,
+        "shell loads guest base": "ldr x27, [x1, #0x40]" in text or
+                                  "ldr x27, [x1, #64]" in text,
+        "shell calls the entry": "blr x8" in text,
     }
     missing = [name for name, ok in checks.items() if not ok]
     if missing:
