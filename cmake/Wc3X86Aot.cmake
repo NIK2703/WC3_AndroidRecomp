@@ -1,0 +1,74 @@
+# Migration foundation: the x86aot recompiler as the A64 code generator.
+#
+# Normative plan: docs/MIGRATION_X86AOT.md.  Responsibility boundary: the
+# recompiler owns x86 semantics and A64 code generation; this tree owns the
+# corpus, HLE, runtime, platform, graphics and the product link.  This module
+# only *locates* the recompiler — it does not teach it anything about WC3.
+#
+# Why the driver is not built here: x86aot is a host tool (it runs on the build
+# machine), while this project configures with the Android NDK toolchain.  A
+# host binary cannot be produced from an Android configure, so the driver is
+# built in its own tree the same way tools/lift/build_tools.ps1 builds the
+# existing host tools into build/lift-tools.
+#
+# M0 scope: this module is inert by default.  With WC3_WITH_X86AOT=OFF nothing
+# is configured, nothing is linked and the product is byte-identical.  Turning
+# it ON only proves the toolchain is present and usable; wiring generated A64
+# into the product link graph is M2 (docs/MIGRATION_X86AOT.md §4).
+
+option(WC3_WITH_X86AOT
+    "Prepare the x86aot A64 code generator (migration M0; product unchanged)"
+    OFF)
+
+# The submodule mount point.  Kept as a cache path so a checkout can point at
+# a sibling working tree during development without editing the file.
+set(WC3_X86AOT_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tools/recompiler"
+    CACHE PATH "x86aot recompiler submodule root")
+
+# The host driver.  Default matches a host build inside this tree's build/
+# directory; override with -DWC3_X86AOT_DRIVER=... to reuse an existing one.
+set(WC3_X86AOT_DRIVER "${CMAKE_CURRENT_SOURCE_DIR}/build/x86aot/src/x86aot_s1emit.exe"
+    CACHE FILEPATH "x86aot host driver (x86aot_s1emit)")
+
+if(NOT WC3_WITH_X86AOT)
+    message(STATUS "[wc3] x86aot: disabled (WC3_WITH_X86AOT=OFF)")
+    return()
+endif()
+
+# Provenance: the submodule must be present and must carry the import contract
+# this migration depends on.  A missing submodule is a configuration error, not
+# a silent fallback to the C lifter: a build that claims to use x86aot while
+# silently using something else is worse than a failed configure.
+if(NOT EXISTS "${WC3_X86AOT_SOURCE_DIR}/src/backend/a64/import_abi.h")
+    message(FATAL_ERROR
+        "WC3_WITH_X86AOT=ON but the recompiler submodule is missing or "
+        "incomplete: ${WC3_X86AOT_SOURCE_DIR}/src/backend/a64/import_abi.h "
+        "not found.  Run 'git submodule update --init tools/recompiler'.")
+endif()
+
+if(NOT EXISTS "${WC3_X86AOT_DRIVER}")
+    message(FATAL_ERROR
+        "WC3_WITH_X86AOT=ON but the host driver is missing: "
+        "${WC3_X86AOT_DRIVER}\n"
+        "Build it in its own tree, e.g.\n"
+        "  cmake -S ${WC3_X86AOT_SOURCE_DIR} -B build/x86aot -G Ninja\n"
+        "  cmake --build build/x86aot\n"
+        "or pass -DWC3_X86AOT_DRIVER=<path>.")
+endif()
+
+# The import contract this migration relies on.  WC3 is `thunk` + `host_all`:
+# the HLE thunk window is a guest VA (0x7F000000, stride 16) and the host owns
+# the guest frame (`stack_cleanup = 4 + (cdecl ? 0 : argc*4)`, GUEST_ABI ABI-1).
+# These are WC3 values and stay in WC3; the recompiler only receives them.
+set(WC3_X86AOT_IMPORT_ARGS
+    --import-mode thunk
+    --import-thunk-base 0x7F000000
+    --import-thunk-stride 16
+    --import-cleanup host
+    CACHE STRING "x86aot import-contract flags for this product")
+
+message(STATUS "[wc3] x86aot: enabled")
+message(STATUS "[wc3] x86aot: source ${WC3_X86AOT_SOURCE_DIR}")
+message(STATUS "[wc3] x86aot: driver ${WC3_X86AOT_DRIVER}")
+message(STATUS "[wc3] x86aot: import contract thunk+host_all "
+               "(base 0x7F000000, stride 16)")
