@@ -44,7 +44,7 @@
 #include "host.h"
 #include "hle_android.h"
 #include "hle_android_mouse_private.h"
-#include "hle_direct_touch.h"
+#include "direct_touch/hle_direct_touch.h"
 #include "hle_input_state.h"
 #include "hle_registry.h"
 #include "dyn_x86.h"
@@ -477,6 +477,33 @@ static const struct { uint32_t lo, hi; } g_arenas[] = {
     { GUEST_TEB_BASE,    GUEST_TEB_BASE + 0x00010000u },             /* TEB page */
     { GUEST_HLE_BASE,    GUEST_HLE_BASE + 0x00100000u },             /* HLE thunks */
 };
+
+/* True when [base, base+size) overlaps any part of the static guest layout.
+ * The allocator uses this before it asks the window registry for a mapping:
+ * a static arena may not be mapped yet, so the registry alone cannot answer
+ * the question.  Guard pages and worker TEBs are part of the layout even
+ * though they are not in g_arenas (the validator intentionally treats only
+ * the TEB data as guest-visible). */
+int hle_android_static_guest_range(uint32_t base, uint32_t size)
+{
+    uint64_t lo = base, hi = (uint64_t)base + size;
+    if (!size || hi > 0x100000000ull) return 1;
+    for (unsigned i = 0; i < sizeof g_arenas / sizeof g_arenas[0]; i++) {
+        if (lo < g_arenas[i].hi && g_arenas[i].lo < hi) return 1;
+    }
+    static const struct { uint32_t lo, hi; } extra[] = {
+        { GUEST_THREAD_TEB_BASE,
+          GUEST_THREAD_TEB_BASE + GUEST_THREAD_MAX * 0x00001000u },
+        { GUEST_THREAD_STACK_BASE +
+              GUEST_THREAD_MAX * GUEST_THREAD_STACK_SIZE,
+          GUEST_THREAD_STACK_BASE +
+              GUEST_THREAD_MAX * GUEST_THREAD_STACK_SIZE + 0x00001000u },
+    };
+    for (unsigned i = 0; i < sizeof extra / sizeof extra[0]; i++) {
+        if (lo < extra[i].hi && extra[i].lo < hi) return 1;
+    }
+    return 0;
+}
 
 static int guest_ok(uint32_t addr, uint32_t size)
 {
@@ -4395,11 +4422,13 @@ static void h_load_library(CPU *c)
         fprintf(stderr, "[find] LoadLibraryA(\"%s\")\n", n);
 #endif
 
-    HleMod *known = mod_by_name(n);
-    if (known) { c->eax = known->base; return; }
-
     uint32_t h = sys_module_handle(n);
     if (h) { c->eax = h; return; }
+
+    /* war3.exe is registered in the HLE module table but deliberately not in
+     * the probe table (its image is boot-local), so do not send a request for
+     * it through the PE loader just to fall back to the registry. */
+    if (!strcasecmp(n, "war3.exe")) { c->eax = GUEST_IMAGE_WAR3; return; }
 
     /* Cheap mode: stop at the launcher's own request and report, so a
      * regression in the war3.exe boot is still a one-minute test. */
@@ -4426,11 +4455,19 @@ static void h_load_library(CPU *c)
          * DllMain on it.  Using a process-wide "main" CPU here races with the
          * main thread's render loop and corrupts its guest registers/stack. */
         if (g_dll_load(c, n, &base, &img) == 0) {
-            hle_register_module(n, base, img);
+            /* The loader publishes the module before running DllMain; doing
+             * it again here would race with a concurrent dynamic load. */
             c->eax = base;
             return;
         }
     }
+
+    /* Fall back to the HLE registry for a module the probe did not map.  The
+     * loader call above must come first: an image in ENTERING is already
+     * named in that registry, and returning it here would bypass the waiter
+     * that keeps DllMain serialized. */
+    HleMod *known = mod_by_name(n);
+    if (known) { c->eax = known->base; return; }
 
     fprintf(stderr, "[hle] LoadLibraryA(\"%s\") -> not found\n", n);
     c->hle_last_error = 126;

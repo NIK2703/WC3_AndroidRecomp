@@ -85,6 +85,7 @@ struct ThinLockStats {
     unsigned long long reject_window;
     unsigned long long reject_high_ptr;
     unsigned long long reject_range;
+    unsigned long long reject_disabled;
     /* Why a rect lock fell back to the staging copy.  Exactly one of these is
      * incremented per fallback, so the periodic line separates partial locks
      * from resources whose DXVK buffer does not survive UnlockRect. */
@@ -115,6 +116,7 @@ static void thin_lock_stats_dump(const char *why)
             "copyout=%llu direct=%llu discard=%llu wo=%llu wo_skip=%llu "
             "getdesc=%llu/%llu dims=%llu/%llu staging_grow=%llu low_fail=%llu "
             "reject_window=%llu reject_high=%llu reject_range=%llu "
+            "reject_disabled=%llu "
             "bouter=%llu router=%llu rnested=%llu bshadow=%llu rfallback=%llu "
             "bcopyin=%llu bcopyout=%llu rcopyin=%llu rcopyout=%llu "
             "bdiscard=%llu rdiscard=%llu breadonly=%llu rreadonly=%llu "
@@ -131,6 +133,7 @@ static void thin_lock_stats_dump(const char *why)
             g_lk.dims_calls, g_lk.dims_hits,
             g_lk.staging_grows, g_lk.low_register_fail,
             g_lk.reject_window, g_lk.reject_high_ptr, g_lk.reject_range,
+            g_lk.reject_disabled,
             g_lk.buffer_outer_locks, g_lk.rect_outer_locks,
             g_lk.rect_nested_locks,
             g_lk.buffer_shadow_locks, g_lk.rect_fallback_locks,
@@ -448,6 +451,13 @@ static int low_buffer_usable(void *ptr, uint32_t off, uint32_t size,
      * as window_base + gva, so the native pointer is usable only inside the
      * window and the validator must be told the guest VA, not the host one.
      * In identity mode the host address is the guest VA. */
+    /* The product switch owns the whole direct path, not only placement: a
+     * driver may still hand back a low pointer (identity mode or a mapping
+     * made before the switch), and "off" must mean staging in every case. */
+    if (!wc3_direct_upload_enabled()) {
+        LK_INC(reject_disabled);
+        return 0;
+    }
     uint32_t gva;
     if (wc3_guest_window_active()) {
         if (!wc3_guest_window_aligned() || !guest_host_contains(ptr)) {
@@ -548,6 +558,17 @@ struct ThinShadow {
     uint32_t dim_w, dim_h, dim_d;
     D3DFORMAT dim_fmt;
     int      dims_valid;
+#if WC3_DEBUG && WC3_DEBUG_GRAPHICS
+    /* Direct texture upload trace.  The fields are valid only between the
+     * outer LockRect/LockBox and UnlockRect/UnlockBox of a lock that was
+     * logged; the shadow is zeroed when it is created or reset. */
+    uint32_t dbg_direct_hash;
+    uint32_t dbg_direct_words;
+    uint32_t dbg_direct_seq;
+    uint32_t dbg_direct_attempts; /* direct locks seen for this subresource */
+    uint32_t dbg_reject_logged;   /* full-surface fallback already logged */
+    int      dbg_direct_valid;
+#endif
     uint32_t hash_next;    /* 1-based index of the next shadow in bucket */
     uint32_t hash_bucket;  /* bucket that owns this shadow */
     uint32_t host_next;    /* 1-based index of the next shadow for this host */
@@ -833,6 +854,170 @@ static int box_span(const D3DBOX *b, uint32_t w, uint32_t h, uint32_t d,
 }
 
 /* ------------------------------------------------------------------ */
+/* direct texture upload trace (debug only)                           */
+/* ------------------------------------------------------------------ */
+
+#if WC3_DEBUG && WC3_DEBUG_GRAPHICS
+
+/* A black rectangle is either an upload that never reached DXVK's buffer, an
+ * upload into an aliased/wrong range, or a pitch/extent mismatch.  The trace
+ * records the whole lock geometry, the native pointer and a bounded sample of
+ * the buffer before and after the guest writes.  The first uploads of every
+ * subresource are logged, then every 256th so a long-lived dynamic texture is
+ * still sampled; the global cap keeps a long session from flooding logcat.
+ * The sample is deliberately coarse: enough to tell an all-zero upload from
+ * one the guest filled, not a pixel-accurate dump. */
+#define DIRECT_TRACE_SHADOW_LOGS 2u
+#define DIRECT_TRACE_SHADOW_PERIOD 256u
+#define DIRECT_TRACE_GLOBAL_LOGS 8192u
+
+struct DirectDigest {
+    uint32_t hash;
+    uint32_t first;
+    uint32_t last;
+    uint32_t words;
+    uint32_t zero;
+    uint32_t nonzero;
+};
+
+static unsigned long long g_direct_total_locks;
+static unsigned long long g_direct_total_unlocks;
+static unsigned g_direct_global_logs;
+static uint32_t g_direct_seq;
+
+static int direct_trace_kind(int kind)
+{
+    return kind == THIN_LK_TEXTURE || kind == THIN_LK_CUBE ||
+           kind == THIN_LK_VOLTEX;
+}
+
+static DirectDigest direct_digest(const void *ptr, uint32_t bytes)
+{
+    DirectDigest d;
+    memset(&d, 0, sizeof d);
+    d.hash = 2166136261u;
+    if (!ptr || bytes < 4u) return d;
+    const uint8_t *base = (const uint8_t *)ptr;
+    uint32_t words = bytes / 4u;
+    uint32_t stride = words > 256u ? words / 256u : 1u;
+    for (uint32_t i = 0; i < words; i += stride) {
+        uint32_t v;
+        memcpy(&v, base + (size_t)i * 4u, sizeof v);
+        if (!d.words) d.first = v;
+        d.last = v;
+        d.words++;
+        if (v) d.nonzero++; else d.zero++;
+        d.hash = (d.hash ^ v) * 16777619u;
+    }
+    return d;
+}
+
+static void direct_trace_policy(int kind)
+{
+    static int logged;
+    if (logged || !direct_trace_kind(kind)) return;
+    logged = 1;
+    THIN_LOG("tex-direct policy enabled=%d window=%d base=%llX",
+             wc3_direct_upload_enabled(), wc3_guest_window_active(),
+             (unsigned long long)wc3_guest_window_base());
+}
+
+static void direct_trace_lock(ThinShadow *s, int kind, uint32_t sub,
+                              D3DFORMAT fmt, uint32_t w, uint32_t h,
+                              uint32_t d, uint32_t rx, uint32_t ry,
+                              uint32_t rz, uint32_t rw, uint32_t rh,
+                              uint32_t rd, uint32_t flags, uint32_t pitch,
+                              uint32_t slice_pitch, uint32_t bpp,
+                              uint32_t bytes, uint32_t pbits)
+{
+    if (!direct_trace_kind(kind)) return;
+    g_direct_total_locks++;
+    s->dbg_direct_attempts++;
+    int log_now = s->dbg_direct_attempts <= DIRECT_TRACE_SHADOW_LOGS ||
+                  (s->dbg_direct_attempts % DIRECT_TRACE_SHADOW_PERIOD) == 0;
+    if (!log_now || g_direct_global_logs >= DIRECT_TRACE_GLOBAL_LOGS) {
+        s->dbg_direct_valid = 0;
+        if (g_direct_global_logs == DIRECT_TRACE_GLOBAL_LOGS) {
+            g_direct_global_logs++;
+            THIN_LOG("tex-direct cap direct=%llu unlocks=%llu; further "
+                     "uploads are not logged",
+                     g_direct_total_locks, g_direct_total_unlocks);
+        }
+        return;
+    }
+
+    DirectDigest dg = direct_digest(s->native, bytes);
+    s->dbg_direct_hash = dg.hash;
+    s->dbg_direct_words = dg.words;
+    s->dbg_direct_seq = ++g_direct_seq;
+    s->dbg_direct_valid = 1;
+    g_direct_global_logs++;
+
+    THIN_LOG("tex-direct lock seq=%u n=%u obj=%p kind=%d sub=%u fmt=%u "
+             "pool=%u usage=%08X w=%u h=%u d=%u span=%u,%u,%u,%u,%u,%u "
+             "flags=%08X pitch=%u want_pitch=%u slice=%u bpp=%u bytes=%u "
+             "ptr=%llX pbits=%08X win=%d ro=%d wzero=%u wnz=%u first=%08X "
+             "last=%08X h=%08X",
+             s->dbg_direct_seq, s->dbg_direct_attempts, s->host, kind, sub,
+             (unsigned)fmt, s->desc_pool, s->desc_usage, w, h, d,
+             rx, ry, rz, rw, rh, rd, flags, pitch, w * bpp, slice_pitch,
+             bpp, bytes, (unsigned long long)(uintptr_t)s->native, pbits,
+             wc3_guest_window_active(),
+             (flags & D3DLOCK_READONLY) != 0,
+             dg.zero, dg.nonzero, dg.first, dg.last, dg.hash);
+}
+
+static void direct_trace_reject(ThinShadow *s, int kind, uint32_t sub,
+                                D3DFORMAT fmt, uint32_t w, uint32_t h,
+                                uint32_t d, uint32_t rx, uint32_t ry,
+                                uint32_t rz, uint32_t rw, uint32_t rh,
+                                uint32_t rd, uint32_t flags, int full,
+                                uint32_t lock_off, uint32_t lock_bytes,
+                                const void *native)
+{
+    if (!direct_trace_kind(kind) || s->dbg_reject_logged) return;
+    /* Partial locks use staging by design; only a full-surface lock that
+     * should have been direct is worth a line.  A disabled switch is already
+     * reported once by the policy line, so it does not spam every texture. */
+    if (!full || lock_off || !lock_bytes) return;
+    if (!wc3_direct_upload_enabled()) return;
+    s->dbg_reject_logged = 1;
+    const char *reason = direct_allowed(s, flags) ? "low" : "not_persist";
+    THIN_LOG("tex-direct skip obj=%p kind=%d sub=%u fmt=%u pool=%u "
+             "usage=%08X w=%u h=%u d=%u span=%u,%u,%u,%u,%u,%u "
+             "flags=%08X bytes=%u native=%p win=%d reason=%s",
+             s->host, kind, sub, (unsigned)fmt, s->desc_pool, s->desc_usage,
+             w, h, d, rx, ry, rz, rw, rh, rd, flags, lock_bytes,
+             (void *)native, wc3_guest_window_active(), reason);
+}
+
+static void direct_trace_unlock(ThinShadow *s, int kind, uint32_t sub,
+                                uint32_t flags)
+{
+    if (!direct_trace_kind(kind)) return;
+    g_direct_total_unlocks++;
+    if (!s->dbg_direct_valid) return;
+    s->dbg_direct_valid = 0;
+
+    uint32_t seq = s->dbg_direct_seq;
+    uint32_t before = s->dbg_direct_hash;
+    uint32_t words = s->dbg_direct_words;
+    DirectDigest dg = direct_digest(s->native, s->lock_bytes);
+    int readonly = (flags & D3DLOCK_READONLY) != 0;
+    int changed = dg.hash != before || dg.words != words;
+    int empty = dg.nonzero == 0;
+
+    THIN_LOG("tex-direct unlock seq=%u obj=%p kind=%d sub=%u flags=%08X "
+             "bytes=%u ptr=%llX ro=%d changed=%d sample_empty=%d "
+             "wzero=%u wnz=%u first=%08X last=%08X h=%08X",
+             seq, s->host, kind, sub, flags, s->lock_bytes,
+             (unsigned long long)(uintptr_t)s->native, readonly, changed,
+             empty, dg.zero, dg.nonzero, dg.first, dg.last, dg.hash);
+}
+
+#endif /* WC3_DEBUG && WC3_DEBUG_GRAPHICS */
+
+/* ------------------------------------------------------------------ */
 /* lock / unlock                                                      */
 /* ------------------------------------------------------------------ */
 
@@ -883,6 +1068,9 @@ uint32_t thin_lock_rect(CPU *c, ThinObj *o, int kind, uint32_t sub,
     s->bpp = bpp;
     s->height = h;
     s->depth = d;
+#if WC3_DEBUG && WC3_DEBUG_GRAPHICS
+    direct_trace_policy(kind);
+#endif
 
     uint32_t rx = 0, ry = 0, rz = 0, rw = w, rh = h, rd = d;
     if (is_box) {
@@ -1057,6 +1245,12 @@ uint32_t thin_lock_rect(CPU *c, ThinObj *o, int kind, uint32_t sub,
         }
     }
 #endif
+#if WC3_DEBUG && WC3_DEBUG_GRAPHICS
+    if (!direct)
+        direct_trace_reject(s, kind, sub, fmt, w, h, d,
+                            rx, ry, rz, rw, rh, rd, flags, full,
+                            lock_off, lock_bytes, native);
+#endif
     if (direct) {
         LK_INC(direct_locks);
         ThinFrame *f = &s->frame[0];
@@ -1081,6 +1275,14 @@ uint32_t thin_lock_rect(CPU *c, ThinObj *o, int kind, uint32_t sub,
             if (guest_out) *(LockedRect32 *)guest_host_ptr(guest_out) = lr;
         }
         thin_count(THIN_STAT_LOCK);
+#if WC3_DEBUG && WC3_DEBUG_GRAPHICS
+        if (direct_trace_kind(kind)) {
+            direct_trace_lock(s, kind, sub, fmt, w, h, d,
+                              rx, ry, rz, rw, rh, rd, flags, pitch,
+                              s->slice_pitch, bpp, lock_bytes, p);
+            return D3D_OK;
+        }
+#endif
         THIN_LOG("lock kind=%d sub=%u flags=%08X pitch=%u bpp=%u ptr=%08X "
                  "direct", kind, sub, flags, pitch, bpp, p);
         return D3D_OK;
@@ -1233,6 +1435,10 @@ uint32_t thin_unlock_rect(CPU *c, ThinObj *o, int kind, uint32_t sub)
     LK_INC(rect_unlocks);
     ThinFrame *f = &s->frame[0];
     int readonly = (f->flags & D3DLOCK_READONLY) != 0;
+#if WC3_DEBUG && WC3_DEBUG_GRAPHICS
+    if (f->direct)
+        direct_trace_unlock(s, kind, sub, f->flags);
+#endif
 
     if (!f->direct && !readonly) tex_alpha_log(s);
 

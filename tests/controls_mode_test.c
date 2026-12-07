@@ -31,6 +31,7 @@ static Wc3DirectTouchKind g_direct_kinds[DIRECT_RECORDED];
 static Wc3DirectTouchRoute g_direct_routes[DIRECT_RECORDED];
 static uint32_t g_direct_pointer_ids[DIRECT_RECORDED];
 static uint32_t g_direct_gesture_ids[DIRECT_RECORDED];
+static uint32_t g_direct_owner_roles[DIRECT_RECORDED];
 static uint64_t g_direct_times[DIRECT_RECORDED];
 static float g_direct_x[DIRECT_RECORDED];
 static float g_direct_y[DIRECT_RECORDED];
@@ -48,6 +49,7 @@ static void direct_sink(const Wc3DirectTouchEvent *event, void *user)
     g_direct_routes[g_direct_count] = (Wc3DirectTouchRoute)event->route;
     g_direct_pointer_ids[g_direct_count] = event->pointer_id;
     g_direct_gesture_ids[g_direct_count] = event->gesture_id;
+    g_direct_owner_roles[g_direct_count] = event->owner_role;
     g_direct_times[g_direct_count] = event->time_ms;
     g_direct_x[g_direct_count] = event->x;
     g_direct_y[g_direct_count] = event->y;
@@ -73,6 +75,20 @@ static int direct_has_route(Wc3DirectTouchKind kind, Wc3DirectTouchRoute route)
         if (g_direct_kinds[i] == kind && g_direct_routes[i] == route) return 1;
     }
     return 0;
+}
+
+static int direct_has_owner(Wc3DirectTouchKind kind, uint32_t role)
+{
+    for (int i = 0; i < g_direct_count; i++) {
+        if (g_direct_kinds[i] == kind && g_direct_owner_roles[i] == role)
+            return 1;
+    }
+    return 0;
+}
+
+static int direct_last_index(void)
+{
+    return g_direct_count - 1;
 }
 
 static int direct_index(Wc3DirectTouchKind kind)
@@ -1084,6 +1100,130 @@ int main(int argc, char **argv)
         assert(g_direct_routes[i] == 2);
     }
     assert(slow_group_count == 1);
+
+    /* Two close, fast FIELD contacts are the two-finger camera-scroll pair.
+     * It publishes FIELD_CAMERA events with owner CAMERA_SCROLL; the guest
+     * executor adjusts camera fields directly, so no key action is emitted.
+     * These timestamps are after the slow-swipe check so every path stays
+     * chronological. */
+    controls_set_direct_touch_route_gate(route_field, NULL);
+    actions_clear();
+    direct_clear();
+    assert(controls_touch(WC3_TOUCH_DOWN, 0, 500.0f, 600.0f, 8700) == 0);
+    assert(controls_touch(WC3_TOUCH_DOWN, 1, 540.0f, 600.0f, 8710) == 0);
+    assert(g_direct_count == 1);
+    assert(direct_has_owner(WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN,
+                            WC3_DT_OWNER_CAMERA_SCROLL));
+    assert(g_direct_owner_roles[0] == WC3_DT_OWNER_CAMERA_SCROLL);
+    assert(g_direct_gesture_ids[0] != 0);
+    assert(g_action_count == 0);
+
+    /* Vertical centroid movement publishes MOVEs; no tilt key is pulsed. */
+    assert(controls_touch(WC3_TOUCH_MOVE, 0, 500.0f, 569.0f, 8720) == 0);
+    assert(g_action_count == 0);
+    assert(controls_touch(WC3_TOUCH_MOVE, 1, 540.0f, 569.0f, 8730) == 0);
+    assert(g_action_count == 0);
+    assert(g_direct_count == 3);
+    assert(direct_has_owner(WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE,
+                            WC3_DT_OWNER_CAMERA_SCROLL));
+    assert(fabsf(g_direct_y[direct_last_index()] - 0.569f) < 0.0001f);
+
+    /* Reversing the centroid is just more travel in the other direction. */
+    actions_clear();
+    assert(controls_touch(WC3_TOUCH_MOVE, 0, 500.0f, 661.0f, 8740) == 0);
+    assert(controls_touch(WC3_TOUCH_MOVE, 1, 540.0f, 661.0f, 8750) == 0);
+    assert(g_action_count == 0);
+    assert(g_direct_count == 5);
+
+    /* Lifting either finger ends the pair with one final END centroid. */
+    actions_clear();
+    assert(controls_touch(WC3_TOUCH_UP, 0, 500.0f, 661.0f, 8760) == 0);
+    assert(g_direct_count == 6);
+    assert(direct_has_owner(WC3_DIRECT_TOUCH_FIELD_CAMERA_END,
+                            WC3_DT_OWNER_CAMERA_SCROLL));
+    assert(controls_touch(WC3_TOUCH_UP, 1, 540.0f, 661.0f, 8770) == 0);
+    assert(g_direct_count == 6);
+    assert(g_action_count == 0);
+
+    /* Horizontal movement is continuous too; the old hold threshold no
+     * longer latches KEY_INSERT or swaps to KEY_DEL. */
+    actions_clear();
+    direct_clear();
+    assert(controls_touch(WC3_TOUCH_DOWN, 0, 500.0f, 600.0f, 8780) == 0);
+    assert(controls_touch(WC3_TOUCH_DOWN, 1, 540.0f, 600.0f, 8790) == 0);
+    assert(g_direct_count == 1);
+    assert(controls_touch(WC3_TOUCH_MOVE, 0, 620.0f, 600.0f, 8800) == 0);
+    assert(g_action_count == 0);
+    assert(controls_touch(WC3_TOUCH_MOVE, 1, 660.0f, 600.0f, 8810) == 0);
+    assert(g_action_count == 0);
+    assert(g_direct_count == 3);
+    assert(fabsf(g_direct_x[direct_last_index()] - 0.64f) < 0.0001f);
+
+    actions_clear();
+    assert(controls_touch(WC3_TOUCH_MOVE, 0, 560.0f, 600.0f, 8820) == 0);
+    assert(controls_touch(WC3_TOUCH_MOVE, 1, 580.0f, 600.0f, 8830) == 0);
+    assert(g_action_count == 0);
+    assert(controls_touch(WC3_TOUCH_MOVE, 0, 400.0f, 600.0f, 8840) == 0);
+    assert(controls_touch(WC3_TOUCH_MOVE, 1, 400.0f, 600.0f, 8850) == 0);
+    assert(g_action_count == 0);
+    assert(g_direct_count == 7);
+
+    actions_clear();
+    assert(controls_touch(WC3_TOUCH_MOVE, 0, 460.0f, 600.0f, 8860) == 0);
+    assert(controls_touch(WC3_TOUCH_MOVE, 1, 470.0f, 600.0f, 8870) == 0);
+    assert(g_action_count == 0);
+    assert(g_direct_count == 9);
+    assert(fabsf(g_direct_x[direct_last_index()] - 0.465f) < 0.0001f);
+    assert(controls_touch(WC3_TOUCH_UP, 0, 460.0f, 600.0f, 8880) == 0);
+    assert(controls_touch(WC3_TOUCH_UP, 1, 470.0f, 600.0f, 8890) == 0);
+    assert(g_direct_count == 10);
+    assert(g_action_count == 0);
+
+    /* Hiding the authored D-pad removes only that element.  Long-press and
+     * gesture packages live in separate engine arrays indexed by element
+     * index, so they must be compacted with the same mapping as the
+     * TouchElement list. */
+    controls_set_show_dpad(false);
+    assert(controls_init_ex(json, 1000, 1000, false, 0, 0, 0) == 0);
+    assert(g_state.element_count == 11);
+    const TouchElement *six_hidden = find_key(15);
+    const TouchElement *shift_hidden = find_key(50);
+    assert(six_hidden && shift_hidden);
+    assert((int)(six_hidden - g_state.elements) == 5);
+    assert((int)(shift_hidden - g_state.elements) == 6);
+    assert(g_state.g_element_long_press_count[5] == 2);
+    assert(g_state.g_element_gesture_count[5] == 2);
+    assert(g_state.g_element_long_press_count[6] == 0);
+    assert(g_state.g_element_gesture_count[6] == 0);
+
+    /* A resize reapplies the profile through the non-init path; it must not
+     * reintroduce the index shift. */
+    assert(controls_resize(900, 800) == 0);
+    assert(g_state.element_count == 11);
+    six_hidden = find_key(15);
+    shift_hidden = find_key(50);
+    assert(six_hidden && shift_hidden);
+    assert((int)(six_hidden - g_state.elements) == 5);
+    assert((int)(shift_hidden - g_state.elements) == 6);
+    assert(g_state.g_element_long_press_count[5] == 2);
+    assert(g_state.g_element_gesture_count[5] == 2);
+    assert(g_state.g_element_long_press_count[6] == 0);
+    assert(g_state.g_element_gesture_count[6] == 0);
+
+    /* Re-enabling restores the authored mapping: Shift is index 7 and still
+     * has no long-press/gesture package. */
+    controls_set_show_dpad(true);
+    assert(controls_init_ex(json, 1000, 1000, false, 0, 0, 0) == 0);
+    assert(g_state.element_count == 12);
+    const TouchElement *six_shown = find_key(15);
+    const TouchElement *shift_shown = find_key(50);
+    assert(six_shown && shift_shown);
+    assert((int)(six_shown - g_state.elements) == 6);
+    assert((int)(shift_shown - g_state.elements) == 7);
+    assert(g_state.g_element_long_press_count[6] == 2);
+    assert(g_state.g_element_gesture_count[6] == 2);
+    assert(g_state.g_element_long_press_count[7] == 0);
+    assert(g_state.g_element_gesture_count[7] == 0);
 
     controls_set_direct_touch_enabled(false);
     controls_set_direct_touch_sink(NULL, NULL);

@@ -1,0 +1,58 @@
+diff --git a/src/dxvk/dxvk_graphics.cpp b/src/dxvk/dxvk_graphics.cpp
+index 66c4131..967db19 100644
+--- a/src/dxvk/dxvk_graphics.cpp
++++ b/src/dxvk/dxvk_graphics.cpp
+@@ -252,9 +252,42 @@ namespace dxvk {
+       viBindingMap[state.ilBindings[i].binding()] = i;
+     }
+ 
++    const uint32_t maxVertexInputAttributes =
++      m_pipeMgr->m_device->properties().core.properties.limits.maxVertexInputAttributes;
++
++    // The limit above is reported by the physical device as
++    // VkPhysicalDeviceLimits::maxVertexInputAttributes. A D3D9 vertex
++    // declaration may contain attributes that the vertex shader does not
++    // read; drop only those, and only when the unfiltered layout exceeds the
++    // device limit. Bindings, strides, offsets and divisors remain unchanged.
++    const bool filterUnused = maxVertexInputAttributes != 0
++                           && state.il.attributeCount() > maxVertexInputAttributes
++                           && m_shaders.vs != nullptr;
++
++    uint32_t attributeCount = 0;
++
+     for (uint32_t i = 0; i < state.il.attributeCount(); i++) {
+-      viAttribs[i] = state.ilAttributes[i].description();
+-      viAttribs[i].binding = viBindingMap[state.ilAttributes[i].binding()];
++      const DxvkIlAttribute& attribute = state.ilAttributes[i];
++
++      if (filterUnused && !(m_vsIn & (1u << attribute.location())))
++        continue;
++
++      viAttribs[attributeCount] = attribute.description();
++      viAttribs[attributeCount].binding = viBindingMap[attribute.binding()];
++      attributeCount += 1;
++    }
++
++    if (filterUnused && attributeCount > maxVertexInputAttributes) {
++      // The vertex shader reads more attributes than the device supports.
++      // Filtering unused declarations cannot make this pipeline valid, so
++      // keep the original layout and let the driver report the failure.
++      attributeCount = 0;
++
++      for (uint32_t i = 0; i < state.il.attributeCount(); i++) {
++        viAttribs[attributeCount] = state.ilAttributes[i].description();
++        viAttribs[attributeCount].binding = viBindingMap[state.ilAttributes[i].binding()];
++        attributeCount += 1;
++      }
+     }
+ 
+     VkPipelineVertexInputDivisorStateCreateInfoEXT viDivisorInfo;
+@@ -269,7 +302,7 @@ namespace dxvk {
+     viInfo.flags                            = 0;
+     viInfo.vertexBindingDescriptionCount    = state.il.bindingCount();
+     viInfo.pVertexBindingDescriptions       = viBindings.data();
+-    viInfo.vertexAttributeDescriptionCount  = state.il.attributeCount();
++    viInfo.vertexAttributeDescriptionCount  = attributeCount;
+     viInfo.pVertexAttributeDescriptions     = viAttribs.data();
+     
+     if (viDivisorCount == 0)

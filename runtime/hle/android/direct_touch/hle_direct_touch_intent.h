@@ -349,8 +349,8 @@ static inline Wc3DtInventoryRelease wc3_dt_inventory_release(
 /*
  * Smart-order gate for a long tap without drag.  The caller has already
  * resolved the live selection, the field rectangle and the published HUD
- * rectangles; the target itself is resolved on release, so no pick is part of
- * the gate.  A long tap is an order only when every condition holds; any
+ * rectangles; the target itself is resolved at the hold deadline, so no pick
+ * is part of the gate.  A long tap is an order only when every condition holds; any
  * failure falls back to the ordinary native press/click, so a HUD edge, a
  * paused game or a target/placement mode can never become a world order.
  */
@@ -363,41 +363,6 @@ static inline int wc3_dt_smart_order_candidate(int controlled,
 {
     return controlled && inside_field && !inside_hud &&
            !target_active && !paused && !native_busy;
-}
-
-/*
- * Order route for a right-button pick.  WC3_DT_PICK_OBJECT is not only a
- * CGhostImage: a controllable unit is returned as a CUnit, and 0x6F21B730
- * accepts only the ghost.  A CUnit pick is still a unit target and must use
- * the native right click, never the terrain attack-move: A + left click on a
- * friendly unit is not a valid confirmation and the game drops the order.
- *
- * Terrain and a failed pick use the attack-move only when the caller asked
- * for it (long tap); tap keeps the right-click smart move and the native
- * fallback.  A CUnit pick and a failed tap pick share the same FALLBACK leg:
- * the game's native right click is the fallback in both cases.
- */
-typedef enum {
-    WC3_DT_ORDER_ROUTE_FALLBACK = 0,
-    WC3_DT_ORDER_ROUTE_UNIT,
-    WC3_DT_ORDER_ROUTE_GROUND,
-    WC3_DT_ORDER_ROUTE_ATTACK_MOVE
-} Wc3DtOrderRoute;
-
-static inline Wc3DtOrderRoute wc3_dt_order_route(int pick_result,
-                                                 int ghost_valid,
-                                                 int attack_move)
-{
-    if (pick_result == WC3_DT_PICK_OBJECT) {
-        return ghost_valid ? WC3_DT_ORDER_ROUTE_UNIT
-                           : WC3_DT_ORDER_ROUTE_FALLBACK;
-    }
-    if (pick_result == WC3_DT_PICK_TERRAIN) {
-        return attack_move ? WC3_DT_ORDER_ROUTE_ATTACK_MOVE
-                           : WC3_DT_ORDER_ROUTE_GROUND;
-    }
-    return attack_move ? WC3_DT_ORDER_ROUTE_ATTACK_MOVE
-                       : WC3_DT_ORDER_ROUTE_FALLBACK;
 }
 
 /* Beacon button (MinimapSignal) release decision.  A release on the button

@@ -123,6 +123,15 @@ revision, the patch snapshot and the reason.
     fixed-function view/light cache as 3.1.1, adapted to this tree's
     `D3D9Light` construction and `enabledLightIndices` list.  This is the
     active backend in the measured configuration.
+  * `third_party/dxvk/patches/dxvk-1.10.3-vertex-input-limit.patch` — filters
+    D3D9 vertex-declaration attributes that the vertex shader does not read
+    when the declaration exceeds the physical device's
+    `maxVertexInputAttributes`.  Maleoon 910 reports 16 and rejected an
+    18-attribute declaration with `VK_ERROR_OUT_OF_HOST_MEMORY`; DXVK 3.1.1
+    already filters by the shader input mask.  Bindings, strides, offsets and
+    divisors are unchanged.  If the vertex shader genuinely reads more
+    attributes than the device supports, the original layout is kept and the
+    driver reports the failure as before.
   * `third_party/dxvk/patches/dxvk-1.10.3-wc3-d3d9.patch` — makes every
     feature requested by `D3D9DeviceEx::GetDeviceFeatures()` come from
     adapter support instead of forcing `VK_TRUE`, and gates the dependent

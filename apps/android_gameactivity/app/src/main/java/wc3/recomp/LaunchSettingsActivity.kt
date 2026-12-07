@@ -77,6 +77,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
     private lateinit var longPressDelayValue: TextView
     private lateinit var overlayOpacitySlider: SeekBar
     private lateinit var overlayOpacityValue: TextView
+    private lateinit var showDpadSwitch: SwitchCompat
     private lateinit var driverStore: VulkanDriverStore
     private lateinit var driverSpinner: Spinner
     private lateinit var driverRemoveButton: Button
@@ -102,6 +103,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
     private lateinit var gridCycleValue: TextView
     private lateinit var presentModeSpinner: Spinner
     private lateinit var presentBuffersSpinner: Spinner
+    private lateinit var directUploadSwitch: SwitchCompat
 
     /* DXVK's config parser accepts only these key characters and has no escape
      * for a double quote inside a value.  Filtering at input time keeps the
@@ -174,6 +176,11 @@ class LaunchSettingsActivity : AppCompatActivity() {
         )
         gestureModeOptions = listOf(
             GestureModeOption(
+                mode = GestureMode.DIRECT_TOUCH,
+                label = getString(R.string.launch_gesture_mode_direct),
+                hint = getString(R.string.launch_gesture_hint_direct)
+            ),
+            GestureModeOption(
                 mode = GestureMode.DOUBLE_TAP,
                 label = getString(R.string.launch_gesture_mode_double),
                 hint = getString(R.string.launch_gesture_hint_double)
@@ -182,11 +189,6 @@ class LaunchSettingsActivity : AppCompatActivity() {
                 mode = GestureMode.SINGLE_TAP,
                 label = getString(R.string.launch_gesture_mode_single),
                 hint = getString(R.string.launch_gesture_hint_single)
-            ),
-            GestureModeOption(
-                mode = GestureMode.DIRECT_TOUCH,
-                label = getString(R.string.launch_gesture_mode_direct),
-                hint = getString(R.string.launch_gesture_hint_direct)
             )
         )
         presentModeOptions = listOf(
@@ -303,6 +305,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
         gridCycleValue = videoPage.findViewById(R.id.grid_cycle_value)
         presentModeSpinner = videoPage.findViewById(R.id.present_mode_spinner)
         presentBuffersSpinner = videoPage.findViewById(R.id.present_buffers_spinner)
+        directUploadSwitch = videoPage.findViewById(R.id.direct_upload_switch)
         driverSpinner = videoPage.findViewById(R.id.driver_spinner)
         driverRemoveButton = videoPage.findViewById(R.id.driver_remove_button)
         driverImportButton = videoPage.findViewById(R.id.driver_import_button)
@@ -320,6 +323,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
         longPressDelayValue = controlsPage.findViewById(R.id.long_press_delay_value)
         overlayOpacitySlider = controlsPage.findViewById(R.id.overlay_opacity_slider)
         overlayOpacityValue = controlsPage.findViewById(R.id.overlay_opacity_value)
+        showDpadSwitch = controlsPage.findViewById(R.id.show_dpad_switch)
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
             // libadrenotools needs Android 9; keep the system-only path and
@@ -463,6 +467,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
             settings.longPressTimeoutMs
         )
         bindOverlayOpacitySlider(settings.overlayOpacityPercent)
+        showDpadSwitch.isChecked = settings.showDpad
         rebuildDriverOptions(settings.driverId)
         updateDriverState()
 
@@ -490,6 +495,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
             if (presentBuffersIndex >= 0) presentBuffersIndex else 0,
             false
         )
+        directUploadSwitch.isChecked = settings.directUpload
 
         setDxvkConfig(settings.dxvkConfig)
         binding = false
@@ -626,6 +632,20 @@ class LaunchSettingsActivity : AppCompatActivity() {
             }
 
         hideCursorSwitch.setOnCheckedChangeListener { _, _ ->
+            if (!binding) {
+                refreshValidation()
+                saveIfValid()
+            }
+        }
+
+        showDpadSwitch.setOnCheckedChangeListener { _, _ ->
+            if (!binding) {
+                refreshValidation()
+                saveIfValid()
+            }
+        }
+
+        directUploadSwitch.setOnCheckedChangeListener { _, _ ->
             if (!binding) {
                 refreshValidation()
                 saveIfValid()
@@ -1525,7 +1545,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
             dxvkConfig = readDxvkConfig(),
             gestureMode = gestureModeOptions
                 .getOrNull(gestureModeSpinner.selectedItemPosition)?.mode
-                ?: GestureMode.DOUBLE_TAP,
+                ?: GestureMode.DIRECT_TOUCH,
             doubleTapTimeoutMs = progressToDelay(doubleTapDelaySlider.progress),
             longPressTimeoutMs = progressToDelay(longPressDelaySlider.progress),
             selectionCap = selectionCapValues[
@@ -1538,6 +1558,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
             overlayOpacityPercent = overlayOpacityFromProgress(
                 overlayOpacitySlider.progress
             ),
+            showDpad = showDpadSwitch.isChecked,
             parallelExecution = workerCpus.size >= 2,
             workerCpus = workerCpus,
             gridEnabled = resolution.grid,
@@ -1561,7 +1582,8 @@ class LaunchSettingsActivity : AppCompatActivity() {
             presentBuffers = presentBufferOptions.getOrNull(
                 presentBuffersSpinner.selectedItemPosition
             )?.value?.toIntOrNull()
-                ?: LaunchContract.DEFAULT_PRESENT_BUFFERS
+                ?: LaunchContract.DEFAULT_PRESENT_BUFFERS,
+            directUpload = directUploadSwitch.isChecked
         )
     }
 

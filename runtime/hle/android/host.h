@@ -24,13 +24,35 @@ typedef struct {
     uint32_t image_base;
     uint32_t span;
     uint32_t entry;
-    uint32_t import_rva;
+    uint32_t import_rva, import_size;
     uint32_t export_rva, export_size;
     uint32_t reloc_rva, reloc_size;
     uint32_t resource_rva, resource_size;
     uint32_t stamp;
     const char *path;
 } pe_image;
+
+/* Header-only description used before a dynamic image is mapped.  The span is
+ * SizeOfImage rounded to the PE page size; the caller owns a guest allocation
+ * of at least that span and passes the allocation span to
+ * pe_load_dynamic_at(). */
+typedef struct {
+    uint32_t image_base;
+    uint32_t span;
+    uint32_t entry_rva;
+    uint32_t size_of_headers;
+    uint32_t section_alignment;
+    uint32_t file_alignment;
+    uint16_t number_of_sections;
+    uint32_t import_rva, import_size;
+    uint32_t export_rva, export_size;
+    uint32_t reloc_rva, reloc_size;
+    uint32_t resource_rva, resource_size;
+    uint32_t exception_rva, exception_size;
+    uint32_t tls_rva, tls_size;
+    uint32_t delay_import_rva, delay_import_size;
+    int has_relocations;
+} pe_info;
 
 /* guest_mem.c: fixed low mappings. Returns host pointer or NULL. */
 void *guest_map(uint32_t base, uint32_t size);
@@ -50,6 +72,22 @@ int   guest_range_register(uint32_t base, uint32_t size);
 
 /* pe32.c */
 int  pe_load(const char *path, uint32_t preferred_base, pe_image *out, int allow_relocate);
+/* Strict, map-free inspection for runtime-loaded images. */
+int  pe_inspect(const char *path, pe_info *out);
+/* Map-free loader: [base, base+span) must already be mapped and zero-filled.
+ * It validates every section, relocation and directory before writing; on
+ * failure it does not unmap the caller's range. */
+int  pe_load_dynamic_at(const char *path, uint32_t base, uint32_t span,
+                        pe_image *out);
+/* Dynamic-image import binding.  Returns 0 when every import resolved, -1 on
+ * a malformed import table, or the number of unresolved imports. */
+int  pe_bind_imports_strict(const pe_image *img,
+                            uint32_t (*resolve)(const char *, const char *,
+                                                uint16_t, void *),
+                            void *user);
+/* Directory bounds checks for an already mapped dynamic image. */
+int  pe_validate_exports(const pe_image *img);
+int  pe_validate_resources(const pe_image *img);
 uint32_t pe_export(const pe_image *img, const char *name);
 uint32_t pe_export_ordinal(const pe_image *img, uint16_t ordinal);
 /* RT_STRING lookup: writes the id-th string of the module's string table into

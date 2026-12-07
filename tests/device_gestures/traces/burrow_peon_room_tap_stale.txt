@@ -1,0 +1,11 @@
+# Direct-touch evidence excerpt for burrow_peon_room_tap.
+# source_trace=build/device_dt_trace_after_install_roomy_20261130.txt
+# source_sha256=f52db9551e094731f0317602fdf84d9cec8eb4682e58a7a37a6273f724501557
+# source_lines=1198,1199,1200,1201
+# note=This trace predates raw/slot logging.  It records cargo_answer=0 and a
+# note=LOW decision, but it cannot distinguish a roomy Burrow from a full one.
+# note=It is kept as a blocked provenance record, not as passing evidence.
+[dt] t=32555406 capacity answer ability=425075E4 validator=6F4965D0 order=000D000F smart=000D0003 source=62DE3CC4 answer=00000000
+[dt] t=32555406 target-native target=62DDD4A4 source=62DE3CC4 order=000D0003 player=0 selection_result=000000DC unit_status=1 unit_answer=000000DD unit_flag=0 descriptor_status=1 descriptor_answer=000000DD cargo_status=1 cargo_answer=00000000
+[dt] t=32555406 smart decision selection=42090088 primary=62DE3CC4 target=62DDD4A4 query_ok=1 result=000000DC flag=1 concrete_ok=1 low=1 ambiguous=0 selection_verdict=0 target_attempted=1 unit_status=1 unit_answer=000000DD descriptor_status=1 descriptor_answer=000000DD cargo_status=1 cargo_answer=00000000 target_verdict=0 priority=low reason=low-order tap=1 long=3
+[dt] t=32555406 tap target object=62DDD4A4 unit=62DDD4A4 is_unit=1 target_type=6F747262 target_controlled=1 controlled=1 field_target=3 priority=low reason=low-order action=1

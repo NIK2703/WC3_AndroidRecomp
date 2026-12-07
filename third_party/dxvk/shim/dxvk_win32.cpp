@@ -1826,9 +1826,16 @@ extern "C" int wc3_guest_window_active(void);
 extern "C" uintptr_t wc3_guest_window_base(void);
 extern "C" int wc3_guest_window_place(uint64_t size, uint64_t alignment,
                                       uint32_t *gva);
+extern "C" int wc3_direct_upload_enabled(void);
 
 extern "C" uintptr_t wc3_lowmem_acquire(uint64_t size, uint64_t alignment) {
     if (!size || size > uint64_t(kLowMemEnd - kLowMemBegin))
+        return 0;
+
+    /* Product switch: when direct uploads are off, refuse the placed mapping
+     * so DXVK keeps its ordinary high mapping and the thin bridge copies
+     * through staging.  This is the pre-placement behavior. */
+    if (!wc3_direct_upload_enabled())
         return 0;
 
     if (wc3_guest_window_active()) {

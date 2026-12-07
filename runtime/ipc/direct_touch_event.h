@@ -180,7 +180,12 @@ typedef enum {
  */
 typedef enum {
     WC3_DT_OWNER_ACTION = 1u,
-    WC3_DT_OWNER_CAMERA = 2u
+    WC3_DT_OWNER_CAMERA = 2u,
+    /* Two-finger tilt/rotate camera.  It reuses the FIELD_CAMERA
+     * BEGIN/MOVE/END kinds, but x/y carry the pair centroid and the guest
+     * adjusts camera fields directly instead of panning the ground target.
+     * It never posts mouse messages or moves the shared cursor. */
+    WC3_DT_OWNER_CAMERA_SCROLL = 3u
 } Wc3DirectTouchOwnerRole;
 
 /*

@@ -587,11 +587,13 @@ static char g_game_mode[8] = "tft";
 static char g_vulkan_driver_root[1024];
 static char g_vulkan_driver_id[WC3_VULKAN_DRIVER_ID_MAX];
 static char g_vulkan_driver_hook_dir[1024];
-/* Settings default.  A direct diagnostic launch keeps the authored profile;
- * zero here means "do not override the .icp timer". */
+/* Diagnostic default.  A direct diagnostic launch keeps the authored profile;
+ * zero here means "do not override the .icp timer".  The product bundle always
+ * supplies the adaptive direct-touch default. */
 static int g_double_tap_gestures = 1;
-/* Semantic direct touch is opt-in.  The controls layer additionally requires
- * a guest sink; without one every touch stays on the legacy path. */
+/* Diagnostic default is the authored legacy profile; the product settings
+ * bundle enables adaptive direct touch.  The controls layer additionally
+ * requires a guest sink before it can use the semantic field path. */
 static int g_direct_touch_enabled;
 static int g_double_tap_timeout_ms;
 static int g_long_press_timeout_ms;
@@ -600,6 +602,9 @@ static int g_tap_click_delay_ms;
 /* Product opacity of the control overlay in percent; 0 keeps the authored
  * profile opacity for a direct diagnostic launch. */
 static int g_overlay_opacity_percent;
+/* Diagnostic default keeps the authored D-pad; the product bundle controls
+ * whether it is part of the engine layout. */
+static int g_show_dpad = 1;
 
 #define SHARED_DATA_DIR_NAME "Warcraft 3"
 
@@ -1539,7 +1544,7 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
     jint overlay_opacity_percent, jboolean grid_enabled,
     jint grid_darken_percent, jint grid_cycle_seconds, jstring present_scale,
     jstring present_mode, jint present_buffers, jstring worker_cpus,
-    jint main_cpu)
+    jint main_cpu, jboolean direct_upload, jboolean show_dpad)
 {
     /* JNI has no type checking between two jstring parameters.  Keep this
      * order identical to Wc3GameActivity.nativeApplyLaunchSettings: id before
@@ -1549,8 +1554,9 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
      * then
      * the grid toggle, darken percent and cycle seconds, the presentation
      * scale string, the screen present mode string plus buffering count, the
-     * comma-separated worker CPU list, and the main-thread CPU last, or
-     * values are copied into the wrong slot. */
+     * comma-separated worker CPU list, the main-thread CPU, the direct-upload
+     * toggle, and the D-pad visibility toggle last, or values are copied into
+     * the wrong slot. */
     (void)clazz;
     /* Enable the logcat tee before the first GPU/present log of this process.
      * Those lines arrive before android_main opens the boot log, so the tee
@@ -1565,6 +1571,7 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
     g_long_press_timeout_ms = (int)long_press_timeout_ms;
     g_tap_click_delay_ms = (int)tap_click_delay_ms;
     g_overlay_opacity_percent = (int)overlay_opacity_percent;
+    g_show_dpad = show_dpad ? 1 : 0;
     /* The 24-unit selection module latches this before the first panel is
      * constructed.  "1" enables the 24-unit cap and the 8x3 panel; "0" (the
      * product default) keeps the original 12-unit cap and 6x2 panel without a
@@ -1755,17 +1762,23 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
     snprintf(screen_buffers_value, sizeof screen_buffers_value, "%d",
              screen_buffers);
     setenv("WC3_PRESENT_BUFFERS", screen_buffers_value, 1);
+    /* Direct guest uploads place DXVK's host-visible memory inside the guest
+     * window and let the thin bridge hand the guest the driver pointer.  Off
+     * keeps the ordinary high mapping and the staging copy path, matching the
+     * behavior before guest-window placement. */
+    setenv("WC3_THIN_DIRECT", direct_upload ? "1" : "0", 1);
     /* The swap-chain wrapper applies these to DXVK's final real-window swap
      * chain when the pass is dormant.  Do not force a 1:1 presentation pass:
      * that would add a full-frame copy just to configure the mode. */
     unsetenv("WC3_PRESENT_FORCE_TARGET");
 
     SCALE_LOG("launch: grid=%d present_scale='%s' env='%s' saved=%dx%d "
-              "screen_mode='%s' screen_buffers=%d",
+              "screen_mode='%s' screen_buffers=%d direct_upload=%d",
               grid_enabled ? 1 : 0, present ? present : "(null)",
               getenv("WC3_PRESENT_SCALE") ? getenv("WC3_PRESENT_SCALE")
                                           : "(unset)",
-              (int)width, (int)height, screen_mode, screen_buffers);
+              (int)width, (int)height, screen_mode, screen_buffers,
+              direct_upload ? 1 : 0);
 
     if (wc3_android_vulkan_driver_configure(g_vulkan_driver_root,
                                             g_vulkan_driver_id,
@@ -2472,6 +2485,9 @@ static void apply_initial_game_state_mode(void)
 static int overlay_input_start(int width, int height)
 {
     if (width <= 0 || height <= 0) return -1;
+    /* The D-pad toggle changes the engine element list, so it must be known
+     * before the first profile apply and before a resize reapplies it. */
+    controls_set_show_dpad(g_show_dpad != 0);
     if (atomic_load_explicit(&g_input_ready, memory_order_acquire)) {
         if (width == g_input_width && height == g_input_height) return 0;
         overlay_input_stop();

@@ -1,0 +1,41 @@
+{
+  "schema": "wc3.dt.action_scenario.v1",
+  "id": "moonwell_archer_heal_live_20261201",
+  "expected": {
+    "priority": "HIGH",
+    "tap": "ORDER",
+    "long": "SELECT"
+  },
+  "observed": {
+    "priority": "LOW",
+    "tap": "SELECT",
+    "long": "ORDER"
+  },
+  "provenance": {
+    "kind": "device",
+    "complete": true,
+    "missing": [],
+    "required_facts": ["replenish_status", "replenish_answer"],
+    "trace_excerpt": "traces/moonwell_archer_heal_live_20261201.txt",
+    "trace_excerpt_sha256": "435fc9487dad917f303891cd2830e63c8ccef0f187a613dcf57932368b401e62",
+    "source_trace": "build/device_dt_trace_moonwell_20261201.txt",
+    "source_sha256": "c8f3a5ec4e66ca5cdc69ed7e341688249cb47115ebcb181a2c5b6aef246cde3f",
+    "source_lines": [28124, 28126, 28143, 28147, 28146, 28148, 28149, 28150, 28151, 28152, 28153, 28163],
+    "app_sha256": "7ae1b3e6c5a8b2489ed58e5b972278fb05a2de07b79868a5234b52502bd3b45f"
+  },
+  "evidence": {
+    "controlled": 1,
+    "selection": "LOW",
+    "selection_result": 220,
+    "target_kind": "UNIT",
+    "unit_status": "OK",
+    "unit_answer": 0,
+    "unit_flag": 0,
+    "descriptor_status": "OK",
+    "descriptor_answer": 0,
+    "cargo_status": "NOT_APPLICABLE",
+    "cargo_answer": 4294967295,
+    "replenish_status": "OK",
+    "replenish_answer": 0
+  }
+}

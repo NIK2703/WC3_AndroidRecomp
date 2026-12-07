@@ -1,0 +1,38 @@
+[dt] t=126149020 sel[tap-pre] obj=42120088 +1E0=64DC3394 +1E4=00000000 +1F0=414B00A8 +1F4=414B00A8 +1F8=00000001 +200=426B00B8 +204=426B00B8 +208=00000001 +20C=426B00C0
+[dt] t=126149020 sel[tap-pre] primary_unit=64DC3394 primary_selected=64DC3394 active=426B00C0
+[dt] t=126149020 sel[tap-pre] active=426B00C0 count=1 first=64DC3394
+[dt] t=126149020 sel[tap-pre] unit[0]=64DC3394 node=414B00A8 cls=0000A0EF owner=0 flags=00001240 can=1
+[dt] t=126149020 sel[tap-pre] node[1]=BDEDFD87 invalid
+[dt] t=126149020 controlled selection=42120088 primary=64DC3394 owner=0 native_controllable=1 can_order=1 count=1 hash=DCE6FABE
+[dt] t=126149020 sel[tap-post] obj=42120088 +1E0=64DC3394 +1E4=00000000 +1F0=414B00A8 +1F4=414B00A8 +1F8=00000001 +200=426B00B8 +204=426B00B8 +208=00000001 +20C=426B00C0
+[dt] t=126149020 sel[tap-post] primary_unit=64DC3394 primary_selected=64DC3394 active=426B00C0
+[dt] t=126149020 sel[tap-post] active=426B00C0 count=1 first=64DC3394
+[dt] t=126149020 sel[tap-post] unit[0]=64DC3394 node=414B00A8 cls=0000A0EF owner=0 flags=00001240 can=1
+[dt] t=126149020 sel[tap-post] node[1]=BDEDFD87 invalid
+[dt] t=126149020 tap point=3ECA7419,3EC34F5D
+[dt] t=126149020 pick-init select button=1 gate=00000005 drag=44640088/0 alt=44660088/0 select=44620088/1 flags=00000236
+[dt] t=126149020 pick-init terrain button=1 gate=1 alt=00000007 pick=00000003 flags=00000236
+[dt] t=126149020 pick init=1 button=1
+[dt] t=126149020 pick gates world=43390088 +108=00000001 +12C=3E051EB8 +130=00000000 +134=3F147AE2 +138=3F4CCCCD ny=0.381 max=0.577
+[dt] t=126149020 pick result r=1 object=64DC11E4 world=1761.911,-8783.249,166.400
+[dt] t=126149020 tap pickctx +00=00000003 +04=00000236 +08=434566EC +0C=64DC11E4 +10=44DC3D24 +14=C6093CFF +18=43266668 +1C=00000000 +20=00000000 +24=00000000 +28=00000000 +2C=00000000
+[dt] t=126149020 probe tap raw object=64DC11E4 vt=6FB77EB0 refs=27 f08=621AAE4C f0C=00009FD9 f10=0001291D f20=00401606 f28=434566EC f2C=00000001 class_fn=6F6884E0 vtable_ok=1
+[dt] t=126149020 probe tap object=64DC11E4 class_call=1 expect=2B776768 class=2B773375 class_ok=0 holderA=41C838F0 hAclass=2B61676C hAflags=00000000 holderB=00000000 hBclass=00000000 hBflags=00000000 world=00000000
+[dt] t=126149020 tap pick r=1 object=64DC11E4 world=44DC3D24,C6093CFF,43266668
+[dt] t=126149020 validate unit object=64DC11E4 valid=64DC11E4 out=3A05CF38
+[dt] t=126149020 tap target kind=unit object=64DC11E4 unit=64DC11E4 type=6E7A6570 controlled=1 r=1
+[dt] t=126149020 tap pick r=1 object=64DC11E4 world=44DC3D24,C6093CFF,43266668 controlled=1
+[dt] t=126149020 smart probe prep=00000000 target=64DC11E4 desc=3A05CEF8 order=000D0003 player=0 kind=0 fields=6E7A6570,59900004,00000008,00000000,44DDAEB0,C60D573D
+[dt] t=126149020 smart native branch kind=0 query=6F293F10 arg=64DC11E4 result=000000DC flag=1 branch_low=1 concrete=skipped concrete_ok=1 move_auth=1 move=FFFFFFFF rally=FFFFFFFF patrol=FFFFFFFF low=1
+[dt] t=126149021 target-descriptor query=6F69E040 target=64DC11E4 source=64DC3394 source_desc=3A05CFF8 order=000D0003 player=0 selection_result=000000DC answer=000000DC flag=1 ok=1
+[dt] t=126149021 cargo ability=63A92794 vt=6FACDAA0 validator=6F3FE4D0 known=0 replenish=0 smart=000D0003 source=64DC3394
+[dt] t=126149021 cargo ability=62CD1354 vt=6FAD600C validator=6F41D2E0 known=0 replenish=0 smart=000D0003 source=64DC3394
+[dt] t=126149021 cargo ability=63D10094 vt=6FB40E20 validator=6F5822A0 known=0 replenish=0 smart=000D0003 source=64DC3394
+[dt] t=126149021 cargo ability=63B30094 vt=6FB41260 validator=6F582560 known=0 replenish=0 smart=000D0003 source=64DC3394
+[dt] t=126149021 cargo ability=63A92834 vt=6FB1AFF4 validator=6F3FE3F0 known=0 replenish=0 smart=000D0003 source=64DC3394
+[dt] t=126149021 cargo ability=639C0094 vt=6FAE2D68 validator=6F5823F0 known=1 replenish=0 smart=000D0003 source=64DC3394
+[dt] t=126149021 capacity answer ability=639C0094 validator=6F5823F0 order=000D000F smart=000D0003 source=64DC3394 target=64DC11E4 answer=00000000 raw=000000DD slot_ret=000000DD slot_out=FFFFFFFF slot_queried=1 cache52F0=00000001 cache_forced=1 ability_list=00000000/00000000 ability_mask=00000010 target_list=00000000/00000000 source_flags=00000000/00000000 source_mask=00000646 source_gate=1/00000000
+[dt] t=126149021 cargo ability=62CC025C vt=6FB62794 validator=6F5FBAD0 known=0 replenish=0 smart=000D0003 source=64DC3394
+[dt] t=126149021 target-native target=64DC11E4 source=64DC3394 order=000D0003 player=0 selection_result=000000DC unit_status=1 unit_answer=00000000 unit_flag=0 descriptor_status=1 descriptor_answer=000000DC cargo_status=1 cargo_answer=00000000 cargo_raw=000000DD cargo_slot_ret=000000DD cargo_slot_out=FFFFFFFF cargo_slot_queried=1 cargo_source_gate=1/00000000 replenish_status=0 replenish_answer=FFFFFFFF
+[dt] t=126149021 smart decision selection=42120088 primary=64DC3394 target=64DC11E4 query_ok=1 result=000000DC flag=1 concrete_ok=1 low=1 ambiguous=0 target_repairable=0 target_damage_known=0 target_damaged=0 selection_verdict=0 target_attempted=1 unit_status=1 unit_answer=00000000 descriptor_status=1 descriptor_answer=000000DC cargo_status=1 cargo_answer=00000000 cargo_raw=000000DD cargo_slot_ret=000000DD cargo_slot_out=FFFFFFFF cargo_slot_queried=1 cargo_source_gate=1/00000000 target_verdict=2 priority=high reason=target-action tap=3 long=1
+[dt] t=126149021 tap target object=64DC11E4 unit=64DC11E4 is_unit=1 target_type=6E7A6570 target_controlled=1 controlled=1 field_target=3 priority=high reason=target-action action=3

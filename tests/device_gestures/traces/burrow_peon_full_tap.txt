@@ -1,0 +1,12 @@
+# Direct-touch evidence excerpt for burrow_peon_full_tap.
+# source_trace=build/device_dt_trace_current_20261130.txt
+# source_sha256=f0247e5be1e25d8608e89844cac0c9465aa493f1b05befbf1ab076a3e35572c4
+# source_lines=1589,1590,1591,1592
+# note=This pre-fix trace was captured with the cargo-slot helper called on
+# note=the selected worker, not on the transport target.  It records the old
+# note=full-Burrow bug (raw 0 fast path, HIGH/ORDER) and is kept as failing
+# note=device evidence; it is not a valid target-argument capacity capture.
+[dt] t=38557699 capacity answer ability=424D75E4 validator=6F4965D0 order=000D000F smart=000D0003 source=63D83CC4 answer=00000000 raw=00000000 slot_ret=00000000 slot_out=00000000
+[dt] t=38557699 target-native target=63D7D4A4 source=63D83CC4 order=000D0003 player=0 selection_result=000000DC unit_status=1 unit_answer=000000DD unit_flag=0 descriptor_status=1 descriptor_answer=000000DD cargo_status=1 cargo_answer=00000000
+[dt] t=38557699 smart decision selection=41D30088 primary=63D83CC4 target=63D7D4A4 query_ok=1 result=000000DC flag=1 concrete_ok=1 low=1 ambiguous=0 selection_verdict=0 target_attempted=1 unit_status=1 unit_answer=000000DD descriptor_status=1 descriptor_answer=000000DD cargo_status=1 cargo_answer=00000000 target_verdict=2 priority=high reason=target-action tap=3 long=1
+[dt] t=38557699 tap target object=63D7D4A4 unit=63D7D4A4 is_unit=1 target_type=6F747262 target_controlled=1 controlled=1 field_target=3 priority=high reason=target-action action=3

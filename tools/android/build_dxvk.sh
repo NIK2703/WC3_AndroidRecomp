@@ -129,6 +129,7 @@ for p in "$dxvk1" "$dxvk3" "$dxvk_ll" "$shim" \
          "$dxvk_root/patches/dxvk-1.10.3-lowmem-placed.patch" \
          "$dxvk_root/patches/dxvk-1.10.3-wc3-d3d9.patch" \
          "$dxvk_root/patches/dxvk-1.10.3-wc3-bc-feature.patch" \
+         "$dxvk_root/patches/dxvk-1.10.3-vertex-input-limit.patch" \
          "$shim/wc3_lowmem.h" "$shim/wc3_vulkan_lowmem.h" \
          "$probe" "$isolate"; do
     [ -e "$p" ] || { echo "[dxvk] vendored input missing: $p" >&2; exit 1; }
@@ -209,6 +210,13 @@ need "$dxvk1/src/dxvk/dxvk_options.cpp" 'lowMemoryPlaced'
 need "$dxvk1/src/util/util_fps_limiter.cpp" 'clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME'
 need "$dxvk1/src/d3d9/d3d9_swapchain.cpp" 'if (status != VK_SUCCESS && status != VK_SUBOPTIMAL_KHR)'
 need "$dxvk1/src/d3d9/d3d9_swapchain.cpp" 'the frame was displayed, so that result must not destroy'
+
+# DXVK 1.10.3 vertex-input limit.  The limit is read from the physical device
+# and the filter activates only when a declaration exceeds it.  Maleoon 910
+# (limit 16, 18-attribute declaration) is the measured case.
+need "$dxvk1/src/dxvk/dxvk_graphics.cpp" 'filterUnused'
+need "$dxvk1/src/dxvk/dxvk_graphics.cpp" 'maxVertexInputAttributes'
+need "$dxvk1/src/dxvk/dxvk_graphics.cpp" 'm_vsIn & (1u << attribute.location())'
 
 # DXVK 1.10.3 optional-feature compatibility.  Forced VkPhysicalDeviceFeatures
 # flags come from adapter support; BC is additionally requested when the BC
