@@ -111,6 +111,10 @@ void wc3_a64_context_init(Wc3A64Context *ctx, CPU *cpu, uint64_t rng_seed);
 uint32_t wc3_a64_bridge_enter(Wc3A64Context *ctx, Wc3A64HostFrame *frame);
 
 #if defined(__aarch64__)
+/* Host entry implemented by the file-scope asm in a64_host_entry.c.  It uses
+ * the A64 working-copy ABI, not the C PCS, so only its address is taken. */
+extern void wc3_a64_host_entry(void);
+
 /* Publish &wc3_a64_host_entry into the ADR-041 slot page.  The page must be
  * mapped and the call must happen before the first A64 import. */
 int wc3_a64_bridge_publish_entry(void);
