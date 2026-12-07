@@ -3416,18 +3416,27 @@ def test_a64_host_entry() -> int:
         print(proc.stderr.strip()[:800], file=sys.stderr)
         return proc.returncode
     # The C core is checked against an AArch64 target so __aarch64__ branches
-    # and the NEON headers are parsed.  There is no Linux sysroot here, so
-    # use the host's arch-neutral headers with the Windows ARM64 triple; the
-    # Linux-only __linux__ path is exercised by tests/a64_guest_fn_exec.c on
-    # a real AArch64 host.
-    sys_inc = Path(cc).resolve().parent.parent / "include"
-    if not sys_inc.is_dir():
-        print("a64_host_entry: bridge check unavailable (no header sysroot)")
-        return 2
+    # and the NEON headers are parsed.  A native AArch64 host uses the Linux
+    # triple directly; an x86 host has no Linux sysroot, so use the host's
+    # arch-neutral headers with the Windows ARM64 triple.  The Linux-only
+    # __linux__ path is exercised by tests/a64_guest_fn_exec.c on a real
+    # AArch64 host.
+    host_triple = subprocess.run([cc, "-dumpmachine"], capture_output=True,
+                                 text=True, errors="replace").stdout.strip()
+    bridge_extra: list[str] = []
+    if "aarch64" in host_triple or "arm64" in host_triple:
+        bridge_target = "aarch64-linux-gnu"
+    else:
+        sys_inc = Path(cc).resolve().parent.parent / "include"
+        if not sys_inc.is_dir():
+            print("a64_host_entry: bridge check unavailable (no header sysroot)")
+            return 2
+        bridge_target = "aarch64-w64-windows-gnu"
+        bridge_extra = ["-isystem", str(sys_inc)]
     bridge_obj = BUILD / "a64_bridge_static.o"
     cmd = _with_ccache([
-        cc, "--target=aarch64-w64-windows-gnu", "-O2", "-Wall", "-Wextra",
-        "-Werror", "-isystem", str(sys_inc),
+        cc, "--target=" + bridge_target, "-O2", "-Wall", "-Wextra",
+        "-Werror", *bridge_extra,
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
         "-c", str(ROOT / "runtime" / "guest" / "a64_bridge.c"),
