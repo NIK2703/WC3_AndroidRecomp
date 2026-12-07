@@ -172,11 +172,11 @@ void wc3_dispatch_init(void)
      * C corpus.  The bridge itself keeps no HLE dependency. */
 #if WC3_WITH_X86AOT
     wc3_a64_bridge_set_hle_call(wc3_legacy_hle_call);
-#if defined(__aarch64__)
-    /* The slot page is mapped by wc3_guest_memory_init (g_core); publish the
-     * wrapper before any guest thread can reach an A64 import. */
-    if (wc3_a64_bridge_publish_entry() != 0) abort();
-#endif
+    /* M2: publish &wc3_a64_host_entry into GUEST_AOT_SLOT_BASE after the
+     * guest-memory owner commits that page.  The as-built boot path maps its
+     * arenas on demand, so writing the slot here would touch an uncommitted
+     * page.  The new guest-memory owner (wc3_guest_memory_init) already maps
+     * the page via g_core; the call site moves with it in M2. */
 #endif
 
 #if WC3_DEBUG && WC3_DEBUG_HLE
