@@ -172,6 +172,13 @@ void wc3_dispatch_init(void)
      * C corpus.  The bridge itself keeps no HLE dependency. */
 #if WC3_WITH_X86AOT
     wc3_a64_bridge_set_hle_call(wc3_legacy_hle_call);
+#if defined(__aarch64__)
+    /* The generated <slice>_table.c provides the strong install; the weak
+     * default in a64_bridge.c is inert.  A rejected table is a bootstrap
+     * configuration error, not a reason to fall back to another path. */
+    if (wc3_a64_slice_install() < 0)
+        abort();
+#endif
     /* M2: publish &wc3_a64_host_entry into GUEST_AOT_SLOT_BASE after the
      * guest-memory owner commits that page.  The as-built boot path maps its
      * arenas on demand, so writing the slot here would touch an uncommitted
@@ -277,6 +284,27 @@ static void dispatch_common(CPU *c, uint32_t target, int tail,
                                           WC3_LEGACY_HLE_STRIDE) {
                 wc3_legacy_hle_call(target, c);
             } else {
+#if WC3_WITH_X86AOT && defined(__aarch64__)
+                /* The generated integer slice is guest code, not HLE.  Run it
+                 * before the C lift table and the dynamic-x86 fallback; a
+                 * missing context or a failed boundary is fatal, never a
+                 * silent switch to a different implementation.  eip stays
+                 * untouched, exactly like the C dispatch path. */
+                if (wc3_a64_dispatch_contains(target)) {
+                    Wc3A64Context *a64 = wc3_a64_context_for(c);
+                    int a64_rc = a64 ? wc3_a64_try_dispatch(a64, target) : -1;
+                    if (a64_rc < 0) {
+#if WC3_DEBUG && WC3_DEBUG_HLE
+                        fprintf(stderr,
+                                "[dispatch] A64 boundary failed at %08X\n",
+                                target);
+#endif
+                        abort();
+                    }
+                    if (a64_rc > 0)
+                        goto a64_dispatched;
+                }
+#endif
                 void (*fn)(CPU *) = find_lifted(target);
                 if (!fn) {
                     /* ver-IX86-3 compiles CheckRevision's equation into a
@@ -292,6 +320,9 @@ static void dispatch_common(CPU *c, uint32_t target, int tail,
                 }
             }
         }
+#if WC3_WITH_X86AOT && defined(__aarch64__)
+    a64_dispatched:
+#endif
         if (!c->disp_pending_valid)
             break;
         chained = 1;

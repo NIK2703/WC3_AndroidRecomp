@@ -85,12 +85,22 @@ int main(void)
     Wc3A64Context ctx;
     wc3_a64_context_init(&ctx, &cpu, 0xABCDEF0123456789ull);
 
+    CHECK(wc3_a64_slice_install() == 0,
+          "a build without a generated table uses the weak default");
+    CHECK(wc3_a64_dispatch_contains(0x004146D0u) == 0,
+          "the empty table contains nothing");
     Wc3A64Entry entries[] = {
         { 0x004146B0u, &L_004146B0 },
         { 0x004146D0u, &L_004146D0 },
     };
     CHECK(wc3_a64_dispatch_set_entries(entries, 2) == 0,
           "the immutable dispatch table was installed");
+    CHECK(wc3_a64_dispatch_contains(0x004146D0u) == 1,
+          "contains() sees the installed caller");
+    CHECK(wc3_a64_dispatch_contains(0x004146B0u) == 1,
+          "contains() sees the installed leaf");
+    CHECK(wc3_a64_dispatch_contains(0x00401000u) == 0,
+          "contains() rejects an unknown target");
     CHECK(wc3_a64_try_dispatch(NULL, 0x004146D0u) == -1,
           "a null context is fatal");
     CHECK(wc3_a64_try_dispatch(&ctx, 0x00401000u) == 0,

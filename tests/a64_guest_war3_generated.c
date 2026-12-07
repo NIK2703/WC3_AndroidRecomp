@@ -80,16 +80,27 @@ int main(void)
     cpu.esp = TEST_STACK;
     cpu.ebp = 0x12345678u;
 
-    Wc3A64Context ctx;
-    wc3_a64_context_init(&ctx, &cpu, 0xABCDEF0123456789ull);
-
     CHECK(wc3_a64_slice_install() == 0,
           "the generated table installed");
-    CHECK(wc3_a64_try_dispatch(&ctx, 0x00401000u) == 0,
+    CHECK(wc3_a64_dispatch_contains(0x004146D0u) == 1,
+          "contains() sees the generated caller");
+    CHECK(wc3_a64_dispatch_contains(0x004146B0u) == 1,
+          "contains() sees the generated leaf");
+    CHECK(wc3_a64_dispatch_contains(0x00401000u) == 0,
+          "contains() rejects an unknown target");
+
+    /* The product dispatcher reaches the bridge through this helper, not
+     * through a stack context. */
+    Wc3A64Context *ctx = wc3_a64_context_for(&cpu);
+    CHECK(ctx != NULL, "the per-host-thread context exists");
+    CHECK(ctx->cpu == &cpu, "the context is bound to the dispatching CPU");
+    CHECK(wc3_a64_context_for(&cpu) == ctx,
+          "a host thread reuses one context");
+    CHECK(wc3_a64_try_dispatch(ctx, 0x00401000u) == 0,
           "an unregistered target falls back to the interpreter");
 
     /* ecx != 0: jne, call the emitted leaf, inc [eax+4], ret. */
-    CHECK(wc3_a64_try_dispatch(&ctx, 0x004146D0u) == 1,
+    CHECK(wc3_a64_try_dispatch(ctx, 0x004146D0u) == 1,
           "the generated table knows the caller VA");
     CHECK(cpu.eax == OBJECT_BASE, "eax is the ecx passthrough");
     CHECK(cpu.ecx == OBJECT_BASE, "ecx is preserved");
@@ -109,7 +120,7 @@ int main(void)
     cpu.ecx = OBJECT_BASE;
     cpu.esp = TEST_STACK;
     cpu.cf = cpu.pf = cpu.af = cpu.sf = cpu.zf = cpu.of = 0u;
-    CHECK(wc3_a64_try_dispatch(&ctx, 0x004146B0u) == 1,
+    CHECK(wc3_a64_try_dispatch(ctx, 0x004146B0u) == 1,
           "the emitted leaf is registered too");
     CHECK(cpu.eax == OBJECT_BASE, "the leaf returns its ecx argument");
     CHECK(cpu.esp == TEST_STACK + 4u, "the leaf ret pops esp");
@@ -122,7 +133,7 @@ int main(void)
     cpu.esp = TEST_STACK;
     cpu.eax = 0xFFFFFFFFu;
     cpu.cf = cpu.pf = cpu.af = cpu.sf = cpu.zf = cpu.of = 0u;
-    CHECK(wc3_a64_try_dispatch(&ctx, 0x004146D0u) == 1,
+    CHECK(wc3_a64_try_dispatch(ctx, 0x004146D0u) == 1,
           "the zero branch is handled through the generated table");
     CHECK(cpu.eax == 0u, "zero path returns eax = 0");
     CHECK(cpu.esp == TEST_STACK + 4u, "zero path ret pops esp");
