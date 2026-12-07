@@ -3442,6 +3442,31 @@ def test_a64_host_entry() -> int:
     return 0
 
 
+def test_x86aot_slot_consistency() -> int:
+    """T0: the C slot constant and the emitted import flag are the same."""
+    layout = (ROOT / "runtime" / "guest" / "guest_layout.h").read_text(
+        encoding="utf-8")
+    cmake = (ROOT / "cmake" / "Wc3X86Aot.cmake").read_text(encoding="utf-8")
+    match = re.search(r"GUEST_AOT_SLOT_BASE\s+(0x[0-9A-Fa-f]+)", layout)
+    if not match:
+        print("x86aot_slot: GUEST_AOT_SLOT_BASE not found", file=sys.stderr)
+        return 1
+    c_slot = int(match.group(1), 16)
+    match = re.search(r"--host-entry-slot\s+(0x[0-9A-Fa-f]+)", cmake)
+    if not match:
+        print("x86aot_slot: --host-entry-slot not found", file=sys.stderr)
+        return 1
+    cmake_slot = int(match.group(1), 16)
+    if c_slot != cmake_slot:
+        print(f"x86aot_slot: C {c_slot:#x} != cmake {cmake_slot:#x}",
+              file=sys.stderr)
+        return 1
+    if c_slot & 0xFFF:
+        print(f"x86aot_slot: {c_slot:#x} is not page aligned", file=sys.stderr)
+        return 1
+    return 0
+
+
 def test_game_state() -> int:
     """T0: atomic game-state bits, transitions and wake publication."""
     cc = gcc()
@@ -6216,6 +6241,7 @@ TESTS = {
     "hle_bridge": test_hle_bridge,
     "a64_bridge": test_a64_bridge,
     "a64_host_entry": test_a64_host_entry,
+    "x86aot_slot_consistency": test_x86aot_slot_consistency,
     "pass4_build": test_pass4_build,
     "controls_idle": test_controls_idle,
     "controls_mode": test_controls_mode,
