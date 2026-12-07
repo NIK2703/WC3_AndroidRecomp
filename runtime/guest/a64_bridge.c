@@ -185,6 +185,15 @@ int wc3_a64_try_dispatch(Wc3A64Context *ctx, uint32_t target)
     cpu->ss = ctx->ts.selector[5];
     return 1;
 }
+
+int wc3_a64_dispatch_step(CPU *cpu, uint32_t target)
+{
+    if (!wc3_a64_dispatch_contains(target)) {
+        return 0;
+    }
+    Wc3A64Context *ctx = wc3_a64_context_for(cpu);
+    return ctx != NULL ? wc3_a64_try_dispatch(ctx, target) : -1;
+}
 #endif
 
 void wc3_a64_context_init(Wc3A64Context *ctx, CPU *cpu, uint64_t rng_seed)
