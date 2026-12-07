@@ -60,6 +60,10 @@ typedef struct Wc3A64Context {
 
 _Static_assert(sizeof(void *) == 8,
                "the A64 bridge contract assumes a 64-bit host");
+/* x0 at host entry is &ctx->ts; ts must therefore be the first member so the
+ * wrapper can pass x0 straight through as the context pointer. */
+_Static_assert(offsetof(Wc3A64Context, ts) == 0,
+               "x0 at host entry must be the context base");
 _Static_assert(offsetof(Wc3A64Context, cpu) == 72,
                "A64 context CPU pointer must sit at offset 72");
 _Static_assert(offsetof(Wc3A64Context, x87_reserved) == 80,
@@ -108,8 +112,7 @@ uint32_t wc3_a64_bridge_enter(Wc3A64Context *ctx, Wc3A64HostFrame *frame);
 
 #if defined(__aarch64__)
 /* Publish &wc3_a64_host_entry into the ADR-041 slot page.  The page must be
- * mapped and the call must happen before the first A64 import; returns 0 on
- * success and -1 when the wrapper is unavailable (non-AArch64 host). */
+ * mapped and the call must happen before the first A64 import. */
 int wc3_a64_bridge_publish_entry(void);
 #endif
 
