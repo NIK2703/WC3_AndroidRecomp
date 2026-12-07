@@ -17,6 +17,10 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#ifndef WC3_WITH_X86AOT
+#define WC3_WITH_X86AOT 0
+#endif
+
 #ifdef _WIN32
 #include <direct.h>
 #define make_dir(path) _mkdir(path)
@@ -75,6 +79,14 @@ static void test_guest_memory(const Wc3Platform *p)
     volatile uint32_t *stack = (volatile uint32_t *)(uintptr_t)GUEST_STACK_BASE;
     stack[0] = 0x51525354u;
     check(stack[0] == 0x51525354u, "guest stack write");
+#if WC3_WITH_X86AOT
+    /* ADR-041: the g_core entry must commit the one-page slot, not just
+     * reserve it.  A write catches a PROT_NONE reservation. */
+    volatile uint32_t *slot =
+        (volatile uint32_t *)(uintptr_t)GUEST_AOT_SLOT_BASE;
+    slot[0] = 0x414F5453u;
+    check(slot[0] == 0x414F5453u, "A64 slot write");
+#endif
 }
 
 static void test_file(const Wc3FileApi *f)
