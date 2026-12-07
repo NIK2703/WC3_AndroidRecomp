@@ -14,7 +14,6 @@
  */
 #include "a64_bridge.h"
 #include "hle_bridge.h"
-#include "host.h"
 #include "dyn_x86.h"
 #include "direct_call.h"
 #include "convert_hle.h"
@@ -167,7 +166,7 @@ void wc3_dispatch_init(void)
 
     /* ADR-040/041: the A64 host entry calls the same HLE dispatcher as the
      * C corpus.  The bridge itself keeps no HLE dependency. */
-    wc3_a64_bridge_set_hle_call(hle_call);
+    wc3_a64_bridge_set_hle_call(wc3_legacy_hle_call);
 #if defined(__aarch64__)
     /* The slot page is mapped by wc3_guest_memory_init (g_core); publish the
      * wrapper before any guest thread can reach an A64 import. */
