@@ -36,6 +36,9 @@
 #include "guest_layout.h"
 #include "vulkan_driver_android.h"
 #include "guest_memory.h"
+#if WC3_WITH_X86AOT
+#include "a64_bridge.h"
+#endif
 #include "haptics_android.h"
 #include "input_adapter.h"
 #include "input_ring.h"
@@ -150,6 +153,10 @@ static int host_direct_touch_hero_gate(float *left, float *top,
 
 #ifndef WC3_WITH_ASBUILT_HLE
 #define WC3_WITH_ASBUILT_HLE 0
+#endif
+
+#ifndef WC3_WITH_X86AOT
+#define WC3_WITH_X86AOT 0
 #endif
 
 #if WC3_DEBUG
@@ -3245,6 +3252,15 @@ JNIEXPORT void android_main(struct android_app *app)
 #else
     if (g_platform_ready && wc3_guest_memory_init(&g_platform) == 0) {
         g_guest_ready = 1;
+#if WC3_WITH_X86AOT
+        /* ADR-041: g_core committed the slot page above, so the host entry
+         * can be published before the first guest thread starts.  A failed
+         * publication must not leave a runnable guest with an empty slot. */
+        if (wc3_a64_bridge_publish_entry() != 0) {
+            LOGE("A64 host-entry slot publication failed");
+            g_guest_ready = 0;
+        }
+#endif
         g_war3_mapped =
             load_image(data_dir, "war3.exe", GUEST_IMAGE_WAR3) == 0;
         g_game_mapped =
