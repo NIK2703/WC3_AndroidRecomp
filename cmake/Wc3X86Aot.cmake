@@ -41,7 +41,20 @@ set(WC3_X86AOT_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tools/recompiler"
 set(WC3_X86AOT_DRIVER "${WC3_X86AOT_SOURCE_DIR}/build/dev/src/x86aot_s1emit.exe"
     CACHE FILEPATH "x86aot host driver (x86aot_s1emit)")
 
+# Optional prebuilt integer slice.  tools/android/gen_a64_slice.py runs the
+# generator on the licensed image and compiles two AArch64 objects.  They are
+# linked directly into the final target: a lazy static-library member would
+# lose the strong wc3_a64_slice_install() to the weak default in a64_bridge.c.
+# Unset by default, so the product link graph and the output stay unchanged.
+set(WC3_A64_SLICE_OBJECTS "" CACHE STRING
+    "Prebuilt AArch64 objects for the generated integer slice (direct link)")
+
 if(NOT WC3_WITH_X86AOT)
+    if(WC3_A64_SLICE_OBJECTS)
+        message(FATAL_ERROR
+            "WC3_A64_SLICE_OBJECTS is set but WC3_WITH_X86AOT=OFF; "
+            "enable the A64 migration or unset the slice objects.")
+    endif()
     message(STATUS "[wc3] x86aot: disabled (WC3_WITH_X86AOT=OFF)")
     return()
 endif()
@@ -85,3 +98,41 @@ message(STATUS "[wc3] x86aot: source ${WC3_X86AOT_SOURCE_DIR}")
 message(STATUS "[wc3] x86aot: driver ${WC3_X86AOT_DRIVER}")
 message(STATUS "[wc3] x86aot: import contract thunk+host_all "
                "(base 0x7F000000, stride 16)")
+
+if(WC3_A64_SLICE_OBJECTS)
+    set(_wc3_a64_slice_objects_abs)
+    foreach(_obj IN LISTS WC3_A64_SLICE_OBJECTS)
+        if(NOT EXISTS "${_obj}")
+            message(FATAL_ERROR
+                "WC3_A64_SLICE_OBJECTS entry is missing: ${_obj}")
+        endif()
+        get_filename_component(_obj_abs "${_obj}" ABSOLUTE)
+        list(APPEND _wc3_a64_slice_objects_abs "${_obj_abs}")
+    endforeach()
+    set_source_files_properties(${_wc3_a64_slice_objects_abs}
+        PROPERTIES EXTERNAL_OBJECT TRUE)
+    set(WC3_A64_SLICE_OBJECTS_ABS "${_wc3_a64_slice_objects_abs}"
+        CACHE INTERNAL "Absolute A64 integer-slice objects")
+    cmake_language(DEFER DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        CALL wc3_a64_slice_attach)
+
+    function(wc3_a64_slice_attach)
+        set(_targets)
+        if(TARGET wc3gameactivity)
+            list(APPEND _targets wc3gameactivity)
+        endif()
+        if(TARGET wc3_headless)
+            list(APPEND _targets wc3_headless)
+        endif()
+        if(NOT _targets)
+            message(FATAL_ERROR
+                "WC3_A64_SLICE_OBJECTS is set but neither wc3gameactivity "
+                "nor wc3_headless exists in this configure.")
+        endif()
+        foreach(_target IN LISTS _targets)
+            target_sources(${_target} PRIVATE ${WC3_A64_SLICE_OBJECTS_ABS})
+        endforeach()
+        message(STATUS
+            "[wc3] x86aot: attached the integer slice to ${_targets}")
+    endfunction()
+endif()
