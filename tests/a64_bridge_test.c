@@ -154,6 +154,9 @@ int main(void)
 
     CHECK(wc3_a64_bridge_enter(NULL, &frame) == WC3_A64_FATAL_NULL,
           "NULL context is rejected");
+    CHECK(wc3_a64_bridge_enter(&ctx, NULL) == WC3_A64_FATAL_NULL,
+          "NULL frame is rejected");
+    wc3_a64_context_init(NULL, &cpu, 1u);
     Wc3A64Context no_cpu;
     wc3_a64_context_init(&no_cpu, NULL, 1u);
     fill_frame(&frame, 1u);
