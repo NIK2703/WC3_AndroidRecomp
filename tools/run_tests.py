@@ -986,6 +986,7 @@ def test_platform_headless() -> int:
         str(headless / "headless_services.c"),
         str(headless / "headless_init.c"),
         str(ROOT / "runtime" / "guest" / "guest_memory.c"),
+        str(ROOT / "runtime" / "cpu" / "guest_host.c"),
         str(ROOT / "tests" / "platform_headless_test.c"),
         "-pthread",
     ]
@@ -1018,6 +1019,7 @@ def test_guest_memory() -> int:
         cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
         *include,
         str(ROOT / "tests" / "guest_memory_test.c"),
+        str(ROOT / "runtime" / "cpu" / "guest_host.c"),
         "-pthread",
         "-o", str(exe),
     ])
@@ -3341,6 +3343,27 @@ def test_hle_bridge() -> int:
     return 0
 
 
+def test_a64_bridge() -> int:
+    """T0: A64 host-entry C core (ADR-040/041)."""
+    cc = gcc()
+    if not cc:
+        print("a64_bridge: unavailable (no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    exe = BUILD / "a64_bridge_test.exe"
+    rc = run([
+        cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+        "-I" + str(ROOT / "runtime" / "cpu"),
+        "-I" + str(ROOT / "runtime" / "guest"),
+        str(ROOT / "runtime" / "guest" / "a64_bridge.c"),
+        str(ROOT / "tests" / "a64_bridge_test.c"),
+        "-o", str(exe),
+    ])
+    if rc != 0:
+        return rc
+    return run([str(exe)])
+
+
 def test_game_state() -> int:
     """T0: atomic game-state bits, transitions and wake publication."""
     cc = gcc()
@@ -3580,25 +3603,6 @@ def test_gesture_button_swipe() -> int:
         "-std=gnu11",
         "-O2",
         "-Wall",
-def test_a64_bridge() -> int:
-    """T0: A64 host-entry C core (ADR-040/041)."""
-    cc = gcc()
-    if not cc:
-        print("a64_bridge: unavailable (no host C compiler)")
-        return 2
-    BUILD.mkdir(parents=True, exist_ok=True)
-    exe = BUILD / "a64_bridge_test.exe"
-    rc = run([
-        cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-        "-I" + str(ROOT / "runtime" / "cpu"),
-        "-I" + str(ROOT / "runtime" / "guest"),
-        str(ROOT / "runtime" / "guest" / "a64_bridge.c"),
-        str(ROOT / "tests" / "a64_bridge_test.c"),
-        "-o", str(exe),
-    ])
-    if rc != 0:
-        return rc
-    return run([str(exe)])
 
 
         "-Wextra",
@@ -6134,6 +6138,7 @@ TESTS = {
     "msvcr80_string": test_msvcr80_string,
     "msvcr80_rand": test_msvcr80_rand,
     "hle_bridge": test_hle_bridge,
+    "a64_bridge": test_a64_bridge,
     "pass4_build": test_pass4_build,
     "controls_idle": test_controls_idle,
     "controls_mode": test_controls_mode,
@@ -6268,4 +6273,3 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-    "a64_bridge": test_a64_bridge,

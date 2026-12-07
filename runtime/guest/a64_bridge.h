@@ -84,6 +84,8 @@ _Static_assert(offsetof(Wc3A64HostFrame, flags) == 32,
                "A64 frame flags offset moved");
 _Static_assert(offsetof(Wc3A64HostFrame, thunk) == 40,
                "A64 frame thunk offset moved");
+_Static_assert(sizeof(Wc3A64HostFrame) == 56,
+               "A64 frame size is part of the asm wrapper layout");
 
 typedef enum Wc3A64Result {
     WC3_A64_OK = 0,
@@ -103,5 +105,12 @@ void wc3_a64_context_init(Wc3A64Context *ctx, CPU *cpu, uint64_t rng_seed);
 /* Synchronise frame/ctx/CPU and call the HLE hook.  Returns WC3_A64_*.
  * A non-OK result must not resume guest execution. */
 uint32_t wc3_a64_bridge_enter(Wc3A64Context *ctx, Wc3A64HostFrame *frame);
+
+#if defined(__aarch64__)
+/* Publish &wc3_a64_host_entry into the ADR-041 slot page.  The page must be
+ * mapped and the call must happen before the first A64 import; returns 0 on
+ * success and -1 when the wrapper is unavailable (non-AArch64 host). */
+int wc3_a64_bridge_publish_entry(void);
+#endif
 
 #endif /* WC3_A64_BRIDGE_H */
