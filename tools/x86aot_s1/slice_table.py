@@ -18,6 +18,12 @@ A slice entry is `VA:SIZE`, e.g. `--entry 0x4146B0:3`.  The emitter region is
 the union of the entries (min VA, max end).  Import-free slices only: an
 import needs an explicit slot map and the text `uxtw` fix, neither of which
 this tool guesses.  x87/MMX/SSE slices belong to M2/ADR-042 and are rejected.
+
+`--emit-arg` forwards one extra emitter flag (repeatable), for example
+`--emit-arg=--elide-unused-frame`.  Structural flags (`--image`, `--va`,
+`--size`, `--program`, `--entry`, `--out`, `--machine`) stay owned by this
+tool, and the accepted list is written to the manifest as `emit_args` so an
+A/B slice names the exact emitter inputs.
 """
 
 from __future__ import annotations
@@ -44,10 +50,23 @@ INDIRECT_RE = re.compile(r"^\s*(br|blr)\s+")
 SLOT_LOAD_RE = re.compile(r"ldr\s+x11,\s*\[x27,\s*w12\]")
 NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 IMPORT_ENTRY = "wc3_a64_host_entry"
+STRUCTURAL_EMIT_ARGS = frozenset(
+    {"--image", "--va", "--size", "--program", "--entry", "--out", "--machine"}
+)
 
 
 class SliceError(ValueError):
     """The slice input or the emitted assembly is not usable."""
+
+
+def validate_emit_args(emit_args: Sequence[str]) -> None:
+    """Reject emitter flags that would break this tool's output contract."""
+    for arg in emit_args:
+        if not arg.startswith("--"):
+            raise SliceError(f"emit arg {arg!r} must start with --")
+        name = arg.split("=", 1)[0]
+        if name in STRUCTURAL_EMIT_ARGS:
+            raise SliceError(f"emit arg {name} is owned by the generator")
 
 
 @dataclass(frozen=True)
@@ -180,6 +199,7 @@ def run_slice(
     emitter: str,
     out_dir: Path,
     name: str,
+    emit_args: Sequence[str] = (),
 ) -> dict[str, object]:
     if not NAME_RE.fullmatch(name):
         raise SliceError(f"name {name!r} must match [A-Za-z0-9_.-]+")
@@ -187,6 +207,7 @@ def run_slice(
         raise SliceError(f"image not found: {image}")
     if len({entry.va for entry in entries}) != len(entries):
         raise SliceError("duplicate --entry VA")
+    validate_emit_args(emit_args)
     lo, size = region(entries)
     out_dir.mkdir(parents=True, exist_ok=True)
     asm_path = out_dir / f"{name}.s"
@@ -197,6 +218,7 @@ def run_slice(
         "--size", str(size),
         "--program",
     ]
+    cmd += list(emit_args)
     for entry in entries:
         cmd += ["--entry", f"0x{entry.va:X}"]
     cmd += ["--out", str(asm_path)]
@@ -233,6 +255,7 @@ def run_slice(
         "image_sha256": _sha256(image),
         "emitter": Path(emitter).name,
         "emitter_sha256": _sha256(Path(emitter)),
+        "emit_args": list(emit_args),
         "region": {"va": f"0x{lo:08X}", "size": f"0x{size:X}"},
         "entries": [entry.as_json() for entry in entries],
         "symbols": [
@@ -319,6 +342,16 @@ L_004146D0:
     expect(NAME_RE.fullmatch("../war3") is None, "name rejects a path")
     expect(NAME_RE.fullmatch("a b") is None, "name rejects a space")
 
+    validate_emit_args(["--elide-unused-frame"])
+    checks += 1
+    for bad in (["--machine"], ["--out=x.s"], ["--entry=0x1:2"], ["nope"]):
+        try:
+            validate_emit_args(bad)
+        except SliceError:
+            checks += 1
+        else:
+            raise AssertionError(f"emit arg {bad!r} should be rejected")
+
     try:
         validate_asm(
             ".global L_004146B0\nL_004146B0:\n    bl L_004146D0\n", symbols[:1]
@@ -347,6 +380,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--emit", help="x86aot_s1emit binary (or $X86AOT_EMIT)")
     parser.add_argument("--out-dir", type=Path, default=Path("."))
     parser.add_argument("--name", default="slice")
+    parser.add_argument(
+        "--emit-arg",
+        action="append",
+        default=[],
+        metavar="ARG",
+        help="extra emitter flag, for example --emit-arg=--elide-unused-frame",
+    )
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
 
@@ -369,7 +409,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     try:
         entries = [parse_entry(text) for text in args.entry]
-        manifest = run_slice(args.image, entries, emitter, args.out_dir, args.name)
+        manifest = run_slice(
+            args.image, entries, emitter, args.out_dir, args.name, args.emit_arg
+        )
     except SliceError as exc:
         print(f"slice_table: FAIL: {exc}", file=sys.stderr)
         return 1
