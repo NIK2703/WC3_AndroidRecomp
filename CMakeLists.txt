@@ -818,6 +818,11 @@ if(WC3_PARALLEL_RAYCAST)
 endif()
 
 include("${WC3_ROOT}/cmake/Wc3CompilerCache.cmake")
+# Migration foundation (docs/MIGRATION_X86AOT.md): locate the x86aot A64 code
+# generator.  Inert by default — WC3_WITH_X86AOT=OFF configures and links
+# exactly as before.  This module only resolves the host driver and the import
+# contract; it does not add generated code to the product link graph (M2).
+include("${WC3_ROOT}/cmake/Wc3X86Aot.cmake")
 # O-51/O-52: this must be a directory-level option, before every target that
 # can contain a THREAD_LOCAL object (corpus, boot, shim, HLE, platform and the
 # DXVK bridge).  Prebuilt vendor archives are inputs; they are not recompiled

@@ -1,0 +1,21 @@
+# WC3 1.27b CPU layout (runtime/cpu/cpu.h), produced by x86aot_layout_dump.
+# Format: field <name> <offset> <element_size> <count> <16-byte-slot>
+cpu_size 680
+align 8
+field eax 0 4 1 0
+field ecx 4 4 1 0
+field edx 8 4 1 0
+field ebx 12 4 1 0
+field esp 16 4 1 0
+field ebp 20 4 1 0
+field esi 24 4 1 0
+field edi 28 4 1 0
+field eip 32 4 1 0
+field cf 36 4 1 0
+field zf 40 4 1 0
+field sf 44 4 1 0
+field of 48 4 1 0
+field pf 52 4 1 0
+field af 56 4 1 0
+field st 64 16 8 1
+field xmm 216 16 8 1
