@@ -25,9 +25,10 @@ option(WC3_WITH_X86AOT
 set(WC3_X86AOT_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tools/recompiler"
     CACHE PATH "x86aot recompiler submodule root")
 
-# The host driver.  Default matches a host build inside this tree's build/
-# directory; override with -DWC3_X86AOT_DRIVER=... to reuse an existing one.
-set(WC3_X86AOT_DRIVER "${CMAKE_CURRENT_SOURCE_DIR}/build/x86aot/src/x86aot_s1emit.exe"
+# The host driver.  The recompiler is built in its own tree (and its build
+# directory never becomes part of the Android build); override with
+# -DWC3_X86AOT_DRIVER=... to reuse an existing binary.
+set(WC3_X86AOT_DRIVER "${WC3_X86AOT_SOURCE_DIR}/build/dev/src/x86aot_s1emit.exe"
     CACHE FILEPATH "x86aot host driver (x86aot_s1emit)")
 
 if(NOT WC3_WITH_X86AOT)
@@ -51,8 +52,8 @@ if(NOT EXISTS "${WC3_X86AOT_DRIVER}")
         "WC3_WITH_X86AOT=ON but the host driver is missing: "
         "${WC3_X86AOT_DRIVER}\n"
         "Build it in its own tree, e.g.\n"
-        "  cmake -S ${WC3_X86AOT_SOURCE_DIR} -B build/x86aot -G Ninja\n"
-        "  cmake --build build/x86aot\n"
+        "  cmake -S ${WC3_X86AOT_SOURCE_DIR} -B ${WC3_X86AOT_SOURCE_DIR}/build/dev -G Ninja\n"
+        "  cmake --build ${WC3_X86AOT_SOURCE_DIR}/build/dev --target x86aot_s1emit\n"
         "or pass -DWC3_X86AOT_DRIVER=<path>.")
 endif()
 
