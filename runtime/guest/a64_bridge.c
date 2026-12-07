@@ -13,6 +13,8 @@
 
 static Wc3A64HleCall g_hle_call;
 
+static uint32_t flag_bit(uint32_t value, unsigned bit);
+
 void wc3_a64_bridge_set_hle_call(Wc3A64HleCall fn)
 {
     g_hle_call = fn;
@@ -39,6 +41,112 @@ int wc3_a64_call_guest(Wc3A64Context *ctx, Wc3A64GuestCall *call)
     }
     wc3_a64_call_guest_asm(ctx, call);
     return 0;
+}
+
+/* Product dispatch table.  Installed once at bootstrap and read-only after
+ * that: no host lock is taken on the dispatch path. */
+static Wc3A64Entry g_dispatch[WC3_A64_DISPATCH_MAX];
+static size_t g_dispatch_count;
+
+int wc3_a64_dispatch_set_entries(const Wc3A64Entry *entries, size_t count)
+{
+    if (count > WC3_A64_DISPATCH_MAX || (entries == NULL && count != 0u)) {
+        return -1;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (entries[i].va == 0u || entries[i].fn == NULL) {
+            return -1;
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        g_dispatch[i] = entries[i];
+    }
+    g_dispatch_count = count;
+    return 0;
+}
+
+static const Wc3A64Entry *dispatch_lookup(uint32_t va)
+{
+    for (size_t i = 0; i < g_dispatch_count; ++i) {
+        if (g_dispatch[i].va == va) {
+            return &g_dispatch[i];
+        }
+    }
+    return NULL;
+}
+
+int wc3_a64_try_dispatch(Wc3A64Context *ctx, uint32_t target)
+{
+    if (ctx == NULL || ctx->cpu == NULL) {
+        return -1;
+    }
+    const Wc3A64Entry *entry = dispatch_lookup(target);
+    if (entry == NULL) {
+        return 0;
+    }
+
+    CPU *cpu = ctx->cpu;
+
+    /* The hidden thread state, not only the call payload, is the canonical
+     * source for imports and rdtsc inside the emitted function. */
+    ctx->ts.tsc = cpu->tsc;
+    ctx->ts.selector[0] = cpu->cs;
+    ctx->ts.selector[1] = cpu->ds;
+    ctx->ts.selector[2] = cpu->es;
+    ctx->ts.selector[3] = cpu->fs;
+    ctx->ts.selector[4] = cpu->gs;
+    ctx->ts.selector[5] = cpu->ss;
+    ctx->ts.fs_base = cpu->fs_base;
+    ctx->ts.gs_base = 0u; /* CPU has no gs_base */
+
+    Wc3A64GuestCall call;
+    memset(&call, 0, sizeof call);
+    call.entry = (uint64_t)(uintptr_t)entry->fn;
+    call.gpr[0] = cpu->eax;
+    call.gpr[1] = cpu->ecx;
+    call.gpr[2] = cpu->edx;
+    call.gpr[3] = cpu->ebx;
+    call.gpr[4] = cpu->esp;
+    call.gpr[5] = cpu->ebp;
+    call.gpr[6] = cpu->esi;
+    call.gpr[7] = cpu->edi;
+    call.flags = (cpu->cf & 1u) | ((cpu->pf & 1u) << 1) |
+                 ((cpu->af & 1u) << 2);
+    call.nzcv = ((cpu->sf & 1u) << 31) | ((cpu->zf & 1u) << 30) |
+                ((cpu->of & 1u) << 28);
+    call.fs_base = ctx->ts.fs_base;
+    call.gs_base = ctx->ts.gs_base;
+
+    if (wc3_a64_call_guest(ctx, &call) != 0) {
+        return -1;
+    }
+
+    cpu->eax = call.gpr[0];
+    cpu->ecx = call.gpr[1];
+    cpu->edx = call.gpr[2];
+    cpu->ebx = call.gpr[3];
+    cpu->esp = call.gpr[4];
+    cpu->ebp = call.gpr[5];
+    cpu->esi = call.gpr[6];
+    cpu->edi = call.gpr[7];
+    cpu->cf = flag_bit(call.flags, 0);
+    cpu->pf = flag_bit(call.flags, 1);
+    cpu->af = flag_bit(call.flags, 2);
+    cpu->sf = flag_bit(call.nzcv, 31);
+    cpu->zf = flag_bit(call.nzcv, 30);
+    cpu->of = flag_bit(call.nzcv, 28);
+
+    ctx->ts.fs_base = call.fs_base;
+    ctx->ts.gs_base = call.gs_base;
+    cpu->fs_base = call.fs_base;
+    cpu->tsc = ctx->ts.tsc;
+    cpu->cs = ctx->ts.selector[0];
+    cpu->ds = ctx->ts.selector[1];
+    cpu->es = ctx->ts.selector[2];
+    cpu->fs = ctx->ts.selector[3];
+    cpu->gs = ctx->ts.selector[4];
+    cpu->ss = ctx->ts.selector[5];
+    return 1;
 }
 #endif
 

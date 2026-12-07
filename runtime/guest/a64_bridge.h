@@ -156,6 +156,26 @@ int wc3_a64_bridge_publish_entry(void);
  * Returns 0 on success and -1 on a null context/entry.  The shell does not
  * dispatch imports itself; they go through the published host entry. */
 int wc3_a64_call_guest(Wc3A64Context *ctx, Wc3A64GuestCall *call);
+
+/* Immutable VA -> emitted-function table for the product dispatcher.  The
+ * generated slice table is installed once at bootstrap, before any guest
+ * thread; lookups take no lock.  Only integer slices belong here until the
+ * M2 numeric/x87 state contract (ADR-042) is resolved. */
+#define WC3_A64_DISPATCH_MAX 256
+
+typedef struct Wc3A64Entry {
+    uint32_t va;
+    void (*fn)(void);
+} Wc3A64Entry;
+
+/* Copy the table.  Returns 0, or -1 for NULL/zero/oversized entries. */
+int wc3_a64_dispatch_set_entries(const Wc3A64Entry *entries, size_t count);
+
+/* If target is registered, run it through the shell and synchronise CPU.
+ * Returns 1 if handled, 0 if not registered, -1 if the boundary failed and
+ * guest execution must not continue.  The bridge does not modify eip; the
+ * caller owns eip and the next dispatch step. */
+int wc3_a64_try_dispatch(Wc3A64Context *ctx, uint32_t target);
 #endif
 
 #endif /* WC3_A64_BRIDGE_H */
