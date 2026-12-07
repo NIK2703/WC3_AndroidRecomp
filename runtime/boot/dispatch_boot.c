@@ -290,20 +290,17 @@ static void dispatch_common(CPU *c, uint32_t target, int tail,
                  * missing context or a failed boundary is fatal, never a
                  * silent switch to a different implementation.  eip stays
                  * untouched, exactly like the C dispatch path. */
-                if (wc3_a64_dispatch_contains(target)) {
-                    Wc3A64Context *a64 = wc3_a64_context_for(c);
-                    int a64_rc = a64 ? wc3_a64_try_dispatch(a64, target) : -1;
-                    if (a64_rc < 0) {
+                int a64_rc = wc3_a64_dispatch_step(c, target);
+                if (a64_rc < 0) {
 #if WC3_DEBUG && WC3_DEBUG_HLE
-                        fprintf(stderr,
-                                "[dispatch] A64 boundary failed at %08X\n",
-                                target);
+                    fprintf(stderr,
+                            "[dispatch] A64 boundary failed at %08X\n",
+                            target);
 #endif
-                        abort();
-                    }
-                    if (a64_rc > 0)
-                        goto a64_dispatched;
+                    abort();
                 }
+                if (a64_rc > 0)
+                    goto a64_dispatched;
 #endif
                 void (*fn)(CPU *) = find_lifted(target);
                 if (!fn) {

@@ -192,6 +192,11 @@ int wc3_a64_dispatch_contains(uint32_t target);
  * table at bootstrap.  The weak default keeps a build without an A64 slice
  * inert; a negative install result is a configuration error. */
 int wc3_a64_slice_install(void);
+
+/* Product dispatcher step: 1 handled, 0 not registered, -1 fatal.  It is the
+ * exact function dispatch_common() calls, so T1 covers the hook path without
+ * linking the HLE dispatcher. */
+int wc3_a64_dispatch_step(CPU *cpu, uint32_t target);
 #endif
 
 #endif /* WC3_A64_BRIDGE_H */

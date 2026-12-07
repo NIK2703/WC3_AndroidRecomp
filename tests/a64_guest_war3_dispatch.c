@@ -9,10 +9,11 @@
  *   0x004146B0  mov eax,ecx; ret
  *
  * Instead of entering wc3_a64_call_guest() by hand, this test installs the
- * immutable VA -> function table and calls wc3_a64_try_dispatch(). The
- * bridge must map CPU to the shell payload, let the generated `call` push
- * the guest return VA, run the leaf, apply inc [eax+4], and map the result
- * back to CPU (GPR, flags, esp, eip, fs/tsc).
+ * immutable VA -> function table and calls wc3_a64_dispatch_step(), the exact
+ * function the product dispatcher calls. The bridge must map CPU to the shell
+ * payload, let the generated `call` push the guest return VA, run the leaf,
+ * apply inc [eax+4], and map the result back to CPU (GPR, flags, esp, eip,
+ * fs/tsc).
  *
  * Emit on the host:
  *
@@ -82,9 +83,6 @@ int main(void)
     cpu.esp = TEST_STACK;
     cpu.ebp = 0x12345678u;
 
-    Wc3A64Context ctx;
-    wc3_a64_context_init(&ctx, &cpu, 0xABCDEF0123456789ull);
-
     CHECK(wc3_a64_slice_install() == 0,
           "a build without a generated table uses the weak default");
     CHECK(wc3_a64_dispatch_contains(0x004146D0u) == 0,
@@ -101,13 +99,13 @@ int main(void)
           "contains() sees the installed leaf");
     CHECK(wc3_a64_dispatch_contains(0x00401000u) == 0,
           "contains() rejects an unknown target");
-    CHECK(wc3_a64_try_dispatch(NULL, 0x004146D0u) == -1,
-          "a null context is fatal");
-    CHECK(wc3_a64_try_dispatch(&ctx, 0x00401000u) == 0,
+    CHECK(wc3_a64_dispatch_step(NULL, 0x004146D0u) == -1,
+          "a null dispatching CPU is fatal");
+    CHECK(wc3_a64_dispatch_step(&cpu, 0x00401000u) == 0,
           "an unregistered target falls back to the interpreter");
 
     /* ecx != 0: jne, call leaf, inc [eax+4], ret. */
-    CHECK(wc3_a64_try_dispatch(&ctx, 0x004146D0u) == 1,
+    CHECK(wc3_a64_dispatch_step(&cpu, 0x004146D0u) == 1,
           "the caller VA is handled by the bridge");
     CHECK(cpu.eax == OBJECT_BASE, "eax is the ecx passthrough");
     CHECK(cpu.ecx == OBJECT_BASE, "ecx is preserved");
@@ -129,7 +127,7 @@ int main(void)
     cpu.esp = TEST_STACK;
     cpu.eax = 0xFFFFFFFFu;
     cpu.cf = cpu.pf = cpu.af = cpu.sf = cpu.zf = cpu.of = 0u;
-    CHECK(wc3_a64_try_dispatch(&ctx, 0x004146D0u) == 1,
+    CHECK(wc3_a64_dispatch_step(&cpu, 0x004146D0u) == 1,
           "the zero branch is handled by the bridge");
     CHECK(cpu.eax == 0u, "zero path returns eax = 0");
     CHECK(cpu.esp == TEST_STACK + 4u, "zero path ret pops esp");
