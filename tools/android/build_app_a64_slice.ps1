@@ -19,8 +19,10 @@
 #       -Image 'E:/Games/Warcraft III/war3.exe' `
 #       -Emitter 'E:/projects/x86toARM64_static recompiler/build/ci_local/src/x86aot_s1emit.exe' `
 #       -Entry 0x40C050:0xE,0x40C240:0x3E -Name war3_getbyte `
-#       -Clang '<ndk>/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android26-clang.cmd' `
-#       -Ccache '<ndk>/toolchains/llvm/prebuilt/windows-x86_64/bin/ccache.exe' `
+#       -Clang '<ndk>/toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe' `
+#       -Ccache '<ccache.exe>' `
+#       -Cflag '--target=aarch64-linux-android26','--sysroot=<ndk>/toolchains/llvm/prebuilt/windows-x86_64/sysroot' `
+#       -Asmflag '--target=aarch64-linux-android26' `
 #       -GenerateOnly
 #
 #   # Generate and start the product build (explicit product-build command).
@@ -108,6 +110,19 @@ if ($sourceEmitter -ne $targetDriver) {
 }
 
 $debug = if ($Variant -eq 'debug') { '1' } else { '0' }
+
+# ccache resolves the compiler by name through PATH; an absolute Windows path
+# is rejected by the MSYS2 build even when its directory is present.  Append
+# the compiler directory (never prepend: the emitter's MinGW runtime must keep
+# its normal search order) and pass the leaf name to the helper.
+$compilerDir = Split-Path -Parent $Clang
+$compilerName = Split-Path -Leaf $Clang
+if ($compilerDir) {
+    $pathEntries = $env:PATH -split ';'
+    if ($pathEntries -notcontains $compilerDir) {
+        $env:PATH = "$env:PATH;$compilerDir"
+    }
+}
 $helperArgs = @(
     $helper,
     '--image', $Image,
@@ -115,7 +130,7 @@ $helperArgs = @(
     '--name', $Name,
     '--out-dir', $OutDir,
     '--cc', $Ccache,
-    '--cc-arg', $Clang
+    '--cc-arg', $compilerName
 )
 foreach ($sliceEntry in $Entry) {
     $helperArgs += @('--entry', $sliceEntry)

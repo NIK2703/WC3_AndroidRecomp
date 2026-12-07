@@ -134,8 +134,10 @@ the commands. `-EmitArg` forwards one emitter flag, for example
 `cmake/Wc3X86Aot.cmake` consumes
 `-DWC3_A64_SLICE_OBJECTS=<obj1>;<obj2>` and links the two objects directly
 into `wc3gameactivity` (or `wc3_headless` when that target exists); without
-the variable the product link graph is unchanged. The T1 path assembles the
-same files manually.
+the variable the product link graph is unchanged. `-Clang` can be the NDK
+`clang.exe`: the wrapper appends its directory to `PATH` and passes the leaf
+name to ccache, because the MSYS2 ccache rejects an absolute Windows compiler
+path. The T1 path assembles the same files manually.
 
 The hook and the wrapper were checked with the real NDK 29.0.14206865
 (minSdk 26): the helper produced two `elf64-littleaarch64` objects with
