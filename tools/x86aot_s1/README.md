@@ -99,6 +99,12 @@ through the weak `wc3_a64_slice_install()` and runs a registered VA before
 licensed image and are not committed. Build-time wiring into CMake/Gradle is
 still open; the current T1 path assembles them with the host/Android clang.
 
+Two integration rules follow from the weak/strong pair. Link the generated
+table object directly into the product target: a lazy static-library member
+would be skipped because the weak default already satisfies the reference.
+And keep one strong table per build: pass every entry to one generator call
+instead of linking two `wc3_a64_slice_install()` definitions.
+
 ## Module ELF verification
 
 `link_manifest.py` writes `linked_text_sha256` into both link-report modes.
