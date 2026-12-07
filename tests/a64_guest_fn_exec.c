@@ -8,9 +8,10 @@
  *
  * x86aot lifts it with --host-entry-mode slot and emits the machine object.
  * The harness maps the ADR-041 slot page and a guest stack in the low 4 GiB,
- * enters the generated function with the documented A64 working copy, and
- * checks that the first import sees the argument, that the continuation sees
- * the first return value, and that the second import sees the add's flags.
+ * publishes the slot with wc3_a64_bridge_publish_entry(), enters the generated
+ * function with the documented A64 working copy, and checks that the first
+ * import sees the argument, that the continuation sees the first return value,
+ * and that the second import sees the add's flags.
  *
  * Build on an AArch64 Linux host (Termux is enough):
  *
@@ -179,7 +180,10 @@ int main(void)
         printf("a64_guest_fn_exec: unavailable (fixed mmap failed)\n");
         return 2;
     }
-    *(volatile uint64_t *)slot = (uint64_t)(uintptr_t)&wc3_a64_host_entry;
+    CHECK(wc3_a64_bridge_publish_entry() == 0,
+          "the ADR-041 slot publisher succeeded");
+    CHECK(*(volatile uint64_t *)slot == (uint64_t)(uintptr_t)&wc3_a64_host_entry,
+          "the publisher wrote &wc3_a64_host_entry");
     *(volatile uint32_t *)(uintptr_t)TEST_STACK_TOP = 0xDEADBEEFu;
 
     CPU cpu;
