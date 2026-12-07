@@ -82,8 +82,8 @@ and direct calls outside the emitted set, then writes:
 * `<name>.s` - the closed A64 closure;
 * `<name>_table.c` - a strong `wc3_a64_slice_install()` table consumed by
   `runtime/guest/a64_bridge.c` and the product dispatcher;
-* `<name>_manifest.json` - region, symbols and SHA-256 of the image, emitter,
-  closure and table.
+* `<name>_manifest.json` - region, symbols, `emit_args` and SHA-256 of the
+  image, emitter, closure and table.
 
 ```powershell
 python tools/x86aot_s1/slice_table.py `
@@ -101,6 +101,13 @@ python tools/x86aot_s1/slice_table.py `
   --entry 0x40C050:0xE --entry 0x40C240:0x3E `
   --out-dir build/a64_emit/getbyte --name war3_getbyte
 ```
+
+`--emit-arg` forwards one extra emitter flag (repeatable) and records it in
+the manifest; the generator keeps ownership of `--image`, `--va`, `--size`,
+`--program`, `--entry`, `--out` and `--machine`. For example,
+`--emit-arg=--elide-unused-frame` runs the opt-in frame pass. On the getbyte
+slice it produced the same 193 instructions with zero changed lines, so the
+pass is neutral on that closure.
 
 T1 on MARBLE: `tests/a64_guest_war3_pair.c` and
 `tests/a64_guest_war3_getbyte.c` enter through `wc3_a64_call_guest`;
@@ -130,8 +137,9 @@ same files manually.
 The hook and the wrapper were checked with the real NDK 29.0.14206865
 (minSdk 26): the helper produced two `elf64-littleaarch64` objects with
 `L_0040C050`, `L_0040C240` and `wc3_a64_slice_install`; an NDK CMake
-configure put both objects on the `wc3gameactivity` link line, and
-`WC3_WITH_X86AOT=OFF` plus a missing object each failed closed.
+configure and link produced `libwc3gameactivity.so` with the same symbols,
+and the NDK-built objects ran the generated table on MARBLE. A configure
+with `WC3_WITH_X86AOT=OFF` or a missing object failed closed.
 
 Two integration rules follow from the weak/strong pair. Link the generated
 table object directly into the product target: a lazy static-library member
