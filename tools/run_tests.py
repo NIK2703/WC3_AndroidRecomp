@@ -3393,13 +3393,14 @@ def _a64_toolchain() -> tuple[str, str] | None:
 
 
 def test_a64_host_entry() -> int:
-    """T0: the A64 wrapper keeps the documented frame and call shape."""
+    """T0: the A64 wrapper shape and the bridge's AArch64 compile."""
     tools = _a64_toolchain()
     if not tools:
         print("a64_host_entry: unavailable (no AArch64 clang/llvm-objdump)")
         return 2
     cc, objdump = tools
     BUILD.mkdir(parents=True, exist_ok=True)
+    # The wrapper is position-independent asm and needs no libc headers.
     obj = BUILD / "a64_host_entry_static.o"
     env = os.environ.copy()
     env["PATH"] = str(Path(cc).parent) + os.pathsep + env.get("PATH", "")
@@ -3407,6 +3408,30 @@ def test_a64_host_entry() -> int:
         cc, "--target=aarch64-linux-gnu", "-O2", "-Wall", "-Wextra",
         "-Werror", "-c", str(ROOT / "runtime" / "guest" / "a64_host_entry.c"),
         "-o", str(obj),
+    ])
+    print("+ " + " ".join(str(x) for x in cmd))
+    proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True,
+                          text=True, errors="replace")
+    if proc.returncode != 0:
+        print(proc.stderr.strip()[:800], file=sys.stderr)
+        return proc.returncode
+    # The C core is checked against an AArch64 target so __aarch64__ branches
+    # and the NEON headers are parsed.  There is no Linux sysroot here, so
+    # use the host's arch-neutral headers with the Windows ARM64 triple; the
+    # Linux-only __linux__ path is exercised by tests/a64_guest_fn_exec.c on
+    # a real AArch64 host.
+    sys_inc = Path(cc).resolve().parent.parent / "include"
+    if not sys_inc.is_dir():
+        print("a64_host_entry: bridge check unavailable (no header sysroot)")
+        return 2
+    bridge_obj = BUILD / "a64_bridge_static.o"
+    cmd = _with_ccache([
+        cc, "--target=aarch64-w64-windows-gnu", "-O2", "-Wall", "-Wextra",
+        "-Werror", "-isystem", str(sys_inc),
+        "-I" + str(ROOT / "runtime" / "cpu"),
+        "-I" + str(ROOT / "runtime" / "guest"),
+        "-c", str(ROOT / "runtime" / "guest" / "a64_bridge.c"),
+        "-o", str(bridge_obj),
     ])
     print("+ " + " ".join(str(x) for x in cmd))
     proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True,
