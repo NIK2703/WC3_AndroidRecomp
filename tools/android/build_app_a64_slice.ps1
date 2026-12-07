@@ -29,9 +29,14 @@
 #   # Inspect the commands without generating or building.
 #   ./tools/android/build_app_a64_slice.ps1 ... -DryRun
 #
+#   # Opt into the recompiler frame-elision pass for this slice.
+#   ./tools/android/build_app_a64_slice.ps1 ... -EmitArg '--elide-unused-frame'
+#
 # NDK discovery stays in build_app.ps1; this wrapper only needs the exact
 # target clang wrapper and ccache launcher.  -Entry, -Cflag and -Asmflag are
 # PowerShell arrays: pass one comma-separated argument, not repeated switches.
+# -EmitArg is forwarded through gen_a64_slice.py to slice_table.py, which
+# records the accepted list in the manifest as emit_args.
 # ExtraCMakeArgs is split on whitespace by build_app.ps1, so it must not carry
 # values with spaces.
 
@@ -57,6 +62,8 @@ param(
     [string]$Variant = 'release',
     [string[]]$Cflag = @(),
     [string[]]$Asmflag = @(),
+    # Extra x86aot_s1emit flags, e.g. -EmitArg --elide-unused-frame.
+    [string[]]$EmitArg = @(),
     [string]$ExtraCMakeArgs = '',
     [hashtable]$BuildParameters = @{},
     [switch]$GenerateOnly,
@@ -120,6 +127,9 @@ foreach ($flag in $Cflag) {
 }
 foreach ($flag in $Asmflag) {
     $helperArgs += "--asmflag=$flag"
+}
+foreach ($arg in $EmitArg) {
+    $helperArgs += "--emit-arg=$arg"
 }
 
 $object = Join-Path $OutDir "$Name.o"
