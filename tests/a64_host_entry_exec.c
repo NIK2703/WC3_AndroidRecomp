@@ -11,6 +11,10 @@
  * reject; that is a recompiler text-emitter defect recorded in
  * docs/MIGRATION_X86AOT_M2.md.  The slot semantics are the same.
  *
+ * The test also re-enters the wrapper from the HLE hook with its own context
+ * and runs two pthreads with thread-local HLE state, so nested frames and
+ * per-thread contexts are covered.
+ *
  * Build and run on an AArch64 Linux host (Termux is enough):
  *
  *   clang -std=c11 -O2 -Wall -Wextra -Werror -pthread \
