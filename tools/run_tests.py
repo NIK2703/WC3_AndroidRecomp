@@ -3365,6 +3365,83 @@ def test_a64_bridge() -> int:
     return run([str(exe)])
 
 
+def _a64_toolchain() -> tuple[str, str] | None:
+    """Return (clang, llvm-objdump) for the static host-entry check."""
+    cc = os.environ.get("WC3_A64_CC")
+    candidates = [cc] if cc else []
+    candidates.extend(shutil.which(name) for name in
+                      ("aarch64-linux-gnu-clang", "aarch64-linux-gnu-gcc",
+                       "clang"))
+    host = gcc()
+    if host:
+        prefix = Path(host).resolve().parent.parent.parent
+        candidates.extend(prefix / sub for sub in
+                          ("clang64/bin/clang.exe", "mingw64/bin/clang.exe"))
+    cc_path = next((str(p) for p in candidates if p and Path(p).is_file()),
+                   None)
+    if not cc_path:
+        return None
+    od = os.environ.get("WC3_A64_OBJDUMP")
+    od_path = (str(Path(od)) if od and Path(od).is_file() else
+               shutil.which("llvm-objdump") or
+               str(Path(cc_path).with_name("llvm-objdump.exe")))
+    if not Path(od_path).is_file():
+        od_path = str(Path(cc_path).with_name("llvm-objdump"))
+    if not Path(od_path).is_file():
+        return None
+    return cc_path, od_path
+
+
+def test_a64_host_entry() -> int:
+    """T0: the A64 wrapper keeps the documented frame and call shape."""
+    tools = _a64_toolchain()
+    if not tools:
+        print("a64_host_entry: unavailable (no AArch64 clang/llvm-objdump)")
+        return 2
+    cc, objdump = tools
+    BUILD.mkdir(parents=True, exist_ok=True)
+    obj = BUILD / "a64_host_entry_static.o"
+    env = os.environ.copy()
+    env["PATH"] = str(Path(cc).parent) + os.pathsep + env.get("PATH", "")
+    cmd = _with_ccache([
+        cc, "--target=aarch64-linux-gnu", "-O2", "-Wall", "-Wextra",
+        "-Werror", "-c", str(ROOT / "runtime" / "guest" / "a64_host_entry.c"),
+        "-o", str(obj),
+    ])
+    print("+ " + " ".join(str(x) for x in cmd))
+    proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True,
+                          text=True, errors="replace")
+    if proc.returncode != 0:
+        print(proc.stderr.strip()[:800], file=sys.stderr)
+        return proc.returncode
+    proc = subprocess.run([objdump, "-dr", "--no-show-raw-insn", str(obj)],
+                          cwd=ROOT, capture_output=True, text=True,
+                          errors="replace")
+    if proc.returncode != 0:
+        print(proc.stderr.strip()[:800], file=sys.stderr)
+        return proc.returncode
+    text = "\n".join(re.sub(r"\s+", " ", line.strip())
+                     for line in proc.stdout.splitlines()).lower()
+    checks = {
+        "96-byte frame": "sub sp, sp, #0x60" in text or
+                         "sub sp, sp, #96" in text,
+        "saves x30": "str x30, [sp, #0x48]" in text or
+                     "str x30, [sp, #72]" in text,
+        "calls the C core": "wc3_a64_bridge_enter" in text,
+        "checks the result": "cbnz w0" in text,
+        "restores NZCV": "msr nzcv, x9" in text,
+        "restores x30": "ldr x30, [sp, #0x48]" in text or
+                        "ldr x30, [sp, #72]" in text,
+        "returns": " ret" in text or "\nret" in text,
+    }
+    missing = [name for name, ok in checks.items() if not ok]
+    if missing:
+        print("a64_host_entry: missing " + ", ".join(missing), file=sys.stderr)
+        print(proc.stdout[:4000], file=sys.stderr)
+        return 1
+    return 0
+
+
 def test_game_state() -> int:
     """T0: atomic game-state bits, transitions and wake publication."""
     cc = gcc()
@@ -5885,6 +5962,7 @@ TESTS = {
     "msvcr80_rand": test_msvcr80_rand,
     "hle_bridge": test_hle_bridge,
     "a64_bridge": test_a64_bridge,
+    "a64_host_entry": test_a64_host_entry,
     "pass4_build": test_pass4_build,
     "controls_idle": test_controls_idle,
     "controls_mode": test_controls_mode,
