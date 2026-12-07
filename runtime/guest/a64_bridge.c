@@ -18,6 +18,17 @@ void wc3_a64_bridge_set_hle_call(Wc3A64HleCall fn)
     g_hle_call = fn;
 }
 
+#if defined(__aarch64__)
+int wc3_a64_bridge_publish_entry(void)
+{
+    /* The slot is an 8-byte host pointer in the mapped VA4 page.  Writing it
+     * once before the first import is the whole publication contract. */
+    *(volatile uint64_t *)guest_host_ptr(GUEST_AOT_SLOT_BASE) =
+        (uint64_t)(uintptr_t)&wc3_a64_host_entry;
+    return 0;
+}
+#endif
+
 void wc3_a64_context_init(Wc3A64Context *ctx, CPU *cpu, uint64_t rng_seed)
 {
     if (ctx == NULL) return;
