@@ -77,6 +77,8 @@ class LaunchSettingsActivity : AppCompatActivity() {
     private lateinit var longPressDelayValue: TextView
     private lateinit var overlayOpacitySlider: SeekBar
     private lateinit var overlayOpacityValue: TextView
+    private lateinit var panSpeedSlider: SeekBar
+    private lateinit var panSpeedValue: TextView
     private lateinit var showDpadSwitch: SwitchCompat
     private lateinit var driverStore: VulkanDriverStore
     private lateinit var driverSpinner: Spinner
@@ -323,6 +325,8 @@ class LaunchSettingsActivity : AppCompatActivity() {
         longPressDelayValue = controlsPage.findViewById(R.id.long_press_delay_value)
         overlayOpacitySlider = controlsPage.findViewById(R.id.overlay_opacity_slider)
         overlayOpacityValue = controlsPage.findViewById(R.id.overlay_opacity_value)
+        panSpeedSlider = controlsPage.findViewById(R.id.pan_speed_slider)
+        panSpeedValue = controlsPage.findViewById(R.id.pan_speed_value)
         showDpadSwitch = controlsPage.findViewById(R.id.show_dpad_switch)
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
@@ -467,6 +471,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
             settings.longPressTimeoutMs
         )
         bindOverlayOpacitySlider(settings.overlayOpacityPercent)
+        bindPanSpeedSlider(settings.panSpeedPercent)
         showDpadSwitch.isChecked = settings.showDpad
         rebuildDriverOptions(settings.driverId)
         updateDriverState()
@@ -675,11 +680,13 @@ class LaunchSettingsActivity : AppCompatActivity() {
             gridCycleSlider,
             doubleTapDelaySlider,
             longPressDelaySlider,
-            overlayOpacitySlider
+            overlayOpacitySlider,
+            panSpeedSlider
         ).forEach(::guardFromPager)
         wireDelaySlider(doubleTapDelaySlider, doubleTapDelayValue)
         wireDelaySlider(longPressDelaySlider, longPressDelayValue)
         wireOverlayOpacitySlider()
+        wirePanSpeedSlider()
         wireGridDarkenSlider()
         wireGridCycleSlider()
         wireSettingsSpinner(presentModeSpinner)
@@ -1558,6 +1565,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
             overlayOpacityPercent = overlayOpacityFromProgress(
                 overlayOpacitySlider.progress
             ),
+            panSpeedPercent = panSpeedFromProgress(panSpeedSlider.progress),
             showDpad = showDpadSwitch.isChecked,
             parallelExecution = workerCpus.size >= 2,
             workerCpus = workerCpus,
@@ -1719,6 +1727,61 @@ class LaunchSettingsActivity : AppCompatActivity() {
             LaunchContract.MAX_OVERLAY_OPACITY_PERCENT -
             LaunchContract.MIN_OVERLAY_OPACITY_PERCENT
         )
+
+    /*
+     * The direct-touch pan slider is the percent of the native 1:1 drag, so
+     * progress 0..30 maps to 1.0x..4.0x in 0.1 steps.
+     */
+    private fun bindPanSpeedSlider(percent: Int) {
+        panSpeedSlider.max =
+            (LaunchContract.MAX_PAN_SPEED_PERCENT -
+                LaunchContract.MIN_PAN_SPEED_PERCENT) /
+            LaunchContract.PAN_SPEED_STEP_PERCENT
+        val progress = panSpeedToProgress(percent)
+        panSpeedSlider.progress = progress
+        panSpeedValue.text = getString(
+            R.string.launch_pan_speed_value,
+            panSpeedFromProgress(progress) / 100.0f
+        )
+    }
+
+    private fun wirePanSpeedSlider() {
+        panSpeedSlider.setOnSeekBarChangeListener(
+            object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(
+                    seekBar: SeekBar?,
+                    progress: Int,
+                    fromUser: Boolean
+                ) {
+                    panSpeedValue.text = getString(
+                        R.string.launch_pan_speed_value,
+                        panSpeedFromProgress(progress) / 100.0f
+                    )
+                    if (fromUser && !binding) {
+                        refreshValidation()
+                        saveIfValid()
+                    }
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            }
+        )
+    }
+
+    private fun panSpeedToProgress(percent: Int): Int =
+        (LaunchContract.normalizePanSpeedPercent(percent) -
+            LaunchContract.MIN_PAN_SPEED_PERCENT) /
+        LaunchContract.PAN_SPEED_STEP_PERCENT
+
+    private fun panSpeedFromProgress(progress: Int): Int =
+        LaunchContract.MIN_PAN_SPEED_PERCENT + progress.coerceIn(
+            0,
+            (LaunchContract.MAX_PAN_SPEED_PERCENT -
+                LaunchContract.MIN_PAN_SPEED_PERCENT) /
+            LaunchContract.PAN_SPEED_STEP_PERCENT
+        ) * LaunchContract.PAN_SPEED_STEP_PERCENT
 
     /*
      * The grid darken slider is the source 0..100 percent value; the native

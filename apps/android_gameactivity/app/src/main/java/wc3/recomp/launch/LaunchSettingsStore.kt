@@ -114,6 +114,14 @@ class LaunchSettingsStore(context: Context) {
                     LaunchContract.DEFAULT_OVERLAY_OPACITY_PERCENT
                 }
             },
+            /* An absent or out-of-range preference falls back to the native
+             * 1:1 drag; the slider range is 100..400 percent. */
+            panSpeedPercent = LaunchContract.normalizePanSpeedPercent(
+                prefs.getInt(
+                    KEY_PAN_SPEED_PERCENT,
+                    LaunchContract.DEFAULT_PAN_SPEED_PERCENT
+                )
+            ),
             showDpad = prefs.getBoolean(
                 KEY_SHOW_DPAD, LaunchContract.DEFAULT_SHOW_DPAD
             ),
@@ -252,6 +260,12 @@ class LaunchSettingsStore(context: Context) {
                     LaunchContract.MAX_OVERLAY_OPACITY_PERCENT
                 )
             )
+            .putInt(
+                KEY_PAN_SPEED_PERCENT,
+                LaunchContract.normalizePanSpeedPercent(
+                    settings.panSpeedPercent
+                )
+            )
             .commit()
     }
 
@@ -273,6 +287,7 @@ class LaunchSettingsStore(context: Context) {
         const val LEGACY_KEY_SELECTION_24 = "selection_24"
         const val KEY_HIDE_CURSOR = "hide_cursor"
         const val KEY_OVERLAY_OPACITY_PERCENT = "overlay_opacity_percent"
+        const val KEY_PAN_SPEED_PERCENT = "pan_speed_percent"
         const val KEY_SHOW_DPAD = "show_dpad"
         const val KEY_PARALLEL_EXECUTION = "parallel_execution"
         const val KEY_WORKER_CPUS = "worker_cpus"

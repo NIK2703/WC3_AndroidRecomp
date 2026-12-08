@@ -93,6 +93,21 @@ object LaunchContract {
     const val MIN_OVERLAY_OPACITY_PERCENT = 10
     const val MAX_OVERLAY_OPACITY_PERCENT = 50
 
+    /* Direct-touch one-finger camera drag speed, in percent of the native 1:1
+     * drag.  100 keeps the terrain under the finger; 400 moves the map four
+     * times as far for the same finger travel.  The slider steps by 10
+     * (1.0x..4.0x) and the native camera unit clamps the same range. */
+    const val KEY_PAN_SPEED_PERCENT = "pan_speed_percent"
+    const val DEFAULT_PAN_SPEED_PERCENT = 100
+    const val MIN_PAN_SPEED_PERCENT = 100
+    const val MAX_PAN_SPEED_PERCENT = 400
+    const val PAN_SPEED_STEP_PERCENT = 10
+
+    /** Clamp a persisted or intent-supplied pan speed to the slider grid. */
+    fun normalizePanSpeedPercent(value: Int): Int =
+        (value.coerceIn(MIN_PAN_SPEED_PERCENT, MAX_PAN_SPEED_PERCENT) /
+            PAN_SPEED_STEP_PERCENT) * PAN_SPEED_STEP_PERCENT
+
     /* The authored profile's D-pad.  The product default keeps it visible;
      * hiding it removes both the visual and its touch region for the next
      * launch. */

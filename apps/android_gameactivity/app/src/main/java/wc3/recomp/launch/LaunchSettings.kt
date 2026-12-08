@@ -49,6 +49,10 @@ data class LaunchSettings(
      * exposes 10..50; the native controls layer clamps the same range and
      * replaces the authored per-element opacity. */
     val overlayOpacityPercent: Int = LaunchContract.DEFAULT_OVERLAY_OPACITY_PERCENT,
+    /* One-finger direct-touch camera drag speed in percent of the native 1:1
+     * drag.  100..400 in steps of 10: the same finger travel pans the map by
+     * that factor.  Applied on the next game launch. */
+    val panSpeedPercent: Int = LaunchContract.DEFAULT_PAN_SPEED_PERCENT,
     /* Show the authored D-pad in the on-screen overlay.  Off removes its
      * visual and touch region from the engine layout for the next launch. */
     val showDpad: Boolean = LaunchContract.DEFAULT_SHOW_DPAD,
@@ -171,6 +175,10 @@ data class LaunchSettings(
         )
         putBoolean(LaunchContract.KEY_HIDE_CURSOR, hideCursor)
         putInt(LaunchContract.KEY_OVERLAY_OPACITY_PERCENT, overlayOpacityPercent)
+        putInt(
+            LaunchContract.KEY_PAN_SPEED_PERCENT,
+            LaunchContract.normalizePanSpeedPercent(panSpeedPercent)
+        )
         putBoolean(LaunchContract.KEY_SHOW_DPAD, showDpad)
         putBoolean(LaunchContract.KEY_PARALLEL_EXECUTION, effectiveParallel)
         /* One core is the sequential product path: publish no worker list,

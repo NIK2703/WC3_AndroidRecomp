@@ -605,6 +605,9 @@ static int g_overlay_opacity_percent;
 /* Diagnostic default keeps the authored D-pad; the product bundle controls
  * whether it is part of the engine layout. */
 static int g_show_dpad = 1;
+/* Direct-touch one-finger pan speed in percent of the native 1:1 drag.  Zero
+ * keeps the native drag for a direct diagnostic launch. */
+static int g_pan_speed_percent;
 
 #define SHARED_DATA_DIR_NAME "Warcraft 3"
 
@@ -1544,7 +1547,8 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
     jint overlay_opacity_percent, jboolean grid_enabled,
     jint grid_darken_percent, jint grid_cycle_seconds, jstring present_scale,
     jstring present_mode, jint present_buffers, jstring worker_cpus,
-    jint main_cpu, jboolean direct_upload, jboolean show_dpad)
+    jint main_cpu, jboolean direct_upload, jboolean show_dpad,
+    jint pan_speed_percent)
 {
     /* JNI has no type checking between two jstring parameters.  Keep this
      * order identical to Wc3GameActivity.nativeApplyLaunchSettings: id before
@@ -1555,8 +1559,8 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
      * the grid toggle, darken percent and cycle seconds, the presentation
      * scale string, the screen present mode string plus buffering count, the
      * comma-separated worker CPU list, the main-thread CPU, the direct-upload
-     * toggle, and the D-pad visibility toggle last, or values are copied into
-     * the wrong slot. */
+     * toggle, the D-pad visibility toggle, and the direct-touch pan speed
+     * percent last, or values are copied into the wrong slot. */
     (void)clazz;
     /* Enable the logcat tee before the first GPU/present log of this process.
      * Those lines arrive before android_main opens the boot log, so the tee
@@ -1572,6 +1576,7 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
     g_tap_click_delay_ms = (int)tap_click_delay_ms;
     g_overlay_opacity_percent = (int)overlay_opacity_percent;
     g_show_dpad = show_dpad ? 1 : 0;
+    g_pan_speed_percent = (int)pan_speed_percent;
     /* The 24-unit selection module latches this before the first panel is
      * constructed.  "1" enables the 24-unit cap and the 8x3 panel; "0" (the
      * product default) keeps the original 12-unit cap and 6x2 panel without a
@@ -1586,6 +1591,18 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
                       : 12;
         snprintf(selection_cap_value, sizeof selection_cap_value, "%d", cap);
         setenv("WC3_SELECTION_CAP", selection_cap_value, 1);
+    }
+    /* Direct-touch one-finger pan speed, in percent of the native 1:1 drag.
+     * Zero keeps a diagnostic launch's own value; the camera unit clamps
+     * 100..400 and latches the value on the first camera gesture. */
+    if (g_pan_speed_percent > 0) {
+        int speed = g_pan_speed_percent;
+        if (speed < 100) speed = 100;
+        if (speed > 400) speed = 400;
+        speed -= speed % 10;
+        char pan_speed_value[8];
+        snprintf(pan_speed_value, sizeof pan_speed_value, "%d", speed);
+        setenv("WC3_PAN_SPEED_PERCENT", pan_speed_value, 1);
     }
     /* CCursorFrame::Render checks this before drawing the guest cursor sprite.
      * "0" explicitly overrides an inherited diagnostic value. */

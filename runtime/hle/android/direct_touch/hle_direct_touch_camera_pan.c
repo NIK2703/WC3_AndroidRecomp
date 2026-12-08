@@ -11,6 +11,7 @@
 
 #include <math.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Native drag-manager entry points.  CSimpleMessageFrame at CGameUI+0x250
@@ -52,6 +53,10 @@ typedef struct {
     float    last_y;
     float    pending_x;        /* surface-normalised latest MOVE */
     float    pending_y;
+    float    virt_x;           /* amplified surface-normalised point */
+    float    virt_y;
+    float    last_nx;          /* last real MOVE, surface-normalised */
+    float    last_ny;
 } Wc3CameraPanPointer;
 
 typedef struct {
@@ -64,6 +69,41 @@ typedef struct {
 } Wc3CameraPan;
 
 static Wc3CameraPan g_camera_pan;
+
+/*
+ * One-finger drag amplification (product settings slider).  The pan keeps the
+ * terrain point under the finger, so scaling the finger's own travel scales
+ * the camera pan by the same factor; 100 percent is the native 1:1 drag.  The
+ * host publishes WC3_PAN_SPEED_PERCENT before android_main, like the selection
+ * cap, so the value is latched on the first camera gesture and never re-read
+ * in the hot path.
+ */
+#define DT_CAMERA_PAN_SPEED_MIN 1.0f
+#define DT_CAMERA_PAN_SPEED_MAX 4.0f
+#define DT_CAMERA_PAN_SPEED_DEFAULT 1.0f
+
+static float dt_camera_pan_speed(void)
+{
+    static int loaded;
+    static float speed = DT_CAMERA_PAN_SPEED_DEFAULT;
+    if (loaded) return speed;
+    loaded = 1;
+    const char *env = getenv("WC3_PAN_SPEED_PERCENT");
+    if (env && *env) {
+        char *end = NULL;
+        const long percent = strtol(env, &end, 10);
+        if (end && *end == '\0') {
+            float value = (float)percent / 100.0f;
+            if (!isfinite(value) || value < DT_CAMERA_PAN_SPEED_MIN)
+                value = DT_CAMERA_PAN_SPEED_MIN;
+            if (value > DT_CAMERA_PAN_SPEED_MAX)
+                value = DT_CAMERA_PAN_SPEED_MAX;
+            speed = value;
+        }
+    }
+    dt_trace("field-camera-speed", dt_bits(speed), 0);
+    return speed;
+}
 
 /*
  * Cursor-free camera pan.  The guest's native drag manager is driven directly
@@ -320,6 +360,10 @@ static int dt_camera_pan_add(CPU *c, const DtContext *ctx,
     p->z = z;
     p->last_x = event_x;
     p->last_y = event_y;
+    p->virt_x = ev->x;
+    p->virt_y = ev->y;
+    p->last_nx = ev->x;
+    p->last_ny = ev->y;
     memcpy(p->last_world, world, sizeof(world));
 #if WC3_DEBUG && WC3_DEBUG_INPUT
     dt_log("cam-add ptr=%u gid=%u px=%08X py=%08X z=%08X "
@@ -441,6 +485,10 @@ int dt_camera_pan_begin(CPU *c, const DtContext *ctx,
     pan->z = z;
     pan->last_x = event_x;
     pan->last_y = event_y;
+    pan->virt_x = ev->x;
+    pan->virt_y = ev->y;
+    pan->last_nx = ev->x;
+    pan->last_ny = ev->y;
     memcpy(pan->last_world, world, sizeof(world));
     dt_field_click_cancel_camera(ev);
     dt_trace("field-camera-begin", dt_bits(ev->x), dt_bits(ev->y));
@@ -548,6 +596,10 @@ static void dt_camera_pan_rebase_conflict(CPU *c, uint32_t width,
                 py = ny;
                 p->last_x = px;
                 p->last_y = py;
+                p->virt_x = p->pending_x;
+                p->virt_y = p->pending_y;
+                p->last_nx = p->pending_x;
+                p->last_ny = p->pending_y;
             }
             p->pending = 0;
         }
@@ -632,10 +684,27 @@ void dt_camera_pan_apply(CPU *c, const DtContext *ctx,
     for (uint32_t i = 0; i < DT_CAMERA_PAN_MAX; i++) {
         Wc3CameraPanPointer *p = &g_camera_pan.pointers[i];
         if (!p->active || !p->pending) continue;
+        float tx = p->pending_x;
+        float ty = p->pending_y;
+        const float speed = dt_camera_pan_speed();
+        if (speed != 1.0f) {
+            tx = p->virt_x + speed * (p->pending_x - p->last_nx);
+            ty = p->virt_y + speed * (p->pending_y - p->last_ny);
+            /* The pick space is derived from surface-normalised input, so the
+             * amplified point stays on the surface; a saturated point rebases
+             * the finger origin, which keeps the reversal responsive. */
+            if (!(tx > 0.0f)) tx = 0.0f;
+            if (tx > 1.0f) tx = 1.0f;
+            if (!(ty > 0.0f)) ty = 0.0f;
+            if (ty > 1.0f) ty = 1.0f;
+        }
+        p->virt_x = tx;
+        p->virt_y = ty;
+        p->last_nx = p->pending_x;
+        p->last_ny = p->pending_y;
         float px = 0.0f;
         float py = 0.0f;
-        if (!dt_camera_event_point(c, p->pending_x, p->pending_y,
-                                   width, height, &px, &py)) {
+        if (!dt_camera_event_point(c, tx, ty, width, height, &px, &py)) {
             p->pending = 0;
             continue;
         }
