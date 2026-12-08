@@ -2944,6 +2944,24 @@ static void test_minimap_local_point(void)
     expect_near("minimap ddc bottom-right y", y, 40.0f);
 }
 
+static void test_minimap_contact_lifetime(void)
+{
+    /* A minimap drag lives exactly one contact.  A DOWN for the tracked id
+     * ends the previous contact even when its release was lost, so a recycled
+     * Android pointer id can never let a later world contact match the stale
+     * drag and be clamped into the panel. */
+    assert(wc3_dt_minimap_contact_ended(1, 0, WC3_DIRECT_TOUCH_POINTER_DOWN, 0));
+    assert(wc3_dt_minimap_contact_ended(1, 7, WC3_DIRECT_TOUCH_POINTER_DOWN, 7));
+    assert(!wc3_dt_minimap_contact_ended(0, 7, WC3_DIRECT_TOUCH_POINTER_DOWN, 7));
+    assert(!wc3_dt_minimap_contact_ended(1, 7, WC3_DIRECT_TOUCH_POINTER_DOWN, 8));
+    /* Only a DOWN starts a new contact; the terminal phases belong to the
+     * drag that is already tracked and must not be reclassified. */
+    assert(!wc3_dt_minimap_contact_ended(1, 7, WC3_DIRECT_TOUCH_POINTER_MOVE, 7));
+    assert(!wc3_dt_minimap_contact_ended(1, 7, WC3_DIRECT_TOUCH_POINTER_UP, 7));
+    assert(!wc3_dt_minimap_contact_ended(1, 7,
+                                         WC3_DIRECT_TOUCH_POINTER_CANCEL, 7));
+}
+
 static void test_minimap_input_rect_and_mapping(void)
 {
     float left = 0.0f;
@@ -3149,6 +3167,7 @@ int main(void)
     test_command_movement_slop();
     test_console_rect_scale();
     test_minimap_local_point();
+    test_minimap_contact_lifetime();
     test_minimap_input_rect_and_mapping();
     test_minimap_inverse();
     puts("direct_touch: ok");

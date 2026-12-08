@@ -652,7 +652,11 @@ int dt_native_release_left(void)
  * cancelled before it reaches the guest; a press that already reached the
  * queue gets its matching UP.  A camera sequence in the same single pending
  * slot belongs to another gesture and is left alone. */
-static void dt_native_abort(void)
+/* Release a press that may still be armed behind the idle hover pass.  A
+ * direct caller that has to end a native press outside its own release phase
+ * (the minimap drag unit) must use this instead of dt_native_end(): posting a
+ * lone UP ahead of the armed DOWN would leave the button held. */
+void dt_native_abort(void)
 {
     if (hle_android_mouse_press_pending()) {
         (void)hle_android_mouse_cancel_pending_press();
@@ -5579,6 +5583,11 @@ static void dt_state_reset(DtResetPolicy policy, CPU *c)
         dt_command_target_reset();
         dt_field_reset(c);
         dt_camera_pan_reset();
+        /* A minimap drag is a native press on the panel.  It must end with the
+         * game gesture: keeping it alive would hold the shared left button
+         * into the menu and let its recycled pointer id clamp the first menu
+         * or world contact into the panel. */
+        dt_minimap_native_pause();
         /* A field release may have armed its DOWN but not yet reached the
          * idle hover pass.  The pause entry supersedes that gesture; cancel
          * it before it can be forced into the menu or block the next tap. */
@@ -5826,6 +5835,11 @@ static void dt_dispatch(CPU *c, const DtContext *ctx,
     case WC3_DIRECT_TOUCH_POINTER_MOVE:
     case WC3_DIRECT_TOUCH_POINTER_UP:
     case WC3_DIRECT_TOUCH_POINTER_CANCEL:
+        /* A minimap drag lives exactly one contact.  Android recycles pointer
+         * ids, so a DOWN for the tracked id proves the previous contact ended
+         * even when its release was lost.  Close it before the pause menu,
+         * the beacon or any HUD handler can classify the new contact. */
+        dt_minimap_note_down(ev);
         if (g_pause_menu_active) {
             /* Pause menu: the same raw native pointer path as the main menu.
              * No game subgesture (beacon, command card, inventory, grid,
@@ -5839,6 +5853,17 @@ static void dt_dispatch(CPU *c, const DtContext *ctx,
         if (dt_beacon_pointer(c, ctx, ev, width, height)) {
             /* A beacon gesture owns this world touch. */
             dt_log("consumed=beacon ptr=%u", ev->pointer_id);
+            break;
+        }
+        if (ev->route == WC3_DIRECT_TOUCH_ROUTE_MINIMAP) {
+            /* The controls layer marked this contact as minimap-owned for its
+             * whole lifetime.  It is one camera follow from DOWN to UP, not a
+             * tap and not a native click, so no tap/drag classification and
+             * no HUD handler may take it.  Resolving it here also keeps a
+             * clamped panel phase from leaking into the field, the command
+             * card or the field tap deferral. */
+            dt_minimap_native_pointer(c, ev, width, height);
+            dt_log("consumed=minimap ptr=%u", ev->pointer_id);
             break;
         }
         if (ev->kind == WC3_DIRECT_TOUCH_POINTER_UP &&
@@ -5880,9 +5905,11 @@ static void dt_dispatch(CPU *c, const DtContext *ctx,
             dt_log("consumed=hero ptr=%u", ev->pointer_id);
             break;
         }
-        /* A native press outside the battlefield is HUD/menu input; the
-         * minimap backstop handles its own rectangle and everything else is
-         * posted as a normal native click. */
+        /* A native press outside the battlefield is HUD/menu input.  A press
+         * that landed in the minimap panel while the controls snapshot was
+         * stale is claimed by the rectangle backstop; everything else is
+         * posted as a normal native click.  Minimap-routed contacts were
+         * already resolved above. */
         dt_minimap_native_pointer(c, ev, width, height);
         dt_log("consumed=native ptr=%u", ev->pointer_id);
         break;

@@ -301,6 +301,8 @@ int dt_native_is_down(void);
 int dt_native_release_left(void);
 void dt_native_pointer(CPU *c, const Wc3DirectTouchEvent *ev);
 void dt_native_end(void);
+/* End a native press that may still be armed behind the idle hover pass. */
+void dt_native_abort(void);
 
 /* ---- native minimap backstop unit (hle_direct_touch_minimap.c) -------- */
 
@@ -311,6 +313,10 @@ void dt_minimap_input_point(float x, float y, float *out_x, float *out_y);
 void dt_minimap_native_pointer(CPU *c, const Wc3DirectTouchEvent *ev,
                                uint32_t width, uint32_t height);
 void dt_minimap_native_reset(void);
+/* A DOWN for the tracked pointer id closes a drag whose release was lost. */
+void dt_minimap_note_down(const Wc3DirectTouchEvent *ev);
+/* The pause menu ends the drag: release its press and drop the state. */
+void dt_minimap_native_pause(void);
 int dt_minimap_pressed(void);
 int dt_minimap_active(void);
 void dt_minimap_cursor(float *x, float *y);
