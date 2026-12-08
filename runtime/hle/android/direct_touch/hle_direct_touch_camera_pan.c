@@ -8,6 +8,7 @@
  * hle_direct_touch_internal.h.  Main guest thread only.
  */
 #include "hle_direct_touch_internal.h"
+#include "hle_direct_touch_camera_math.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -53,10 +54,6 @@ typedef struct {
     float    last_y;
     float    pending_x;        /* surface-normalised latest MOVE */
     float    pending_y;
-    float    virt_x;           /* amplified surface-normalised point */
-    float    virt_y;
-    float    last_nx;          /* last real MOVE, surface-normalised */
-    float    last_ny;
 } Wc3CameraPanPointer;
 
 typedef struct {
@@ -71,12 +68,14 @@ typedef struct {
 static Wc3CameraPan g_camera_pan;
 
 /*
- * One-finger drag amplification (product settings slider).  The pan keeps the
- * terrain point under the finger, so scaling the finger's own travel scales
- * the camera pan by the same factor; 100 percent is the native 1:1 drag.  The
- * host publishes WC3_PAN_SPEED_PERCENT before android_main, like the selection
- * cap, so the value is latched on the first camera gesture and never re-read
- * in the hot path.
+ * One-finger drag amplification (product settings slider).  The native drag
+ * keeps the terrain point under the finger, so one gesture moves the camera by
+ * the screen-to-ground span of the finger's travel.  Scaling the world step of
+ * the native update instead of the cursor keeps the pan continuous for the
+ * whole slide; 100 percent is the native 1:1 drag.  The host publishes
+ * WC3_PAN_SPEED_PERCENT before android_main, like the selection cap, so the
+ * value is latched on the first camera gesture and never re-read in the hot
+ * path.
  */
 #define DT_CAMERA_PAN_SPEED_MIN 1.0f
 #define DT_CAMERA_PAN_SPEED_MAX 4.0f
@@ -360,10 +359,6 @@ static int dt_camera_pan_add(CPU *c, const DtContext *ctx,
     p->z = z;
     p->last_x = event_x;
     p->last_y = event_y;
-    p->virt_x = ev->x;
-    p->virt_y = ev->y;
-    p->last_nx = ev->x;
-    p->last_ny = ev->y;
     memcpy(p->last_world, world, sizeof(world));
 #if WC3_DEBUG && WC3_DEBUG_INPUT
     dt_log("cam-add ptr=%u gid=%u px=%08X py=%08X z=%08X "
@@ -485,10 +480,6 @@ int dt_camera_pan_begin(CPU *c, const DtContext *ctx,
     pan->z = z;
     pan->last_x = event_x;
     pan->last_y = event_y;
-    pan->virt_x = ev->x;
-    pan->virt_y = ev->y;
-    pan->last_nx = ev->x;
-    pan->last_ny = ev->y;
     memcpy(pan->last_world, world, sizeof(world));
     dt_field_click_cancel_camera(ev);
     dt_trace("field-camera-begin", dt_bits(ev->x), dt_bits(ev->y));
@@ -596,10 +587,6 @@ static void dt_camera_pan_rebase_conflict(CPU *c, uint32_t width,
                 py = ny;
                 p->last_x = px;
                 p->last_y = py;
-                p->virt_x = p->pending_x;
-                p->virt_y = p->pending_y;
-                p->last_nx = p->pending_x;
-                p->last_ny = p->pending_y;
             }
             p->pending = 0;
         }
@@ -613,17 +600,19 @@ static void dt_camera_pan_rebase_conflict(CPU *c, uint32_t width,
 }
 
 static void dt_camera_pan_update(CPU *c, Wc3CameraPanPointer *p,
-                                 float px, float py)
+                                 float px, float py, const float *anchor)
 {
+    /* NULL is the native 1:1 grab: the anchor is the world point the previous
+     * update stored.  An explicit anchor lets the caller scale the step. */
+    const float *wall = anchor ? anchor : p->last_world;
 #if WC3_DEBUG && WC3_DEBUG_INPUT
     dt_log("cam-apply ptr=%u gid=%u px=%08X py=%08X z=%08X "
            "anchor=%08X/%08X/%08X",
            p->pointer, p->gesture_id, dt_bits(px), dt_bits(py), dt_bits(p->z),
-           dt_bits(p->last_world[0]), dt_bits(p->last_world[1]),
-           dt_bits(p->last_world[2]));
+           dt_bits(wall[0]), dt_bits(wall[1]), dt_bits(wall[2]));
 #endif
     dt_camera_scope_set(px, py, p->z);
-    dt_camera_vec_write(g_camera_pan.frame + DT_DRAG_WORLD, p->last_world);
+    dt_camera_vec_write(g_camera_pan.frame + DT_DRAG_WORLD, wall);
     wc3_wr32g(g_camera_pan.frame + DT_DRAG_ACTIVE, 1u);
     wc3_wr32g(g_camera_pan.frame + DT_DRAG_MARK, 1u);
     (void)dt_call_thiscall(c, g_camera_pan.frame,
@@ -681,34 +670,37 @@ void dt_camera_pan_apply(CPU *c, const DtContext *ctx,
 
     uint32_t saved[3];
     dt_camera_scope_save(saved);
+    const float speed = dt_camera_pan_speed();
     for (uint32_t i = 0; i < DT_CAMERA_PAN_MAX; i++) {
         Wc3CameraPanPointer *p = &g_camera_pan.pointers[i];
         if (!p->active || !p->pending) continue;
-        float tx = p->pending_x;
-        float ty = p->pending_y;
-        const float speed = dt_camera_pan_speed();
-        if (speed != 1.0f) {
-            tx = p->virt_x + speed * (p->pending_x - p->last_nx);
-            ty = p->virt_y + speed * (p->pending_y - p->last_ny);
-            /* The pick space is derived from surface-normalised input, so the
-             * amplified point stays on the surface; a saturated point rebases
-             * the finger origin, which keeps the reversal responsive. */
-            if (!(tx > 0.0f)) tx = 0.0f;
-            if (tx > 1.0f) tx = 1.0f;
-            if (!(ty > 0.0f)) ty = 0.0f;
-            if (ty > 1.0f) ty = 1.0f;
-        }
-        p->virt_x = tx;
-        p->virt_y = ty;
-        p->last_nx = p->pending_x;
-        p->last_ny = p->pending_y;
         float px = 0.0f;
         float py = 0.0f;
-        if (!dt_camera_event_point(c, tx, ty, width, height, &px, &py)) {
+        if (!dt_camera_event_point(c, p->pending_x, p->pending_y,
+                                   width, height, &px, &py)) {
             p->pending = 0;
             continue;
         }
-        dt_camera_pan_update(c, p, px, py);
+        /* 100 percent is the native 1:1 grab and keeps that exact path.  Above
+         * it the cursor stays on the finger and the world step is scaled, so
+         * a long slide is limited by the map's camera bounds, not by the
+         * surface edge (the finger cannot leave the screen). */
+        if (speed > 1.0f) {
+            float prev[3];
+            float now[3];
+            float anchor[3];
+            if (dt_camera_unproject_at(c, g_camera_pan.frame, p->last_x,
+                                       p->last_y, p->z, prev) &&
+                dt_camera_unproject_at(c, g_camera_pan.frame, px, py, p->z,
+                                       now)) {
+                wc3_dt_camera_pan_amplified_anchor(now, prev, speed, anchor);
+                dt_camera_pan_update(c, p, px, py, anchor);
+            } else {
+                dt_camera_pan_update(c, p, px, py, NULL);
+            }
+        } else {
+            dt_camera_pan_update(c, p, px, py, NULL);
+        }
         dt_camera_pan_rebase_others(c, p);
     }
     dt_camera_scope_restore(saved);
