@@ -330,39 +330,43 @@ static inline int wc3_dt_native_left_busy(Wc3DtNativeBusyMode mode,
 }
 
 /*
- * Inventory item release.  The source slot was occupied at DOWN; the caller
- * resolves the live destination slot and whether its button rect is
- * readable, plus the field/HUD state of the release point.
+ * Inventory item release.  The source slot was occupied at DOWN.  `picked`
+ * means the gesture already left the source slot and posted the native right
+ * click that takes the item, so the release must always post one confirming
+ * left click: the item is on the cursor and a silent cancel would leave it
+ * there with the target mode live.
  *
- * A destination slot wins over the tap slop: a deliberate short drag to an
- * adjacent slot must move the item, not degrade into a use.  The tap slop
- * then keeps a finger that drifted out of the source slot from turning a tap
- * into a world drop.  A HUD panel (command card, inventory bar, minimap,
- * portrait, beacon) is never a battlefield drop.  `source_slot < 0` is the
- * stale/unknown context and always cancels.
+ * The caller resolves the live destination slot and whether its button rect
+ * is readable, plus the field/HUD state of the release point.  Without a
+ * pickup the gesture never left the slot, so it is a tap and uses the item.
+ * A destination slot is a move; a field point is a drop; every other release
+ * puts the item back into its source slot.  A HUD panel (command card,
+ * inventory bar, minimap, portrait, beacon) is never a battlefield drop.
+ * `source_slot < 0` is the stale/unknown context and never clicks.
  */
 typedef enum {
     WC3_DT_INV_CANCEL = 0,
     WC3_DT_INV_USE,
     WC3_DT_INV_MOVE_SLOT,
-    WC3_DT_INV_DROP_FIELD
+    WC3_DT_INV_DROP_FIELD,
+    WC3_DT_INV_RETURN
 } Wc3DtInventoryRelease;
 
 static inline Wc3DtInventoryRelease wc3_dt_inventory_release(
-    int source_slot, int dest_slot, int dest_rect_ok, int tap_slop_ok,
+    int picked, int source_slot, int dest_slot, int dest_rect_ok,
     int inside_field, int inside_hud)
 {
     if (source_slot < 0) return WC3_DT_INV_CANCEL;
-    if (dest_slot == source_slot) return WC3_DT_INV_USE;
+    if (!picked) return WC3_DT_INV_USE;
+    if (dest_slot == source_slot) return WC3_DT_INV_RETURN;
     if (dest_slot >= 0) {
         /* A destination slot without a readable button rect cannot be
-         * confirmed by a native click; do not fall through to a world drop
-         * at the same point. */
-        return dest_rect_ok ? WC3_DT_INV_MOVE_SLOT : WC3_DT_INV_CANCEL;
+         * confirmed by a native click; put the item back instead of falling
+         * through to a world drop at the same point. */
+        return dest_rect_ok ? WC3_DT_INV_MOVE_SLOT : WC3_DT_INV_RETURN;
     }
-    if (tap_slop_ok) return WC3_DT_INV_USE;
     if (inside_field && !inside_hud) return WC3_DT_INV_DROP_FIELD;
-    return WC3_DT_INV_CANCEL;
+    return WC3_DT_INV_RETURN;
 }
 
 /*

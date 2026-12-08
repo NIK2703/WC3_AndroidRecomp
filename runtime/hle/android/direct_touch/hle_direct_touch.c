@@ -5384,6 +5384,16 @@ void dt_native_left_click(float x, float y)
     dt_native_replay_done();
 }
 
+/* Follow the contact with the native cursor during a drag.  The inventory
+ * move mode keeps the taken item under the cursor, so every drag move needs
+ * the same WM_MOUSEMOVE the ordinary native path posts.  This must never
+ * touch the button state: the taking and confirming clicks are complete
+ * clicks of their own. */
+void dt_native_move(float x, float y)
+{
+    hle_android_mouse_move(x, y);
+}
+
 /* Replay a deferred field tap.  A map-load tap waits for the exact service
  * route FIELD; the semantic path gives a selected unit a smart order rather
  * than the left-click selection a native replay would do.  A live target

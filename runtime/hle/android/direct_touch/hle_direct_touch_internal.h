@@ -359,6 +359,7 @@ int dt_field_contains(float nx, float ny);
 int dt_field_hud_contains(float x, float y);
 void dt_native_left_click(float x, float y);
 void dt_native_right_click(float x, float y);
+void dt_native_move(float x, float y);
 
 /* ---- target/selection helpers shared with the field unit --------------- */
 
