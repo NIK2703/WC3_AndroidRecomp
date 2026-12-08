@@ -23,7 +23,6 @@ void wc3_guest_call_gs_cookie(CPU *c, uint32_t cookie_va, wc3_lifted_fn fail)
         wc3_guest_set_pending_fn(c, fail);
     }
     c->disp_depth = saved_depth;
-    wc3_guest_drain(c);
-    c->disp_depth = saved_depth;
+    wc3_clean_drain_if_pending(c);
     c->disp_draining = saved_draining;
 }

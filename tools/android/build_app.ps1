@@ -71,6 +71,20 @@ param(
     # Product builds require the relifted corpus.  SoftFloat was removed, so
     # the prebuilt legacy corpus is not a linkable product input.
     [string]$CorpusRoot = 'build/corpus-full',
+    # Full-A64 product input.  -A64 replaces the C corpus link graph with the
+    # generated full module table and links only emitted A64 code.  It is the
+    # bring-up path, so it defaults to the debug variant and rejects the
+    # C-corpus LiftPass profiles (W3L compat / selection).  -A64ModuleAsm is a
+    # semicolon-separated list of the generated .s files; empty uses the eight
+    # canonical module paths under build/a64-full.
+    [switch]$A64,
+    [string]$A64ModuleTable = 'build/a64-full/a64_modules.c',
+    [string]$A64ModuleAsm = '',
+    # The recompiler is a submodule; a development checkout may point at its
+    # sibling tree so the runtime helpers match the emitted code.  Empty keeps
+    # the CMake default (tools/recompiler).
+    [string]$X86AotSourceDir = '',
+    [string]$X86AotDriver = '',
     # O-52: initial-exec is rejected by bionic for a dlopen'ed app library.
     # Only global-dynamic is accepted; the switch remains so old A/B commands
     # fail loudly instead of silently changing TLS models.
@@ -109,6 +123,12 @@ function ConvertTo-CMakeBool {
     param([bool]$Value)
     if ($Value) { return 'ON' }
     return 'OFF'
+}
+$isA64 = [bool]$A64
+if ($isA64 -and -not $PSBoundParameters.ContainsKey('Variant')) {
+    # Bring-up runs the debug package; release waits for full coverage and the
+    # T1/T2 gates.
+    $Variant = 'debug'
 }
 $isDebug = $Variant -eq 'debug'
 $isRelease = -not $isDebug
@@ -359,6 +379,26 @@ if (-not $isDebug) {
     Write-Host "[app] debug_tags '$DebugTags' (from $tagPath)"
 }
 
+if ($isA64) {
+    if ($PSBoundParameters.ContainsKey('CorpusRoot')) {
+        throw '-CorpusRoot is a C-corpus input; an -A64 build links the ' +
+              'generated full A64 module table only.'
+    }
+    $CorpusRoot = ''
+    # W3LCompat and Selection edit generated C, so they need the relifted
+    # corpus.  The A64 product has no C corpus.  The defaults are C-flavoured
+    # (`rubattle`), so force them off here; an explicit request is a caller
+    # error instead of a silent downgrade.
+    if ($PSBoundParameters.ContainsKey('W3LCompat') -and $W3LCompat -ne 'off') {
+        throw '-W3LCompat rubattle/pvpgn is a C-corpus feature; an -A64 ' +
+              'build has no C corpus.'
+    }
+    if ($PSBoundParameters.ContainsKey('Selection') -and $Selection -ne 'off') {
+        throw '-Selection is a C-corpus feature; an -A64 build has no C corpus.'
+    }
+    $W3LCompat = 'off'
+    $Selection = 'off'
+}
 if ($CorpusRoot) {
     $corpusPath = if ([IO.Path]::IsPathRooted($CorpusRoot)) {
         $CorpusRoot
@@ -722,25 +762,134 @@ if ($adrenotools) {
     # Clear a cached ON from an earlier source-built configure.
     $configure += '-DWC3_ADRENOTOOLS_TRUST_MANIFEST=OFF'
 }
-if (-not $CorpusRoot) {
-    throw 'SoftFloat was removed; a corpus-less legacy product build is not supported. Pass -CorpusRoot build/corpus-full.'
+if ($isA64) {
+    $tablePath = if ([IO.Path]::IsPathRooted($A64ModuleTable)) {
+        $A64ModuleTable
+    } else {
+        Join-Path $root $A64ModuleTable
+    }
+    if (-not (Test-Path -LiteralPath $tablePath)) {
+        Write-Host "[app] A64 module table not found: $tablePath"
+        exit 1
+    }
+    $tablePath = (Resolve-Path -LiteralPath $tablePath).Path
+    if (-not $A64ModuleAsm) {
+        # game.dll is emitted as one 1.05 GiB translation unit and the NDK
+        # clang integrated assembler cannot hold it in memory on a 16 GiB
+        # host, while eight smaller units also let ninja assemble them in
+        # parallel.  a64_split_asm cuts the emitted text at whole-function
+        # boundaries and writes the ordered part list; the parts, each
+        # without its repeated header, are byte identical to game.s.
+        $gameParts = Join-Path $root 'build/a64-full/asm/split/game.parts.txt'
+        $gameEntries = @()
+        if (Test-Path -LiteralPath $gameParts) {
+            $gameEntries = @(Get-Content -LiteralPath $gameParts |
+                ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            Write-Host "[app] a64 game assembly: $($gameEntries.Count) split part(s)"
+        } else {
+            $gameEntries = @('build/a64-full/asm/game.s')
+        }
+        $A64ModuleAsm = (@(
+            'build/a64-full/war3/war3.s'
+        ) + $gameEntries + @(
+            'build/a64-full/asm/Storm_a35.s',
+            'build/a64-full/asm/Mss32_a35.s',
+            'build/a64-full/asm/Mssfast_a35.s',
+            'build/a64-full/asm/Mp3dec_a35.s',
+            'build/a64-full/asm/ver_IX86_3_a35.s',
+            'build/a64-full/asm/ijl15.s'
+        )) -join ';'
+    }
+    $asmPaths = @()
+    foreach ($entry in ($A64ModuleAsm -split ';')) {
+        if (-not $entry) { continue }
+        $asmPath = if ([IO.Path]::IsPathRooted($entry)) {
+            $entry
+        } else {
+            Join-Path $root $entry
+        }
+        if (-not (Test-Path -LiteralPath $asmPath)) {
+            Write-Host "[app] A64 assembly not found: $asmPath"
+            exit 1
+        }
+        $asmPaths += (Resolve-Path -LiteralPath $asmPath).Path
+    }
+    if ($asmPaths.Count -eq 0) {
+        Write-Host '[app] -A64 needs at least one generated assembly file'
+        exit 1
+    }
+    $configure += '-DWC3_WITH_X86AOT=ON'
+    $configure += '-DWC3_A64_EXCLUSIVE=ON'
+    # Clear any C corpus cached by an earlier configure: this link graph has
+    # no C dispatcher and no C LiftPass.
+    $configure += '-DWC3_RELIFTED_CORPUS_ROOT='
+    $configure += "-DWC3_A64_MODULE_TABLE=$tablePath"
+    $configure += "-DWC3_A64_MODULE_ASM=$($asmPaths -join ';')"
+    if ($X86AotSourceDir) {
+        $x86 = if ([IO.Path]::IsPathRooted($X86AotSourceDir)) {
+            $X86AotSourceDir
+        } else {
+            Join-Path $root $X86AotSourceDir
+        }
+        if (-not (Test-Path -LiteralPath $x86)) {
+            Write-Host "[app] x86aot source dir not found: $x86"
+            exit 1
+        }
+        $x86 = (Resolve-Path -LiteralPath $x86).Path
+        $configure += "-DWC3_X86AOT_SOURCE_DIR=$x86"
+        $driver = if ($X86AotDriver) {
+            $X86AotDriver
+        } else {
+            Join-Path $x86 'build/dev/src/x86aot_s1emit.exe'
+        }
+        if (-not (Test-Path -LiteralPath $driver)) {
+            Write-Host "[app] x86aot driver not found: $driver"
+            exit 1
+        }
+        $configure += "-DWC3_X86AOT_DRIVER=$((Resolve-Path -LiteralPath $driver).Path)"
+    } elseif ($X86AotDriver) {
+        $configure += "-DWC3_X86AOT_DRIVER=$X86AotDriver"
+    }
+    # The C LiftPass pipeline and its stack rewrite edit generated C.  Neither
+    # has a C input here, so both are stated off rather than inherited.
+    $configure += '-DWC3_PATCH_PIPELINE=OFF'
+    $configure += '-DWC3_STACK_FLAGS_PATCH=OFF'
+    Write-Host "[app] a64 table $tablePath"
+    Write-Host "[app] a64 asm   $($asmPaths.Count) module(s)"
+} else {
+    if (-not $CorpusRoot) {
+        throw 'SoftFloat was removed; a corpus-less legacy product build is not supported. Pass -CorpusRoot build/corpus-full.'
+    }
+    $configure += "-DWC3_RELIFTED_CORPUS_ROOT=$CorpusRoot"
+    # The product build always uses the registry pipeline.  Callers keep the
+    # existing build command; the explicit -CMakeArgs override below can still
+    # select the old fallback for an A/B check.
+    $configure += '-DWC3_PATCH_PIPELINE=ON'
+    # The full pinned 803-site stack/epilogue pass is part of the canonical
+    # build.  Pass it explicitly so a stale exact-baseline cache cannot leave
+    # it off; -CMakeArgs is appended below and can still override it.
+    $configure += '-DWC3_STACK_FLAGS_PATCH=ON'
 }
-$configure += "-DWC3_RELIFTED_CORPUS_ROOT=$CorpusRoot"
 # Pass the compat mode on every configure: a cached ON from an earlier
 # rubattle build must not survive an explicit -W3LCompat off.
 $configure += "-DWC3_W3L_COMPAT=$w3lCompatValue"
 $configure += "-DWC3_W3L_PROFILE=$w3lProfile"
 $configure += "-DWC3_W3L_LATENCY=$W3LLatency"
 $configure += "-DWC3_SELECTION=$selectionValue"
-# The product build always uses the registry pipeline.  Callers keep the
-# existing build command; the explicit -CMakeArgs override below can still
-# select the old fallback for an A/B check.
-$configure += '-DWC3_PATCH_PIPELINE=ON'
 # Codegen optimizations adopted on 2026-11-21 by explicit user request.
 # -CMakeArgs, appended below, can still override any of them for A/B.
-$configure += '-DWC3_OUTLINE_CLEAN_DRAIN=ON'
-$configure += '-DWC3_LEAF_GS_COOKIE=ON'
-$configure += '-DWC3_GUEST_BASE_LOCAL=ON'
+# LEAF_GS_COOKIE and GUEST_BASE_LOCAL are C LiftPass stages; CMake rejects
+# them when WC3_PATCH_PIPELINE=OFF, which is exactly the A64 product.  The
+# outlined clean-drain helper belongs to the same C call path.
+if ($isA64) {
+    $configure += '-DWC3_OUTLINE_CLEAN_DRAIN=OFF'
+    $configure += '-DWC3_LEAF_GS_COOKIE=OFF'
+    $configure += '-DWC3_GUEST_BASE_LOCAL=OFF'
+} else {
+    $configure += '-DWC3_OUTLINE_CLEAN_DRAIN=ON'
+    $configure += '-DWC3_LEAF_GS_COOKIE=ON'
+    $configure += '-DWC3_GUEST_BASE_LOCAL=ON'
+}
 $configure += '-DWC3_CORPUS_WERROR=OFF'
 # Release is the optimized product.  The final release build (PGO use and the
 # explicit -Pgo off A/B mode) uses ThinLTO; the internal training pass skips LTO
@@ -908,7 +1057,7 @@ if (-not ($hasMain -and $hasJni -and $hasGa)) {
 # objects, so the .so contained wc3_sel_* but every call site still had the
 # original 12-unit code.  The corpus archive is the artifact that must carry
 # the undefined references; check it before trusting the product marker.
-if ($selectionValue -eq 'ON') {
+if (-not $isA64 -and $selectionValue -eq 'ON') {
     $nm = Join-Path $ndk.Root 'toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-nm.exe'
     $corpusArchive = Join-Path $out 'cmake\libwc3_corpus_relifted.a'
     if (-not (Test-Path -LiteralPath $corpusArchive)) {
@@ -940,10 +1089,19 @@ if (-not (Test-Path -LiteralPath $fixReport)) {
     exit 1
 }
 $fixes = Get-Content -LiteralPath $fixReport -Raw | ConvertFrom-Json
-if ($null -eq $fixes.fixes.save_list_display -or
-    [int]$fixes.fixes.save_list_display.sites -lt 1) {
+if ($null -eq $fixes.fixes.save_list_display) {
     Write-Host '[app] required-fix report does not declare the save-list fix'
     exit 1
+}
+$saveSites = [int]$fixes.fixes.save_list_display.sites
+if ($saveSites -lt 1) {
+    if ($isA64) {
+        Write-Host '[app] WARNING: the A64 corpus has no C LiftPass save-list fix; ' +
+                   'the artifact does not carry it (coverage gap, not a pass)'
+    } else {
+        Write-Host '[app] required-fix report does not declare the save-list fix'
+        exit 1
+    }
 }
 if ($null -eq $fixes.fixes.overlapped_save_io) {
     Write-Host '[app] required-fix report does not declare the overlapped save-I/O fix'
@@ -956,7 +1114,7 @@ if (-not (Test-Path $strings)) {
     exit 2
 }
 $soStrings = (& $strings $so 2>&1) -join "`n"
-if ($soStrings -notmatch 'WC3_SAVE_LIST_STRIP_W3Z') {
+if (-not $isA64 -and $soStrings -notmatch 'WC3_SAVE_LIST_STRIP_W3Z') {
     Write-Host '[app] save-list display fix marker is absent from the product .so'
     exit 1
 }
@@ -973,7 +1131,9 @@ if ($selectionValue -eq 'ON') {
 # The cursor switch is a runtime launch setting, but it can only work when the
 # product link kept the --wrap member and resolved the generated corpus call
 # through it.  Check the marker and the wrapper symbol in the actual .so.
-if ($soStrings -notmatch 'WC3_HIDE_CURSOR') {
+# The exclusive A64 link has no C `L_*` call sites, so the C cursor --wrap is
+# intentionally absent there (the guest draws its own cursor).
+if (-not $isA64 -and $soStrings -notmatch 'WC3_HIDE_CURSOR') {
     Write-Host '[app] cursor-hide build marker is absent from the product .so'
     exit 1
 }
@@ -992,16 +1152,31 @@ foreach ($marker in @(
 }
 $nm = Join-Path $ndk.Root 'toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-nm.exe'
 $soSymbols = (& $nm $so 2>&1) -join "`n"
-if ($soSymbols -notmatch '\b__wrap_L_6F1A47B0\b' -or
-    $soSymbols -notmatch '\b__wrap_L_6F342220\b') {
-    Write-Host '[app] cursor-hide wrapper is absent from the product .so'
-    exit 1
+if (-not $isA64) {
+    if ($soSymbols -notmatch '\b__wrap_L_6F1A47B0\b' -or
+        $soSymbols -notmatch '\b__wrap_L_6F342220\b') {
+        Write-Host '[app] cursor-hide wrapper is absent from the product .so'
+        exit 1
+    }
+} else {
+    # The full-A64 product must carry the generated strong installer and the
+    # runtime dispatch shim.  A weak or missing installer means the link did
+    # not include the module table, which is a failed product, not a fallback.
+    if ($soSymbols -notmatch '\bwc3_a64_modules_install\b') {
+        Write-Host '[app] full A64 module installer is absent from the product .so'
+        exit 1
+    }
+    if ($soSymbols -notmatch '\bwc3_a64_guest_dispatch\b') {
+        Write-Host '[app] A64 runtime dispatcher is absent from the product .so'
+        exit 1
+    }
+    Write-Host '[app] a64 full module table and runtime dispatcher present'
 }
 if ($dynSyms -notmatch '\bpwrite\b' -or $dynSyms -notmatch '\bpread\b') {
     Write-Host '[app] overlapped save I/O is absent from the product .so'
     exit 1
 }
-Write-Host "[app] fixes save-list=$($fixes.fixes.save_list_display.sites) site(s), overlapped-save-io=present, selection=$($selectionValue -eq 'ON'), cursor-hide=present"
+Write-Host "[app] fixes save-list=$saveSites site(s), overlapped-save-io=present, selection=$($selectionValue -eq 'ON'), a64=$isA64"
 Complete-Wc3BuildWarningLog -Status ok -ExitCode 0
 Write-Host '[app] built'
 exit 0

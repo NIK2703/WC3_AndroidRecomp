@@ -135,6 +135,32 @@ wc3_guest_drain_outlined(CPU *c)
 #define WC3_CLEAN_DRAIN(c) wc3_guest_drain(c)
 #endif
 
+/* Most transition frames leave the pending slot empty.  An empty slot is
+ * equivalent to an empty drain: the callee published no tail and the caller's
+ * pending state is restored by its own frame.  Checking the slot first avoids
+ * the re-entrancy guard, loop setup and the outlined helper call on that common
+ * path.  This is deliberately a fast path, not a replacement for the drain:
+ * a pending target still takes the exact same code path. */
+static inline void wc3_guest_drain_if_pending(CPU *c)
+{
+    if (c->disp_pending_valid) {
+        wc3_guest_drain(c);
+    }
+}
+
+/* Clean frames may use the outlined drain in product builds.  Keep the same
+ * empty-slot check in front of that call; otherwise a clean site pays the
+ * helper call even when the callee published nothing.  This is the mixed /
+ * tail-free form.  A callee proven to publish on every path uses
+ * WC3_DIRECT_CALL_CLEAN_ALWAYS instead, because here the branch would always
+ * be taken. */
+static inline void wc3_clean_drain_if_pending(CPU *c)
+{
+    if (c->disp_pending_valid) {
+        WC3_CLEAN_DRAIN(c);
+    }
+}
+
 static inline void wc3_guest_enter(CPU *c, Wc3DispFrame *saved)
 {
     saved->depth = c->disp_depth;
@@ -155,9 +181,11 @@ static inline void wc3_guest_enter(CPU *c, Wc3DispFrame *saved)
 static inline void wc3_guest_leave(CPU *c, const Wc3DispFrame *saved)
 {
     /* The callee's host frame is finished.  Drain its tail target at the
-     * caller's depth, then restore the caller's transition state. */
+     * caller's depth, then restore the caller's transition state.  Skip the
+     * drain entirely when the callee published nothing; the second depth
+     * store stays as the frame's final invariant. */
     c->disp_depth = saved->depth;
-    wc3_guest_drain(c);
+    wc3_guest_drain_if_pending(c);
     c->disp_depth = saved->depth;
     c->disp_pending_valid = saved->pending_valid;
     c->disp_pending_kind = saved->pending_kind;
@@ -204,12 +232,18 @@ static inline void wc3_guest_leave(CPU *c, const Wc3DispFrame *saved)
 #define WC3_DIRECT_CALL_BARE(fn, c) (fn)((c))
 
 /* D4b: a tailful callee may publish a pending target, so its caller must
- * drain after the call.  The pending slot is empty at every generated direct
- * call site: a generated tail is followed by its own `return;`, and every
- * nested direct call drains its own slot before returning.  Save the two
- * transition fields that the drain still needs; pending kind/target are
- * runtime metadata read only while pending_valid is set.  leaf_call emits
- * this form only after its caller-body check proves the empty slot. */
+ * drain after the call.  The *caller's* pending slot is empty at entry to the
+ * frame: a generated tail is followed by its own `return;`, and every nested
+ * direct call drains its own slot before returning.  The callee's slot after
+ * the call is a different question: a tailful callee often leaves it set.
+ * Save the two transition fields that the drain still needs; pending
+ * kind/target are runtime metadata read only while pending_valid is set.
+ * leaf_call emits this form only after its caller-body check proves the empty
+ * slot.
+ *
+ * The pending-valid fast path skips the outlined/inline drain when the callee
+ * published nothing.  wc3_guest_drain() restores disp_depth by contract, so
+ * the second depth store is not repeated here. */
 #define WC3_DIRECT_CALL_CLEAN(fn, c)                                         \
     do {                                                                     \
         uint32_t wc3_saved_depth_ = (c)->disp_depth;                         \
@@ -218,8 +252,27 @@ static inline void wc3_guest_leave(CPU *c, const Wc3DispFrame *saved)
         (c)->disp_draining = 0u;                                             \
         (fn)(c);                                                             \
         (c)->disp_depth = wc3_saved_depth_;                                  \
-        WC3_CLEAN_DRAIN(c);                                                  \
+        wc3_clean_drain_if_pending(c);                                       \
+        (c)->disp_draining = wc3_saved_draining_;                            \
+    } while (0)
+
+/* D4b-always: the callee is proven to publish a pending target on every
+ * terminating path.  The pending-valid branch in WC3_DIRECT_CALL_CLEAN is
+ * therefore always taken and only adds a load/test.  Keep the same frame and
+ * drain, but skip that check.  The proof belongs to CallEffects
+ * (`always_publishes_pending`); this macro does not imply that the callee is
+ * tail-free and must not be used for a mixed-return target.  If the proof is
+ * wrong, an empty slot still drains correctly, so this is a performance form,
+ * not a new correctness condition. */
+#define WC3_DIRECT_CALL_CLEAN_ALWAYS(fn, c)                                  \
+    do {                                                                     \
+        uint32_t wc3_saved_depth_ = (c)->disp_depth;                         \
+        uint32_t wc3_saved_draining_ = (c)->disp_draining;                   \
+        (c)->disp_depth = wc3_saved_depth_ + 1u;                             \
+        (c)->disp_draining = 0u;                                             \
+        (fn)(c);                                                             \
         (c)->disp_depth = wc3_saved_depth_;                                  \
+        WC3_CLEAN_DRAIN(c);                                                  \
         (c)->disp_draining = wc3_saved_draining_;                            \
     } while (0)
 
@@ -255,6 +308,14 @@ static inline void wc3_guest_leave(CPU *c, const Wc3DispFrame *saved)
 WC3_CLEAN_HIDDEN void wc3_clean_call(wc3_lifted_fn fn, CPU *c);
 #define WC3_CLEAN_CALL_GENERIC(fn, c) \
     wc3_clean_call((wc3_lifted_fn)(fn), (c))
+
+/* D4g-always: the generic helper above with the pending-valid check removed.
+ * leaf_call uses it only for a target proven by the transition layer to
+ * publish pending on every terminating path.  The empty-slot case still drains
+ * safely, so a stale proof is a performance regression, not a semantic one. */
+WC3_CLEAN_HIDDEN void wc3_clean_call_always(wc3_lifted_fn fn, CPU *c);
+#define WC3_CLEAN_CALL_GENERIC_ALWAYS(fn, c) \
+    wc3_clean_call_always((wc3_lifted_fn)(fn), (c))
 
 /* Generated C keeps its own `return;` immediately after this macro. */
 #define WC3_DIRECT_TAIL(fn, c)                                               \
@@ -302,6 +363,28 @@ WC3_CLEAN_HIDDEN void wc3_clean_call(wc3_lifted_fn fn, CPU *c);
     do {                                                                     \
         wc3_lifted_fn volatile wc3_tail_fn_ = (fn);                          \
         wc3_tail_fn_((c));                                                   \
+    } while (0)
+
+/* Q3: collapse a register-only tail wrapper at an allowlisted call site.
+ *
+ * The original sequence is `push32(ret); CLEAN_ALWAYS(wrapper)`.  The wrapper
+ * only writes guest registers and publishes `fn` as its pending target.  The
+ * clean frame then restores the caller depth and calls the drain loop, so
+ * `fn` observes the *caller's* depth with disp_draining=1 -- not depth+1.
+ * Calling `fn` through WC3_DIRECT_CALL_CLEAN would therefore change the
+ * dispatcher depth visible to the target's direct-call closure.
+ *
+ * This macro publishes the already-proven target and enters the same drain
+ * loop at the current depth.  The caller must have an empty pending slot and
+ * must keep the guest return address on the stack; both are checked by the
+ * hot_opt allowlist.  The wrapper itself is not removed from the corpus. */
+#define WC3_DIRECT_CALL_COLLAPSED_TAIL(fn, c)                                \
+    do {                                                                     \
+        uint32_t wc3_saved_draining_ = (c)->disp_draining;                   \
+        (c)->disp_draining = 0u;                                             \
+        wc3_guest_set_pending_fn((c), (fn));                                 \
+        WC3_CLEAN_DRAIN(c);                                                  \
+        (c)->disp_draining = wc3_saved_draining_;                            \
     } while (0)
 
 /* Top-level guest entry must drain any pending target left by an indirect

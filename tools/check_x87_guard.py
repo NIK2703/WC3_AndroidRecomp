@@ -65,7 +65,7 @@ REQUIRED_LIFTER_C = (
     "x87_ld_bcd(c,",
     "x87_st_bcd(c,",
     "x87_fprem1",
-    "x87_fst_reg(c,",
+    "VS_FST_REG(",
 )
 
 

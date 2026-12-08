@@ -15,7 +15,16 @@ if(NOT DEFINED WC3_X86AOT_DEFINE)
     set(WC3_X86AOT_DEFINE 0)
 endif()
 
-if(WC3_RELIFTED_CORPUS_ROOT)
+if(WC3_A64_EXCLUSIVE)
+    # Exclusive product: there is no C corpus.  The boot list and manifest are
+    # not inputs; the generated full A64 module table owns every guest VA.
+    # The C LiftPass save-list fix has no A64 counterpart yet, so the report
+    # says zero sites instead of claiming a fix the artifact does not carry.
+    set(_wc3_corpus_kind "a64-only")
+    set(_wc3_save_list_sites 0)
+    set(WC3_RELIFTED_PREFIXES)
+    set(_wc3_merged_entries 0)
+elseif(WC3_RELIFTED_CORPUS_ROOT)
     set(_wc3_corpus_kind "relifted")
     set(_wc3_save_list_sites 2)
     get_filename_component(WC3_RELIFTED_ROOT_ABS "${WC3_RELIFTED_CORPUS_ROOT}"
@@ -77,18 +86,8 @@ if(NOT ANDROID)
 endif()
 
 # The legacy boot path uses the C gen_boot_dispatch tool; it has no Python
-# dependency.  Keep the boot dispatch generated from the same merged list as
-# the relifted corpus.
-
-find_program(WC3_GEN_BOOT_DISPATCH_EXE
-    NAMES gen_boot_dispatch gen_boot_dispatch.exe
-    HINTS "${WC3_ROOT}/build/lift-tools"
-    NO_DEFAULT_PATH)
-if(NOT WC3_GEN_BOOT_DISPATCH_EXE)
-    message(FATAL_ERROR
-        "gen_boot_dispatch.exe missing; run tools/lift/build_tools.ps1 "
-        "before configuring")
-endif()
+# dependency.  Exclusive A64 builds have no C VA list, so the generator and its
+# target are omitted entirely instead of being fed an empty table.
 
 set(WC3_BOOT_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/legacy_boot_generated")
 set(WC3_BOOT_DISPATCH_LIST "${WC3_BOOT_GEN_DIR}/boot_dispatch_list.h")
@@ -99,39 +98,56 @@ set(WC3_BOOT_DISPATCH_LIST "${WC3_BOOT_GEN_DIR}/boot_dispatch_list.h")
 set(WC3_BOOT_DISPATCH_HASH "${WC3_BOOT_GEN_DIR}/boot_dispatch_hash.h")
 file(MAKE_DIRECTORY "${WC3_BOOT_GEN_DIR}")
 
-set(_wc3_prefix_args)
-set(_wc3_expect_args)
-foreach(_p IN LISTS WC3_RELIFTED_PREFIXES)
-    list(APPEND _wc3_prefix_args --prefix "${_p}")
-endforeach()
-list(APPEND _wc3_expect_args --expect-count "${_wc3_merged_entries}")
+if(NOT WC3_A64_EXCLUSIVE)
+    find_program(WC3_GEN_BOOT_DISPATCH_EXE
+        NAMES gen_boot_dispatch gen_boot_dispatch.exe
+        HINTS "${WC3_ROOT}/build/lift-tools"
+        NO_DEFAULT_PATH)
+    if(NOT WC3_GEN_BOOT_DISPATCH_EXE)
+        message(FATAL_ERROR
+            "gen_boot_dispatch.exe missing; run tools/lift/build_tools.ps1 "
+            "before configuring")
+    endif()
 
-add_custom_command(
-    OUTPUT
-        "${WC3_BOOT_DISPATCH_LIST}"
-        "${WC3_BOOT_DISPATCH_HASH}"
-    COMMAND "${WC3_GEN_BOOT_DISPATCH_EXE}"
-            --list "${WC3_BOOT_LIST}"
-            --out "${WC3_BOOT_DISPATCH_LIST}"
-            --hash-out "${WC3_BOOT_DISPATCH_HASH}"
-            ${_wc3_prefix_args}
-            ${_wc3_expect_args}
-    DEPENDS
-        "${WC3_GEN_BOOT_DISPATCH_EXE}"
-        "${WC3_BOOT_LIST}"
-    COMMENT "Generating boot dispatcher VA list and hash table"
-    VERBATIM)
-add_custom_target(wc3_boot_dispatch_gen
-    DEPENDS "${WC3_BOOT_DISPATCH_LIST}" "${WC3_BOOT_DISPATCH_HASH}")
+    set(_wc3_prefix_args)
+    set(_wc3_expect_args)
+    foreach(_p IN LISTS WC3_RELIFTED_PREFIXES)
+        list(APPEND _wc3_prefix_args --prefix "${_p}")
+    endforeach()
+    list(APPEND _wc3_expect_args --expect-count "${_wc3_merged_entries}")
+
+    add_custom_command(
+        OUTPUT
+            "${WC3_BOOT_DISPATCH_LIST}"
+            "${WC3_BOOT_DISPATCH_HASH}"
+        COMMAND "${WC3_GEN_BOOT_DISPATCH_EXE}"
+                --list "${WC3_BOOT_LIST}"
+                --out "${WC3_BOOT_DISPATCH_LIST}"
+                --hash-out "${WC3_BOOT_DISPATCH_HASH}"
+                ${_wc3_prefix_args}
+                ${_wc3_expect_args}
+        DEPENDS
+            "${WC3_GEN_BOOT_DISPATCH_EXE}"
+            "${WC3_BOOT_LIST}"
+        COMMENT "Generating boot dispatcher VA list and hash table"
+        VERBATIM)
+    add_custom_target(wc3_boot_dispatch_gen
+        DEPENDS "${WC3_BOOT_DISPATCH_LIST}" "${WC3_BOOT_DISPATCH_HASH}")
+endif()
 
 # --- target-side boot code ------------------------------------------------
-add_library(wc3_boot STATIC
+set(_wc3_boot_sources
     "${WC3_ROOT}/runtime/boot/app_boot.c"
     "${WC3_ROOT}/runtime/boot/dispatch_boot.c"
     "${WC3_ROOT}/runtime/boot/init_array_probe.c"
-    "${WC3_ROOT}/runtime/cpu/dyn_x86.c"
     "${WC3_ROOT}/runtime/diag/wc3_lock_trace.c")
-add_dependencies(wc3_boot wc3_boot_dispatch_gen)
+if(NOT WC3_A64_EXCLUSIVE)
+    list(APPEND _wc3_boot_sources "${WC3_ROOT}/runtime/cpu/dyn_x86.c")
+endif()
+add_library(wc3_boot STATIC ${_wc3_boot_sources})
+if(NOT WC3_A64_EXCLUSIVE)
+    add_dependencies(wc3_boot wc3_boot_dispatch_gen)
+endif()
 target_include_directories(wc3_boot PRIVATE
     "${WC3_BOOT_GEN_DIR}"
     "${WC3_ROOT}/runtime/diag"
@@ -180,6 +196,13 @@ target_compile_definitions(wc3_boot PRIVATE
     WC3_FLAGS_FAST_PF_AF=${WC3_FLAGS_FAST_PF_AF_DEFINE}
     WC3_WITH_X86AOT=${WC3_X86AOT_DEFINE}
     WC3_BUILD_VARIANT=${WC3_BUILD_VARIANT})
+if(WC3_WITH_X86AOT)
+    # dispatch_boot.c defaults this to 0, which re-enables the C-corpus boot
+    # list/headers that the full-A64 product does not generate.  wc3_guest
+    # already carries the PUBLIC definition, but wc3_boot is a separate target.
+    target_compile_definitions(wc3_boot PRIVATE
+        WC3_A64_EXCLUSIVE=${WC3_X86AOT_EXCLUSIVE_DEFINE})
+endif()
 if(WC3_DEBUG)
     target_compile_definitions(wc3_boot PRIVATE WC3_DEBUG=1)
 endif()
@@ -377,6 +400,19 @@ target_link_libraries(wc3_hle_modules PUBLIC wc3_hle_bridge wc3_platform)
 set_target_properties(wc3_hle_modules PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # --- as-built Android HLE (normal target inputs) --------------------------
+# The widescreen and cursor hooks are --wrap wrappers around C lifted
+# functions.  The full-A64 product has no C `L_*` symbols, so those wrappers
+# cannot be reached and `__real_L_*` would be an undefined reference.  They
+# are excluded from the exclusive build until an A64 hook trampoline exists;
+# the guest then runs its unmodified behaviour (4:3 UI matrix and its own
+# cursor sprite), which is a known bring-up behaviour loss, not a fallback.
+if(WC3_A64_EXCLUSIVE)
+    set(_wc3_legacy_hook_sources)
+else()
+    set(_wc3_legacy_hook_sources
+        "${WC3_ROOT}/runtime/hle/android/hle_cursor127.c"
+        "${WC3_ROOT}/runtime/hle/android/hle_widescreen127.c")
+endif()
 add_library(wc3_hle_android STATIC
     "${WC3_ROOT}/runtime/hle/android/boot_probe.c"
     "${WC3_ROOT}/runtime/hle/android/hle_android.c"
@@ -395,8 +431,7 @@ add_library(wc3_hle_android STATIC
     "${WC3_ROOT}/runtime/hle/android/pe32.c"
     "${WC3_ROOT}/runtime/hle/android/guest_image.c"
     "${WC3_ROOT}/runtime/hle/android/guest_mem.c"
-    "${WC3_ROOT}/runtime/hle/android/hle_cursor127.c"
-    "${WC3_ROOT}/runtime/hle/android/hle_widescreen127.c"
+    ${_wc3_legacy_hook_sources}
     "${WC3_ROOT}/runtime/hle/android/parallel_raycast.c")
 target_include_directories(wc3_hle_android PRIVATE
     "${WC3_ROOT}/runtime/hle/android"
@@ -609,8 +644,10 @@ set_target_properties(wc3_linkernsbypass PROPERTIES
 
 # --- lifted corpus and the thin D3D9 -> DXVK bridge ------------------------
 set(WC3_CORPUS_LIBS)
-include("${WC3_ROOT}/cmake/Wc3ReliftedCorpus.cmake")
-list(APPEND WC3_CORPUS_LIBS wc3_corpus_relifted)
+if(NOT WC3_A64_EXCLUSIVE)
+    include("${WC3_ROOT}/cmake/Wc3ReliftedCorpus.cmake")
+    list(APPEND WC3_CORPUS_LIBS wc3_corpus_relifted)
+endif()
 # The relifted corpus is source-built, so it has no prebuilt object list.
 set(WC3_CORPUS_OBJECTS)
 
@@ -710,15 +747,28 @@ endif()
 
 # The widescreen and cursor wrappers are linked with --wrap so neither the
 # generated dispatcher nor the generated corpus is edited for these hooks.
+# They wrap C lifted functions, so an exclusive A64 product has neither the
+# reference nor the `__real_L_*` target and must not use --wrap for them.
+if(WC3_A64_EXCLUSIVE)
+    set(_wc3_legacy_hook_link_options)
+else()
+    set(_wc3_legacy_hook_link_options
+        -Wl,--wrap=L_6F126E30
+        -Wl,--wrap=L_6F654E20
+        # The sprite submit function and the named image lookup: the product
+        # launch setting can suppress the guest's own cursor draw (every UI
+        # draws the same cursor image) without a second corpus.
+        -Wl,--wrap=L_6F1A47B0
+        -Wl,--wrap=L_6F342220
+        -Wl,--undefined=wc3_cursor127_build_marker
+        # V10/T2-save: the save-list marker is emitted by the applied LiftPass
+        # and is checked in the final .so.  --undefined keeps the marker member
+        # even if a future link uses section GC.  The exclusive A64 corpus has
+        # no LiftPass, so it must not force this symbol.
+        -Wl,--undefined=wc3_save_list_display_fix_marker)
+endif()
 target_link_options(wc3gameactivity PRIVATE
-    -Wl,--wrap=L_6F126E30
-    -Wl,--wrap=L_6F654E20
-    # The sprite submit function and the named image lookup: the product
-    # launch setting can suppress the guest's own cursor draw (every UI
-    # draws the same cursor image) without a second corpus.
-    -Wl,--wrap=L_6F1A47B0
-    -Wl,--wrap=L_6F342220
-    -Wl,--undefined=wc3_cursor127_build_marker
+    ${_wc3_legacy_hook_link_options}
     -Wl,--wrap=wc3_vulkan_major_minor
     -Wl,--wrap=wc3_dxvk1_Direct3DCreate9
     -Wl,--wrap=wc3_dxvk3_Direct3DCreate9
@@ -727,10 +777,6 @@ target_link_options(wc3gameactivity PRIVATE
     # shim replaces -lvulkan; force the archive member in regardless of link
     # order so the product has no DT_NEEDED libvulkan.so.
     -Wl,--undefined=vkGetInstanceProcAddr
-    # V10/T2-save: the save-list marker is emitted by the applied LiftPass and
-    # is checked in the final .so.  --undefined keeps the marker member even if
-    # a future link uses section GC.
-    -Wl,--undefined=wc3_save_list_display_fix_marker
     -nostdlib++)
 
 target_compile_definitions(wc3gameactivity PRIVATE WC3_WITH_ASBUILT_HLE=1)

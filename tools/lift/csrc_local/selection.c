@@ -135,10 +135,16 @@ static const char *const kind_name[K_COUNT] = {
     "formation_single"
 };
 
-/* Fixed union totals for the whole relifted game corpus. */
+/* Fixed union totals for the whole relifted game corpus.
+ *
+ * P1b structural merge removes duplicate lifted copies of the same guest
+ * instruction and rewrites all internal callers to the surviving canonical
+ * body.  The selection stage now patches one physical copy per guest VA, so
+ * these totals count surviving patched lines, not the pre-merge duplicate
+ * copies.  Every covered VA still has at least one patched body. */
 static const unsigned expected_total[K_COUNT] = {
     1, /* group_alloc */
-    2, /* init_group */
+    1, /* init_group: P1b merged one duplicate copy */
     2, /* select */
     2, /* cap_outer */
     2, /* cap_inner */
@@ -147,8 +153,8 @@ static const unsigned expected_total[K_COUNT] = {
     1, /* note_selection */
     1, /* hide_all */
     1, /* addunit_cap */
-    5, /* cap_local_list */
-    3, /* cap_copy_list */
+    1, /* cap_local_list: P1b merged four duplicate copies */
+    1, /* cap_copy_list: P1b merged two duplicate copies */
     1, /* cap_sync_add */
     1, /* cap_net_recv */
     5, /* cap_net_apply */
@@ -169,7 +175,7 @@ static const unsigned expected_total[K_COUNT] = {
     2, /* trace_order_loop_c */
     2, /* trace_order_apply */
     2, /* trace_order_exec */
-    4, /* trace_remove */
+    2, /* trace_remove: P1b merged two duplicate copies */
     1, /* trace_evbirth */
     2, /* trace_apply */
     1, /* trace_tasknull */
@@ -178,11 +184,11 @@ static const unsigned expected_total[K_COUNT] = {
     56, /* order_obj_container: +9 third-writer fragments (PASS_REV 54), +12 type 0x11 (PASS_REV 58) */
     5, /* order_msg10 */
     3, /* trace_order_slots */
-    2, /* order_group_full */
+    1, /* order_group_full: P1b merged one duplicate copy */
     1, /* trace_evrelease */
     1, /* slot_unlink */
-    211, /* layout: +2 solver-limit sites (PASS_REV 57) */
-    17, /* trace_formation: +5 type 0x11 traces (PASS_REV 55), +3 formunit */
+    190, /* layout: +2 solver-limit sites (PASS_REV 57), -21 P1b duplicates */
+    15, /* trace_formation: +5 type 0x11 traces (PASS_REV 55), +3 formunit, -2 P1b duplicates */
     0, /* order_cursor: removed - global formation carry corrupted orders */
     1, /* formation_single */
 };
@@ -242,7 +248,7 @@ static const unsigned expected_seed[K_COUNT] = {
 /* closed.c carries the split fragments and the UI allocation/fill code. */
 static const unsigned expected_closed[K_COUNT] = {
     1, /* group_alloc */
-    2, /* init_group */
+    1, /* init_group: P1b merged one duplicate copy */
     1, /* select */
     1, /* cap_outer */
     1, /* cap_inner */
@@ -251,8 +257,8 @@ static const unsigned expected_closed[K_COUNT] = {
     0, /* note_selection */
     0, /* hide_all */
     1, /* addunit_cap */
-    5, /* cap_local_list */
-    3, /* cap_copy_list */
+    1, /* cap_local_list: P1b merged four duplicate copies */
+    1, /* cap_copy_list: P1b merged two duplicate copies */
     1, /* cap_sync_add */
     0, /* cap_net_recv */
     5, /* cap_net_apply */
@@ -273,7 +279,7 @@ static const unsigned expected_closed[K_COUNT] = {
     2, /* trace_order_loop_c */
     2, /* trace_order_apply */
     2, /* trace_order_exec */
-    4, /* trace_remove */
+    2, /* trace_remove: P1b merged two duplicate copies */
     1, /* trace_evbirth */
     2, /* trace_apply */
     1, /* trace_tasknull */
@@ -282,12 +288,12 @@ static const unsigned expected_closed[K_COUNT] = {
     50, /* order_obj_container: +9 third-writer fragments (PASS_REV 54), +10 type 0x11 (PASS_REV 58) */
     4, /* order_msg10 */
     0, /* trace_order_slots */
-    2, /* order_group_full */
+    1, /* order_group_full: P1b merged one duplicate copy */
     1, /* trace_evrelease */
     1, /* slot_unlink */
-    163, /* layout: +2 solver-limit sites (PASS_REV 57) */
-    14, /* trace_formation: +2 constructors, +2 walk copies (PASS_REV 55),
-           +3 formunit target/move (PASS_REV 56) */
+    142, /* layout: +2 solver-limit sites (PASS_REV 57), -21 P1b duplicates */
+    12, /* trace_formation: +2 constructors, +2 walk copies (PASS_REV 55),
+           +3 formunit target/move (PASS_REV 56), -2 P1b duplicates */
     0, /* order_cursor */
     1, /* formation_single */
 };
@@ -2517,13 +2523,84 @@ static int replace_all(const char *hay, size_t n, const char *old_s,
     return 0;
 }
 
+/* P0-6 may turn the return-address push before a direct call into an esp
+ * adjustment.  Selection runs on both sides of that pass in different build
+ * profiles, so accept either spelling for the same call.  The replacement
+ * target owns the complete stack effect; only the matched statement is
+ * replaced. */
+static int selection_call_form(const char *line, size_t n, const char *old,
+                               char *out, size_t outsz)
+{
+    const char *rest;
+    const char *sep;
+    const char *hit;
+    const char *q;
+    size_t prefix_len;
+
+    if (!contains_sub(old, strlen(old), "WC3_DIRECT_CALL") &&
+        !contains_sub(old, strlen(old), "dispatch("))
+        return 0;
+
+    prefix_len = strlen("push32(c, 0x");
+    if (strncmp(old, "push32(c, 0x", prefix_len) == 0) {
+        sep = find_sub(old, strlen(old), "); ");
+        if (!sep)
+            return 0;
+        rest = sep + 3;
+        if (strncmp(rest, "WC3_DIRECT_CALL", 15) != 0 &&
+            strncmp(rest, "dispatch(", 9) != 0)
+            return 0;
+        {
+            int len = snprintf(out, outsz, "c->esp -= 4; %s", rest);
+
+            return len > 0 && (size_t)len < outsz;
+        }
+    }
+
+    prefix_len = strlen("c->esp -= 4; ");
+    if (strncmp(old, "c->esp -= 4; ", prefix_len) != 0)
+        return 0;
+
+    rest = old + prefix_len;
+    if (strncmp(rest, "WC3_DIRECT_CALL", 15) != 0 &&
+        strncmp(rest, "dispatch(", 9) != 0)
+        return 0;
+    hit = find_sub(line, n, rest);
+    if (!hit)
+        return 0;
+
+    q = line;
+    while (q < hit) {
+        const char *cand = find_sub(q, (size_t)(hit - q), "push32(c, 0x");
+        const char *end;
+
+        if (!cand)
+            break;
+        end = find_sub(cand, (size_t)(hit - cand), "); ");
+        if (end && end + 3 == hit) {
+            size_t plen = (size_t)(hit - cand);
+            size_t rlen = strlen(rest);
+
+            if (plen + rlen + 1 > outsz)
+                return 0;
+            memcpy(out, cand, plen);
+            memcpy(out + plen, rest, rlen + 1);
+            return 1;
+        }
+        q = cand + 1;
+    }
+    return 0;
+}
+
 static int handle_selection_sites(Buf *out, const char *p, const char *e,
                           const SelectionSite *g, int line, Counts *counts,
                           Sites *sites, int *handled, char *err, size_t errsz)
 {
     size_t n = (size_t)(e - p);
     char target_buf[1024];
+    char alt_old[1024];
     const char *target;
+    const char *from;
     int has_old;
     int has_target;
     char before[65];
@@ -2538,8 +2615,15 @@ static int handle_selection_sites(Buf *out, const char *p, const char *e,
         return -1;
     }
     target = target_buf;
+    from = g->old_code;
 
-    has_old = contains_sub(p, n, g->old_code);
+    has_old = contains_sub(p, n, from);
+    if (!has_old &&
+        selection_call_form(p, n, from, alt_old, sizeof(alt_old)) &&
+        contains_sub(p, n, alt_old)) {
+        from = alt_old;
+        has_old = 1;
+    }
     has_target = contains_sub(p, n, target);
 
     if (has_old && has_target) {
@@ -2551,15 +2635,15 @@ static int handle_selection_sites(Buf *out, const char *p, const char *e,
         int leftover = 1;
 
         if (hit) {
-            leftover = find_sub(p, (size_t)(hit - p), g->old_code) != NULL ||
+            leftover = find_sub(p, (size_t)(hit - p), from) != NULL ||
                        find_sub(hit + tlen,
                                 n - (size_t)(hit + tlen - p),
-                                g->old_code) != NULL;
+                                from) != NULL;
         }
         if (leftover) {
             snprintf(err, errsz,
                      "site 0x%08X line %d contains both '%s' and '%s'",
-                     g->va, line, g->old_code, target);
+                     g->va, line, from, target);
             return -1;
         }
         has_old = 0; /* already applied; the old text is inside the new */
@@ -2572,8 +2656,6 @@ static int handle_selection_sites(Buf *out, const char *p, const char *e,
 
     hash_hex(p, n, before);
     if (has_old) {
-        const char *from = g->old_code;
-
         if (replace_all(p, n, from, target, &res, &resn) != 0) {
             snprintf(err, errsz, "site 0x%08X line %d: out of memory",
                      g->va, line);
@@ -4337,6 +4419,38 @@ static size_t count_occurrences(const char *p, size_t n, const char *needle)
     return count;
 }
 
+static int self_test_call_forms(char *err, size_t errsz)
+{
+    char alt[256];
+    const char *raw =
+        "push32(c, 0x6F16B319u); WC3_DIRECT_CALL(L_6F169300, c);";
+    const char *p0 =
+        "c->esp -= 4; WC3_DIRECT_CALL(L_6F169300, c);";
+
+    if (selection_call_form(raw, strlen(raw), p0, alt, sizeof(alt)) != 1 ||
+        strcmp(alt, raw) != 0) {
+        snprintf(err, errsz, "self-test call form did not rebuild push32");
+        return -1;
+    }
+    if (selection_call_form(raw, strlen(raw), raw, alt, sizeof(alt)) != 1 ||
+        strcmp(alt, p0) != 0) {
+        snprintf(err, errsz, "self-test call form did not accept esp");
+        return -1;
+    }
+    if (selection_call_form(raw, strlen(raw),
+                            "push32(c, c->eax); WC3_DIRECT_CALL(L_X, c);",
+                            alt, sizeof(alt)) != 0) {
+        snprintf(err, errsz, "self-test call form accepted a non-literal push");
+        return -1;
+    }
+    if (selection_call_form(raw, strlen(raw), "push32(c, 0xCu);",
+                            alt, sizeof(alt)) != 0) {
+        snprintf(err, errsz, "self-test call form accepted a non-call");
+        return -1;
+    }
+    return 0;
+}
+
 static int self_test(char *err, size_t errsz)
 {
     int ok = 1;
@@ -4344,10 +4458,19 @@ static int self_test(char *err, size_t errsz)
     unsigned exp_fix[K_COUNT];
     unsigned tested_sites = 0;
 
+    if (self_test_call_forms(err, errsz) != 0)
+        return -1;
+
     /* The fixture exercises one sample of every site kind, including the two
      * relocated order handlers.  Corpus totals live in expected_total and are
      * checked against the coverage JSON below. */
     memcpy(exp_fix, expected_total, sizeof(exp_fix));
+    /* The synthetic fixture still carries the pre-P1b duplicate samples; the
+     * corpus totals above are the merged physical-site counts. */
+    exp_fix[K_INIT_GROUP] = 2;
+    exp_fix[K_CAP_LOCAL_LIST] = 5;
+    exp_fix[K_CAP_COPY_LIST] = 3;
+    exp_fix[K_TRACE_REMOVE] = 4;
     exp_fix[K_ORDER_OBJ_CONTAINER] = 5;
     exp_fix[K_ORDER_GROUP_FULL] = 1;
     exp_fix[K_TRACE_EVRELEASE] = 1;
@@ -4549,25 +4672,26 @@ fail40:
     }
 
     {
-        /* Mirrors a current report: PASS_REV 58 (382 sites). */
+        /* Mirrors the merged corpus report: PASS_REV 58, 349 physical sites
+         * after P1b removed 33 duplicate copies at the same guest VAs. */
         const char json[] =
             "{\"pass\":\"" PASS "\","
-            "\"pass_rev\":58,\"counts\":{\"group_alloc\":1,\"init_group\":2,\"select\":2,"
+            "\"pass_rev\":58,\"counts\":{\"group_alloc\":1,\"init_group\":1,\"select\":2,"
             "\"cap_outer\":2,\"cap_inner\":2,\"fill_block\":2,\"fill_grid\":1,"
-            "\"note_selection\":1,\"hide_all\":1,\"addunit_cap\":1,\"cap_local_list\":5,"
-            "\"cap_copy_list\":3,\"cap_sync_add\":1,\"cap_net_recv\":1,\"cap_net_apply\":5,"
+            "\"note_selection\":1,\"hide_all\":1,\"addunit_cap\":1,\"cap_local_list\":1,"
+            "\"cap_copy_list\":1,\"cap_sync_add\":1,\"cap_net_recv\":1,\"cap_net_apply\":5,"
             "\"cap_net_send\":2,\"cap_select_all\":1,\"order_frame\":2,\"order_sort\":4,"
             "\"order_loop\":4,\"order_callback\":9,\"order_callback_b\":4,\"trace_evt2\":1,"
             "\"trace_lookup\":2,\"cap_group_store\":3,\"cap_add_merge\":3,"
             "\"trace_order_unit_b\":1,\"trace_order_unit_c\":1,\"trace_order_loop_b\":2,"
             "\"trace_order_loop_c\":2,\"trace_order_apply\":2,\"trace_order_exec\":2,"
-            "\"trace_remove\":4,\"trace_evbirth\":1,\"trace_apply\":2,"
+            "\"trace_remove\":2,\"trace_evbirth\":1,\"trace_apply\":2,"
             "\"trace_tasknull\":1,\"trace_evinit\":1,\"trace_orderdrop\":1,"
             "\"order_obj_container\":56,\"order_msg10\":5,\"trace_order_slots\":3,"
-            "\"order_group_full\":2,\"trace_evrelease\":1,\"slot_unlink\":1,"
-            "\"layout\":211,\"trace_formation\":17,\"order_cursor\":0,"
+            "\"order_group_full\":1,\"trace_evrelease\":1,\"slot_unlink\":1,"
+            "\"layout\":190,\"trace_formation\":15,\"order_cursor\":0,"
             "\"formation_single\":1},"
-            "\"total\":382};";
+            "\"total\":349};";
         Counts c3;
 
         if (json_counts_parse(json, &c3, err2, sizeof(err2)) != 0 ||

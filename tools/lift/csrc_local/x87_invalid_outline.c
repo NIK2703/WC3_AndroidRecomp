@@ -14,14 +14,23 @@
  * The FPSR stage runs first, so functions it rewrote have no plain x87_add
  * calls left and are skipped automatically.
  *
+ * Chunks are independent.  The Windows-hosted tool processes them with one
+ * worker per logical CPU by default; `--jobs 1` is the serial reference and
+ * `--jobs 0` selects the default.
+ *
  * Usage:
  *   x87_invalid_outline --inputs FILE --out-dir DIR --report FILE
- *                       [--min-sites N] [--quiet]
+ *                       [--min-sites N] [--jobs N] [--quiet]
  *   x87_invalid_outline --self-test
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 static void die(const char *m)
 {
@@ -326,12 +335,171 @@ static int self_test(int min_sites)
     return 0;
 }
 
+static void process_one(const char *path, const char *out_dir, int min_sites,
+                        struct stats *st)
+{
+    size_t text_len;
+    char *text = read_file(path, &text_len);
+    char *out = rewrite_text(text, text_len, min_sites, st);
+    size_t out_len = strlen(out);
+    char *dst = (char *)malloc(strlen(out_dir) + strlen(path_base(path)) + 2);
+
+    if (!dst) die("out of memory");
+    sprintf(dst, "%s/%s", out_dir, path_base(path));
+    write_file(dst, out, out_len);
+    free(dst);
+    free(text);
+    free(out);
+}
+
+static void load_paths(const char *inputs, char ***out_paths, size_t *out_count)
+{
+    FILE *in = fopen(inputs, "rb");
+    char line[8192];
+    char **paths = NULL;
+    size_t count = 0, cap = 0;
+
+    if (!in) die("cannot open input list");
+    while (fgets(line, sizeof line, in)) {
+        char *p = line;
+        size_t n;
+        while (*p == ' ' || *p == '\t') p++;
+        n = strlen(p);
+        while (n && (p[n - 1] == '\n' || p[n - 1] == '\r')) p[--n] = 0;
+        if (!n) continue;
+        if (count == cap) {
+            cap = cap ? cap * 2 : 64;
+            paths = (char **)realloc(paths, cap * sizeof(*paths));
+            if (!paths) die("out of memory");
+        }
+        paths[count] = (char *)malloc(n + 1);
+        if (!paths[count]) die("out of memory");
+        memcpy(paths[count], p, n + 1);
+        count++;
+    }
+    fclose(in);
+    *out_paths = paths;
+    *out_count = count;
+}
+
+static void stats_merge(struct stats *dst, const struct stats *src)
+{
+    dst->funcs += src->funcs;
+    dst->eligible += src->eligible;
+    dst->rewritten += src->rewritten;
+    dst->sites += src->sites;
+}
+
+#if defined(_WIN32)
+typedef struct {
+    char **paths;
+    size_t count;
+    const char *out_dir;
+    int min_sites;
+    volatile LONG next;
+    struct stats *stats;
+} Pool;
+
+typedef struct {
+    Pool *pool;
+    size_t index;
+} Worker;
+
+static size_t default_jobs(void)
+{
+    SYSTEM_INFO si;
+    size_t n;
+    GetSystemInfo(&si);
+    n = (size_t)si.dwNumberOfProcessors;
+    if (n < 1) n = 1;
+    if (n > 64) n = 64; /* WaitForMultipleObjects limit */
+    return n;
+}
+
+static DWORD WINAPI worker_main(LPVOID arg)
+{
+    Worker *w = (Worker *)arg;
+    Pool *pool = w->pool;
+    for (;;) {
+        LONG n = InterlockedIncrement(&pool->next) - 1;
+        if (n < 0 || (size_t)n >= pool->count)
+            break;
+        process_one(pool->paths[(size_t)n], pool->out_dir,
+                    pool->min_sites, &pool->stats[w->index]);
+    }
+    return 0;
+}
+
+static void run_jobs(char **paths, size_t count, const char *out_dir,
+                     int min_sites, size_t jobs, struct stats *st)
+{
+    Pool pool;
+    Worker *workers;
+    HANDLE *threads;
+    size_t i;
+
+    if (jobs <= 1) {
+        for (i = 0; i < count; i++)
+            process_one(paths[i], out_dir, min_sites, st);
+        return;
+    }
+
+    memset(&pool, 0, sizeof(pool));
+    pool.paths = paths;
+    pool.count = count;
+    pool.out_dir = out_dir;
+    pool.min_sites = min_sites;
+    pool.next = -1;
+    pool.stats = (struct stats *)calloc(jobs, sizeof(*pool.stats));
+    workers = (Worker *)calloc(jobs, sizeof(*workers));
+    threads = (HANDLE *)calloc(jobs, sizeof(*threads));
+    if (!pool.stats || !workers || !threads)
+        die("out of memory");
+
+    for (i = 0; i < jobs; i++) {
+        workers[i].pool = &pool;
+        workers[i].index = i;
+        threads[i] = CreateThread(NULL, 0, worker_main, &workers[i], 0, NULL);
+        if (!threads[i])
+            die("cannot create worker thread");
+    }
+    WaitForMultipleObjects((DWORD)jobs, threads, TRUE, INFINITE);
+    for (i = 0; i < jobs; i++)
+        CloseHandle(threads[i]);
+    for (i = 0; i < jobs; i++)
+        stats_merge(st, &pool.stats[i]);
+
+    free(threads);
+    free(workers);
+    free(pool.stats);
+}
+#else
+static size_t default_jobs(void)
+{
+    return 1;
+}
+
+static void run_jobs(char **paths, size_t count, const char *out_dir,
+                     int min_sites, size_t jobs, struct stats *st)
+{
+    size_t i;
+    (void)jobs;
+    for (i = 0; i < count; i++)
+        process_one(paths[i], out_dir, min_sites, st);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     const char *inputs = NULL, *out_dir = NULL, *report = NULL;
+    long jobs_arg = -1;
     int quiet = 0, min_sites = 4;
     int i;
+    char **paths = NULL;
+    size_t count = 0, jobs, k;
+    struct stats total;
 
+    memset(&total, 0, sizeof(total));
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--self-test")) {
@@ -345,6 +513,12 @@ int main(int argc, char **argv)
             out_dir = argv[++i];
         } else if (!strcmp(a, "--report") && i + 1 < argc) {
             report = argv[++i];
+        } else if (!strcmp(a, "--jobs") && i + 1 < argc) {
+            char *end = NULL;
+            long n = strtol(argv[++i], &end, 10);
+            if (!end || *end != 0 || n < 0 || n > 64)
+                die("--jobs must be an integer in 0..64");
+            jobs_arg = n;
         } else if (!strcmp(a, "--min-sites") && i + 1 < argc) {
             min_sites = atoi(argv[++i]);
         } else if (!strncmp(a, "--min-sites=", 12)) {
@@ -361,51 +535,34 @@ int main(int argc, char **argv)
     }
     if (min_sites < 1) die("--min-sites must be >= 1");
 
+    load_paths(inputs, &paths, &count);
+    jobs = jobs_arg <= 0 ? default_jobs() : (size_t)jobs_arg;
+    if (jobs > count)
+        jobs = count;
+    if (jobs < 1)
+        jobs = 1;
+#if !defined(_WIN32)
+    jobs = 1;
+#endif
+    run_jobs(paths, count, out_dir, min_sites, jobs, &total);
+    for (k = 0; k < count; k++)
+        free(paths[k]);
+    free(paths);
+
     {
-        size_t list_len, pos = 0, count = 0;
-        char *list = read_file(inputs, &list_len);
-        struct stats total;
-        memset(&total, 0, sizeof(total));
-
-        while (pos < list_len) {
-            size_t s = pos, e = pos, text_len, out_len;
-            char *path, *text, *out, *dst;
-            while (e < list_len && list[e] != '\n' && list[e] != '\r') e++;
-            if (e == s) { pos = e + 1; continue; }
-            path = (char *)malloc(e - s + 1);
-            memcpy(path, list + s, e - s);
-            path[e - s] = 0;
-            text = read_file(path, &text_len);
-            out = rewrite_text(text, text_len, min_sites, &total);
-            out_len = strlen(out);
-            dst = (char *)malloc(strlen(out_dir) + strlen(path_base(path)) + 2);
-            if (!dst) die("out of memory");
-            sprintf(dst, "%s/%s", out_dir, path_base(path));
-            write_file(dst, out, out_len);
-            free(dst);
-            free(path);
-            free(text);
-            free(out);
-            count++;
-            pos = e + 1;
-        }
-        free(list);
-
-        {
-            FILE *f = fopen(report, "wb");
-            if (!f) die("report write failed");
-            fprintf(f,
-                    "{\"verdict\":\"pass\",\"inputs\":%zu,\"functions\":%zu,"
-                    "\"eligible\":%zu,\"rewritten\":%zu,\"sites\":%zu,"
-                    "\"min_sites\":%d,\"engine\":\"x87_invalid_outline\"}\n",
-                    count, total.funcs, total.eligible, total.rewritten,
-                    total.sites, min_sites);
-            fclose(f);
-        }
-        if (!quiet)
-            printf("x87_invalid_outline: %zu inputs, %zu functions, "
-                   "%zu rewritten (min_sites=%d)\n",
-                   count, total.funcs, total.rewritten, min_sites);
+        FILE *f = fopen(report, "wb");
+        if (!f) die("report write failed");
+        fprintf(f,
+                "{\"verdict\":\"pass\",\"inputs\":%zu,\"functions\":%zu,"
+                "\"eligible\":%zu,\"rewritten\":%zu,\"sites\":%zu,"
+                "\"min_sites\":%d,\"engine\":\"x87_invalid_outline\"}\n",
+                count, total.funcs, total.eligible, total.rewritten,
+                total.sites, min_sites);
+        fclose(f);
     }
+    if (!quiet)
+        printf("x87_invalid_outline: %zu inputs, %zu functions, "
+               "%zu rewritten (min_sites=%d)\n",
+               count, total.funcs, total.rewritten, min_sites);
     return 0;
 }

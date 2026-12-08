@@ -35,7 +35,11 @@
  * A source pass is enough here: the guest ABI, guest pointers, and the
  * dispatcher contract are unchanged.
  *
- *   guest_base --inputs FILE --out-dir DIR [--report JSON] [--quiet]
+ * Chunks are independent.  The Windows-hosted tool processes them with one
+ * worker per logical CPU by default; `--jobs 1` is the serial reference and
+ * `--jobs 0` selects the default.
+ *
+ *   guest_base --inputs FILE --out-dir DIR [--report JSON] [--jobs N] [--quiet]
  *   guest_base --self-test
  */
 #include <ctype.h>
@@ -610,6 +614,133 @@ static void write_report(const char *path, const Stats *st)
     fclose(f);
 }
 
+static void process_one(const char *path, const char *out_dir,
+                        int use_size_policy, Stats *st)
+{
+    size_t n;
+    char *text = read_file(path, &n);
+    Buf out = {0};
+    const char *base = path_base(path);
+    size_t need = strlen(out_dir) + strlen(base) + 2u;
+    char *out_path = (char *)xmalloc(need);
+
+    snprintf(out_path, need, "%s/%s", out_dir, base);
+    transform_text(text, n, &out, st, use_size_policy);
+    write_file(out_path, out.p ? out.p : "", out.n);
+    free(out_path);
+    free(out.p);
+    free(text);
+}
+
+#if defined(_WIN32)
+static void stats_merge(Stats *dst, const Stats *src)
+{
+    dst->files_rewritten += src->files_rewritten;
+    dst->files_skipped += src->files_skipped;
+    dst->functions += src->functions;
+    dst->functions_rewritten += src->functions_rewritten;
+    dst->functions_skipped += src->functions_skipped;
+    dst->memory_uses += src->memory_uses;
+}
+
+typedef struct {
+    const PathVec *paths;
+    const char *out_dir;
+    int use_size_policy;
+    volatile LONG next;
+    Stats *stats;
+} Pool;
+
+typedef struct {
+    Pool *pool;
+    size_t index;
+} Worker;
+
+static size_t default_jobs(void)
+{
+    SYSTEM_INFO si;
+    size_t n;
+    GetSystemInfo(&si);
+    n = (size_t)si.dwNumberOfProcessors;
+    if (n < 1)
+        n = 1;
+    if (n > 64)
+        n = 64; /* WaitForMultipleObjects limit */
+    return n;
+}
+
+static DWORD WINAPI worker_main(LPVOID arg)
+{
+    Worker *w = (Worker *)arg;
+    Pool *pool = w->pool;
+    for (;;) {
+        LONG n = InterlockedIncrement(&pool->next) - 1;
+        if (n < 0 || (size_t)n >= pool->paths->n)
+            break;
+        process_one(pool->paths->p[(size_t)n], pool->out_dir,
+                    pool->use_size_policy, &pool->stats[w->index]);
+    }
+    return 0;
+}
+
+static void run_jobs(const PathVec *paths, const char *out_dir,
+                     int use_size_policy, size_t jobs, Stats *st)
+{
+    Pool pool;
+    Worker *workers;
+    HANDLE *threads;
+    size_t i;
+
+    if (jobs <= 1) {
+        for (i = 0; i < paths->n; i++)
+            process_one(paths->p[i], out_dir, use_size_policy, st);
+        return;
+    }
+
+    memset(&pool, 0, sizeof(pool));
+    pool.paths = paths;
+    pool.out_dir = out_dir;
+    pool.use_size_policy = use_size_policy;
+    pool.next = -1;
+    pool.stats = (Stats *)calloc(jobs, sizeof(*pool.stats));
+    workers = (Worker *)calloc(jobs, sizeof(*workers));
+    threads = (HANDLE *)calloc(jobs, sizeof(*threads));
+    if (!pool.stats || !workers || !threads)
+        die("out of memory");
+
+    for (i = 0; i < jobs; i++) {
+        workers[i].pool = &pool;
+        workers[i].index = i;
+        threads[i] = CreateThread(NULL, 0, worker_main, &workers[i], 0, NULL);
+        if (!threads[i])
+            die("cannot create worker thread");
+    }
+    WaitForMultipleObjects((DWORD)jobs, threads, TRUE, INFINITE);
+    for (i = 0; i < jobs; i++)
+        CloseHandle(threads[i]);
+    for (i = 0; i < jobs; i++)
+        stats_merge(st, &pool.stats[i]);
+
+    free(threads);
+    free(workers);
+    free(pool.stats);
+}
+#else
+static size_t default_jobs(void)
+{
+    return 1;
+}
+
+static void run_jobs(const PathVec *paths, const char *out_dir,
+                     int use_size_policy, size_t jobs, Stats *st)
+{
+    size_t i;
+    (void)jobs;
+    for (i = 0; i < paths->n; i++)
+        process_one(paths->p[i], out_dir, use_size_policy, st);
+}
+#endif
+
 static int self_test(void)
 {
     static const char input[] =
@@ -762,10 +893,11 @@ int main(int argc, char **argv)
     const char *inputs = NULL;
     const char *out_dir = NULL;
     const char *report = NULL;
+    long jobs_arg = -1;
     int quiet = 0, use_size_policy = 1;
     PathVec paths = {0};
     Stats st = {0};
-    size_t i;
+    size_t jobs, i;
 
     if (argc == 2 && !strcmp(argv[1], "--self-test")) return self_test();
     for (i = 1; i < (size_t)argc; i++) {
@@ -775,12 +907,18 @@ int main(int argc, char **argv)
             out_dir = argv[++i];
         } else if (!strcmp(argv[i], "--report") && i + 1 < (size_t)argc) {
             report = argv[++i];
+        } else if (!strcmp(argv[i], "--jobs") && i + 1 < (size_t)argc) {
+            char *end = NULL;
+            long n = strtol(argv[++i], &end, 10);
+            if (!end || *end != 0 || n < 0 || n > 64)
+                die("--jobs must be an integer in 0..64");
+            jobs_arg = n;
         } else if (!strcmp(argv[i], "--quiet")) {
             quiet = 1;
         } else if (!strcmp(argv[i], "--no-size-policy")) {
             use_size_policy = 0;
         } else if (!strcmp(argv[i], "--help")) {
-            puts("guest_base --inputs FILE --out-dir DIR [--report JSON] [--quiet]\n"
+            puts("guest_base --inputs FILE --out-dir DIR [--report JSON] [--jobs N] [--quiet]\n"
                  "           [--no-size-policy]\n"
                  "guest_base --self-test");
             return 0;
@@ -791,21 +929,15 @@ int main(int argc, char **argv)
     if (!inputs || !out_dir) die("--inputs and --out-dir are required");
     read_paths(inputs, &paths);
     st.files = paths.n;
-
-    for (i = 0; i < paths.n; i++) {
-        size_t n;
-        char *text = read_file(paths.p[i], &n);
-        Buf out = {0};
-        const char *base = path_base(paths.p[i]);
-        size_t need = strlen(out_dir) + strlen(base) + 2u;
-        char *out_path = (char *)xmalloc(need);
-        snprintf(out_path, need, "%s/%s", out_dir, base);
-        transform_text(text, n, &out, &st, use_size_policy);
-        write_file(out_path, out.p ? out.p : "", out.n);
-        free(out_path);
-        free(out.p);
-        free(text);
-    }
+    jobs = jobs_arg <= 0 ? default_jobs() : (size_t)jobs_arg;
+    if (jobs > paths.n)
+        jobs = paths.n;
+    if (jobs < 1)
+        jobs = 1;
+#if !defined(_WIN32)
+    jobs = 1;
+#endif
+    run_jobs(&paths, out_dir, use_size_policy, jobs, &st);
     if (!quiet)
         fprintf(stderr,
                 "guest_base: %zu files, %zu rewritten, %zu functions, "

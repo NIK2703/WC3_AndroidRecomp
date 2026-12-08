@@ -40,7 +40,7 @@ set(WC3_RELIFTED_CORPUS_ROOT "" CACHE PATH
 # Keep platform-only builds usable without a corpus.  Enabling the boot graph
 # without a relifted root would reach the fatal legacy-corpus path in
 # cmake/Wc3LegacyBoot.cmake, so the default tracks only the relifted input.
-if(WC3_RELIFTED_CORPUS_ROOT)
+if(WC3_RELIFTED_CORPUS_ROOT OR WC3_A64_MODULE_TABLE OR WC3_A64_EXCLUSIVE)
     set(WC3_WITH_ASBUILT_HLE_DEFAULT ON)
 else()
     set(WC3_WITH_ASBUILT_HLE_DEFAULT OFF)
@@ -56,7 +56,11 @@ option(WC3_WITH_ASBUILT_HLE "Link the transitional lifted corpus and as-built HL
 # The lifted corpus and HLE use it by default; the legacy corpus is not a
 # supported product path after the SoftFloat removal.
 set(_wc3_native_tls_default OFF)
-if(ANDROID AND WC3_RELIFTED_CORPUS_ROOT)
+if(ANDROID AND (WC3_RELIFTED_CORPUS_ROOT OR WC3_A64_MODULE_TABLE OR
+                WC3_A64_EXCLUSIVE))
+    # The full-A64 product has no relifted C root but still owns per-thread
+    # dispatch state (Wc3A64Context).  Emulated TLS would turn every access
+    # into __emutls_get_address; minSdk 26 supports native ELF TLS.
     set(_wc3_native_tls_default ON)
 endif()
 option(WC3_NATIVE_TLS
@@ -679,6 +683,40 @@ if(WC3_PATCH_PIPELINE AND NOT WC3_RELIFTED_CORPUS_ROOT)
         "WC3_PATCH_PIPELINE=ON requires WC3_RELIFTED_CORPUS_ROOT")
 endif()
 
+# Apply the full pinned 803-site stack/epilogue rewrite set produced by the C
+# CallEffects census.  The site list lives in
+# tools/lift/patches/stack_sites_all.tsv and every entry is checked by function
+# and guest VA; the 582 exit-flags-dead sites are gated by the trust-exit map.
+# The pass is enabled by default for canonical relifted-corpus builds; disable
+# it explicitly with -DWC3_STACK_FLAGS_PATCH=OFF for an exact baseline. It
+# remains experimental because the 582 exit-flags-dead sites depend on the
+# provisional v13 exit map. Enabling it by default is a build convenience, not
+# release approval; PM-19 and review are still required before shipping it.
+if(WC3_RELIFTED_CORPUS_ROOT AND WC3_PATCH_PIPELINE)
+    set(WC3_STACK_FLAGS_DEFAULT ON)
+else()
+    set(WC3_STACK_FLAGS_DEFAULT OFF)
+endif()
+option(WC3_STACK_FLAGS_PATCH
+       "Apply the full dead stack-flag rewrite set after esp_local"
+       ${WC3_STACK_FLAGS_DEFAULT})
+if(WC3_STACK_FLAGS_PATCH AND NOT WC3_PATCH_PIPELINE)
+    message(FATAL_ERROR
+        "WC3_STACK_FLAGS_PATCH=ON requires WC3_PATCH_PIPELINE=ON")
+endif()
+
+# Q1a/Q1b/Q2/Q3/Q5 for L_6F1BB6F0 and its fld1 helper.  Every rewrite is a
+# pinned exact template in tools/lift/csrc_local/hot_opt.c; a missing or changed
+# site fails the stage.  Off by default until PM-19 and object-level review;
+# Q4/Q6/Q7 stay disabled because their call-effect/profile proofs are absent.
+option(WC3_HOT_OPT
+       "Apply the pinned Q1a/Q1b/Q2/Q3/Q5 hot-path rewrites"
+       OFF)
+if(WC3_HOT_OPT AND NOT WC3_PATCH_PIPELINE)
+    message(FATAL_ERROR
+        "WC3_HOT_OPT=ON requires WC3_PATCH_PIPELINE=ON")
+endif()
+
 option(WC3_SELECTION
        "Apply the 12/24/40-unit selection / 6x2, 8x3, 10x4 panel profile to the relifted corpus"
        ${WC3_SELECTION_DEFAULT})
@@ -744,28 +782,36 @@ if(WC3_OUTLINE_CLEAN_DRAIN)
     add_compile_definitions(WC3_OUTLINE_CLEAN_DRAIN=1)
 endif()
 
-# Per-target clean-call helpers are part of the standard build, not an opt-in
-# experiment (owner decision 2026-11-30).  Global scope emits one hidden
-# helper body for the whole corpus and the generic fallback covers targets
-# that do not justify a dedicated body.  Full-corpus pre-link evidence:
-# docs/CLEAN_HELPER_PROGRESS_2026-11-30.md §3.9 (-6 482 688 B of
-# .text* + .eh_frame*, -7.76%, 254 improved / 9 unchanged / 0 regressed
-# chunks).  PM-19/T1/T2/device A/B runtime evidence is still outstanding and
-# is recorded as risk, not as a build switch.
-# Remove cached opt-in switches left by older configure trees: a stale
-# -DWC3_LEAF_CLEAN_HELPER=OFF must not be able to disable the pass.
-foreach(_wc3_clean_opt IN ITEMS
-        WC3_LEAF_CLEAN_HELPER
-        WC3_LEAF_CLEAN_HELPER_SCOPE
-        WC3_LEAF_CLEAN_HELPER_GENERIC)
-    unset(${_wc3_clean_opt} CACHE)
-endforeach()
-set(WC3_LEAF_CLEAN_HELPER 1)
-set(WC3_LEAF_CLEAN_HELPER_SCOPE "global")
-set(WC3_LEAF_CLEAN_HELPER_GENERIC 1)
-set(_wc3_clean_helper_generic 1)
-message(STATUS
-    "leaf_call clean helper: scope=global, generic=1 (always on, no option)")
+# Clean-call helpers are an opt-in experiment, not the standard build.
+# They cut .text (docs/CLEAN_HELPER_PROGRESS_2026-11-30.md §3.9) but make the
+# hot L_6F1431D0 wrapper slower on the static hot path (150 -> 191 ARM64
+# instructions); see docs/RECOMP_L_6F1431D0_OPTIMIZATION_2026-11-30.md.
+# The product default is inline clean calls.  Enable explicitly only for a
+# size-focused build or an A/B measurement.
+option(WC3_LEAF_CLEAN_HELPER
+       "Outline clean calls into noinline helpers (opt-in, not product default)"
+       OFF)
+option(WC3_LEAF_CLEAN_HELPER_GENERIC
+       "Use the shared generic clean helper for unselected targets (opt-in)"
+       OFF)
+set(WC3_LEAF_CLEAN_HELPER_SCOPE "global" CACHE STRING
+    "leaf_call clean helper scope (only global supported here)")
+if(WC3_LEAF_CLEAN_HELPER)
+    message(STATUS
+        "leaf_call clean helper: OPT-IN scope=global, generic=${WC3_LEAF_CLEAN_HELPER_GENERIC}")
+else()
+    message(STATUS "leaf_call clean helper: disabled (product default)")
+endif()
+if(WC3_LEAF_CLEAN_HELPER)
+    set(_wc3_clean_helper 1)
+else()
+    set(_wc3_clean_helper 0)
+endif()
+if(WC3_LEAF_CLEAN_HELPER_GENERIC)
+    set(_wc3_clean_helper_generic 1)
+else()
+    set(_wc3_clean_helper_generic 0)
+endif()
 
 # Deferred x87 IE for eligible leaf functions.  The x87_fpsr patch stage
 # rewrites the corpus; on arm64 the hot path uses FPSR.IOC instead of per-op
@@ -886,11 +932,13 @@ add_library(wc3_guest STATIC
     "${WC3_ROOT}/runtime/guest/guest_modules.c"
     "${WC3_ROOT}/runtime/guest/gs_cookie_call.c"
     "${WC3_ROOT}/runtime/guest/a64_bridge.c"
+    "${WC3_ROOT}/runtime/guest/a64_module.c"
     "${WC3_ROOT}/runtime/guest/a64_host_entry.c"
     "${WC3_ROOT}/runtime/guest/pe.c")
 target_include_directories(wc3_guest PUBLIC ${WC3_INCLUDES})
 target_compile_definitions(wc3_guest PUBLIC
-    WC3_WITH_X86AOT=${WC3_X86AOT_DEFINE})
+    WC3_WITH_X86AOT=${WC3_X86AOT_DEFINE}
+    WC3_A64_EXCLUSIVE=${WC3_X86AOT_EXCLUSIVE_DEFINE})
 target_link_libraries(wc3_guest PUBLIC wc3_platform)
 if(WC3_PRODUCT_COMPILE_OPTIONS)
     target_compile_options(wc3_guest PRIVATE ${WC3_PRODUCT_COMPILE_OPTIONS})

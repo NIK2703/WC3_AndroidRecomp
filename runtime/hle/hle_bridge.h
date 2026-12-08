@@ -28,6 +28,12 @@ extern "C" {
 void        wc3_legacy_hle_call(uint32_t thunk, CPU *c);
 const char *wc3_legacy_hle_describe(uint32_t thunk);
 
+/* True for an HLE row whose guest ABI is defined on the x87 register stack
+ * (MSVCR80 math/_CI/_control helpers).  The A64 bridge uses this to convert
+ * its authoritative 80-bit state to the CPU double view only around those
+ * calls.  Any other thunk keeps the A64 x87 state bit-exact. */
+int wc3_legacy_hle_uses_x87(uint32_t thunk);
+
 /* Record the CPU at every guest dispatch, not only at an HLE import.  A fault
  * in lifted code on a guest thread that never called an import otherwise has
  * no register file in the crash report.  Release compiles this to a no-op. */

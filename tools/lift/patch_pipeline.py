@@ -1408,11 +1408,11 @@ def _run_batch(
 ) -> list[Path]:
     patch = stage.patch
     params = stage_params(patch, params)
-    # The global clean helper is mandatory in the standard build.  A
-    # standalone `apply` that omits clean_helper_out must still get one:
-    # otherwise the generated chunks carry `extern` prototypes for hidden
-    # helper symbols that no translation unit defines.  CMake passes an
-    # explicit path and is unaffected.
+    # When clean helpers are explicitly enabled, a standalone `apply` that
+    # omits clean_helper_out must still emit one: otherwise the generated
+    # chunks carry `extern` prototypes for hidden helper symbols that no
+    # translation unit defines.  CMake passes an explicit path and is
+    # unaffected.
     if (patch.id == "leaf_call"
             and params.get("clean_helper", "0") == "1"
             and params.get("clean_helper_scope", "") == "global"

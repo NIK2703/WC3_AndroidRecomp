@@ -105,6 +105,7 @@ static unsigned g_clean_helper_file_min = 8u;
 static int g_clean_helper_stats;
 static int g_clean_helper_generic;
 static size_t g_clean_generic_seen;
+static size_t g_clean_generic_always_seen;
 static const char *g_clean_helper_out;
 enum {
     CLEAN_HELPER_SCOPE_TU = 0,
@@ -116,7 +117,12 @@ static int g_clean_helper_scope = CLEAN_HELPER_SCOPE_TU;
 #define CLEAN_HELPER_CALL_LEN (sizeof(CLEAN_HELPER_CALL) - 1u)
 #define CLEAN_GENERIC_CALL "WC3_CLEAN_CALL_GENERIC"
 #define CLEAN_GENERIC_CALL_LEN (sizeof(CLEAN_GENERIC_CALL) - 1u)
+#define CLEAN_GENERIC_ALWAYS_CALL "WC3_CLEAN_CALL_GENERIC_ALWAYS"
+#define CLEAN_GENERIC_ALWAYS_LEN (sizeof(CLEAN_GENERIC_ALWAYS_CALL) - 1u)
 #define CLEAN_GENERIC_NAME "wc3_clean_call"
+#define CLEAN_GENERIC_ALWAYS_NAME "wc3_clean_call_always"
+#define CALL_CLEAN_ALWAYS CALL_MACRO "_CLEAN_ALWAYS"
+#define CALL_CLEAN_ALWAYS_LEN (sizeof(CALL_CLEAN_ALWAYS) - 1u)
 #define TAIL_MACRO "WC3_DIRECT_TAIL"
 #define TAIL_MACRO_LEN (sizeof(TAIL_MACRO) - 1u)
 #define TAIL_LEAF TAIL_MACRO "_LEAF"
@@ -707,6 +713,348 @@ static int body_pending_safe(const char *s)
     return 1;
 }
 
+static size_t word_count(const char *s, const char *w)
+{
+    size_t n = strlen(s);
+    size_t len = strlen(w);
+    size_t i, count = 0;
+    for (i = 0; i + len <= n; i++)
+        if (word_at(s, n, i, w)) count++;
+    return count;
+}
+
+/* True only for the publishing WC3_DIRECT_TAIL(L_x, c) form.  The _LEAF,
+ * _BARE and _DEPTH tails enter the target directly and never set
+ * disp_pending_*; counting them as an always-published tail would be wrong. */
+static int publishing_tail_at(const char *s, size_t n, size_t pos)
+{
+    if (pos + TAIL_MACRO_LEN > n) return 0;
+    if (memcmp(s + pos, TAIL_MACRO, TAIL_MACRO_LEN) != 0) return 0;
+    if (pos > 0 && word_char((unsigned char)s[pos - 1u])) return 0;
+    if (pos + TAIL_MACRO_LEN < n && s[pos + TAIL_MACRO_LEN] == '_')
+        return 0;
+    return 1;
+}
+
+/* True when the last publishing direct tail / dispatch_jmp in the body is a
+ * top-level statement.  A conditional tail is not enough: a path that skips
+ * the branch would fall through without publishing pending.  The generated
+ * form has the final top-level `tail; return;`, so this is the cheap
+ * structural proof. */
+static int body_ends_in_top_level_tail(const char *s)
+{
+    size_t n = strlen(s);
+    size_t last = SIZE_MAX;
+    size_t i;
+    const char *p;
+    int depth = 0;
+    size_t depth_at_last = 0;
+    for (p = s; (p = strstr(p, TAIL_MACRO)) != NULL; p++) {
+        size_t pos = (size_t)(p - s);
+        if (!publishing_tail_at(s, n, pos)) continue;
+        last = pos;
+    }
+    for (p = s; (p = strstr(p, "dispatch_jmp")) != NULL; p++) {
+        size_t pos = (size_t)(p - s);
+        if (word_at(s, n, pos, "dispatch_jmp") &&
+            (last == SIZE_MAX || pos > last)) last = pos;
+    }
+    if (last == SIZE_MAX) return 0;
+    for (i = 0; i < last; i++) {
+        if (s[i] == '{') depth++;
+        else if (s[i] == '}') depth--;
+    }
+    depth_at_last = (size_t)depth;
+    /* The body passed in starts at the function's opening brace, so a
+     * top-level statement has relative depth 1. */
+    if (depth_at_last != 1u) return 0;
+    if (word_at(s, n, last, "dispatch_jmp"))
+        return tail_followed_by_return(s, n, last);
+    return tail_followed_by_return(s, n, last);
+}
+
+static size_t skip_space(const char *s, size_t n, size_t i)
+{
+    while (i < n && (s[i] == ' ' || s[i] == '\t' ||
+                     s[i] == '\r' || s[i] == '\n')) i++;
+    return i;
+}
+
+static size_t trim_space(const char *s, size_t start, size_t end)
+{
+    while (end > start && (s[end - 1u] == ' ' || s[end - 1u] == '\t' ||
+                           s[end - 1u] == '\r' || s[end - 1u] == '\n'))
+        end--;
+    return end;
+}
+
+static int body_has_word(const char *s, size_t n, const char *word)
+{
+    size_t i;
+    size_t len = strlen(word);
+    for (i = 0; i + len <= n; i++)
+        if (word_at(s, n, i, word)) return 1;
+    return 0;
+}
+
+static int span_has_word(const char *s, size_t start, size_t end,
+                         const char *word)
+{
+    size_t i;
+    size_t len = strlen(word);
+    for (i = start; i + len <= end; i++)
+        if (word_at(s, end, i, word)) return 1;
+    return 0;
+}
+
+static int word_ends_before(const char *s, size_t pos, const char *word)
+{
+    size_t len = strlen(word);
+    if (pos < len || strncmp(s + pos - len, word, len) != 0) return 0;
+    if (pos > len && word_char((unsigned char)s[pos - len - 1u])) return 0;
+    return 1;
+}
+
+/* A switch or block that is the body of an if/else/loop without braces can be
+ * skipped by the controlling condition.  A standalone block/switch has a
+ * statement boundary (`;`, `}`, `{`, or a label colon) before it. */
+static int controlled_statement_before(const char *s, size_t pos)
+{
+    size_t p = pos;
+    while (p > 0 && (s[p - 1u] == ' ' || s[p - 1u] == '\t' ||
+                     s[p - 1u] == '\r' || s[p - 1u] == '\n'))
+        p--;
+    if (p == 0) return 0;
+    if (s[p - 1u] == ')') return 1;
+    if (word_ends_before(s, p, "else") || word_ends_before(s, p, "do"))
+        return 1;
+    return 0;
+}
+
+/* One switch clause is a tail-publishing region when its last statement is a
+ * plain tail/dispatch_jmp followed by `return;`.  A clause wrapped in braces
+ * is unwrapped first.  An empty clause is allowed to fall through to the next
+ * label; the caller rejects an empty *last* clause.  The proof is deliberately
+ * local: an if/else clause that is not itself the final `tail; return;` shape
+ * stays rejected rather than growing a complete statement parser. */
+static int region_ends_in_tail_return(const char *s, size_t n,
+                                      size_t start, size_t end)
+{
+    size_t p;
+    size_t ret;
+    size_t last_tail = SIZE_MAX;
+    start = skip_space(s, n, start);
+    end = trim_space(s, start, end);
+    if (start >= end) return 1;
+    while (s[start] == '{') {
+        size_t close = matching_brace(s, end, start);
+        if (close == SIZE_MAX || close + 1u != end) break;
+        start = skip_space(s, n, start + 1u);
+        end = trim_space(s, start, close);
+        if (start >= end) return 0;
+    }
+    /* A branch before the final tail could skip it and reach a normal return.
+     * Straight-line clause bodies are the narrow shape this proof accepts. */
+    if (span_has_word(s, start, end, "if") ||
+        span_has_word(s, start, end, "for") ||
+        span_has_word(s, start, end, "while") ||
+        span_has_word(s, start, end, "do") ||
+        span_has_word(s, start, end, "switch"))
+        return 0;
+    ret = SIZE_MAX;
+    for (p = start; p + 6u <= end; p++)
+        if (word_at(s, end, p, "return")) ret = p;
+    if (ret == SIZE_MAX) return 0;
+    /* Keep the whitespace scan inside the clause.  Unwrapping a braced
+     * clause trims the space before its closing brace, so an unbounded
+     * skip would step over that brace and reject every `{ tail; return; }`
+     * clause. */
+    p = skip_space(s, end, ret + 6u);
+    if (p >= end || s[p] != ';') return 0;
+    p = skip_space(s, end, p + 1u);
+    if (p != end) return 0;
+    for (p = start; p < ret; p++) {
+        if (publishing_tail_at(s, n, p) ||
+            word_at(s, ret, p, "dispatch_jmp"))
+            last_tail = p;
+    }
+    if (last_tail == SIZE_MAX) return 0;
+    return tail_followed_by_return(s, n, last_tail);
+}
+
+/* A final top-level switch is a second sufficient proof: a `default` label
+ * makes it exhaustive, every top-level clause ends in the generated
+ * `tail; return;` form, and no goto/break/continue can leave a clause before
+ * that tail.  This accepts the generated jump-table shape that the
+ * top-level-final-tail rule deliberately rejected, while a switch without a
+ * default, with a fall-through clause, or with an early transfer stays
+ * checked. */
+static int body_ends_in_exhaustive_switch(const char *s)
+{
+    size_t n = strlen(s);
+    size_t i, p, sw = SIZE_MAX;
+    size_t depth = 0;
+    size_t sw_depth = 0;
+    size_t top_block = SIZE_MAX;
+    size_t sw_top_block = SIZE_MAX;
+    size_t close_paren = SIZE_MAX;
+    size_t sw_open, sw_close;
+    size_t block_close = SIZE_MAX;
+    size_t region_start;
+    size_t defaults = 0;
+    int saw_label = 0;
+    int d = 0;
+    for (i = 0; i < n; i++) {
+        if (s[i] == '{') {
+            depth++;
+            if (depth == 2) top_block = i;
+        } else if (s[i] == '}') {
+            if (depth == 2) top_block = SIZE_MAX;
+            if (depth) depth--;
+        } else if ((depth == 1 || depth == 2) &&
+                   word_at(s, n, i, "switch")) {
+            sw = i;
+            sw_depth = depth;
+            sw_top_block = top_block;
+            i += 5u;
+        }
+    }
+    if (sw == SIZE_MAX) return 0;
+    /* Reject a switch that is the unbraced body of a controlling statement. */
+    if (sw_depth == 1) {
+        if (controlled_statement_before(s, sw)) return 0;
+    } else if (sw_depth == 2) {
+        if (sw_top_block == SIZE_MAX ||
+            controlled_statement_before(s, sw_top_block))
+            return 0;
+    } else {
+        return 0;
+    }
+    /* A goto can jump past the final switch or into a clause. */
+    if (body_has_word(s, n, "goto")) return 0;
+    p = skip_space(s, n, sw + 6u);
+    if (p >= n || s[p] != '(') return 0;
+    depth = 0;
+    for (; p < n; p++) {
+        if (s[p] == '(') {
+            depth++;
+        } else if (s[p] == ')') {
+            if (!depth) return 0;
+            depth--;
+            if (!depth) {
+                close_paren = p;
+                break;
+            }
+        }
+    }
+    if (close_paren == SIZE_MAX) return 0;
+    p = skip_space(s, n, close_paren + 1u);
+    if (p >= n || s[p] != '{') return 0;
+    sw_open = p;
+    sw_close = matching_brace(s, n, sw_open);
+    if (sw_close == SIZE_MAX) return 0;
+    /* The generated jump-table lowering wraps the switch in a block:
+     *   { uint32_t _jt = ...; switch (_jt) { ... } }
+     * Accept either a top-level switch or a switch that is the final
+     * statement of a top-level block, but nothing else after it. */
+    p = skip_space(s, n, sw_close + 1u);
+    if (p >= n || s[p] != '}') return 0;
+    if (sw_depth == 1) {
+        p = skip_space(s, n, p + 1u);
+        if (p != n) return 0;
+    } else {
+        if (sw_depth != 2 || sw_top_block == SIZE_MAX) return 0;
+        /* p is now the close of the wrapping top-level block. */
+        block_close = p;
+        if (matching_brace(s, n, sw_top_block) != block_close) return 0;
+        p = skip_space(s, n, p + 1u);
+        if (p >= n || s[p] != '}') return 0;
+        p = skip_space(s, n, p + 1u);
+        if (p != n) return 0;
+    }
+    for (p = sw_open + 1u; p < sw_close; p++) {
+        if (word_at(s, sw_close, p, "break") ||
+            word_at(s, sw_close, p, "continue"))
+            return 0;
+    }
+    region_start = sw_open + 1u;
+    for (p = sw_open + 1u; p < sw_close; p++) {
+        size_t q;
+        int paren = 0;
+        if (s[p] == '{') {
+            d++;
+            continue;
+        }
+        if (s[p] == '}') {
+            if (d) d--;
+            continue;
+        }
+        if (d != 0) continue;
+        if (!(word_at(s, sw_close, p, "case") ||
+              word_at(s, sw_close, p, "default")))
+            continue;
+        q = p + (s[p] == 'c' ? 4u : 7u);
+        for (; q < sw_close; q++) {
+            if (s[q] == '(') {
+                paren++;
+            } else if (s[q] == ')') {
+                if (paren) paren--;
+            } else if (s[q] == ':' && paren == 0) {
+                break;
+            } else if (s[q] == ';' || s[q] == '{' || s[q] == '}') {
+                return 0;
+            }
+        }
+        if (q >= sw_close) return 0;
+        if (saw_label) {
+            if (!region_ends_in_tail_return(s, n, region_start, p))
+                return 0;
+        }
+        saw_label = 1;
+        if (s[p] == 'd') defaults++;
+        region_start = q + 1u;
+        p = q;
+    }
+    if (!saw_label || !defaults) return 0;
+    if (skip_space(s, n, region_start) >= trim_space(s, region_start, sw_close))
+        return 0;
+    return region_ends_in_tail_return(s, n, region_start, sw_close);
+}
+
+/* Transition-owned proof: every terminating path publishes pending.  The
+ * generated corpus uses `tail; return;` for each tail and has no normal return
+ * in an always-tail body.  A top-level final tail rules out a conditional tail
+ * with a fall-through path; equal return/tail counts rule out an additional
+ * normal return.  A final exhaustive switch whose clauses are straight-line
+ * tail/return bodies is the second sufficient shape (jump-table lowering).
+ * This is deliberately conservative: a branchy switch clause, an unproven
+ * fall-through, or an ambiguous tail count stays checked. */
+static int body_always_publishes_pending(const char *s)
+{
+    size_t n = strlen(s);
+    size_t tails = 0, dispatches = 0, returns = 0;
+    const char *p;
+    if (!body_pending_safe(s)) return 0;
+    if (body_is_tail_free(s)) return 0;
+    for (p = s; (p = strstr(p, TAIL_MACRO)) != NULL; p++) {
+        size_t pos = (size_t)(p - s);
+        if (!publishing_tail_at(s, n, pos)) continue;
+        if (!tail_followed_by_return(s, n, pos)) return 0;
+        tails++;
+    }
+    for (p = s; (p = strstr(p, "dispatch_jmp")) != NULL; p++) {
+        size_t pos = (size_t)(p - s);
+        if (!word_at(s, n, pos, "dispatch_jmp")) continue;
+        if (!tail_followed_by_return(s, n, pos)) return 0;
+        dispatches++;
+    }
+    returns = word_count(s, "return");
+    if (tails + dispatches == 0) return 0;
+    if (returns != tails + dispatches) return 0;
+    if (body_ends_in_top_level_tail(s)) return 1;
+    return body_ends_in_exhaustive_switch(s);
+}
+
 static int call_target_from(const char *masked, size_t n, size_t pos,
                             size_t macro_len, int reject_suffix, uint32_t *out)
 {
@@ -740,10 +1088,16 @@ static int call_target(const char *masked, size_t n, size_t pos, uint32_t *out)
     return call_target_from(masked, n, pos, CALL_MACRO_LEN, 1, out);
 }
 
+static int clean_call_target_len(const char *masked, size_t n, size_t pos,
+                                 size_t macro_len, uint32_t *out)
+{
+    return call_target_from(masked, n, pos, macro_len, 0, out);
+}
+
 static int clean_call_target(const char *masked, size_t n, size_t pos,
                              uint32_t *out)
 {
-    return call_target_from(masked, n, pos, CALL_CLEAN_LEN, 0, out);
+    return clean_call_target_len(masked, n, pos, CALL_CLEAN_LEN, out);
 }
 
 /* End of a macro invocation, including the closing ')'.  The arguments are
@@ -1029,18 +1383,21 @@ static size_t clean_count_selected_sites(const CleanCountVec *counts,
     return sites;
 }
 
-static void append_clean_helper_def(Buf *out, uint32_t va, size_t sites)
+static void append_clean_helper_def(Buf *out, uint32_t va, size_t sites,
+                                    int always)
 {
     char text[320];
+    const char *macro = always ? "WC3_DIRECT_CALL_CLEAN_ALWAYS"
+                               : "WC3_DIRECT_CALL_CLEAN";
     int len = snprintf(text, sizeof text,
                        "/* D4f clean helper: %zu call site%s in this TU. */\n"
                        "static __attribute__((noinline)) void "
                        "wc3_clean_L_%08X(CPU *c)\n"
                        "{\n"
-                       "    WC3_DIRECT_CALL_CLEAN(L_%08X, c);\n"
+                       "    %s(L_%08X, c);\n"
                        "}\n\n",
                        sites, sites == 1u ? "" : "s", (unsigned)va,
-                       (unsigned)va);
+                       macro, (unsigned)va);
     if (len < 0 || (size_t)len >= sizeof text)
         die("clean helper definition overflow");
     buf_add(out, text, (size_t)len);
@@ -1060,23 +1417,26 @@ static int clean_helper_defined(const char *text, uint32_t va)
 /* Global-scope helper definitions live in one generated TU.  They are hidden
  * so a call site can bind directly without a PLT, and noinline so the helper
  * stays the single frame owner instead of being expanded back at every site. */
-static void append_global_helper_def(Buf *out, uint32_t va)
+static void append_global_helper_def(Buf *out, uint32_t va, int always)
 {
     char text[320];
+    const char *macro = always ? "WC3_DIRECT_CALL_CLEAN_ALWAYS"
+                               : "WC3_DIRECT_CALL_CLEAN";
     int len = snprintf(text, sizeof text,
                        "__attribute__((noinline, visibility(\"hidden\")))\n"
                        "void wc3_clean_L_%08X(CPU *c)\n"
                        "{\n"
-                       "    WC3_DIRECT_CALL_CLEAN(L_%08X, c);\n"
+                       "    %s(L_%08X, c);\n"
                        "}\n\n",
-                       (unsigned)va, (unsigned)va);
+                       (unsigned)va, macro, (unsigned)va);
     if (len < 0 || (size_t)len >= sizeof text)
         die("global clean helper definition overflow");
     buf_add(out, text, (size_t)len);
 }
 
 static void render_global_clean_helpers(Buf *b, const VaVec *helpers,
-                                        int generic)
+                                        const VaVec *always, int generic,
+                                        int generic_always)
 {
     size_t i;
     buf_str(b,
@@ -1102,15 +1462,25 @@ static void render_global_clean_helpers(Buf *b, const VaVec *helpers,
                 "    WC3_DIRECT_CALL_CLEAN(fn, c);\n"
                 "}\n\n");
     }
+    if (generic_always) {
+        buf_str(b,
+                "__attribute__((noinline, visibility(\"hidden\")))\n"
+                "void wc3_clean_call_always(wc3_lifted_fn fn, CPU *c)\n"
+                "{\n"
+                "    WC3_DIRECT_CALL_CLEAN_ALWAYS(fn, c);\n"
+                "}\n\n");
+    }
     for (i = 0; i < helpers->n; i++)
-        append_global_helper_def(b, helpers->p[i]);
+        append_global_helper_def(b, helpers->p[i],
+                                 va_contains(always, helpers->p[i]));
 }
 
 static void write_global_clean_helpers(const char *path, const VaVec *helpers,
-                                       int generic)
+                                       const VaVec *always, int generic,
+                                       int generic_always)
 {
     Buf b = {0};
-    render_global_clean_helpers(&b, helpers, generic);
+    render_global_clean_helpers(&b, helpers, always, generic, generic_always);
     write_file(path, b.p ? b.p : "", b.n);
     free(b.p);
 }
@@ -1176,7 +1546,8 @@ static const char *path_base(const char *path)
 
 static void collect_sets(const char *path, VaVec *leafs, VaVec *bare_leafs,
                          VaVec *ret_leafs, VaVec *depths, VaVec *known,
-                         VaVec *unsafe, GuardVec *guards, size_t *funcs)
+                         VaVec *unsafe, VaVec *always, GuardVec *guards,
+                         size_t *funcs)
 {
     size_t n;
     char *text = read_file(path, &n);
@@ -1211,6 +1582,8 @@ static void collect_sets(const char *path, VaVec *leafs, VaVec *bare_leafs,
             if (body_is_ret_leaf(masked + open)) vec_push(ret_leafs, va);
             if (body_is_tail_free(masked + open)) vec_push(depths, va);
             if (!body_pending_safe(masked + open)) vec_push(unsafe, va);
+            if (body_always_publishes_pending(masked + open))
+                vec_push(always, va);
             if (parse_gs_cookie_guard(masked + open, &cookie, &fail))
                 guard_push(guards, va, cookie, fail);
             masked[close + 1u] = saved;
@@ -1276,14 +1649,20 @@ static void collect_clean_counts_file(const char *path,
             if (!hit) break;
             pos = (size_t)(hit - masked);
             if (pos + DIRECT_PREFIX_LEN > close + 1u) break;
-            if (!strncmp(hit, CALL_CLEAN, CALL_CLEAN_LEN)) {
-                if (clean_call_target(masked, close + 1u, pos, &va) &&
+            if (!strncmp(hit, CALL_CLEAN_ALWAYS, CALL_CLEAN_ALWAYS_LEN) ||
+                !strncmp(hit, CALL_CLEAN, CALL_CLEAN_LEN)) {
+                size_t clean_len =
+                    !strncmp(hit, CALL_CLEAN_ALWAYS, CALL_CLEAN_ALWAYS_LEN)
+                        ? CALL_CLEAN_ALWAYS_LEN
+                        : CALL_CLEAN_LEN;
+                if (clean_call_target_len(masked, close + 1u, pos, clean_len,
+                                          &va) &&
                     va_contains(known, va) &&
                     !(guards && guard_find(guards, va) != NULL)) {
                     idx = va_index(index, va);
                     if (idx != SIZE_MAX) counts[idx]++;
                 }
-                p = pos + CALL_CLEAN_LEN;
+                p = pos + clean_len;
                 continue;
             }
             if (!strncmp(hit, CALL_MACRO, CALL_MACRO_LEN)) {
@@ -1344,6 +1723,24 @@ static void collect_clean_counts_file(const char *path,
             }
             p = pos + CLEAN_GENERIC_CALL_LEN;
         }
+        p = open;
+        while (p < close + 1u) {
+            const char *hit = strstr(masked + p, CLEAN_GENERIC_ALWAYS_CALL);
+            size_t pos;
+            uint32_t va;
+            size_t idx;
+            if (!hit) break;
+            pos = (size_t)(hit - masked);
+            if (pos + CLEAN_GENERIC_ALWAYS_LEN > close + 1u) break;
+            if (call_target_from(masked, close + 1u, pos,
+                                 CLEAN_GENERIC_ALWAYS_LEN, 0, &va) &&
+                va_contains(known, va)) {
+                idx = va_index(index, va);
+                if (idx != SIZE_MAX) counts[idx]++;
+                g_clean_generic_always_seen++;
+            }
+            p = pos + CLEAN_GENERIC_ALWAYS_LEN;
+        }
         masked[close + 1u] = saved;
         scan = close + 1u;
     }
@@ -1358,7 +1755,8 @@ static void rewrite_calls(const char *text, const char *masked,
                           const VaVec *leafs, const VaVec *bare_leafs,
                           const VaVec *ret_leafs, const VaVec *depths,
                           const VaVec *depth_safe,
-                          const VaVec *known, const GuardVec *guards,
+                          const VaVec *known, const VaVec *always,
+                          const GuardVec *guards,
                           const VaVec *clean_helpers, Buf *out,
                           size_t *calls, size_t *leaf_rw, size_t *bare_rw,
                           size_t *depth_rw, size_t *clean_rw,
@@ -1366,7 +1764,8 @@ static void rewrite_calls(const char *text, const char *masked,
                           size_t *tail_bare_rw, size_t *tail_depth_candidates,
                           size_t *tail_depth_safe_candidates,
                           size_t *tail_depth_rw, size_t *gs_rw,
-                          size_t *clean_helper_rw, size_t *clean_generic_rw)
+                          size_t *clean_helper_rw, size_t *clean_generic_rw,
+                          size_t *clean_generic_always_rw)
 {
     size_t scan = begin;
     size_t last = begin;
@@ -1465,62 +1864,90 @@ static void rewrite_calls(const char *text, const char *masked,
 
         /* The leaf_call pass has already produced the clean form on a normal
          * rerun.  Rewrite a guard call from either the raw or the clean form;
-         * keep the exact body/push32 proof for both. */
-        if (!strncmp(hit, CALL_CLEAN, CALL_CLEAN_LEN)) {
-            if (pending_safe && clean_call_target(masked, end, pos, &va)) {
-                if ((guard = guard_find(guards, va)) != NULL &&
-                    call_has_push32(masked, pos) &&
-                    (call_end = call_invocation_end(masked, end, pos,
-                                                    CALL_CLEAN_LEN)) !=
-                        SIZE_MAX) {
-                    snprintf(guard_call, sizeof guard_call,
-                             "WC3_CALL_GS_COOKIE(c, 0x%08Xu, L_%08X)",
-                             (unsigned)guard->cookie, (unsigned)guard->fail);
-                    buf_add(out, text + last, pos - last);
-                    buf_str(out, guard_call);
-                    last = call_end;
-                    scan = call_end;
-                    (*gs_rw)++;
-                    continue;
-                }
-                if (guard != NULL) {
-                    /* A guard call with a form this pass cannot prove is left
-                     * alone; downgrading it to CLEAN/HELPER would drop the
-                     * /GS cookie check. */
-                    scan = pos + CALL_CLEAN_LEN;
-                    continue;
-                }
-                if (va_contains(clean_helpers, va) &&
-                    (call_end = call_invocation_end(masked, end, pos,
-                                                    CALL_CLEAN_LEN)) !=
-                        SIZE_MAX) {
-                    snprintf(helper_call, sizeof helper_call,
-                             "WC3_CLEAN_CALL_HELPER(L_%08X, c)",
-                             (unsigned)va);
-                    buf_add(out, text + last, pos - last);
-                    buf_str(out, helper_call);
-                    last = call_end;
-                    scan = call_end;
-                    (*clean_helper_rw)++;
-                    continue;
-                }
-                if (g_clean_helper_generic && guard == NULL &&
-                    (call_end = call_invocation_end(masked, end, pos,
-                                                    CALL_CLEAN_LEN)) !=
-                        SIZE_MAX) {
-                    snprintf(helper_call, sizeof helper_call,
-                             "WC3_CLEAN_CALL_GENERIC(L_%08X, c)",
-                             (unsigned)va);
-                    buf_add(out, text + last, pos - last);
-                    buf_str(out, helper_call);
-                    last = call_end;
-                    scan = call_end;
-                    (*clean_generic_rw)++;
-                    continue;
-                }
+         * keep the exact body/push32 proof for both.  CALL_CLEAN_ALWAYS is the
+         * same site with the pending-valid check removed, so it must be
+         * recognized before its CALL_CLEAN prefix. */
+        {
+            size_t clean_len = 0;
+            int already_always = 0;
+            if (!strncmp(hit, CALL_CLEAN_ALWAYS, CALL_CLEAN_ALWAYS_LEN)) {
+                clean_len = CALL_CLEAN_ALWAYS_LEN;
+                already_always = 1;
+            } else if (!strncmp(hit, CALL_CLEAN, CALL_CLEAN_LEN)) {
+                clean_len = CALL_CLEAN_LEN;
             }
-            scan = pos + CALL_CLEAN_LEN;
-            continue;
+            if (clean_len != 0) {
+                int is_always = 0;
+                if (pending_safe &&
+                    clean_call_target_len(masked, end, pos, clean_len, &va)) {
+                    is_always = va_contains(always, va);
+                    if ((guard = guard_find(guards, va)) != NULL &&
+                        call_has_push32(masked, pos) &&
+                        (call_end = call_invocation_end(masked, end, pos,
+                                                        clean_len)) !=
+                            SIZE_MAX) {
+                        snprintf(guard_call, sizeof guard_call,
+                                 "WC3_CALL_GS_COOKIE(c, 0x%08Xu, L_%08X)",
+                                 (unsigned)guard->cookie,
+                                 (unsigned)guard->fail);
+                        buf_add(out, text + last, pos - last);
+                        buf_str(out, guard_call);
+                        last = call_end;
+                        scan = call_end;
+                        (*gs_rw)++;
+                        continue;
+                    }
+                    if (guard != NULL) {
+                        /* A guard call with a form this pass cannot prove is
+                         * left alone; downgrading it would drop the /GS
+                         * cookie check. */
+                        scan = pos + clean_len;
+                        continue;
+                    }
+                    if (va_contains(clean_helpers, va) &&
+                        (call_end = call_invocation_end(masked, end, pos,
+                                                        clean_len)) !=
+                            SIZE_MAX) {
+                        snprintf(helper_call, sizeof helper_call,
+                                 "WC3_CLEAN_CALL_HELPER(L_%08X, c)",
+                                 (unsigned)va);
+                        buf_add(out, text + last, pos - last);
+                        buf_str(out, helper_call);
+                        last = call_end;
+                        scan = call_end;
+                        (*clean_helper_rw)++;
+                        continue;
+                    }
+                    if (g_clean_helper_generic && guard == NULL &&
+                        (call_end = call_invocation_end(masked, end, pos,
+                                                        clean_len)) !=
+                            SIZE_MAX) {
+                        snprintf(helper_call, sizeof helper_call,
+                                 "%s(L_%08X, c)",
+                                 is_always ? CLEAN_GENERIC_ALWAYS_CALL
+                                           : CLEAN_GENERIC_CALL,
+                                 (unsigned)va);
+                        buf_add(out, text + last, pos - last);
+                        buf_str(out, helper_call);
+                        last = call_end;
+                        scan = call_end;
+                        if (is_always) (*clean_generic_always_rw)++;
+                        else (*clean_generic_rw)++;
+                        continue;
+                    }
+                    if (is_always != already_always) {
+                        buf_add(out, text + last, pos - last);
+                        buf_str(out, is_always ? CALL_CLEAN_ALWAYS
+                                               : CALL_CLEAN);
+                        last = pos + clean_len;
+                        scan = last;
+                        (*clean_rw)++;
+                        continue;
+                    }
+                }
+                scan = pos + clean_len;
+                continue;
+            }
         }
 
         /* A rerun sees the old depth-only leaf form.  Upgrade it when the
@@ -1576,6 +2003,7 @@ static void rewrite_calls(const char *text, const char *masked,
                     repl = CALL_DEPTH;
                     (*depth_rw)++;
                 } else if (pending_safe && va_contains(known, va)) {
+                    int is_always = va_contains(always, va);
                     if (va_contains(clean_helpers, va) &&
                         (call_end = call_invocation_end(masked, end, pos,
                                                         CALL_MACRO_LEN)) !=
@@ -1595,16 +2023,19 @@ static void rewrite_calls(const char *text, const char *masked,
                                                         CALL_MACRO_LEN)) !=
                             SIZE_MAX) {
                         snprintf(helper_call, sizeof helper_call,
-                                 "WC3_CLEAN_CALL_GENERIC(L_%08X, c)",
+                                 "%s(L_%08X, c)",
+                                 is_always ? CLEAN_GENERIC_ALWAYS_CALL
+                                           : CLEAN_GENERIC_CALL,
                                  (unsigned)va);
                         buf_add(out, text + last, pos - last);
                         buf_str(out, helper_call);
                         last = call_end;
                         scan = call_end;
-                        (*clean_generic_rw)++;
+                        if (is_always) (*clean_generic_always_rw)++;
+                        else (*clean_generic_rw)++;
                         continue;
                     }
-                    repl = CALL_CLEAN;
+                    repl = is_always ? CALL_CLEAN_ALWAYS : CALL_CLEAN;
                     (*clean_rw)++;
                 }
                 if (repl) {
@@ -1701,6 +2132,7 @@ static void rewrite_file(const char *path, const char *out_dir,
                          const VaVec *ret_leafs, const VaVec *depths,
                          const VaVec *depth_safe,
                          const VaVec *known, const VaVec *unsafe,
+                         const VaVec *always,
                          const GuardVec *guards,
                          const VaVec *clean_helpers_global,
                          size_t *calls, size_t *leaf_rw, size_t *bare_rw,
@@ -1711,7 +2143,8 @@ static void rewrite_file(const char *path, const char *out_dir,
                          size_t *tail_depth_rw, size_t *gs_rw,
                          size_t *clean_helper_funcs,
                          size_t *clean_helper_rw,
-                         size_t *clean_generic_rw)
+                         size_t *clean_generic_rw,
+                         size_t *clean_generic_always_rw)
 {
     size_t n;
     char *text = read_file(path, &n);
@@ -1758,7 +2191,8 @@ static void rewrite_file(const char *path, const char *out_dir,
                 vec_push(&clean_helpers, target);
                 if (!clean_helper_defined(text, target)) {
                     append_clean_helper_def(&clean_helper_defs, target,
-                                            clean_helper_counts[i]);
+                                            clean_helper_counts[i],
+                                            va_contains(always, target));
                     (*clean_helper_funcs)++;
                 }
             }
@@ -1800,12 +2234,12 @@ static void rewrite_file(const char *path, const char *out_dir,
         rewrite_calls(text, masked, open, close + 1u, allow_clean,
                       single_tail, all_tails_bare, all_tails_depth_safe,
                       leafs, bare_leafs,
-                      ret_leafs, depths, depth_safe, known,
+                      ret_leafs, depths, depth_safe, known, always,
                       guards, &clean_helpers, &out, calls, leaf_rw, bare_rw,
                       depth_rw, clean_rw, tails, tail_leaf_rw, tail_bare_rw,
                       tail_depth_candidates, tail_depth_safe_candidates,
                       tail_depth_rw, &file_gs, clean_helper_rw,
-                      clean_generic_rw);
+                      clean_generic_rw, clean_generic_always_rw);
         last = close + 1u;
         scan = close + 1u;
     }
@@ -1883,6 +2317,7 @@ typedef struct {
     VaVec *depths;
     VaVec *known;
     VaVec *unsafe;
+    VaVec *always;
     GuardVec *guards;
     size_t *funcs;
 #if defined(_WIN32)
@@ -1910,7 +2345,8 @@ static void collect_worker_body(CollectCtx *c, size_t id)
         if (i >= c->paths->n) break;
         collect_sets(c->paths->p[i], &c->leafs[id], &c->bare_leafs[id],
                      &c->ret_leafs[id], &c->depths[id], &c->known[id],
-                     &c->unsafe[id], &c->guards[id], &c->funcs[id]);
+                     &c->unsafe[id], &c->always[id], &c->guards[id],
+                     &c->funcs[id]);
     }
 }
 
@@ -1926,7 +2362,7 @@ static DWORD WINAPI collect_worker(LPVOID arg)
 static void collect_parallel(const PathVec *paths, unsigned jobs,
                              VaVec *leafs, VaVec *bare_leafs, VaVec *ret_leafs,
                              VaVec *depths, VaVec *known, VaVec *unsafe,
-                             GuardVec *guards, size_t *funcs)
+                             VaVec *always, GuardVec *guards, size_t *funcs)
 {
     CollectCtx c;
     VaVec *local_leafs;
@@ -1935,6 +2371,7 @@ static void collect_parallel(const PathVec *paths, unsigned jobs,
     VaVec *local_depths;
     VaVec *local_known;
     VaVec *local_unsafe;
+    VaVec *local_always;
     GuardVec *local_guards;
     size_t *local_funcs;
     size_t i, w;
@@ -1952,6 +2389,7 @@ static void collect_parallel(const PathVec *paths, unsigned jobs,
     local_depths = (VaVec *)xmalloc((size_t)jobs * sizeof(*local_depths));
     local_known = (VaVec *)xmalloc((size_t)jobs * sizeof(*local_known));
     local_unsafe = (VaVec *)xmalloc((size_t)jobs * sizeof(*local_unsafe));
+    local_always = (VaVec *)xmalloc((size_t)jobs * sizeof(*local_always));
     local_guards = (GuardVec *)xmalloc((size_t)jobs * sizeof(*local_guards));
     local_funcs = (size_t *)xmalloc((size_t)jobs * sizeof(*local_funcs));
     memset(local_leafs, 0, (size_t)jobs * sizeof(*local_leafs));
@@ -1960,6 +2398,7 @@ static void collect_parallel(const PathVec *paths, unsigned jobs,
     memset(local_depths, 0, (size_t)jobs * sizeof(*local_depths));
     memset(local_known, 0, (size_t)jobs * sizeof(*local_known));
     memset(local_unsafe, 0, (size_t)jobs * sizeof(*local_unsafe));
+    memset(local_always, 0, (size_t)jobs * sizeof(*local_always));
     memset(local_guards, 0, (size_t)jobs * sizeof(*local_guards));
     memset(local_funcs, 0, (size_t)jobs * sizeof(*local_funcs));
     c.leafs = local_leafs;
@@ -1968,6 +2407,7 @@ static void collect_parallel(const PathVec *paths, unsigned jobs,
     c.depths = local_depths;
     c.known = local_known;
     c.unsafe = local_unsafe;
+    c.always = local_always;
     c.guards = local_guards;
     c.funcs = local_funcs;
 #if defined(_WIN32)
@@ -2003,6 +2443,8 @@ static void collect_parallel(const PathVec *paths, unsigned jobs,
             vec_push(known, local_known[w].p[i]);
         for (i = 0; i < local_unsafe[w].n; i++)
             vec_push(unsafe, local_unsafe[w].p[i]);
+        for (i = 0; i < local_always[w].n; i++)
+            vec_push(always, local_always[w].p[i]);
         for (i = 0; i < local_guards[w].n; i++)
             guard_push(guards, local_guards[w].p[i].target,
                        local_guards[w].p[i].cookie,
@@ -2014,6 +2456,7 @@ static void collect_parallel(const PathVec *paths, unsigned jobs,
         free(local_depths[w].p);
         free(local_known[w].p);
         free(local_unsafe[w].p);
+        free(local_always[w].p);
         free(local_guards[w].p);
     }
     free(local_leafs);
@@ -2022,6 +2465,7 @@ static void collect_parallel(const PathVec *paths, unsigned jobs,
     free(local_depths);
     free(local_known);
     free(local_unsafe);
+    free(local_always);
     free(local_guards);
     free(local_funcs);
 }
@@ -2324,6 +2768,7 @@ typedef struct {
     size_t clean_helper_funcs;
     size_t clean_helper_rw;
     size_t clean_generic_rw;
+    size_t clean_generic_always_rw;
 } LeafStats;
 
 typedef struct {
@@ -2337,6 +2782,7 @@ typedef struct {
     const VaVec *depth_safe;
     const VaVec *known;
     const VaVec *unsafe;
+    const VaVec *always;
     const GuardVec *guards;
     const VaVec *clean_helpers;
     LeafStats *stats;
@@ -2366,13 +2812,14 @@ static void rewrite_worker_body(RewriteCtx *c, size_t id)
         if (i >= c->paths->n) break;
         rewrite_file(c->paths->p[i], c->out_dir, c->leafs, c->bare_leafs,
                      c->ret_leafs, c->depths, c->depth_safe, c->known,
-                     c->unsafe, c->guards, c->clean_helpers,
+                     c->unsafe, c->always, c->guards, c->clean_helpers,
                      &s->calls, &s->leaf_rw, &s->bare_rw, &s->depth_rw,
                      &s->clean_rw, &s->tails, &s->tail_leaf_rw,
                      &s->tail_bare_rw, &s->tail_depth_candidates,
                      &s->tail_depth_safe_candidates, &s->tail_depth_rw,
                      &s->gs_rw, &s->clean_helper_funcs,
-                     &s->clean_helper_rw, &s->clean_generic_rw);
+                     &s->clean_helper_rw, &s->clean_generic_rw,
+                     &s->clean_generic_always_rw);
     }
 }
 
@@ -2390,7 +2837,8 @@ static void rewrite_parallel(const PathVec *paths, unsigned jobs,
                              const VaVec *bare_leafs, const VaVec *ret_leafs,
                              const VaVec *depths, const VaVec *depth_safe,
                              const VaVec *known,
-                             const VaVec *unsafe, const GuardVec *guards,
+                             const VaVec *unsafe, const VaVec *always,
+                             const GuardVec *guards,
                              const VaVec *clean_helpers,
                              size_t *calls, size_t *leaf_rw, size_t *bare_rw,
                              size_t *depth_rw, size_t *clean_rw, size_t *tails,
@@ -2400,7 +2848,8 @@ static void rewrite_parallel(const PathVec *paths, unsigned jobs,
                              size_t *tail_depth_rw, size_t *gs_rw,
                              size_t *clean_helper_funcs,
                              size_t *clean_helper_rw,
-                             size_t *clean_generic_rw)
+                             size_t *clean_generic_rw,
+                             size_t *clean_generic_always_rw)
 {
     RewriteCtx c;
     LeafStats *stats;
@@ -2421,6 +2870,7 @@ static void rewrite_parallel(const PathVec *paths, unsigned jobs,
     c.depth_safe = depth_safe;
     c.known = known;
     c.unsafe = unsafe;
+    c.always = always;
     c.guards = guards;
     c.clean_helpers = clean_helpers;
     stats = (LeafStats *)xmalloc((size_t)jobs * sizeof(*stats));
@@ -2462,6 +2912,7 @@ static void rewrite_parallel(const PathVec *paths, unsigned jobs,
         *clean_helper_funcs += stats[i].clean_helper_funcs;
         *clean_helper_rw += stats[i].clean_helper_rw;
         *clean_generic_rw += stats[i].clean_generic_rw;
+        *clean_generic_always_rw += stats[i].clean_generic_always_rw;
     }
     free(stats);
 }
@@ -2477,6 +2928,7 @@ static int clean_helper_self_test(void)
     size_t i;
     unsigned saved_max = g_clean_helper_max;
     unsigned saved_min = g_clean_helper_min;
+    int saved_generic = g_clean_helper_generic;
     int failed = 0;
     static const char *src =
         "void L_00000020(CPU *restrict c)\n"
@@ -2488,12 +2940,14 @@ static int clean_helper_self_test(void)
     char *masked;
     VaVec leafs = {0}, bare_leafs = {0}, ret_leafs = {0};
     VaVec depths = {0}, depth_safe = {0}, known = {0}, call_helpers = {0};
+    VaVec always = {0};
     GuardVec guards = {0};
     Buf out = {0};
     size_t calls = 0, leaf_rw = 0, bare_rw = 0, depth_rw = 0, clean_rw = 0;
     size_t tails = 0, tail_leaf_rw = 0, tail_bare_rw = 0;
     size_t tail_depth_candidates = 0, tail_depth_safe_candidates = 0;
     size_t tail_depth_rw = 0, gs_rw = 0, helper_rw = 0, generic_rw = 0;
+    size_t generic_always_rw = 0;
 
     g_clean_helper_max = 20u;
     g_clean_helper_min = 20u;
@@ -2505,12 +2959,14 @@ static int clean_helper_self_test(void)
         fprintf(stderr, "clean helper self-test: selection failed\n");
         failed = 1;
     }
-    append_clean_helper_def(&defs, 0x21u, 20u);
+    vec_push(&always, 0x21u);
+    sort_vas(&always);
+    append_clean_helper_def(&defs, 0x21u, 20u, 1);
     if (!defs.p ||
         !strstr(defs.p, "static __attribute__((noinline)) void "
                          "wc3_clean_L_00000021(CPU *c)") ||
-        !strstr(defs.p, "WC3_DIRECT_CALL_CLEAN(L_00000021, c);")) {
-        fprintf(stderr, "clean helper self-test: definition failed\n");
+        !strstr(defs.p, "WC3_DIRECT_CALL_CLEAN_ALWAYS(L_00000021, c);")) {
+        fprintf(stderr, "clean helper self-test: always definition failed\n");
         failed = 1;
     }
     buf_str(&insert, "prefix\nvoid L_00000001(CPU *c)\n{\n}\n");
@@ -2531,11 +2987,12 @@ static int clean_helper_self_test(void)
     sort_vas(&known);
     sort_vas(&call_helpers);
     rewrite_calls(text, masked, 0, n, 1, 0, 0, 0, &leafs, &bare_leafs,
-                  &ret_leafs, &depths, &depth_safe, &known, &guards,
+                  &ret_leafs, &depths, &depth_safe, &known, &always, &guards,
                   &call_helpers, &out, &calls, &leaf_rw, &bare_rw, &depth_rw,
                   &clean_rw, &tails, &tail_leaf_rw, &tail_bare_rw,
                   &tail_depth_candidates, &tail_depth_safe_candidates,
-                  &tail_depth_rw, &gs_rw, &helper_rw, &generic_rw);
+                  &tail_depth_rw, &gs_rw, &helper_rw, &generic_rw,
+                  &generic_always_rw);
     if (!out.p ||
         !strstr(out.p, "WC3_CLEAN_CALL_HELPER(L_00000020, c);") ||
         strstr(out.p, "WC3_DIRECT_CALL(L_00000020") || helper_rw != 1u) {
@@ -2559,21 +3016,29 @@ static int clean_helper_self_test(void)
         failed = 1;
     }
 
-    render_global_clean_helpers(&global, &helpers, 1);
+    render_global_clean_helpers(&global, &helpers, &always, 1, 1);
     if (!global.p ||
         !strstr(global.p, "void L_00000021(CPU *c);") ||
         !strstr(global.p, "void wc3_clean_L_00000021(CPU *c)") ||
+        !strstr(global.p, "WC3_DIRECT_CALL_CLEAN_ALWAYS(L_00000021, c);") ||
+        !strstr(global.p, "void wc3_clean_L_00000022(CPU *c)") ||
+        !strstr(global.p, "WC3_DIRECT_CALL_CLEAN(L_00000022, c);") ||
         !strstr(global.p, "void wc3_clean_call(wc3_lifted_fn fn, CPU *c)") ||
-        !strstr(global.p, "WC3_DIRECT_CALL_CLEAN(fn, c);")) {
+        !strstr(global.p, "WC3_DIRECT_CALL_CLEAN(fn, c);") ||
+        !strstr(global.p,
+                "void wc3_clean_call_always(wc3_lifted_fn fn, CPU *c)") ||
+        !strstr(global.p, "WC3_DIRECT_CALL_CLEAN_ALWAYS(fn, c);")) {
         fprintf(stderr, "clean helper self-test: global definition failed\n");
         failed = 1;
     }
     {
         Buf direct_only = {0};
-        render_global_clean_helpers(&direct_only, &helpers, 0);
+        render_global_clean_helpers(&direct_only, &helpers, &always, 0, 0);
         if (!direct_only.p ||
             strstr(direct_only.p, "wc3_clean_call") ||
-            !strstr(direct_only.p, "void wc3_clean_L_00000021(CPU *c)")) {
+            !strstr(direct_only.p, "void wc3_clean_L_00000021(CPU *c)") ||
+            !strstr(direct_only.p,
+                    "WC3_DIRECT_CALL_CLEAN_ALWAYS(L_00000021, c);")) {
             fprintf(stderr,
                     "clean helper self-test: generic-off definition failed\n");
             failed = 1;
@@ -2584,31 +3049,63 @@ static int clean_helper_self_test(void)
     {
         Buf generic_out = {0};
         VaVec no_helpers = {0};
-        size_t h = 0, g = 0;
+        VaVec always_generic = {0};
+        size_t h = 0, g = 0, ga = 0;
         g_clean_helper_generic = 1;
         rewrite_calls(text, masked, 0, n, 1, 0, 0, 0, &leafs, &bare_leafs,
-                      &ret_leafs, &depths, &depth_safe, &known, &guards,
-                      &no_helpers, &generic_out, &calls, &leaf_rw, &bare_rw,
-                      &depth_rw, &clean_rw, &tails, &tail_leaf_rw,
+                      &ret_leafs, &depths, &depth_safe, &known, &always,
+                      &guards, &no_helpers, &generic_out, &calls, &leaf_rw,
+                      &bare_rw, &depth_rw, &clean_rw, &tails, &tail_leaf_rw,
                       &tail_bare_rw, &tail_depth_candidates,
                       &tail_depth_safe_candidates, &tail_depth_rw, &gs_rw, &h,
-                      &g);
+                      &g, &ga);
         if (!generic_out.p ||
             !strstr(generic_out.p, "WC3_CLEAN_CALL_GENERIC(L_00000020, c);") ||
             strstr(generic_out.p, "WC3_DIRECT_CALL(L_00000020") || g != 1u ||
-            h != 0u ||
+            h != 0u || ga != 0u ||
             body_is_leaf("{WC3_CLEAN_CALL_GENERIC(L_00000020, c);}") ||
             body_is_bare_leaf("{WC3_CLEAN_CALL_GENERIC(L_00000020, c);}")) {
             fprintf(stderr, "clean helper self-test: generic rewrite failed\n");
             failed = 1;
         }
-        g_clean_helper_generic = 0;
+        free(generic_out.p);
+        generic_out.p = NULL;
+        generic_out.n = 0;
+        generic_out.cap = 0;
+
+        vec_push(&always_generic, 0x20u);
+        sort_vas(&always_generic);
+        h = 0;
+        g = 0;
+        ga = 0;
+        rewrite_calls(text, masked, 0, n, 1, 0, 0, 0, &leafs, &bare_leafs,
+                      &ret_leafs, &depths, &depth_safe, &known,
+                      &always_generic, &guards, &no_helpers, &generic_out,
+                      &calls, &leaf_rw, &bare_rw, &depth_rw, &clean_rw, &tails,
+                      &tail_leaf_rw, &tail_bare_rw, &tail_depth_candidates,
+                      &tail_depth_safe_candidates, &tail_depth_rw, &gs_rw, &h,
+                      &g, &ga);
+        if (!generic_out.p ||
+            !strstr(generic_out.p,
+                    "WC3_CLEAN_CALL_GENERIC_ALWAYS(L_00000020, c);") ||
+            strstr(generic_out.p, "WC3_CLEAN_CALL_GENERIC(L_00000020") ||
+            strstr(generic_out.p, "WC3_DIRECT_CALL(L_00000020") || g != 0u ||
+            ga != 1u || h != 0u ||
+            body_is_leaf("{WC3_CLEAN_CALL_GENERIC_ALWAYS(L_00000020, c);}") ||
+            body_is_bare_leaf(
+                "{WC3_CLEAN_CALL_GENERIC_ALWAYS(L_00000020, c);}")) {
+            fprintf(stderr,
+                    "clean helper self-test: generic-always rewrite failed\n");
+            failed = 1;
+        }
         free(no_helpers.p);
         free(generic_out.p);
+        free(always_generic.p);
     }
 
     g_clean_helper_max = saved_max;
     g_clean_helper_min = saved_min;
+    g_clean_helper_generic = saved_generic;
     free(counts.p);
     free(helpers.p);
     free(defs.p);
@@ -2623,6 +3120,7 @@ static int clean_helper_self_test(void)
     free(depths.p);
     free(depth_safe.p);
     free(known.p);
+    free(always.p);
     free(call_helpers.p);
     free(guards.p);
     free(out.p);
@@ -2654,6 +3152,7 @@ static int guard_skip_self_test(void)
     GuardVec guards = {0};
     Buf out = {0};
     size_t calls = 0, clean_helper_rw = 0, clean_generic_rw = 0;
+    size_t generic_always_rw = 0;
     size_t leaf_rw = 0, bare_rw = 0, depth_rw = 0, clean_rw = 0;
     size_t tails = 0, tail_leaf_rw = 0, tail_bare_rw = 0;
     size_t tail_depth_candidates = 0, tail_depth_safe_candidates = 0;
@@ -2668,11 +3167,11 @@ static int guard_skip_self_test(void)
     g_clean_helper_generic = 1;
     rewrite_calls(text, masked, 0, n, 1, 0, 0, 0,
                   &empty, &empty, &empty, &empty, &empty,
-                  &known, &guards, &empty, &out,
+                  &known, &empty, &guards, &empty, &out,
                   &calls, &leaf_rw, &bare_rw, &depth_rw, &clean_rw, &tails,
                   &tail_leaf_rw, &tail_bare_rw, &tail_depth_candidates,
                   &tail_depth_safe_candidates, &tail_depth_rw, &gs_rw,
-                  &clean_helper_rw, &clean_generic_rw);
+                  &clean_helper_rw, &clean_generic_rw, &generic_always_rw);
     g_clean_helper_generic = saved_generic;
     ok = out.p != NULL &&
          strstr(out.p, "WC3_DIRECT_CALL(L_00000020, c);") != NULL &&
@@ -2812,7 +3311,7 @@ static int self_test(void)
     char *text = (char *)xmalloc(n + 1u);
     char *masked = (char *)xmalloc(n + 1u);
     VaVec leafs = {0}, bare_leafs = {0}, ret_leafs = {0};
-    VaVec depths = {0}, known = {0}, unsafe = {0};
+    VaVec depths = {0}, known = {0}, unsafe = {0}, always = {0};
     VaVec depth_safe = {0};
     VaVec clean_helpers = {0};
     GuardVec guards = {0};
@@ -2822,6 +3321,7 @@ static int self_test(void)
     size_t calls = 0, leaf_rw = 0, bare_rw = 0, depth_rw = 0, clean_rw = 0;
     size_t gs_rw = 0;
     size_t clean_helper_rw = 0, clean_generic_rw = 0;
+    size_t clean_generic_always_rw = 0;
     size_t gs_sites;
     const char *gs_header;
     size_t tails = 0, tail_leaf_rw = 0, tail_bare_rw = 0;
@@ -2830,6 +3330,53 @@ static int self_test(void)
     if (!body_is_bare_leaf("{c->esp+=4;return;}") ||
         body_is_bare_leaf("{wc3_sel_cap(c);}") ||
         body_is_bare_leaf("{c->disp_depth=0;}"))
+        return 1;
+    /* The always proof must count only the publishing WC3_DIRECT_TAIL form,
+     * not _LEAF/_BARE/_DEPTH (those enter the target directly), and must
+     * reject a normal return that does not publish pending. */
+    if (!body_always_publishes_pending(
+            "{ WC3_DIRECT_TAIL(L_00000001, c); return; }") ||
+        body_always_publishes_pending(
+            "{ WC3_DIRECT_TAIL_LEAF(L_00000001, c); return; }") ||
+        body_always_publishes_pending(
+            "{ if (c->eax) { WC3_DIRECT_TAIL(L_00000001, c); return; } "
+            "return; }") ||
+        /* An exhaustive switch whose default and every non-empty clause ends
+         * in the generated tail/return form is the second proof.  This is the
+         * generated jump-table shape: an early conditional tail, then a
+         * switch with case tails and a default dispatch. */
+        !body_always_publishes_pending(
+            "{ if (c->eax) { WC3_DIRECT_TAIL(L_00000001, c); return; } "
+            "{ uint32_t _jt = c->ecx; switch (_jt) { "
+            "case 1u: { WC3_DIRECT_TAIL(L_00000002, c); return; } "
+            "case 2u: { WC3_DIRECT_TAIL(L_00000003, c); return; } "
+            "default: dispatch_jmp(c, _jt); return; } } }") ||
+        !body_always_publishes_pending(
+            "{ switch (c->eax) { "
+            "case 1u: { WC3_DIRECT_TAIL(L_00000001, c); return; } "
+            "default: dispatch_jmp(c, c->eax); return; } }") ||
+        /* A switch used as an unbraced if/loop body can be skipped. */
+        body_always_publishes_pending(
+            "{ if (c->eax) switch (c->ebx) { "
+            "default: { WC3_DIRECT_TAIL(L_00000001, c); return; } } }") ||
+        body_always_publishes_pending(
+            "{ if (c->eax) { switch (c->ebx) { "
+            "default: { WC3_DIRECT_TAIL(L_00000001, c); return; } } } }") ||
+        /* No default: a switch value can leave the function without a tail. */
+        body_always_publishes_pending(
+            "{ switch (c->eax) { "
+            "case 1u: { WC3_DIRECT_TAIL(L_00000001, c); return; } } }") ||
+        /* A clause without its own tail/return is not proven; fall-through is
+         * allowed only when the next clause supplies the publishing return. */
+        body_always_publishes_pending(
+            "{ switch (c->eax) { "
+            "case 1u: c->eax = 1u; "
+            "default: { WC3_DIRECT_TAIL(L_00000001, c); return; } } }") ||
+        /* A switch that is not the final statement can fall through. */
+        body_always_publishes_pending(
+            "{ switch (c->eax) { "
+            "default: { WC3_DIRECT_TAIL(L_00000001, c); return; } } "
+            "c->eax = 1u; }"))
         return 1;
     memcpy(text, src, n + 1u);
     mask_code(text, n, masked);
@@ -2857,6 +3404,8 @@ static int self_test(void)
             if (body_is_ret_leaf(masked + open)) vec_push(&ret_leafs, va);
             if (body_is_tail_free(masked + open)) vec_push(&depths, va);
             if (!body_pending_safe(masked + open)) vec_push(&unsafe, va);
+            if (body_always_publishes_pending(masked + open))
+                vec_push(&always, va);
             if (parse_gs_cookie_guard(masked + open, &cookie, &fail))
                 guard_push(&guards, va, cookie, fail);
             masked[close + 1u] = saved;
@@ -2869,6 +3418,7 @@ static int self_test(void)
     sort_vas(&depths);
     sort_vas(&known);
     sort_vas(&unsafe);
+    sort_vas(&always);
     vec_push(&depth_safe, 3u);
     sort_vas(&depth_safe);
     sort_guards(&guards);
@@ -2907,11 +3457,12 @@ static int self_test(void)
                       single_tail, all_tails_bare, all_tails_depth_safe,
                       &leafs, &bare_leafs,
                       &ret_leafs, &depths, &depth_safe,
-                      &known, &guards, &clean_helpers, &out, &calls,
+                      &known, &always, &guards, &clean_helpers, &out, &calls,
                       &leaf_rw, &bare_rw, &depth_rw, &clean_rw, &tails,
                       &tail_leaf_rw, &tail_bare_rw, &tail_depth_candidates,
                       &tail_depth_safe_candidates, &tail_depth_rw, &gs_rw,
-                      &clean_helper_rw, &clean_generic_rw);
+                      &clean_helper_rw, &clean_generic_rw,
+                      &clean_generic_always_rw);
         last = close + 1u;
         scan = close + 1u;
     }
@@ -2947,7 +3498,9 @@ static int self_test(void)
         !strstr(out.p, "WC3_DIRECT_CALL_DEPTH(L_0000000B, c);") ||
         !strstr(out.p, "WC3_DIRECT_CALL_DEPTH(L_0000000F, c);") ||
         !strstr(out.p, "WC3_DIRECT_CALL_CLEAN(L_00000008, c);") ||
-        !strstr(out.p, "WC3_DIRECT_CALL_CLEAN(L_0000000D, c);") ||
+        !strstr(out.p, "WC3_DIRECT_CALL_CLEAN_ALWAYS(L_0000000D, c);") ||
+        !va_contains(&always, 0x0Du) ||
+        va_contains(&always, 0x14u) ||
         !strstr(out.p, "c->disp_pending_valid = 1u;\n"
                        "    WC3_DIRECT_CALL(L_0000000D, c);") ||
         !strstr(out.p, "WC3_DIRECT_CALL(L_00000099, c);") ||
@@ -2991,6 +3544,7 @@ static int self_test(void)
     free(depth_safe.p);
     free(known.p);
     free(unsafe.p);
+    free(always.p);
     free(guards.p);
     return 0;
 }
@@ -3015,7 +3569,7 @@ int main(int argc, char **argv)
     int gs_cookie = 0;
     PathVec paths = {0};
     VaVec leafs = {0}, bare_leafs = {0}, ret_leafs = {0};
-    VaVec depths = {0}, known = {0}, unsafe = {0};
+    VaVec depths = {0}, known = {0}, unsafe = {0}, always = {0};
     VaVec depth_safe = {0};
     VaVec clean_helpers = {0};
     GuardVec guards = {0};
@@ -3026,6 +3580,7 @@ int main(int argc, char **argv)
     size_t tail_depth_candidates = 0, tail_depth_safe_candidates = 0;
     size_t tail_depth_rw = 0;
     size_t clean_helper_funcs = 0, clean_helper_rw = 0, clean_generic_rw = 0;
+    size_t clean_generic_always_rw = 0;
     size_t clean_sites_total = 0, clean_targets_total = 0;
     size_t clean_targets_1 = 0, clean_targets_2 = 0;
     size_t clean_targets_3_7 = 0, clean_targets_8_plus = 0;
@@ -3128,7 +3683,7 @@ int main(int argc, char **argv)
     read_paths(inputs, &paths);
     jobs = leaf_worker_count(paths.n);
     collect_parallel(&paths, jobs, &leafs, &bare_leafs, &ret_leafs, &depths,
-                     &known, &unsafe, &guards, &funcs);
+                     &known, &unsafe, &always, &guards, &funcs);
     if (!funcs) die("no canonical functions parsed from %zu inputs", paths.n);
     sort_vas(&leafs);
     sort_vas(&bare_leafs);
@@ -3136,8 +3691,10 @@ int main(int argc, char **argv)
     sort_vas(&depths);
     sort_vas(&known);
     sort_vas(&unsafe);
+    sort_vas(&always);
     sort_guards(&guards);
     g_clean_generic_seen = 0;
+    g_clean_generic_always_seen = 0;
     need_clean_counts = g_clean_helper || g_clean_helper_stats ||
                         g_clean_helper_generic;
     if (need_clean_counts) {
@@ -3197,25 +3754,29 @@ int main(int argc, char **argv)
     }
     depth_safe_build(&paths, &depth_safe);
     rewrite_parallel(&paths, jobs, out_dir, &leafs, &bare_leafs, &ret_leafs,
-                     &depths, &depth_safe, &known, &unsafe,
+                     &depths, &depth_safe, &known, &unsafe, &always,
                      gs_cookie ? &guards : NULL, &clean_helpers,
                      &calls, &leaf_rw, &bare_rw, &depth_rw, &clean_rw, &tails,
                      &tail_leaf_rw, &tail_bare_rw, &tail_depth_candidates,
                      &tail_depth_safe_candidates, &tail_depth_rw, &gs_rw,
                      &clean_helper_funcs, &clean_helper_rw,
-                     &clean_generic_rw);
+                     &clean_generic_rw, &clean_generic_always_rw);
     if (clean_helper_path) {
         int generic_used = (g_clean_helper_generic && clean_generic_rw != 0) ||
                            g_clean_generic_seen != 0;
-        write_global_clean_helpers(clean_helper_path, &clean_helpers,
-                                   generic_used);
-        clean_helper_funcs = clean_helpers.n + (generic_used ? 1u : 0u);
+        int generic_always_used =
+            (g_clean_helper_generic && clean_generic_always_rw != 0) ||
+            g_clean_generic_always_seen != 0;
+        write_global_clean_helpers(clean_helper_path, &clean_helpers, &always,
+                                   generic_used, generic_always_used);
+        clean_helper_funcs = clean_helpers.n + (generic_used ? 1u : 0u) +
+                             (generic_always_used ? 1u : 0u);
     }
     rewrites = leaf_rw + bare_rw + depth_rw + clean_rw + tail_leaf_rw +
                tail_bare_rw + tail_depth_rw + gs_rw + clean_helper_rw +
-               clean_generic_rw;
+               clean_generic_rw + clean_generic_always_rw;
     calls_rw = leaf_rw + bare_rw + depth_rw + clean_rw + gs_rw +
-               clean_helper_rw + clean_generic_rw;
+               clean_helper_rw + clean_generic_rw + clean_generic_always_rw;
 
     if (report) {
         FILE *f = fopen(report, "wb");
@@ -3250,6 +3811,9 @@ int main(int argc, char **argv)
                 "  \"clean_sites_selected\": %zu,\n"
                 "  \"clean_generic_rewritten\": %zu,\n"
                 "  \"clean_generic_existing\": %zu,\n"
+                "  \"clean_generic_always_rewritten\": %zu,\n"
+                "  \"clean_generic_always_existing\": %zu,\n"
+                "  \"always_pending_functions\": %zu,\n"
                 "  \"calls_seen\": %zu,\n"
                 "  \"calls_rewritten\": %zu,\n"
                 "  \"calls_leaf_rewritten\": %zu,\n"
@@ -3277,6 +3841,7 @@ int main(int argc, char **argv)
                 clean_sites_total, clean_targets_total, clean_targets_1,
                 clean_targets_2, clean_targets_3_7, clean_targets_8_plus,
                 clean_sites_selected, clean_generic_rw, g_clean_generic_seen,
+                clean_generic_always_rw, g_clean_generic_always_seen, always.n,
                 calls, calls_rw, leaf_rw, bare_rw, depth_rw, clean_rw, gs_rw,
                 tails, tail_leaf_rw, tail_bare_rw, tail_depth_candidates,
                 tail_depth_safe_candidates, tail_depth_rw,
@@ -3288,15 +3853,16 @@ int main(int argc, char **argv)
                "%zu tail-free, %zu depth-safe, %zu guards, %zu calls, %zu tails, "
                "%zu rewritten (leaf %zu, bare %zu, depth %zu, clean %zu, "
                "gs-cookie %zu, clean-helper %zu sites in %zu functions "
-               "(%zu targets), clean-generic %zu, tail-leaf %zu, tail-bare %zu, "
+               "(%zu targets), clean-generic %zu, clean-generic-always %zu, "
+               "always-pending %zu, tail-leaf %zu, tail-bare %zu, "
                "tail-depth-candidates %zu, tail-depth-safe-candidates %zu, "
                "tail-depth-rewritten %zu)\n",
                paths.n, funcs, leafs.n, bare_leafs.n, depths.n, depth_safe.n,
                guards.n, calls, tails, rewrites, leaf_rw, bare_rw, depth_rw,
                clean_rw, gs_rw, clean_helper_rw, clean_helper_funcs,
-               clean_helpers.n, clean_generic_rw, tail_leaf_rw, tail_bare_rw,
-               tail_depth_candidates, tail_depth_safe_candidates,
-               tail_depth_rw);
+               clean_helpers.n, clean_generic_rw, clean_generic_always_rw,
+               always.n, tail_leaf_rw, tail_bare_rw, tail_depth_candidates,
+               tail_depth_safe_candidates, tail_depth_rw);
 
     for (i = 0; i < paths.n; i++) free(paths.p[i]);
     free(paths.p);
@@ -3307,6 +3873,7 @@ int main(int argc, char **argv)
     free(depth_safe.p);
     free(known.p);
     free(unsafe.p);
+    free(always.p);
     free(guards.p);
     free(clean_helpers.p);
     free(clean_helper_path);

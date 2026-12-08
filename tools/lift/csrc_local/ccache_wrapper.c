@@ -33,6 +33,78 @@ static void path_slash(char *s)
     }
 }
 
+/*
+ * Rebuild one argument for a Windows command line.  _spawnv joins argv with
+ * single spaces and does not quote, so an argument that itself contains a
+ * space (a source path under ".../static recompiler/...") is split before it
+ * reaches ccache.  This uses the CommandLineToArgvW quoting rules so the
+ * compiler sees exactly the argv this wrapper received.
+ */
+static char *append_quoted(char *dst, const char *src)
+{
+    const char *p;
+    size_t backslashes;
+    int quote = 0;
+
+    for (p = src; *p; ++p) {
+        if (*p == ' ' || *p == '\t' || *p == '"') {
+            quote = 1;
+            break;
+        }
+    }
+    if (!quote) {
+        while (*src) *dst++ = *src++;
+        return dst;
+    }
+
+    *dst++ = '"';
+    p = src;
+    while (*p) {
+        backslashes = 0;
+        while (*p == '\\') {
+            ++backslashes;
+            ++p;
+        }
+        if (*p == '"') {
+            size_t i;
+            for (i = 0; i < backslashes * 2 + 1; ++i) *dst++ = '\\';
+            *dst++ = '"';
+            ++p;
+        } else if (*p == '\0') {
+            size_t i;
+            for (i = 0; i < backslashes * 2; ++i) *dst++ = '\\';
+            break;
+        } else {
+            size_t i;
+            for (i = 0; i < backslashes; ++i) *dst++ = '\\';
+            *dst++ = *p++;
+        }
+    }
+    *dst++ = '"';
+    return dst;
+}
+
+static char *build_cmdline(char *const *args)
+{
+    size_t total = 1;
+    char *cmd;
+    char *p;
+    int i;
+
+    for (i = 0; args[i]; ++i) {
+        total += strlen(args[i]) * 2 + 3;
+    }
+    cmd = (char *)malloc(total);
+    if (!cmd) return NULL;
+    p = cmd;
+    for (i = 0; args[i]; ++i) {
+        if (i) *p++ = ' ';
+        p = append_quoted(p, args[i]);
+    }
+    *p = '\0';
+    return cmd;
+}
+
 #if defined(_WIN32)
 /*
  * ccache 4.14.1 on Windows creates the compiler suspended when it does not
@@ -107,6 +179,20 @@ int main(int argc, char **argv)
                     "ccache_wrapper self-test: no kill-on-close job\n");
             return 1;
         }
+        {
+            char *test[] = { "ccache", "compiler",
+                             "E:/a b/c.cpp", "-IE:/a b/src", NULL };
+            const char *expect =
+                "ccache compiler \"E:/a b/c.cpp\" \"-IE:/a b/src\"";
+            char *line = build_cmdline(test);
+            if (!line || strcmp(line, expect) != 0) {
+                fprintf(stderr,
+                        "ccache_wrapper self-test: quoting failed\n");
+                free(line);
+                return 1;
+            }
+            free(line);
+        }
         printf("ccache_wrapper self-test: OK\n");
         return 0;
     }
@@ -142,18 +228,31 @@ int main(int argc, char **argv)
 
 #if defined(_WIN32)
     {
-        intptr_t child = _spawnv(_P_NOWAIT, ccache, (const char *const *)args);
-        if (child == -1) {
-            perror("ccache_wrapper");
-            rc = 127;
+        char *cmdline = build_cmdline(args);
+        if (!cmdline) {
+            fprintf(stderr, "ccache_wrapper: out of memory\n");
+            rc = 2;
         } else {
-            int status = 0;
-            if (_cwait(&status, child, 0) == -1) {
-                perror("ccache_wrapper");
+            STARTUPINFOA si;
+            PROCESS_INFORMATION pi;
+            memset(&si, 0, sizeof(si));
+            si.cb = sizeof(si);
+            memset(&pi, 0, sizeof(pi));
+            if (!CreateProcessA(ccache, cmdline, NULL, NULL, TRUE, 0, NULL,
+                                NULL, &si, &pi)) {
+                fprintf(stderr,
+                        "ccache_wrapper: CreateProcess failed (%lu)\n",
+                        (unsigned long)GetLastError());
                 rc = 127;
             } else {
-                rc = status;
+                DWORD code = 127;
+                WaitForSingleObject(pi.hProcess, INFINITE);
+                GetExitCodeProcess(pi.hProcess, &code);
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+                rc = (int)code;
             }
+            free(cmdline);
         }
     }
 #else

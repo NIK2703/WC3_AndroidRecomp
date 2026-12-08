@@ -2,7 +2,7 @@
  * a64_guest_war3_wide_diff.c - differential-check the wide A64 slice
  * against the reference lifter.
  *
- * All nine VAs in tests/a64_guest_war3_wide.c are lifted to C by the
+ * All eleven VAs in tests/a64_guest_war3_wide.c are lifted to C by the
  * reference lifter (tools/lift/lift_one.py) from the same war3.exe.  This
  * test runs each body twice on an identical guest image, once as the lifted C
  * function and once through the product-prefixed A64 table, then compares all
@@ -13,12 +13,15 @@
  * inc32()/add32() helpers at these sites; that difference is why this test
  * uses the reference lifter output instead of seed.c.
  *
+ * The pair at 0x4146B0/0x4146D0 adds the second direct call in the table
+ * (0x4146D0 -> 0x4146B0), a real guest return VA and an INC memory RMW.
+ *
  * Generate the C reference and the A64 table on the host:
  *
  *   $env:PYTHONPATH = 'tools/lift'
  *   python -m tools.lift.lift_one --image <war3.exe> \
  *       --funcs tests/a64_guest_war3_wide.catalog \
- *       --out build/t1_wide_diff/wide_ref.c
+ *       --out build/t1_wide11_diff/wide11_ref.c
  *
  * Build on an AArch64 host with:
  *
@@ -81,6 +84,8 @@ void L_0040C290(CPU *c);
 void L_0040C2E0(CPU *c);
 void L_0040C2F0(CPU *c);
 void L_0040C310(CPU *c);
+void L_004146B0(CPU *c);
+void L_004146D0(CPU *c);
 
 typedef void (*lifted_fn)(CPU *);
 
@@ -93,14 +98,19 @@ typedef void (*lifted_fn)(CPU *);
     } while (0)
 
 /*
- * The reference body for 0x40C240 uses dispatch() for its one direct call.
- * Resolve that call to the same 0x40C050 body; any other target is a test
- * setup error and must not silently fall into an uninitialised dispatcher.
+ * The reference bodies use dispatch() for the two direct calls:
+ * 0x40C240 -> 0x40C050 and 0x4146D0 -> 0x4146B0.  Resolve both to the same
+ * lifted bodies; any other target is a test setup error and must not silently
+ * fall into an uninitialised dispatcher.
  */
 void dispatch(CPU *c, uint32_t target)
 {
     if (target == 0x0040C050u) {
         L_0040C050(c);
+        return;
+    }
+    if (target == 0x004146B0u) {
+        L_004146B0(c);
         return;
     }
     printf("a64_guest_war3_wide_diff: unexpected C dispatch to %08x\n",
@@ -276,6 +286,47 @@ static int check_case(const char *name, lifted_fn cfn, uint32_t va,
     return 0;
 }
 
+/*
+ * The pair has no data stream: its only object dependency is the dword at
+ * [eax+4].  Run the same C/A64 pair with an explicit ecx and object word so
+ * both the early-ret path and the call/RMW path are covered with flags.
+ */
+static int check_pair_case(const char *name, uint32_t va, uint32_t ecx,
+                           uint32_t object_word, uint32_t flag_seed,
+                           CPU *a_cpu, Wc3A64Context *ctx)
+{
+    CPU c_cpu;
+    uint8_t c_object[0x20];
+    uint8_t c_stack[0x40];
+    uint8_t c_out[4];
+
+    reset_guest(0u, 0u, 0u, 0u, 0);
+    set_u32(OBJECT_BASE + 4u, object_word);
+    init_cpu(&c_cpu, flag_seed);
+    c_cpu.ecx = ecx;
+    L_004146D0(&c_cpu);
+    memcpy(c_object, (void *)(uintptr_t)OBJECT_BASE, sizeof c_object);
+    memcpy(c_stack, (void *)(uintptr_t)(TEST_STACK - 0x20u), sizeof c_stack);
+    memcpy(c_out, (void *)(uintptr_t)OUT, sizeof c_out);
+
+    reset_guest(0u, 0u, 0u, 0u, 0);
+    set_u32(OBJECT_BASE + 4u, object_word);
+    init_cpu(a_cpu, flag_seed);
+    a_cpu->ecx = ecx;
+    CHECK(wc3_a64_context_for(a_cpu) == ctx,
+          "the A64 context stays bound to the pair test CPU");
+    CHECK(wc3_a64_dispatch_step(a_cpu, va) == 1,
+          "the product hook handles the pair differential VA");
+    CHECK(compare_cpu(name, &c_cpu, a_cpu) == 0,
+          "the A64 pair state matches the reference C body");
+    CHECK(compare_memory(name, c_object,
+                         (const uint8_t *)(uintptr_t)OBJECT_BASE, c_stack,
+                         (const uint8_t *)(uintptr_t)(TEST_STACK - 0x20u),
+                         c_out, (const uint8_t *)(uintptr_t)OUT) == 0,
+          "the A64 pair memory matches the reference C body");
+    return 0;
+}
+
 typedef struct {
     uint32_t va;
     lifted_fn fn;
@@ -396,8 +447,24 @@ int main(void)
                      &a_cpu, ctx) == 0,
           "two-byte caller differential case failed");
 
+    /*
+     * The pair in the distant region.  Zero takes the early ret; the call
+     * path exercises the direct table call, the real return VA and INC.  The
+     * overflow word makes the INC result zero and checks OF/ZF/PF/AF while
+     * leaving CF clear from TEST.
+     */
+    CHECK(check_pair_case("pair-zero", 0x004146D0u, 0u, 0x10u, 0x3Fu,
+                          &a_cpu, ctx) == 0,
+          "pair zero differential case failed");
+    CHECK(check_pair_case("pair-call", 0x004146D0u, OBJECT_BASE, 0x10u, 0x3Fu,
+                          &a_cpu, ctx) == 0,
+          "pair call differential case failed");
+    CHECK(check_pair_case("pair-call-overflow", 0x004146D0u, OBJECT_BASE,
+                          0xFFFFFFFFu, 0x00u, &a_cpu, ctx) == 0,
+          "pair overflow differential case failed");
+
     printf("a64_guest_war3_wide_diff: ok "
-           "(9 reference C bodies, identical GPRs/flags/object/stack/out)\n");
+           "(11 reference C bodies, identical GPRs/flags/object/stack/out)\n");
     return 0;
 }
 

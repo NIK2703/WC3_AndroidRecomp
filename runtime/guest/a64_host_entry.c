@@ -85,6 +85,56 @@ __asm__(
     ".size wc3_a64_host_entry, .-wc3_a64_host_entry\n"
 );
 
+/* Guest indirect-transfer resolver.  The text backend can be told to route
+ * every indirect call/tail transfer through this symbol instead of a
+ * per-image compare chain.  The target VA is in w10 on entry; x0/x1/x2 hold
+ * the context and the x87/XMM state pointers, x15 is the shadow-stack top and
+ * x30 is the continuation.  A C resolver is called to turn the VA into an
+ * emitted entry, an HLE marker, or a miss; every caller-saved register that
+ * belongs to the guest working copy is saved around that call.
+ *
+ * The resolver returns the emitted function address, 1 for an HLE thunk, or
+ * 0 for an unknown target.  Guest transfers branch (not call) to the emitted
+ * function so a normal indirect call still returns to the instruction after
+ * its `bl`.  An HLE target branches to the host entry, which owns the guest
+ * frame and returns directly to the same continuation. */
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    ".globl wc3_a64_guest_dispatch\n"
+    ".type wc3_a64_guest_dispatch, %function\n"
+    "wc3_a64_guest_dispatch:\n"
+    "    sub     sp, sp, #80\n"
+    "    stp     x0, x1, [sp, #0]\n"        /* ctx, x87 */
+    "    stp     x2, x9, [sp, #16]\n"       /* xmm, parity base */
+    "    stp     x15, x29, [sp, #32]\n"     /* shadow top, frame pointer */
+    "    str     x30, [sp, #48]\n"          /* continuation */
+    "    mrs     x12, nzcv\n"
+    "    str     x12, [sp, #56]\n"
+    "    str     w14, [sp, #64]\n"          /* packed guest flags */
+    "    str     w10, [sp, #68]\n"          /* target VA */
+    "    mov     w0, w10\n"
+    "    bl      wc3_a64_resolve_target\n"
+    "    mov     x16, x0\n"
+    "    ldp     x0, x1, [sp, #0]\n"
+    "    ldp     x2, x9, [sp, #16]\n"
+    "    ldp     x15, x29, [sp, #32]\n"
+    "    ldr     x30, [sp, #48]\n"
+    "    ldr     x12, [sp, #56]\n"
+    "    msr     nzcv, x12\n"
+    "    ldr     w14, [sp, #64]\n"
+    "    ldr     w10, [sp, #68]\n"
+    "    add     sp, sp, #80\n"
+    "    cmp     x16, #1\n"
+    "    b.ne    .Lwc3_a64_dispatch_guest\n"
+    "    b       wc3_a64_host_entry\n"
+    ".Lwc3_a64_dispatch_guest:\n"
+    "    cbz     x16, .Lwc3_a64_dispatch_miss\n"
+    "    br      x16\n"
+    ".Lwc3_a64_dispatch_miss:\n"
+    "    brk     #0x0D0D\n"
+    ".size wc3_a64_guest_dispatch, .-wc3_a64_guest_dispatch\n");
+
 /* Host->guest call shell trampoline.  The C wrapper lives in a64_bridge.c;
  * this file stays header-free so the T0 ELF compile needs no sysroot.  The
  * trampoline owns the working-copy registers, because they are not C
@@ -117,6 +167,8 @@ __asm__(
     "    ldr     x27, [x1, #64]\n"         /* guest base */
     "    ldr     x15, [x1, #72]\n"         /* shadow stack top */
     "    ldr     x8,  [x1, #0]\n"          /* emitted function */
+    "    add     x1, x0, #80\n"            /* ctx->x87 */
+    "    add     x2, x0, #176\n"           /* ctx->xmm */
     "    blr     x8\n"
     "    ldr     x9, [sp, #96]\n"
     "    stp     w19, w20, [x9, #8]\n"

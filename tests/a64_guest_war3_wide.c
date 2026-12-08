@@ -1,7 +1,7 @@
 /*
  * a64_guest_war3_wide.c - run a wider generated integer slice.
  *
- * The table covers nine real war3.exe functions from one generated closure:
+ * The table covers eleven real war3.exe functions from one generated closure:
  *
  *   0x0040C050  getbyte: byte = [this+8][this+0x10], this+8 += 1
  *   0x0040C060  the same getbyte body
@@ -12,10 +12,14 @@
  *   0x0040C2E0  the same dword load
  *   0x0040C2F0  word = [this+8][this+0x10], this+8 += 2
  *   0x0040C310  the same word load
+ *   0x004146B0  leaf: eax = ecx
+ *   0x004146D0  test ecx; branch; call 0x4146B0; inc [eax+4]
  *
- * The set has no imports, x87/MMX or SSE and only direct calls.  It broadens
- * the M2 integer evidence from two functions to nine and checks the generated
- * table through the product dispatcher.
+ * The set has no imports, x87/MMX or SSE and only direct calls.  The pair is
+ * in a different image region from the getbyte cluster, so the same table also
+ * exercises multi-region dispatch, a real return VA and a memory RMW.  It
+ * broadens the M2 integer evidence from two functions to eleven and checks the
+ * generated table through the product dispatcher.
  *
  * Generate on the host (the licensed war3.exe stays local):
  *
@@ -26,7 +30,8 @@
  *       --entry 0x40C280:0xE --entry 0x40C290:0x10 \
  *       --entry 0x40C2E0:0x10 --entry 0x40C2F0:0x11 \
  *       --entry 0x40C310:0x11 \
- *       --out-dir build/a64_emit/wide --name war3_wide
+ *       --entry 0x4146B0:0x3 --entry 0x4146D0:0x10 \
+ *       --out-dir build/a64_emit/wide11 --name war3_wide11
  *
  * Build on an AArch64 Linux host (Termux is enough):
  *
@@ -34,8 +39,8 @@
  *       -Iruntime/cpu -Iruntime/guest \
  *       runtime/guest/a64_bridge.c runtime/guest/a64_host_entry.c \
  *       runtime/cpu/guest_host.c tests/a64_guest_war3_wide.c \
- *       build/a64_emit/wide/war3_wide.s \
- *       build/a64_emit/wide/war3_wide_table.c \
+ *       build/a64_emit/wide11/war3_wide11.s \
+ *       build/a64_emit/wide11/war3_wide11_table.c \
  *       -o a64_guest_war3_wide
  *   ./a64_guest_war3_wide
  */
@@ -135,7 +140,7 @@ int main(void)
     static const uint32_t all_vas[] = {
         0x0040C050u, 0x0040C060u, 0x0040C070u, 0x0040C240u,
         0x0040C280u, 0x0040C290u, 0x0040C2E0u, 0x0040C2F0u,
-        0x0040C310u
+        0x0040C310u, 0x004146B0u, 0x004146D0u
     };
 
     void *page = mmap((void *)(uintptr_t)OBJECT_BASE, MAP_SIZE,
@@ -264,8 +269,35 @@ int main(void)
           "the caller advanced the stream pointer twice");
     CHECK(get_u32(OUT) == 1u, "the caller stores first >> 7");
 
+    /* The pair is in a different image region of the same table.  The zero
+     * path takes the early ret; the call path pushes the real 0x4146DC return
+     * VA, enters the leaf through the table and increments [eax+4]. */
+    set_u32(OBJECT_BASE + 4u, 0x10u);
+    init_cpu(&cpu, 0u);
+    cpu.ecx = 0u;
+    set_u32(TEST_STACK - 4u, 0xCCCCCCCCu);
+    CHECK(wc3_a64_dispatch_step(&cpu, 0x004146D0u) == 1,
+          "the product hook handles the pair zero path");
+    CHECK(cpu.eax == 0u, "pair zero path returns eax = 0");
+    CHECK(cpu.esp == TEST_STACK + 4u, "pair zero path ret pops one slot");
+    CHECK(get_u32(OBJECT_BASE + 4u) == 0x10u,
+          "pair zero path leaves the object alone");
+
+    set_u32(OBJECT_BASE + 4u, 0x10u);
+    init_cpu(&cpu, 0u);
+    set_u32(TEST_STACK - 4u, 0xCCCCCCCCu);
+    CHECK(wc3_a64_dispatch_step(&cpu, 0x004146D0u) == 1,
+          "the product hook handles the pair call path");
+    CHECK(cpu.eax == OBJECT_BASE, "pair call path returns the ecx passthrough");
+    CHECK(get_u32(OBJECT_BASE + 4u) == 0x11u,
+          "pair call path increments [eax+4]");
+    CHECK(get_u32(TEST_STACK - 4u) == 0x004146DCu,
+          "pair call path pushes the real return VA");
+    CHECK(cpu.esp == TEST_STACK + 4u,
+          "pair call path returns to the caller esp");
+
     printf("a64_guest_war3_wide: ok "
-           "(generated 9-function integer closure through the product table)\n");
+           "(generated 11-function integer closure through the product table)\n");
     return 0;
 }
 

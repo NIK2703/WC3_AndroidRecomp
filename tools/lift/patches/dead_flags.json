@@ -8,9 +8,7 @@
   "mode": "per_chunk",
   "scope": "all",
   "order": 18,
-  "after": [
-    "return_address_elide"
-  ],
+  "after": [],
   "command": {
     "args": [
       "--lift",

@@ -20,8 +20,10 @@
 #endif
 #include "cpu.h"
 
-static int fails;
+/* This self-test maps guest buffers below 4 GiB and uses identity mapping. */
+uintptr_t g_guest_host_base = 0;
 
+static int fails;
 static void eqf(const char *what, float got, float want)
 {
     /* Compare the bit patterns, not the values: -0.0 == +0.0 is true in C and
@@ -56,6 +58,56 @@ static void eq(const char *what, uint32_t got, uint32_t want)
 static double ext_bits(uint64_t bits)
 {
     return x87_from_f64(x87_from_bits(bits));
+}
+
+/* Reference sequence for Q1a: the original L_6F1B7B40 body before hot_opt. */
+static void ref_q1a(CPU *c, uint32_t addr)
+{
+    double st[8];
+    int base;
+    uint16_t tag;
+    VS_LOAD(c, st, tag, base);
+    VS_PUSH(c, st, tag, 0, x87_ld_f32(addr));
+    VS_FLUSH(c, st, tag, base, 7);
+}
+
+/* Reference sequence for the two Q1b groups, written exactly as the generated
+ * C used to spell it: VS_LOAD / VS_PUSH 1.0 / operation / store / VS_POP /
+ * VS_FLUSH.  The hot_opt stage replaces this with the helper under test. */
+static void ref_q1b_mul(CPU *c, uint32_t m, uint32_t dst)
+{
+    double st[8];
+    int base;
+    uint16_t tag;
+    fpush(c, 1.0);                       /* L_6F1B7B40: fld1 */
+    VS_LOAD(c, st, tag, base);
+    VS_FST(st, 0, 0) = x87_mul(c, VS_FST(st, 0, 0), x87_ld_f32(m));
+    x87_st_f32(c, dst, VS_FST(st, 0, 0));
+    VS_POP(c, tag, 0);
+    VS_FLUSH(c, st, tag, base, 1);
+}
+
+static void ref_q1b_add(CPU *c, uint32_t m, uint32_t add, uint32_t dst)
+{
+    double st[8];
+    int base;
+    uint16_t tag;
+    fpush(c, 1.0);                       /* L_6F1B7B40: fld1 */
+    VS_LOAD(c, st, tag, base);
+    VS_FST(st, 0, 0) = x87_mul(c, VS_FST(st, 0, 0), x87_ld_f32(m));
+    VS_FST(st, 0, 0) = x87_add(c, VS_FST(st, 0, 0), x87_ld_f32(add));
+    x87_st_f32(c, dst, VS_FST(st, 0, 0));
+    VS_POP(c, tag, 0);
+    VS_FLUSH(c, st, tag, base, 1);
+}
+
+/* Original Q5 idiom: signed cvtdq2pd plus the 2^32 fixup table, then
+ * cvtpd2ps.  The replacement casts the same 32-bit value directly to float. */
+static float ref_q5_convert(uint32_t v)
+{
+    double d = (double)(int32_t)v;
+    if (v & 0x80000000u) d += 4294967296.0;
+    return (float)d;
 }
 
 /* x87 memory helpers take a 32-bit guest VA.  Map a page below 4 GiB so the
@@ -604,6 +656,142 @@ int main(void)
             x87_frstor(&c, (uint32_t)(uintptr_t)buf);
             eq("frstor restores cw", c.fpu_cw, 0x037Fu);
             eqd("frstor restores st0", *fst(&c, 0), 1.25);
+        }
+
+        /* Q1a: fpush() must reproduce the old VS_LOAD/VS_PUSH/VS_FLUSH body,
+         * including the raw non-live slots, tag and TOP. */
+        {
+            static const uint32_t vals[] = {
+                0x00000000u, 0x80000000u, 0x3F800000u, 0x7F800000u,
+                0x7FC00001u, 0x00000001u
+            };
+            const uint32_t va = (uint32_t)(uintptr_t)(buf + 0x140);
+            CPU base;
+            cpu_x87_init(&base);
+            base.fpu_top = 5;
+            for (k = 0; k < 8; k++) base.st[k].v.d = 20.0 + (double)k;
+            for (k = 0; k < sizeof(vals) / sizeof(vals[0]); k++) {
+                CPU a = base, b = base;
+                wr32(va, vals[k]);
+                ref_q1a(&a, va);
+                fpush(&b, x87_ld_f32(va));
+                if (memcmp(&a, &b, sizeof a) != 0) {
+                    printf("FAIL Q1a state val 0x%08X\n", vals[k]);
+                    fails++;
+                }
+            }
+            {
+                CPU a = base, b = base;
+                a.fpu_tag = b.fpu_tag = 0;      /* all slots valid: overflow */
+                wr32(va, 0x3F800000u);
+                ref_q1a(&a, va);
+                fpush(&b, x87_ld_f32(va));
+                if (memcmp(&a, &b, sizeof a) != 0) {
+                    printf("FAIL Q1a stack-overflow state\n");
+                    fails++;
+                }
+            }
+        }
+
+        /* Q1b: the folded helper must match the original VS sequence over the
+         * full CPU state, not just the stored float.  NaN/SNaN/subnormal,
+         * signed zero, infinity and stack overflow all stay on the exact
+         * software path; the fast path is only an instruction reduction. */
+        {
+            static const uint32_t vals[] = {
+                0x00000000u, 0x80000000u, 0x3F800000u, 0xBF800000u,
+                0x3F000000u, 0x7F800000u, 0xFF800000u, 0x7FC00001u,
+                0x7F800001u, 0x00000001u, 0x007FFFFFu, 0x7F7FFFFFu
+            };
+            const uint32_t mva = (uint32_t)(uintptr_t)(buf + 0x100);
+            const uint32_t ada = (uint32_t)(uintptr_t)(buf + 0x110);
+            const uint32_t da  = (uint32_t)(uintptr_t)(buf + 0x120);
+            const uint32_t db  = (uint32_t)(uintptr_t)(buf + 0x124);
+            CPU base;
+
+            cpu_x87_init(&base);
+            base.fpu_top = 3;
+            for (k = 0; k < 8; k++) base.st[k].v.d = 10.0 + (double)k;
+
+            for (k = 0; k < sizeof(vals) / sizeof(vals[0]); k++) {
+                CPU a = base, b = base;
+                wr32(mva, vals[k]);
+                wr32(ada, vals[(k + 3) % (sizeof(vals) / sizeof(vals[0]))]);
+                wr32(da, 0xDEADBEEFu);
+                wr32(db, 0xDEADBEEFu);
+
+                ref_q1b_mul(&a, mva, da);
+                x87_fld1_mul_f32_store_pop(&b, mva, db);
+                if (memcmp(&a, &b, sizeof a) != 0 ||
+                    rd32(da) != rd32(db)) {
+                    printf("FAIL Q1b mul state val 0x%08X\n", vals[k]);
+                    fails++;
+                }
+
+                a = base; b = base;
+                wr32(da, 0xDEADBEEFu); wr32(db, 0xDEADBEEFu);
+                ref_q1b_add(&a, mva, ada, da);
+                x87_fld1_mul_f32_add_f32_store_pop(&b, mva, ada, db);
+                if (memcmp(&a, &b, sizeof a) != 0 ||
+                    rd32(da) != rd32(db)) {
+                    printf("FAIL Q1b add state val 0x%08X\n", vals[k]);
+                    fails++;
+                }
+            }
+
+            /* Full stack: both paths take the same stack-fault branch and
+             * still leave the same visible state. */
+            {
+                CPU a, b;
+                cpu_x87_init(&a);
+                for (k = 0; k < 8; k++) fpush(&a, x87_from_f64((double)k + 1.0));
+                b = a;
+                wr32(mva, 0x3F800000u);
+                wr32(da, 0); wr32(db, 0);
+                ref_q1b_mul(&a, mva, da);
+                x87_fld1_mul_f32_store_pop(&b, mva, db);
+                if (memcmp(&a, &b, sizeof a) != 0) {
+                    printf("FAIL Q1b stack-overflow state\n");
+                    fails++;
+                }
+            }
+        }
+
+        /* Q5: the signed-fixup idiom is exactly a uint32-to-float conversion.
+         * Check the boundaries where cvtdq2pd/addsd/cvtpd2ps can go wrong
+         * (sign bit, 2^24 mantissa boundary, -1) plus a deterministic sweep. */
+        {
+            static const uint32_t bvals[] = {
+                0u, 1u, 2u, 3u, 0x00FFFFFFu, 0x01000000u, 0x01000001u,
+                0x7FFFFFFEu, 0x7FFFFFFFu, 0x80000000u, 0x80000001u,
+                0xFFFFFFFEu, 0xFFFFFFFFu
+            };
+            uint32_t x;
+            uint64_t n;
+            for (k = 0; k < sizeof(bvals) / sizeof(bvals[0]); k++) {
+                uint32_t a, b;
+                float fa = ref_q5_convert(bvals[k]);
+                float fb = (float)bvals[k];
+                memcpy(&a, &fa, 4); memcpy(&b, &fb, 4);
+                if (a != b) {
+                    printf("FAIL Q5 convert boundary 0x%08X\n", bvals[k]);
+                    fails++;
+                }
+            }
+            x = 0x12345678u;
+            for (n = 0; n < 1000000u; n++) {
+                uint32_t a, b;
+                float fa, fb;
+                x = x * 1664525u + 1013904223u;
+                fa = ref_q5_convert(x);
+                fb = (float)x;
+                memcpy(&a, &fa, 4); memcpy(&b, &fb, 4);
+                if (a != b) {
+                    printf("FAIL Q5 convert sweep 0x%08X\n", x);
+                    fails++;
+                    break;
+                }
+            }
         }
 
         unmap_low(buf, 4096);

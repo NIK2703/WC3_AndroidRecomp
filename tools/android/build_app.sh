@@ -394,6 +394,7 @@ configure=(
     -DWC3_W3L_COMPAT=ON -DWC3_W3L_PROFILE=rubattle -DWC3_W3L_LATENCY=100
     -DWC3_SELECTION=ON
     -DWC3_PATCH_PIPELINE=ON
+    -DWC3_STACK_FLAGS_PATCH=ON
     # Codegen optimizations adopted on 2026-11-21 by explicit user request.
     # -CMakeArgs, appended below, can still override any of them for A/B.
     -DWC3_OUTLINE_CLEAN_DRAIN=ON

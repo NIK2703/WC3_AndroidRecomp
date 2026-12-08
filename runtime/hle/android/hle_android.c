@@ -50,6 +50,10 @@
 #include "dyn_x86.h"
 #include "wc3_crash.h"
 #include "wc3_trace.h"
+#if WC3_WITH_X86AOT
+#include "a64_bridge.h"
+#include "guest_layout.h"
+#endif
 
 #if WC3_DEBUG && WC3_DEBUG_HLE
 #include "wc3_watch_state.h"
@@ -2532,8 +2536,12 @@ static void dyn_register_exec(uint32_t base, uint32_t size, uint32_t prot)
                 base, size, prot, (prot & 0x00F0u) != 0);
     }
 #endif
+#if !WC3_A64_EXCLUSIVE
+    /* The A64 product has no dynamic-x86 interpreter to notify.  An emitted
+     * page that actually runs x86 is a dispatch failure, not a registration. */
     if (base && size && (prot & 0x00F0u))
         wc3_dyn_x86_register(base, size);
+#endif
 }
 
 #if WC3_DEBUG && WC3_DEBUG_BATTLE_NET
@@ -2908,9 +2916,11 @@ static void h_virtual_free(CPU *c)
                 "[va-trace] VirtualFree ra=%08X addr=%08X size=%08X type=%08X\n",
                 guest_ok(c->esp, 4) ? rd32g(c->esp) : 0, addr, size, type);
 #endif
+#if !WC3_A64_EXCLUSIVE
     /* A released/decommitted range must stop being a dispatch fallback even if
      * the guest later reuses the same base for ordinary data. */
     wc3_dyn_x86_unregister(addr);
+#endif
 #if WC3_DEBUG
     if (g_va_trace || size >= 0x01000000u)
         fprintf(stderr, "[va] release req %08X+%X type=%08X ra=%08X\n",
@@ -2958,7 +2968,9 @@ static void h_virtual_protect(CPU *c)
 #endif
 
     if (addr && size && (prot & 0x00F0u) && va_live_covers(addr, size)) {
+#if !WC3_A64_EXCLUSIVE
         wc3_dyn_x86_register(addr, size);
+#endif
 #if WC3_DEBUG && WC3_DEBUG_BATTLE_NET
         fprintf(stderr, "[warden] VirtualProtect %08X+%08X prot=%08X\n",
                 addr, size, prot);
@@ -11839,6 +11851,20 @@ void hle_android_start(const char *exe_path, const char *cmdline)
 #endif
 #endif
     heap_init();
+#if WC3_WITH_X86AOT && defined(__aarch64__)
+    /* The generated A64 import sites load the host entry from the slot page.
+     * This boot path owns the fixed mappings rather than wc3_guest_memory_init,
+     * so it must map and publish the page before the first guest thread.  A
+     * failure is fatal: an emitted import must never run with a zero slot. */
+    if (!guest_map(GUEST_AOT_SLOT_BASE, GUEST_AOT_SLOT_SIZE)) {
+        fprintf(stderr, "[hle] cannot map the A64 host-entry slot\n");
+        abort();
+    }
+    if (wc3_a64_bridge_publish_entry() != 0) {
+        fprintf(stderr, "[hle] cannot publish the A64 host entry\n");
+        abort();
+    }
+#endif
 #if WC3_DEBUG && WC3_DEBUG_HLE
     hang_watch_start();
 #endif
