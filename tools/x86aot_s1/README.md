@@ -124,6 +124,14 @@ strong table, checks all nine VAs through `wc3_a64_dispatch_step`, and
 covers the high-byte-preserving getbyte return, `ret`, `ret 4`, the frame
 argument, and zero-extending loads. T1 on MARBLE: ok.
 
+Differential evidence: only three of those VAs have a lifted C body in the
+recovered corpus (`0x40C050`, `0x40C070`, `0x40C290`).
+`tests/a64_guest_war3_wide_diff.c` runs each C body and the product-prefixed
+A64 table on an identical guest image and compares all GPRs plus the object
+and stack bytes. It ignores EFLAGS on purpose: the C bodies use the flagless
+`inc32()`/`add32()` helpers, while the A64 emitter still models the x86 flag
+result. T1 on MARBLE: ok.
+
 The generated table is not a module loader and does not replace the
 Unit/ModuleDesc/cache ABI above. `runtime/boot/dispatch_boot.c` installs it
 through the weak `wc3_a64_slice_install()` and runs a registered VA before
