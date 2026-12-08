@@ -34,6 +34,22 @@
  * radians; the adjuster converts a degree delta when its flag is 1. */
 #define DT_CAMERA_AOA_OFFSET    0x00000174u
 #define DT_CAMERA_ROTATE_OFFSET 0x0000015Cu
+#define DT_CAMERA_DISTANCE_OFFSET 0x000000FCu
+/* SetCameraField ids in the native dispatch order: 0 is the distance, 2 the
+ * angle of attack, 5 the rotation.  The raw-float and angle properties use
+ * different accessors, so distance gets its own getter and setter. */
+#define DT_CAMERA_DISTANCE_FIELD_ID 0u
+#define DT_FN_CAMERA_DISTANCE_GET 0x6F057FD0u
+#define DT_FN_CAMERA_DISTANCE_SET 0x6F058190u
+/* Native zoom state: [camera+0x20] is the 0..5 preset index used by the wheel,
+ * and 0x6FD6A0CC mirrors it for the rest of the game.  The stock preset
+ * applicator 0x6F35EA80 reads the first four distance values from
+ * 0x6FA9F500 and the first four AoA values from 0x6FA9F4F0; the last two of
+ * each ladder are the immediates 1275/1200 and 332/335. */
+#define DT_CAMERA_ZOOM_INDEX_OFFSET 0x00000020u
+#define DT_CAMERA_ZOOM_LEVEL_GVA    0x6FD6A0CCu
+#define DT_CAMERA_LADDER_DISTANCE_GVA 0x6FA9F500u
+#define DT_CAMERA_LADDER_AOA_GVA      0x6FA9F4F0u
 #define DT_CAMERA_FIELD_READ_SIZE 0x18u
 /* A lost FIELD_CAMERA_END leaves the pair state active with no further
  * writes.  The backstop is deliberately much longer than a normal hold so a
@@ -47,6 +63,7 @@ typedef struct {
     uint8_t  baseline_valid;
     uint8_t  aoa_applied;
     uint8_t  rotate_applied;
+    uint8_t  distance_applied;
     uint32_t gesture_id;
     uint32_t ui;
     uint32_t camera;
@@ -64,6 +81,9 @@ typedef struct {
     float    deg_per_raw;      /* calibration from the baseline AoA */
     float    applied_aoa_raw;  /* last absolute value written */
     float    applied_rotate_raw;
+    float    applied_distance; /* last distance value written */
+    float    distance_offset;  /* live distance minus the curve at BEGIN */
+    Wc3CameraScrollLadder ladder; /* stock zoom curve read at BEGIN */
 } Wc3CameraScroll;
 
 static Wc3CameraScroll g_camera_scroll;
@@ -96,6 +116,7 @@ static uint32_t dt_camera_scroll_field_offset(uint32_t field_id)
 {
     if (field_id == DT_CAMERA_ROTATE_FIELD_ID) return DT_CAMERA_ROTATE_OFFSET;
     if (field_id == DT_CAMERA_AOA_FIELD_ID) return DT_CAMERA_AOA_OFFSET;
+    if (field_id == DT_CAMERA_DISTANCE_FIELD_ID) return DT_CAMERA_DISTANCE_OFFSET;
     return 0u;
 }
 
@@ -110,19 +131,33 @@ static int dt_camera_scroll_field_ready(uint32_t field)
            wc3_rd32g(field + 0x0Cu) != 0xFFFFFFFFu;
 }
 
-static int dt_camera_scroll_field_get(CPU *c, uint32_t field, float *out)
+static int dt_camera_scroll_field_get_fn(CPU *c, uint32_t field,
+                                          uint32_t getter, float *out)
 {
     if (!c || !out || !dt_camera_scroll_field_ready(field)) return 0;
     const uint32_t arg = dt_scratch_alloc();
     if (!arg) return 0;
     const uint32_t args[1] = { arg };
-    (void)dt_call_thiscall(c, field, DT_FN_CAMERA_FIELD_GET, 1, args);
+    (void)dt_call_thiscall(c, field, getter, 1, args);
     *out = dt_float(wc3_rd32g(arg));
     dt_scratch_free(arg);
     return isfinite(*out);
 }
 
-static int dt_camera_scroll_field_set(CPU *c, uint32_t field, float value)
+static int dt_camera_scroll_field_get(CPU *c, uint32_t field, float *out)
+{
+    return dt_camera_scroll_field_get_fn(c, field, DT_FN_CAMERA_FIELD_GET, out);
+}
+
+/* The distance property is a raw float; it uses its own getter. */
+static int dt_camera_scroll_distance_get(CPU *c, uint32_t field, float *out)
+{
+    return dt_camera_scroll_field_get_fn(c, field, DT_FN_CAMERA_DISTANCE_GET,
+                                         out);
+}
+
+static int dt_camera_scroll_field_set_fn(CPU *c, uint32_t field,
+                                          uint32_t setter, float value)
 {
     if (!c || !dt_camera_scroll_field_ready(field) || !isfinite(value))
         return 0;
@@ -130,9 +165,22 @@ static int dt_camera_scroll_field_set(CPU *c, uint32_t field, float value)
     if (!arg) return 0;
     wc3_wr32g(arg, dt_bits(value));
     const uint32_t args[1] = { arg };
-    (void)dt_call_thiscall(c, field, DT_FN_CAMERA_FIELD_SET, 1, args);
+    (void)dt_call_thiscall(c, field, setter, 1, args);
     dt_scratch_free(arg);
     return 1;
+}
+
+static int dt_camera_scroll_field_set(CPU *c, uint32_t field, float value)
+{
+    return dt_camera_scroll_field_set_fn(c, field, DT_FN_CAMERA_FIELD_SET,
+                                         value);
+}
+
+/* The distance property is a raw float; it has its own clamped setter. */
+static int dt_camera_scroll_distance_set(CPU *c, uint32_t field, float value)
+{
+    return dt_camera_scroll_field_set_fn(c, field, DT_FN_CAMERA_DISTANCE_SET,
+                                         value);
 }
 
 /* Stop a native transition on one camera field. */
@@ -191,6 +239,39 @@ static int dt_camera_scroll_field_set_duration(CPU *c, uint32_t camera,
     return 1;
 }
 
+/* Load the stock zoom curve from the guest image.  The native preset
+ * applicator 0x6F35EA80 reads four floats from each .rdata table and appends
+ * the two immediates compiled into its own body, so this reads the same six
+ * (AoA, distance) pairs the mouse wheel walks.  Returns the number of stock
+ * entries, or 0 when the tables are not readable or not plausible. */
+static int dt_camera_scroll_load_ladder(Wc3CameraScrollLadder *ladder)
+{
+    static const float tail_aoa[2] = { 332.0f, 335.0f };
+    static const float tail_distance[2] = { 1275.0f, 1200.0f };
+    if (!ladder) return 0;
+    if (!dt_guest_readable(DT_CAMERA_LADDER_DISTANCE_GVA, 16u) ||
+        !dt_guest_readable(DT_CAMERA_LADDER_AOA_GVA, 16u)) {
+        return 0;
+    }
+    memset(ladder, 0, sizeof *ladder);
+    for (int i = 0; i < 4; i++) {
+        ladder->point[i].distance = dt_float(
+            wc3_rd32g(DT_CAMERA_LADDER_DISTANCE_GVA + (uint32_t)i * 4u));
+        ladder->point[i].aoa_deg = dt_float(
+            wc3_rd32g(DT_CAMERA_LADDER_AOA_GVA + (uint32_t)i * 4u));
+    }
+    for (int i = 0; i < 2; i++) {
+        ladder->point[4 + i].aoa_deg = tail_aoa[i];
+        ladder->point[4 + i].distance = tail_distance[i];
+    }
+    ladder->count = 6;
+    if (!wc3_dt_camera_scroll_ladder_valid(ladder)) {
+        memset(ladder, 0, sizeof *ladder);
+        return 0;
+    }
+    return ladder->count;
+}
+
 /* Capture the two angle fields before the first centroid travel is applied.
  * The field getter reports the raw radians stored by the native camera, which
  * is also what the field setter consumes. */
@@ -199,18 +280,23 @@ static int dt_camera_scroll_capture(CPU *c, uint32_t camera, uint32_t ui)
     g_camera_scroll.baseline_valid = 0;
     g_camera_scroll.aoa_applied = 0;
     g_camera_scroll.rotate_applied = 0;
+    g_camera_scroll.distance_applied = 0;
+    g_camera_scroll.distance_offset = 0.0f;
+    g_camera_scroll.applied_distance = 0.0f;
+    memset(&g_camera_scroll.ladder, 0, sizeof g_camera_scroll.ladder);
     g_camera_scroll.camera = camera;
     g_camera_scroll.ui = ui;
     if (!camera) return 0;
 
     /* A release glide from the previous gesture may still be running.  Stop
      * it before sampling the live heading so the new gesture starts from the
-     * value the player actually sees.  Also cancel both fields explicitly:
-     * a native transition can exist without a glide record (for example a
-     * camera preset), and the absolute targets below must not race it. */
+     * value the player actually sees.  Also cancel the three fields
+     * explicitly: a native transition can exist without a glide record (for
+     * example a wheel zoom), and the absolute targets below must not race it. */
     dt_camera_scroll_cancel_glide(c, 0);
     dt_camera_scroll_cancel_field(c, camera, DT_CAMERA_AOA_FIELD_ID);
     dt_camera_scroll_cancel_field(c, camera, DT_CAMERA_ROTATE_FIELD_ID);
+    dt_camera_scroll_cancel_field(c, camera, DT_CAMERA_DISTANCE_FIELD_ID);
 
     float aoa = 0.0f;
     float rotate = 0.0f;
@@ -232,6 +318,30 @@ static int dt_camera_scroll_capture(CPU *c, uint32_t camera, uint32_t ui)
     g_camera_scroll.deg_per_raw =
         degree_field ? 1.0f : WC3_DT_CAMERA_SCROLL_DEG_PER_RAD;
     g_camera_scroll.baseline_valid = 1;
+
+    /* The wheel moves the AoA and the distance on one curve, so the tilt must
+     * drive both from the same drag travel: the distance is the curve
+     * evaluated at the tilted AoA, never an independent axis.  A map camera
+     * that set the two fields independently slides the whole curve by the
+     * constant captured here, which keeps the first pixel continuous instead
+     * of snapping the eye to the nearest stock value. */
+    if (dt_camera_scroll_load_ladder(&g_camera_scroll.ladder) > 0) {
+        float distance = 0.0f;
+        if (dt_camera_scroll_distance_get(
+                c, camera + DT_CAMERA_DISTANCE_OFFSET, &distance) &&
+            isfinite(distance) && distance > 0.0f) {
+            const float baseline_deg = aoa * g_camera_scroll.deg_per_raw;
+            g_camera_scroll.distance_offset = distance -
+                wc3_dt_camera_scroll_distance_for_aoa(
+                    &g_camera_scroll.ladder, baseline_deg);
+        } else {
+            /* No distance baseline: leave the field alone rather than
+             * snapping the eye to a stock endpoint. */
+            memset(&g_camera_scroll.ladder, 0, sizeof g_camera_scroll.ladder);
+        }
+        dt_trace("camera-scroll-ladder",
+                 dt_bits(g_camera_scroll.distance_offset), 0u);
+    }
     dt_trace("camera-scroll-baseline", dt_bits(aoa), dt_bits(rotate));
     dt_trace("camera-scroll-units", dt_bits(g_camera_scroll.deg_per_raw), 0u);
     return 1;
@@ -510,6 +620,46 @@ void dt_camera_scroll_apply(CPU *c, const DtContext *ctx,
                      dt_bits(target.aoa_raw));
         }
     }
+    /* The wheel zoom moves the distance field with the AoA.  Walk the same
+     * curve so lowering the tilt brings the eye to the ground and raising it
+     * pulls the eye back up; without this the camera only pivots in place.
+     * The distance is derived from the same target AoA the tilt just wrote, so
+     * the two fields stay one control: no independent distance axis, and the
+     * write granularity matches the tilt instead of stepping between presets. */
+    if (wc3_dt_camera_scroll_ladder_valid(&g_camera_scroll.ladder)) {
+        const float aoa_deg = target.aoa_raw * deg_per_raw;
+        const float distance = wc3_dt_camera_scroll_distance_for_aoa(
+            &g_camera_scroll.ladder, aoa_deg) + g_camera_scroll.distance_offset;
+        if (distance > 0.0f &&
+            (!g_camera_scroll.distance_applied ||
+             fabsf(distance - g_camera_scroll.applied_distance) > 1e-4f)) {
+            if (dt_camera_scroll_distance_set(
+                    c, camera + DT_CAMERA_DISTANCE_OFFSET, distance)) {
+                g_camera_scroll.distance_applied = 1;
+                g_camera_scroll.applied_distance = distance;
+                dt_trace("camera-scroll-zoom", dt_bits(aoa_deg),
+                         dt_bits(distance));
+            }
+        }
+        /* Keep the native zoom index on the nearest stock preset so the next
+         * wheel notch continues in the direction the player is looking
+         * instead of applying a stale level.  A shifted (custom) curve does
+         * not line up with the presets, so the index is left alone then. */
+        const int level = fabsf(g_camera_scroll.distance_offset) <= 0.5f
+            ? wc3_dt_camera_scroll_nearest_level(
+                  &g_camera_scroll.ladder, aoa_deg)
+            : -1;
+        if (level >= 0 &&
+            dt_guest_readable(camera + DT_CAMERA_ZOOM_INDEX_OFFSET, 4u) &&
+            wc3_rd32g(camera + DT_CAMERA_ZOOM_INDEX_OFFSET) != (uint32_t)level) {
+            wc3_wr32g(camera + DT_CAMERA_ZOOM_INDEX_OFFSET, (uint32_t)level);
+            if (dt_guest_readable(DT_CAMERA_ZOOM_LEVEL_GVA, 4u)) {
+                wc3_wr32g(DT_CAMERA_ZOOM_LEVEL_GVA, (uint32_t)level);
+            }
+            dt_trace("camera-scroll-zoom-level", (uint32_t)level, 0u);
+        }
+    }
+
     if (!g_camera_scroll.rotate_applied ||
         fabsf(target.rotate_raw - g_camera_scroll.applied_rotate_raw) > 1e-5f) {
         if (dt_camera_scroll_field_set(
