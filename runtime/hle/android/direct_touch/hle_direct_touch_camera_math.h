@@ -52,6 +52,90 @@ typedef struct {
     uint8_t aoa_clamped;
 } Wc3CameraScrollTarget;
 
+/* The stock camera keeps six zoom presets.  Each preset applies the distance
+ * field (SetCameraField id 0) and the angle-of-attack field (id 2) together,
+ * so every wheel step lowers or raises the eye instead of only pivoting it.
+ * The executor reads that (AoA, distance) curve from the guest image and the
+ * tilt gesture walks it continuously, which is the continuous form of the
+ * wheel.
+ *
+ * The curve is used shifted by a constant captured at BEGIN: the offset
+ * between the live distance and the curve at the live AoA.  For a stock
+ * camera the offset is zero and the gesture reproduces the wheel exactly; for
+ * a map camera that set AoA and distance independently the whole curve slides
+ * with it, so the distance still moves continuously with the tilt instead of
+ * snapping to the nearest stock value on the first pixel. */
+#define WC3_DT_CAMERA_SCROLL_LADDER_MAX 8
+
+typedef struct {
+    float aoa_deg;
+    float distance;
+} Wc3CameraScrollLadderPoint;
+
+typedef struct {
+    int count;
+    Wc3CameraScrollLadderPoint point[WC3_DT_CAMERA_SCROLL_LADDER_MAX];
+} Wc3CameraScrollLadder;
+
+static inline int wc3_dt_camera_scroll_ladder_valid(
+    const Wc3CameraScrollLadder *ladder)
+{
+    if (!ladder || ladder->count < 2 ||
+        ladder->count > WC3_DT_CAMERA_SCROLL_LADDER_MAX)
+        return 0;
+    for (int i = 0; i < ladder->count; i++) {
+        if (!isfinite(ladder->point[i].aoa_deg) ||
+            !isfinite(ladder->point[i].distance) ||
+            !(ladder->point[i].distance > 0.0f))
+            return 0;
+        if (i && !(ladder->point[i].aoa_deg > ladder->point[i - 1].aoa_deg))
+            return 0;
+    }
+    return 1;
+}
+
+/* Distance that pairs with the given AoA on the stock zoom curve.  Outside
+ * the curve the nearest endpoint is used; an unusable ladder returns 0 so
+ * the caller leaves the distance field untouched. */
+static inline float wc3_dt_camera_scroll_distance_for_aoa(
+    const Wc3CameraScrollLadder *ladder, float aoa_deg)
+{
+    if (!wc3_dt_camera_scroll_ladder_valid(ladder) || !isfinite(aoa_deg))
+        return 0.0f;
+    if (aoa_deg <= ladder->point[0].aoa_deg)
+        return ladder->point[0].distance;
+    for (int i = 1; i < ladder->count; i++) {
+        const float hi_deg = ladder->point[i].aoa_deg;
+        if (aoa_deg <= hi_deg) {
+            const float lo_deg = ladder->point[i - 1].aoa_deg;
+            const float t = (aoa_deg - lo_deg) / (hi_deg - lo_deg);
+            const float lo_distance = ladder->point[i - 1].distance;
+            return lo_distance + t * (ladder->point[i].distance - lo_distance);
+        }
+    }
+    return ladder->point[ladder->count - 1].distance;
+}
+
+/* Index of the stock zoom preset nearest the given AoA.  The gesture writes
+ * this back to the native zoom index so the next wheel notch continues in the
+ * direction the player is looking. */
+static inline int wc3_dt_camera_scroll_nearest_level(
+    const Wc3CameraScrollLadder *ladder, float aoa_deg)
+{
+    if (!wc3_dt_camera_scroll_ladder_valid(ladder) || !isfinite(aoa_deg))
+        return -1;
+    int best = 0;
+    float best_delta = fabsf(aoa_deg - ladder->point[0].aoa_deg);
+    for (int i = 1; i < ladder->count; i++) {
+        const float delta = fabsf(aoa_deg - ladder->point[i].aoa_deg);
+        if (delta < best_delta) {
+            best = i;
+            best_delta = delta;
+        }
+    }
+    return best;
+}
+
 /* Constant-speed release glide.  Use the short way around the circle so a
  * heading just past the 0/360 seam does not take the long route home. */
 static inline float wc3_dt_camera_scroll_return_duration(float current,

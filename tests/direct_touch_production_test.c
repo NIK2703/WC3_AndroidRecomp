@@ -180,6 +180,100 @@ static void test_camera_scroll_math(void)
                       100.0f / 180.0f, 1e-4f);
 }
 
+/* The six stock zoom presets: (AoA in degrees, camera distance).  The executor
+ * reads the same pairs from the guest image at BEGIN, so these synthetic
+ * values only check the pure interpolation. */
+static Wc3CameraScrollLadder stock_zoom_ladder(void)
+{
+    Wc3CameraScrollLadder ladder;
+    memset(&ladder, 0, sizeof ladder);
+    const float aoa[6] = { 304.0f, 312.0f, 320.0f, 328.0f, 332.0f, 335.0f };
+    const float distance[6] = {
+        1650.0f, 1500.0f, 1400.0f, 1300.0f, 1275.0f, 1200.0f
+    };
+    ladder.count = 6;
+    for (int i = 0; i < 6; i++) {
+        ladder.point[i].aoa_deg = aoa[i];
+        ladder.point[i].distance = distance[i];
+    }
+    return ladder;
+}
+
+static void test_camera_scroll_zoom_ladder(void)
+{
+    Wc3CameraScrollLadder ladder = stock_zoom_ladder();
+    assert(wc3_dt_camera_scroll_ladder_valid(&ladder));
+
+    /* The two ends are the stock far and near presets. */
+    expect_near_float("ladder far",
+                      wc3_dt_camera_scroll_distance_for_aoa(&ladder, 304.0f),
+                      1650.0f, 1e-3f);
+    expect_near_float("ladder near",
+                      wc3_dt_camera_scroll_distance_for_aoa(&ladder, 335.0f),
+                      1200.0f, 1e-3f);
+
+    /* Between presets the distance interpolates, so the eye descends as the
+     * tilt grows instead of only pivoting. */
+    expect_near_float("ladder mid segment",
+                      wc3_dt_camera_scroll_distance_for_aoa(&ladder, 308.0f),
+                      1575.0f, 1e-3f);
+    expect_near_float("ladder tail segment",
+                      wc3_dt_camera_scroll_distance_for_aoa(&ladder, 333.5f),
+                      1237.5f, 1e-3f);
+
+    /* Outside the curve the nearest endpoint holds, never extrapolates. */
+    expect_near_float("ladder below",
+                      wc3_dt_camera_scroll_distance_for_aoa(&ladder, 280.0f),
+                      1650.0f, 1e-3f);
+    expect_near_float("ladder above",
+                      wc3_dt_camera_scroll_distance_for_aoa(&ladder, 350.0f),
+                      1200.0f, 1e-3f);
+
+    /* The nearest preset keeps the wheel stepping the right way afterwards. */
+    assert(wc3_dt_camera_scroll_nearest_level(&ladder, 304.0f) == 0);
+    assert(wc3_dt_camera_scroll_nearest_level(&ladder, 307.0f) == 0);
+    assert(wc3_dt_camera_scroll_nearest_level(&ladder, 309.0f) == 1);
+    assert(wc3_dt_camera_scroll_nearest_level(&ladder, 333.0f) == 4);
+    assert(wc3_dt_camera_scroll_nearest_level(&ladder, 340.0f) == 5);
+
+    /* Distance is not an independent axis: it follows the tilt sample by
+     * sample, shrinking monotonically and without steps between presets. */
+    float previous = wc3_dt_camera_scroll_distance_for_aoa(&ladder, 304.0f);
+    for (int tenth = 3041; tenth <= 3350; tenth++) {
+        const float aoa = (float)tenth / 10.0f;
+        const float distance =
+            wc3_dt_camera_scroll_distance_for_aoa(&ladder, aoa);
+        assert(distance <= previous + 1e-6f);
+        assert(previous - distance <= 15.0f);
+        previous = distance;
+    }
+    expect_near_float("ladder continuous end", previous, 1200.0f, 1e-3f);
+
+    /* A custom camera slides the whole curve by a constant, so the pairing of
+     * tilt and distance keeps the same shape instead of snapping. */
+    expect_near_float("ladder shifted",
+                      wc3_dt_camera_scroll_distance_for_aoa(&ladder, 320.0f) +
+                          200.0f,
+                      1600.0f, 1e-3f);
+
+    /* Degenerate input disables distance control instead of misbehaving. */
+    Wc3CameraScrollLadder empty;
+    memset(&empty, 0, sizeof empty);
+    assert(!wc3_dt_camera_scroll_ladder_valid(&empty));
+    expect_near_float("ladder invalid",
+                      wc3_dt_camera_scroll_distance_for_aoa(&empty, 320.0f),
+                      0.0f, 1e-6f);
+    assert(wc3_dt_camera_scroll_nearest_level(&empty, 320.0f) == -1);
+
+    Wc3CameraScrollLadder unsorted = stock_zoom_ladder();
+    unsorted.point[2].aoa_deg = 300.0f;
+    assert(!wc3_dt_camera_scroll_ladder_valid(&unsorted));
+
+    Wc3CameraScrollLadder zero_distance = stock_zoom_ladder();
+    zero_distance.point[3].distance = 0.0f;
+    assert(!wc3_dt_camera_scroll_ladder_valid(&zero_distance));
+}
+
 /* Production dependencies that the host test replaces. */
 uint32_t wc3_hle_call_guest(CPU *c, uint32_t fn, int argc,
                             const uint32_t *args);
@@ -3090,6 +3184,7 @@ static void scenario_attack_marker_not_called_for_smart_ground(void)
 int main(void)
 {
     test_camera_scroll_math();
+    test_camera_scroll_zoom_ladder();
 
     const int init = dt_lifted_guest_init();
     if (init != 0) {
