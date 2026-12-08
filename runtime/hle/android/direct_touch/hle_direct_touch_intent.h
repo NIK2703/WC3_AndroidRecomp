@@ -453,21 +453,18 @@ static inline int wc3_dt_command_moved(float down_x, float down_y,
 }
 
 /*
- * Command-card hold branch.  The legacy overlay button tree
- * (element/button.c + core/long_press.c) resolves the gesture on release, in
- * this order:
+ * Command-card hold branch.  A press on a command button posts nothing on
+ * DOWN; the gesture is decided by the timer and the movement:
  *
- *   - travel first: a finger that crossed the tap slop is a drag/aim at any
- *     time, including after the deadline.  The commit click that selects the
- *     command is posted at the crossing and the release confirms the target;
- *   - then the hold: a finger that never left the button makes the deadline
- *     mean "hold", i.e. autocast (the native right click) when the button has
- *     a right entry, otherwise a plain tap;
- *   - otherwise a tap, i.e. one native left click on the button on release.
+ *   - the long-press deadline passed first: autocast (the native right click)
+ *     when the button has a right entry, otherwise a plain tap on release;
+ *   - the finger crossed the tap slop before the deadline: drag/aim, i.e. the
+ *     native left click that selects the command is posted at the crossing and
+ *     the release confirms the aimed target;
+ *   - neither: a tap, i.e. one native left click on the button on release.
  *
- * Movement wins over the deadline: the deadline is only the fallback for a
- * stationary finger, so a swipe that starts after the timer expired is still
- * a drag.
+ * The deadline wins over the movement: a finger that only starts moving after
+ * the timer expired never turns the gesture into a drag.
  */
 typedef enum {
     WC3_DT_COMMAND_HOLD_TAP = 0,
@@ -480,12 +477,11 @@ static inline Wc3DtCommandHold wc3_dt_command_hold(int moved,
                                                    uint64_t long_ms,
                                                    int has_right)
 {
-    if (moved) return WC3_DT_COMMAND_HOLD_DRAG;
     if (held_ms >= long_ms) {
         return has_right ? WC3_DT_COMMAND_HOLD_AUTOCAST
                          : WC3_DT_COMMAND_HOLD_TAP;
     }
-    return WC3_DT_COMMAND_HOLD_TAP;
+    return moved ? WC3_DT_COMMAND_HOLD_DRAG : WC3_DT_COMMAND_HOLD_TAP;
 }
 
 /*
