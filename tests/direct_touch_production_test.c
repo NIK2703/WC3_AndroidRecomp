@@ -60,6 +60,8 @@ uint32_t wc3_dt_test_tap_unit_order(CPU *c, uint32_t mode, uint32_t scratch,
 int wc3_dt_test_tap_unit_uses_native_fallback(uint32_t accepted);
 void wc3_dt_test_order_attack_point(CPU *c, uint32_t mode,
                                     uint32_t wx_bits, uint32_t wy_bits);
+uint32_t wc3_dt_test_point_order_flags(CPU *c, uint32_t mode,
+                                       uint32_t manager);
 int wc3_dt_test_attack_selection_allowed(CPU *c, uint32_t manager);
 int wc3_dt_test_execute_plan(
     CPU *c, uint32_t ui, uint32_t world, uint32_t manager, uint32_t mode,
@@ -2654,8 +2656,8 @@ static void scenario_unambiguous_high(void)
 /*
  * The attack executor has no synthetic A key and no deferred click.  It calls
  * the native point-order wrapper with exactly seven stack arguments.  Pin the
- * order id, world-point bits, point discriminator and zero flags here; the
- * wrapper's own body is not part of the curated fixture.
+ * order id, world-point bits, point discriminator and the prep flag bit here;
+ * the wrapper's own body is not part of the curated fixture.
  */
 static void scenario_attack_point_order(void)
 {
@@ -2692,12 +2694,70 @@ static void scenario_attack_point_order(void)
     CHECK(dt_lifted_point_order_args[5] == 6u,
           "attack_point_order a5=%08X, want point target 6",
           dt_lifted_point_order_args[5]);
-    CHECK(dt_lifted_point_order_args[6] == 0u,
-          "attack_point_order flags=%08X, want 0",
+    CHECK(dt_lifted_point_order_args[6] == 0x1u,
+          "attack_point_order flags=%08X, want prep bit 1",
           dt_lifted_point_order_args[6]);
     CHECK(dt_lifted_unknown_calls == 0,
           "attack_point_order unknown dispatch %08X",
           dt_lifted_unknown_target);
+}
+
+/*
+ * The direct attack call must carry the native point-order modifier word.
+ * The native ground path sets bit 3 whenever the selection holds more than one
+ * unit and the primary is not special, and adds bit 4 when the mode's
+ * formation setting is on.  Bit 0 follows 0x6F0731A0(0) and bit 2 follows
+ * 0x6F3B03C0(mode).  Dropping bit 3/bit 4 is what turns one group point order
+ * into independent per-unit orders.
+ */
+static void scenario_attack_point_group_flags(void)
+{
+    dt_lifted_guest_reset();
+    const uint32_t manager = dt_lifted_alloc(0x100u, 4u);
+    const uint32_t player = dt_lifted_alloc(0x100u, 4u);
+    const uint32_t selection = dt_lifted_alloc(0x300u, 4u);
+    const uint32_t unit = dt_lifted_alloc(0x100u, 4u);
+    if (!manager || !player || !selection || !unit) {
+        failf("attack_point_group_flags allocation failed");
+        return;
+    }
+
+    const uint32_t mode = 0x1234ABCDu;
+    wr32(manager + 0x28u, 0u);
+    wr32(player + 0x34u, selection);
+    wr32(selection + 0x1F8u, 2u);
+    dt_lifted_player_object = player;
+    dt_lifted_selection_count = 2u;
+    dt_lifted_selection_primary = unit;
+
+    CPU c;
+    dt_lifted_cpu_init(&c);
+
+    uint32_t flags = wc3_dt_test_point_order_flags(&c, mode, manager);
+    CHECK(flags == 0x9u,
+          "point_order_flags group=%08X, want prep|group 00000009", flags);
+
+    dt_lifted_group_mode = 1u;
+    flags = wc3_dt_test_point_order_flags(&c, mode, manager);
+    CHECK(flags == 0x19u,
+          "point_order_flags formation=%08X, want 00000019", flags);
+    dt_lifted_group_mode = 0u;
+
+    dt_lifted_primary_special = 1u;
+    flags = wc3_dt_test_point_order_flags(&c, mode, manager);
+    CHECK(flags == 0x1u,
+          "point_order_flags special primary=%08X, want 00000001", flags);
+    dt_lifted_primary_special = 0u;
+
+    dt_lifted_selection_count = 1u;
+    flags = wc3_dt_test_point_order_flags(&c, mode, manager);
+    CHECK(flags == 0x1u,
+          "point_order_flags single unit=%08X, want 00000001", flags);
+
+    dt_lifted_order_mode_flag = 1u;
+    flags = wc3_dt_test_point_order_flags(&c, mode, manager);
+    CHECK(flags == 0x5u,
+          "point_order_flags mode flag=%08X, want 00000005", flags);
 }
 
 /*
@@ -3041,6 +3101,7 @@ int main(void)
     scenario_transport_reject();
     scenario_descriptor_accept();
     scenario_attack_point_order();
+    scenario_attack_point_group_flags();
     scenario_attack_selection_guard();
     scenario_tap_tree_right_pick_fallback();
     scenario_tap_terrain_right_pick_terrain();

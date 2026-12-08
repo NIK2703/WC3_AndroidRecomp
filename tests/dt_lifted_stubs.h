@@ -282,6 +282,11 @@ extern uint32_t dt_lifted_player_object;
 extern uint32_t dt_lifted_selection_count;
 extern uint32_t dt_lifted_selection_primary;
 extern uint32_t dt_lifted_unit_controllable;
+/* Point-order flag word inputs: the primary's special-unit predicate, the
+ * mode's group-formation setting and the mode's second modifier. */
+extern uint32_t dt_lifted_primary_special;
+extern uint32_t dt_lifted_group_mode;
+extern uint32_t dt_lifted_order_mode_flag;
 extern uint32_t dt_lifted_last_order;
 extern uint32_t dt_lifted_last_player;
 extern uint32_t dt_lifted_last_source;
