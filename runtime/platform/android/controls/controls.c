@@ -1258,7 +1258,7 @@ static void direct_touch_configure(int width, int height,
      * authored default is 120 ms), and the hold plays gestureLongPressHaptic.
      * A missing profile (host-only tests) keeps the same defaults. */
     float drag_threshold = 11.0f;
-    int long_press_ms = 120;
+    int long_press_ms = WC3_DT_LONG_PRESS_DEFAULT_MS;
     int haptic_effect = 3;
     if (profile) {
         if (profile->drag_threshold_px > 0)
@@ -1271,6 +1271,11 @@ static void direct_touch_configure(int width, int height,
     WC3_CTRL_LOG("dt configure size=%dx%d drag=%.1f long_press_ms=%d "
                  "haptic=%d",
                  width, height, drag_threshold, long_press_ms, haptic_effect);
+    /* Publish the same deadline to the guest-side command-card gesture: a
+     * long tap on a command button toggles autocast at the configured timer,
+     * not at a private constant.  The value lives in the shared IPC module so
+     * neither layer depends on the other's headers. */
+    wc3_direct_touch_set_long_press_ms(long_press_ms);
     wc3_direct_touch_init(&g_direct_touch, (float)width, (float)height,
                           drag_threshold, long_press_ms,
                           g_direct_touch_sink, g_direct_touch_user);

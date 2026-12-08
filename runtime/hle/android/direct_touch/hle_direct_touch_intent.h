@@ -453,11 +453,44 @@ static inline int wc3_dt_command_moved(float down_x, float down_y,
 }
 
 /*
- * Command-card release.  The DOWN click selects the command and, for a
- * targeted/area command, enters the game's target mode; the drag only moves
- * the cursor.  `targeted` is the live target mode at release.  The release
- * confirms the target only when the drag ended over the field.  A tap, an
- * unarmed command, or a release outside the field posts no field click.
+ * Command-card hold branch.  A press on a command button posts nothing on
+ * DOWN; the gesture is decided by the timer and the movement:
+ *
+ *   - the long-press deadline passed first: autocast (the native right click)
+ *     when the button has a right entry, otherwise a plain tap on release;
+ *   - the finger crossed the tap slop before the deadline: drag/aim, i.e. the
+ *     native left click that selects the command is posted at the crossing and
+ *     the release confirms the aimed target;
+ *   - neither: a tap, i.e. one native left click on the button on release.
+ *
+ * The deadline wins over the movement: a finger that only starts moving after
+ * the timer expired never turns the gesture into a drag.
+ */
+typedef enum {
+    WC3_DT_COMMAND_HOLD_TAP = 0,
+    WC3_DT_COMMAND_HOLD_AUTOCAST,
+    WC3_DT_COMMAND_HOLD_DRAG
+} Wc3DtCommandHold;
+
+static inline Wc3DtCommandHold wc3_dt_command_hold(int moved,
+                                                   uint64_t held_ms,
+                                                   uint64_t long_ms,
+                                                   int has_right)
+{
+    if (held_ms >= long_ms) {
+        return has_right ? WC3_DT_COMMAND_HOLD_AUTOCAST
+                         : WC3_DT_COMMAND_HOLD_TAP;
+    }
+    return moved ? WC3_DT_COMMAND_HOLD_DRAG : WC3_DT_COMMAND_HOLD_TAP;
+}
+
+/*
+ * Command-card release.  The drag commit (the crossing of the tap slop) posts
+ * the left click that selects the command and, for a targeted/area command,
+ * enters the game's target mode; the drag only moves the cursor afterwards.
+ * `targeted` is the live target mode at release.  The release confirms the
+ * target only when the drag ended over the field.  A tap, an unarmed command,
+ * or a release outside the field posts no field click.
  */
 typedef enum {
     WC3_DT_COMMAND_NONE = 0,

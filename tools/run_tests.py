@@ -3832,6 +3832,73 @@ def test_direct_touch_inventory() -> int:
     return run([str(exe)])
 
 
+def test_direct_touch_command() -> int:
+    """T0: command-card press, long-press autocast, drag commit and cancel.
+
+    The unit is compiled alone with a guest word map and recording stubs, so
+    the branch order (nothing on DOWN, one tap click on release, one autocast
+    right click at the configured deadline, one commit click at the slop and
+    one confirm click on a field release) is executable without a guest image
+    or a device.
+    """
+    cc = gcc()
+    if not cc:
+        print("direct_touch_command: unavailable (no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    test_src = (ROOT / "tests" / "direct_touch_command_test.c").read_text(
+        encoding="utf-8", errors="replace")
+    for token in ("test_tap_posts_on_release(",
+                  "test_long_press_toggles_autocast(",
+                  "test_long_without_right_entry_taps_after_move(",
+                  "test_move_after_deadline_is_not_drag(",
+                  "test_drag_commits_once_and_confirms(",
+                  "test_drag_release_on_hud_cancels(",
+                  "test_recycled_id_forgets_without_click(",
+                  "test_second_finger_is_swallowed(",
+                  "test_rebuilt_page_never_clicks(",
+                  "dt_command_pointer(", "dt_command_gesture_tick(",
+                  "wc3_direct_touch_set_long_press_ms("):
+        if token not in test_src:
+            print(f"direct_touch_command: test lost {token}",
+                  file=sys.stderr)
+            return 1
+    sources = [
+        str(ROOT / "runtime" / "ipc" / "direct_touch_event.c"),
+        str(ROOT / "runtime" / "hle" / "android" / "direct_touch"
+            / "hle_direct_touch_command.c"),
+        str(ROOT / "tests" / "direct_touch_command_test.c"),
+    ]
+    exe = BUILD / "direct_touch_command_test.exe"
+    rc = run([
+        cc,
+        "-std=gnu11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-DWC3_DEBUG=0",
+        "-I" + str(ROOT / "runtime" / "cpu"),
+        "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "hle" / "android"),
+        "-I" + str(ROOT / "runtime" / "hle" / "android" / "direct_touch"),
+        "-I" + str(ROOT / "runtime" / "ipc"),
+        "-I" + str(ROOT / "runtime" / "diag"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "platform" / "android"),
+        "-I" + str(ROOT / "tests" / "host_shims"),
+        "-I" + str(BUILD),
+        "-include", str(ROOT / "tests" / "host_shims" / "open_memstream.h"),
+        *sources,
+        "-lm",
+        "-o",
+        str(exe),
+    ])
+    if rc != 0:
+        return rc
+    return run([str(exe)])
+
+
 def test_direct_touch_lifted() -> int:
     """T0: execute the curated lifted native bodies on a fixed guest arena."""
     cc = gcc()
@@ -6014,6 +6081,7 @@ TESTS = {
     "direct_touch": test_direct_touch,
     "direct_touch_minimap": test_direct_touch_minimap,
     "direct_touch_inventory": test_direct_touch_inventory,
+    "direct_touch_command": test_direct_touch_command,
     "direct_touch_lifted": test_direct_touch_lifted,
     "direct_touch_production": test_direct_touch_production,
     "direct_touch_live_empty_burrow": test_direct_touch_live_empty_burrow,
