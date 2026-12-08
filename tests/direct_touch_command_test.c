@@ -450,10 +450,9 @@ static void test_tap_slop_stays_tap(void)
     CHECK(near(nth_kind('L', 0)->y, BTN_CY));
 }
 
-/* The deadline alone posts nothing: the hold action is resolved on release,
- * like the legacy overlay button that defers its long press while it also has
- * a swipe.  The release then posts the autocast right click on the centre. */
-static void test_hold_posts_autocast_on_release(void)
+/* The deadline posts the autocast right click while the finger is down; the
+ * release then posts nothing. */
+static void test_long_press_toggles_autocast(void)
 {
     const int right[DT_TEST_BUTTONS] = {1, 1};
     reset_world();
@@ -465,18 +464,18 @@ static void test_hold_posts_autocast_on_release(void)
     CHECK(count_kind('R') == 0);
     usleep(80 * 1000);
     dt_command_gesture_tick(NULL, 1000, 1000);
-    CHECK(count_kind('R') == 0); /* the tick never posts a click */
+    CHECK(count_kind('R') == 1);
     CHECK(count_kind('L') == 0);
+    CHECK(near(nth_kind('R', 0)->x, BTN_CX(0)));
+    CHECK(near(nth_kind('R', 0)->y, BTN_CY));
     CHECK(dt_command_pointer(NULL, ev_up(1, BTN_CX(0), BTN_CY), 1000, 1000));
     CHECK(count_kind('L') == 0);
     CHECK(count_kind('R') == 1);
-    CHECK(near(nth_kind('R', 0)->x, BTN_CX(0)));
-    CHECK(near(nth_kind('R', 0)->y, BTN_CY));
 }
 
-/* A button with no right entry cannot toggle autocast: the hold resolves to
- * the tap on release. */
-static void test_hold_without_right_entry_is_tap(void)
+/* A button with no right entry cannot toggle autocast: the deadline passes
+ * and the release is still the tap. */
+static void test_long_without_right_entry_is_tap(void)
 {
     const int right[DT_TEST_BUTTONS] = {0, 1};
     reset_world();
@@ -493,11 +492,10 @@ static void test_hold_without_right_entry_is_tap(void)
     CHECK(near(nth_kind('L', 0)->x, BTN_CX(0)));
 }
 
-/* Travel wins over the deadline.  A finger that holds past the deadline and
- * then moves is a drag: the legacy button that also has a swipe lets the
- * swipe start after the long-press deadline.  Without a right entry the hold
- * has no action, but the travel still commits the command. */
-static void test_hold_without_right_entry_travels_as_drag(void)
+/* A long press on a button without a right entry is a tap even if the finger
+ * travelled after the deadline: the timer wins, and the click still lands on
+ * the button centre, not on the release point. */
+static void test_long_without_right_entry_taps_after_move(void)
 {
     const int right[DT_TEST_BUTTONS] = {0, 1};
     reset_world();
@@ -507,18 +505,11 @@ static void test_hold_without_right_entry_travels_as_drag(void)
 
     CHECK(dt_command_pointer(NULL, ev_down(1, BTN_CX(0), BTN_CY), 1000, 1000));
     usleep(80 * 1000);
-    dt_command_gesture_tick(NULL, 1000, 1000);
-    CHECK(dt_command_pointer(NULL, ev_move(1, 0.50f, 0.40f), 1000, 1000));
-    CHECK(count_kind('L') == 1); /* the commit click is on the centre */
+    CHECK(dt_command_pointer(NULL, ev_up(1, 0.50f, 0.40f), 1000, 1000));
+    CHECK(count_kind('L') == 1);
     CHECK(count_kind('R') == 0);
     CHECK(near(nth_kind('L', 0)->x, BTN_CX(0)));
     CHECK(near(nth_kind('L', 0)->y, BTN_CY));
-
-    enter_target_mode();
-    CHECK(dt_command_pointer(NULL, ev_up(1, 0.50f, 0.40f), 1000, 1000));
-    CHECK(count_kind('L') == 2);
-    CHECK(near(nth_kind('L', 1)->x, 0.50f));
-    CHECK(count_kind('R') == 0);
 }
 
 /* The gesture is timed by the touch event, not by the pump clock.  A slow
@@ -551,9 +542,9 @@ static void test_swipe_before_deadline_survives_slow_pump(void)
     CHECK(count_kind('R') == 0);
 }
 
-/* A MOVE whose own stamp is past the deadline is still a drag: movement wins
- * at any time, so a slow hold followed by a swipe commits the command. */
-static void test_move_stamped_after_deadline_commits(void)
+/* The other side of the same rule: a MOVE whose own stamp is past the
+ * deadline takes the long branch even when the pump runs it immediately. */
+static void test_move_stamped_after_deadline_is_autocast(void)
 {
     const int right[DT_TEST_BUTTONS] = {1, 1};
     reset_world();
@@ -566,22 +557,20 @@ static void test_move_stamped_after_deadline_commits(void)
                              1000, 1000));
     CHECK(dt_command_pointer(NULL, ev_move_at(1, 0.50f, 0.40f, t0 + 60),
                              1000, 1000));
-    CHECK(count_kind('L') == 1);
-    CHECK(count_kind('R') == 0);
-    CHECK(near(nth_kind('L', 0)->x, BTN_CX(0)));
+    CHECK(count_kind('R') == 1);
+    CHECK(count_kind('L') == 0);
+    CHECK(near(nth_kind('R', 0)->x, BTN_CX(0)));
 
-    enter_target_mode();
+    /* The finger is locked to the long branch: the release posts nothing. */
     CHECK(dt_command_pointer(NULL, ev_up_at(1, 0.50f, 0.40f, t0 + 90),
                              1000, 1000));
-    CHECK(count_kind('L') == 2);
-    CHECK(near(nth_kind('L', 1)->x, 0.50f));
-    CHECK(count_kind('R') == 0);
+    CHECK(count_kind('L') == 0);
+    CHECK(count_kind('R') == 1);
 }
 
-/* The reported case: hold past the deadline, then swipe to the field.  The
- * deadline must not turn the release into an autocast; travel wins and the
- * release confirms the aimed point. */
-static void test_hold_then_drag_wins_over_autocast(void)
+/* A finger that only starts moving after the timer expired is not a drag: the
+ * long branch wins and the release posts nothing else. */
+static void test_move_after_deadline_is_not_drag(void)
 {
     const int right[DT_TEST_BUTTONS] = {1, 1};
     reset_world();
@@ -591,46 +580,17 @@ static void test_hold_then_drag_wins_over_autocast(void)
 
     CHECK(dt_command_pointer(NULL, ev_down(1, BTN_CX(0), BTN_CY), 1000, 1000));
     usleep(80 * 1000);
-    dt_command_gesture_tick(NULL, 1000, 1000);
-    CHECK(count_kind('R') == 0);
     CHECK(dt_command_pointer(NULL, ev_move(1, 0.50f, 0.40f), 1000, 1000));
-    CHECK(count_kind('L') == 1);
-    CHECK(count_kind('R') == 0);
-    enter_target_mode();
+    CHECK(count_kind('R') == 1);
+    CHECK(count_kind('L') == 0);
     CHECK(dt_command_pointer(NULL, ev_up(1, 0.50f, 0.40f), 1000, 1000));
-    CHECK(count_kind('L') == 2);
-    CHECK(count_kind('R') == 0);
+    CHECK(count_kind('L') == 0);
+    CHECK(count_kind('R') == 1);
 }
 
-/* Android can coalesce a fast swipe into DOWN+UP with no MOVE in between.
- * The release re-evaluates the travel (legacy element_button_up does the
- * same), so the command commits and the same release confirms the target. */
-static void test_coalesced_swipe_up_commits(void)
-{
-    const int right[DT_TEST_BUTTONS] = {1, 1};
-    reset_world();
-    set_card(right);
-    wc3_direct_touch_set_long_press_ms(TEST_LONG_MS);
-    clear_log();
-
-    CHECK(dt_command_pointer(NULL, ev_down(1, BTN_CX(0), BTN_CY), 1000, 1000));
-    CHECK(g_log_n == 0);
-    /* The commit click is posted by the same release; the game can only enter
-     * target mode on its own update, so the confirmation is queued. */
-    CHECK(dt_command_pointer(NULL, ev_up(1, 0.50f, 0.40f), 1000, 1000));
-    CHECK(count_kind('L') == 1);
-    CHECK(near(nth_kind('L', 0)->x, BTN_CX(0)));
-    CHECK(count_kind('R') == 0);
-    enter_target_mode();
-    dt_command_gesture_tick(NULL, 1000, 1000);
-    CHECK(count_kind('L') == 2);
-    CHECK(near(nth_kind('L', 1)->x, 0.50f));
-    CHECK(count_kind('R') == 0);
-}
-
-/* The release decides from its own stamp, so no tick is needed: a hold that
- * ends after the deadline posts the autocast on UP. */
-static void test_hold_release_without_tick_is_autocast(void)
+/* A release before the deadline but with the pump tick late runs the same
+ * autocast branch on UP. */
+static void test_late_pump_deadline_on_release(void)
 {
     const int right[DT_TEST_BUTTONS] = {1, 1};
     reset_world();
@@ -813,14 +773,13 @@ int main(void)
 {
     test_tap_posts_on_release();
     test_tap_slop_stays_tap();
-    test_hold_posts_autocast_on_release();
-    test_hold_without_right_entry_is_tap();
-    test_hold_without_right_entry_travels_as_drag();
+    test_long_press_toggles_autocast();
+    test_long_without_right_entry_is_tap();
+    test_long_without_right_entry_taps_after_move();
     test_swipe_before_deadline_survives_slow_pump();
-    test_move_stamped_after_deadline_commits();
-    test_hold_then_drag_wins_over_autocast();
-    test_coalesced_swipe_up_commits();
-    test_hold_release_without_tick_is_autocast();
+    test_move_stamped_after_deadline_is_autocast();
+    test_move_after_deadline_is_not_drag();
+    test_late_pump_deadline_on_release();
     test_drag_commits_once_and_confirms();
     test_drag_release_on_hud_cancels();
     test_drag_hud_release_queues_cancel();

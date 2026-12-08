@@ -2556,17 +2556,17 @@ static void test_beacon_release_resolution(void)
 
 static void test_command_release_resolution(void)
 {
-    /* A press posts nothing on DOWN.  The legacy button order decides the
-     * release: travel first, then the hold, then the tap.  Movement wins over
-     * the deadline; a button without a right entry falls back to the tap. */
+    /* A press posts nothing on DOWN: the timer and the moved distance decide
+     * between autocast, aim and tap.  The deadline wins over movement; a
+     * button without a right entry falls back to the tap. */
     assert(wc3_dt_command_hold(0, 0, 120, 1) == WC3_DT_COMMAND_HOLD_TAP);
     assert(wc3_dt_command_hold(0, 100, 120, 1) == WC3_DT_COMMAND_HOLD_TAP);
     assert(wc3_dt_command_hold(1, 100, 120, 1) == WC3_DT_COMMAND_HOLD_DRAG);
     assert(wc3_dt_command_hold(0, 120, 120, 1) == WC3_DT_COMMAND_HOLD_AUTOCAST);
-    assert(wc3_dt_command_hold(1, 120, 120, 1) == WC3_DT_COMMAND_HOLD_DRAG);
+    assert(wc3_dt_command_hold(1, 120, 120, 1) == WC3_DT_COMMAND_HOLD_AUTOCAST);
     assert(wc3_dt_command_hold(0, 500, 120, 1) == WC3_DT_COMMAND_HOLD_AUTOCAST);
     assert(wc3_dt_command_hold(0, 500, 120, 0) == WC3_DT_COMMAND_HOLD_TAP);
-    assert(wc3_dt_command_hold(1, 500, 120, 0) == WC3_DT_COMMAND_HOLD_DRAG);
+    assert(wc3_dt_command_hold(1, 500, 120, 0) == WC3_DT_COMMAND_HOLD_TAP);
     assert(wc3_dt_command_hold(1, 119, 120, 0) == WC3_DT_COMMAND_HOLD_DRAG);
 
     /* The drag commit posted the selecting click.  Only a drag from a
