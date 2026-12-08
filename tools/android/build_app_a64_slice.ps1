@@ -39,6 +39,10 @@
 # PowerShell arrays: pass one comma-separated argument, not repeated switches.
 # -EmitArg is forwarded through gen_a64_slice.py to slice_table.py, which
 # records the accepted list in the manifest as emit_args.
+# -SymbolPrefix renames the generated L_XXXXXXXX symbols (default wc3_a64_) so
+# the product corpus keeps its canonical C names and the bridge table can
+# dispatch the same guest VAs to the prefixed A64 bodies.  Pass an empty string
+# only for a standalone slice test that links without the corpus.
 # ExtraCMakeArgs is split on whitespace by build_app.ps1, so it must not carry
 # values with spaces.
 
@@ -66,6 +70,8 @@ param(
     [string[]]$Asmflag = @(),
     # Extra x86aot_s1emit flags, e.g. -EmitArg --elide-unused-frame.
     [string[]]$EmitArg = @(),
+    # Product default: keep the C corpus names and dispatch to prefixed A64.
+    [string]$SymbolPrefix = 'wc3_a64_',
     [string]$ExtraCMakeArgs = '',
     [hashtable]$BuildParameters = @{},
     [switch]$GenerateOnly,
@@ -145,6 +151,20 @@ foreach ($flag in $Asmflag) {
 }
 foreach ($arg in $EmitArg) {
     $helperArgs += "--emit-arg=$arg"
+}
+if ($SymbolPrefix) {
+    $nm = Join-Path $compilerDir 'llvm-nm.exe'
+    $objcopy = Join-Path $compilerDir 'llvm-objcopy.exe'
+    foreach ($tool in @($nm, $objcopy)) {
+        if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) {
+            throw "missing LLVM tool: $tool"
+        }
+    }
+    $helperArgs += @(
+        '--symbol-prefix', $SymbolPrefix,
+        '--nm', $nm,
+        '--objcopy', $objcopy
+    )
 }
 
 $object = Join-Path $OutDir "$Name.o"

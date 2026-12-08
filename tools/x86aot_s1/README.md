@@ -131,6 +131,12 @@ definitions through the existing `-CMakeArgs`. It does not modify
 `build_app.ps1`; `-GenerateOnly` stops after the objects and `-DryRun` prints
 the commands. `-EmitArg` forwards one emitter flag, for example
 `--elide-unused-frame`, through the helper and into the manifest.
+The product corpus already defines every guest VA as a strong C function, so
+the wrapper passes `--symbol-prefix wc3_a64_` by default: the helper renames
+every `L_XXXXXXXX` in both generated objects, and the table dispatches those
+bodies while the C corpus keeps its canonical names for direct calls. Pass
+`-SymbolPrefix ''` only for a standalone slice test that links without the
+corpus.
 `cmake/Wc3X86Aot.cmake` consumes
 `-DWC3_A64_SLICE_OBJECTS=<obj1>;<obj2>` and links the two objects directly
 into `wc3gameactivity` (or `wc3_headless` when that target exists); without
@@ -140,11 +146,14 @@ name to ccache, because the MSYS2 ccache rejects an absolute Windows compiler
 path. The T1 path assembles the same files manually.
 
 The hook and the wrapper were checked with the real NDK 29.0.14206865
-(minSdk 26): the helper produced two `elf64-littleaarch64` objects with
-`L_0040C050`, `L_0040C240` and `wc3_a64_slice_install`; an NDK CMake
-configure and link produced `libwc3gameactivity.so` with the same symbols,
-and the NDK-built objects ran the generated table on MARBLE. A configure
-with `WC3_WITH_X86AOT=OFF` or a missing object failed closed.
+(minSdk 26): the helper produced two `elf64-littleaarch64` objects. The
+standalone T1 link keeps `L_0040C050`, `L_0040C240` and
+`wc3_a64_slice_install`, and the NDK-built objects ran the generated table on
+MARBLE. The product path prefixes the two guest bodies as
+`wc3_a64_L_0040C050` / `wc3_a64_L_0040C240`: the relifted corpus already
+defines the canonical names, so an unprefixed product link fails with
+`duplicate symbol: L_0040C050`. A configure with `WC3_WITH_X86AOT=OFF` or a
+missing object fails closed.
 
 Two integration rules follow from the weak/strong pair. Link the generated
 table object directly into the product target: a lazy static-library member

@@ -31,12 +31,22 @@ with ``-`` (argparse would otherwise treat it as an option).
 The script writes ``<out-dir>/<name>_slice.cmake`` with
 ``WC3_A64_SLICE_OBJECTS``.  Pass that variable with ``-D`` or load the file as
 an initial cache (``-C``); ``cmake/Wc3X86Aot.cmake`` attaches the objects.
+
+The product corpus already defines every guest VA as a C function, so the A64
+closure must not use the same global symbol names.  ``--symbol-prefix`` renames
+every ``L_XXXXXXXX`` defined by the A64 object and the matching references in
+the generated table through ``llvm-objcopy --redefine-syms``.  The C corpus
+keeps its canonical names for direct calls, while the bridge table dispatches
+the same VAs to the prefixed A64 bodies.  Tests that link the slice without a
+corpus keep the unprefixed names and omit this option.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -74,6 +84,97 @@ def absolute(path: Path) -> Path:
     return path.expanduser().resolve()
 
 
+def tool_path(explicit: str, name: str) -> str:
+    if explicit:
+        path = Path(explicit)
+        if not path.is_file():
+            fail(f"{name} not found: {path}")
+        return str(path)
+    found = shutil.which(name)
+    if not found:
+        fail(f"{name} not found on PATH; pass its path explicitly")
+    return found
+
+
+def prefix_slice_symbols(assembly_obj: Path, table_obj: Path, prefix: str,
+                         nm_exe: str, objcopy_exe: str) -> int:
+    """Rename L_XXXXXXXX definitions and references in both slice objects.
+
+    The table object holds undefined references to the same names, so both
+    objects must receive the same redefine map.  Only the generated guest
+    entry symbols are touched; install/dispatch API names stay canonical.
+    """
+    result = subprocess.run(
+        [nm_exe, "-g", "--defined-only", str(assembly_obj)],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        fail(f"llvm-nm failed: {result.stderr.strip()}")
+    symbols: list[str] = []
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if fields and re.fullmatch(r"L_[0-9A-Fa-f]{8}", fields[-1]):
+            symbols.append(fields[-1])
+    if not symbols:
+        fail("--symbol-prefix found no L_XXXXXXXX definitions in the slice")
+    symbols = sorted(set(symbols))
+
+    # The table must only point at bodies emitted in this object.  A missing
+    # definition would otherwise silently resolve to the C corpus and the
+    # bridge would call it with the A64 working-register contract.
+    undefined = subprocess.run(
+        [nm_exe, "-u", str(table_obj)],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if undefined.returncode != 0:
+        fail(f"llvm-nm failed on the table object: {undefined.stderr.strip()}")
+    missing = []
+    for line in undefined.stdout.splitlines():
+        fields = line.split()
+        if fields and re.fullmatch(r"L_[0-9A-Fa-f]{8}", fields[-1]):
+            if fields[-1] not in symbols:
+                missing.append(fields[-1])
+    if missing:
+        fail("slice table references A64 symbols that were not emitted: "
+             + ", ".join(sorted(set(missing))))
+
+    out_dir = assembly_obj.parent
+    symbol_map = out_dir / f"{assembly_obj.stem}_symbols.map"
+    symbol_map.write_text(
+        "".join(f"{symbol} {prefix}{symbol}\n" for symbol in symbols),
+        encoding="ascii",
+    )
+    for obj in (assembly_obj, table_obj):
+        temporary = obj.with_name(obj.name + ".prefixed")
+        run(
+            [objcopy_exe, f"--redefine-syms={symbol_map}",
+             str(obj), str(temporary)],
+            f"rename slice symbols in {obj.name}",
+        )
+        temporary.replace(obj)
+
+    manifest = out_dir / f"{assembly_obj.stem}_manifest.json"
+    if manifest.is_file():
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data["symbol_prefix"] = prefix
+        for entry in data.get("symbols", []):
+            symbol = entry.get("symbol", "")
+            if re.fullmatch(r"L_[0-9A-Fa-f]{8}", symbol):
+                entry["symbol"] = prefix + symbol
+        manifest.write_text(
+            json.dumps(data, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
+    print(f"gen_a64_slice: renamed {len(symbols)} A64 symbol(s) with "
+          f"prefix {prefix!r}")
+    return len(symbols)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Generate an A64 integer slice and its external objects.",
@@ -104,12 +205,23 @@ def main() -> int:
                         metavar="ARG",
                         help="extra x86aot_s1emit flag, e.g. "
                              "--emit-arg=--elide-unused-frame")
+    parser.add_argument("--symbol-prefix", default="", metavar="PREFIX",
+                        help="rename every L_XXXXXXXX A64 symbol (product "
+                             "path uses a prefix to avoid colliding with the "
+                             "C corpus)")
+    parser.add_argument("--nm", default="", metavar="PATH",
+                        help="llvm-nm executable used with --symbol-prefix")
+    parser.add_argument("--objcopy", default="", metavar="PATH",
+                        help="llvm-objcopy executable used with --symbol-prefix")
     parser.add_argument("--no-compile", action="store_true",
                         help="only run the generator")
     args = parser.parse_args()
 
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.name):
         fail(f"unsafe slice name: {args.name!r}")
+    if args.symbol_prefix and not re.fullmatch(
+            r"[A-Za-z_][A-Za-z0-9_]*", args.symbol_prefix):
+        fail(f"unsafe symbol prefix: {args.symbol_prefix!r}")
     if not GENERATOR.is_file():
         fail(f"generator not found: {GENERATOR}")
 
@@ -180,6 +292,12 @@ def main() -> int:
     for obj in (assembly_obj, table_obj):
         if not obj.is_file() or obj.stat().st_size == 0:
             fail(f"compiler did not produce a non-empty object: {obj}")
+
+    if args.symbol_prefix:
+        nm_exe = tool_path(args.nm, "llvm-nm")
+        objcopy_exe = tool_path(args.objcopy, "llvm-objcopy")
+        prefix_slice_symbols(assembly_obj, table_obj, args.symbol_prefix,
+                             nm_exe, objcopy_exe)
 
     objects = [assembly_obj.as_posix(), table_obj.as_posix()]
     fragment = out_dir / f"{args.name}_slice.cmake"
