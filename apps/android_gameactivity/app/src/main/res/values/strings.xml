@@ -49,6 +49,8 @@
     <string name="launch_gesture_delay_value">%1$d ms</string>
     <string name="launch_overlay_opacity_label">Control overlay opacity</string>
     <string name="launch_overlay_opacity_value">%1$d %%</string>
+    <string name="launch_pan_speed_label">Camera pan speed</string>
+    <string name="launch_pan_speed_value">%1$.1f×</string>
     <string name="launch_show_dpad_label">Show D-pad</string>
     <string name="launch_grid_darken_label">Grid darken</string>
     <string name="launch_grid_darken_value">%1$d %%</string>

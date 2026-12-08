@@ -76,9 +76,9 @@ public class Wc3GameActivity extends GameActivity {
      * flag, the overlay opacity percent, the grid toggle, darken percent and
      * cycle seconds, the presentation scale string, the screen present mode
      * string and buffering count, the comma-separated worker CPU list, the
-     * main-thread CPU id, the direct-upload toggle, and finally the D-pad
-     * visibility toggle).  Several values are strings, so a swap compiles and
-     * fails only at runtime. */
+     * main-thread CPU id, the direct-upload toggle, the D-pad visibility
+     * toggle, and finally the direct-touch pan speed percent).  Several values
+     * are strings, so a swap compiles and fails only at runtime. */
     private static native void nativeApplyLaunchSettings(
             String gameDir, int width, int height, boolean sound,
             String extraArgs, String driverId, String driverRoot,
@@ -90,7 +90,8 @@ public class Wc3GameActivity extends GameActivity {
             int overlayOpacityPercent, boolean gridEnabled,
             int gridDarkenPercent, int gridCycleSeconds, String presentScale,
             String presentMode, int presentBuffers, String workerCpus,
-            int mainCpu, boolean directUpload, boolean showDpad);
+            int mainCpu, boolean directUpload, boolean showDpad,
+            int panSpeedPercent);
 
     private native void nativeSetOverlaySurface(Surface surface, int width,
                                                 int height);
@@ -424,7 +425,10 @@ public class Wc3GameActivity extends GameActivity {
                         LaunchContract.DEFAULT_DIRECT_UPLOAD),
                 settings.getBoolean(
                         LaunchContract.KEY_SHOW_DPAD,
-                        LaunchContract.DEFAULT_SHOW_DPAD));
+                        LaunchContract.DEFAULT_SHOW_DPAD),
+                settings.getInt(
+                        LaunchContract.KEY_PAN_SPEED_PERCENT,
+                        LaunchContract.DEFAULT_PAN_SPEED_PERCENT));
     }
 
     /**
