@@ -116,6 +116,14 @@ T1 on MARBLE: `tests/a64_guest_war3_pair.c` and
 `tests/a64_guest_war3_getbyte_generated.c` install the strong table and
 run through `wc3_a64_dispatch_step`.
 
+The wider nine-function integer closure adds three getbyte bodies, the
+`0x40C070` frame leaf, one dword and two word loads, and the
+`0x40C240 -> 0x40C050` caller. Generate it with the nine `--entry`
+arguments shown in `tests/a64_guest_war3_wide.c`; that test installs the
+strong table, checks all nine VAs through `wc3_a64_dispatch_step`, and
+covers the high-byte-preserving getbyte return, `ret`, `ret 4`, the frame
+argument, and zero-extending loads. T1 on MARBLE: ok.
+
 The generated table is not a module loader and does not replace the
 Unit/ModuleDesc/cache ABI above. `runtime/boot/dispatch_boot.c` installs it
 through the weak `wc3_a64_slice_install()` and runs a registered VA before
