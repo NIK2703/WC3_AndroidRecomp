@@ -233,6 +233,18 @@ static const DtLogged *nth_kind(char kind, int n)
     return NULL;
 }
 
+/* Position of the n-th call of one kind in the recorded order.  The two
+ * clicks of a drag must never be a same-pump pair, so the tests pin that the
+ * taking right click is posted before the confirming left click. */
+static int index_kind(char kind, int n)
+{
+    for (int i = 0; i < g_log_n; i++) {
+        if (g_log[i].kind != kind) continue;
+        if (n-- == 0) return i;
+    }
+    return -1;
+}
+
 #define CHECK(cond) do { \
     if (!(cond)) { \
         fprintf(stderr, "inventory: check failed: %s (line %d)\n", \
@@ -334,9 +346,13 @@ static void test_drag_to_slot(void)
     CHECK(near(nth_kind('M', 0)->x, SLOT_CX(1)));
 
     CHECK(dt_inventory_pointer(ev_up(4, SLOT_CX(1), SLOT_CY), 1000, 1000));
-    /* One confirming left click on the destination slot; never a pair. */
+    /* One confirming left click on the destination slot; never a pair.  The
+     * take was posted first, so the guest dispatches the right click before
+     * the confirming click instead of after it. */
     CHECK(count_kind('L') == 1);
     CHECK(count_kind('R') == 1);
+    CHECK(index_kind('R', 0) >= 0);
+    CHECK(index_kind('R', 0) < index_kind('L', 0));
     CHECK(near(nth_kind('L', 0)->x, SLOT_CX(1)));
     CHECK(near(nth_kind('L', 0)->y, SLOT_CY));
 }
@@ -354,6 +370,8 @@ static void test_drag_to_field(void)
 
     CHECK(count_kind('R') == 1);
     CHECK(count_kind('L') == 1);
+    CHECK(index_kind('R', 0) >= 0);
+    CHECK(index_kind('R', 0) < index_kind('L', 0));
     CHECK(near(nth_kind('L', 0)->x, 0.50f));
     CHECK(near(nth_kind('L', 0)->y, 0.50f));
 }
@@ -391,6 +409,8 @@ static void test_drag_out_and_back(void)
 
     CHECK(count_kind('R') == 1);
     CHECK(count_kind('L') == 1);
+    CHECK(index_kind('R', 0) >= 0);
+    CHECK(index_kind('R', 0) < index_kind('L', 0));
     CHECK(near(nth_kind('L', 0)->x, SLOT_CX(0)));
 }
 
