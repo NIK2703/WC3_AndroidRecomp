@@ -2,22 +2,26 @@
  * hle_direct_touch_command.c - command-card gesture and queued confirmation.
  *
  * The command card is a native HUD control.  A press on a button posts
- * nothing: the gesture is decided by the long-press timer and by how far the
- * finger travels, so a tap never selects a command on DOWN.
+ * nothing: the three gestures resolve through the same tree the overlay
+ * buttons use (third_party/winlator-input/element/button.c and
+ * core/long_press.c), where the primary click is deferred until release.
  *
- *   - Release before the configured deadline and within the tap slop: one
- *     native left click on the button centre, exactly like a mouse tap.
- *   - Deadline reached without crossing the slop: the native right click on
- *     the button toggles autocast.  A button with no right entry falls back to
- *     the tap on release.  The deadline is the settings screen's long-press
- *     timeout, published by the controls layer: the same timer the battlefield
- *     long press uses.
- *   - Slop crossed before the deadline: the native left click is posted then,
- *     which selects the command (and enters target mode for a targeted/area
- *     command), the cursor follows the finger, and the release confirms the
- *     aimed point.  A release over another HUD panel cancels the live target
- *     mode with the native right click so it cannot fire on the next world
- *     tap.
+ *   - Travel is evaluated first, on every move and again on release, because
+ *     Android can coalesce a fast swipe into DOWN+UP with no move in between
+ *     (element_button_up).  Crossing the tap slop posts one native left click
+ *     on the button centre, which selects the command and, for a targeted or
+ *     area command, enters target mode; the release then confirms the aimed
+ *     point.  A release over another HUD panel cancels the live target mode
+ *     with the native right click so it cannot fire on the next world tap.
+ *   - The long press is not an action of its own: it is the fallback for a
+ *     finger that never left the button.  The deadline (the settings screen's
+ *     long-press timeout, the same value the battlefield uses) only makes the
+ *     release mean "hold", so a swipe that starts after the deadline can
+ *     still win.  The release posts the native right click on the button
+ *     centre, which toggles autocast; a button with no right entry falls back
+ *     to the tap.
+ *   - Released within the slop before the deadline: one native left click on
+ *     the button centre, exactly like a mouse tap.
  *
  * The queued confirming click (or the queued cancel of a release that ended
  * on a HUD panel) is command state, not field state; it is posted by the pump
@@ -69,20 +73,16 @@
 #define DT_CMD_HIT_MARGIN_RIGHT 0.017f
 
 
-/* Command-card gesture.  Nothing is posted while the finger holds; the
- * deadline and the slop crossing decide between autocast, aim and tap.  Main
- * guest thread only. */
+/* Command-card gesture.  Nothing is posted while the finger holds.  This is
+ * the legacy button tree: the primary click is deferred to release, the
+ * travel wins at any time, and the long-press deadline only decides what the
+ * release means.  Main guest thread only. */
 typedef struct {
     uint8_t active;
     /* The selecting left click was posted at the slop crossing: for a
      * targeted/area command the game is now aiming, and the release confirms
      * or cancels the target. */
     uint8_t committed;
-    /* The long-press right click (autocast toggle) was posted. */
-    uint8_t long_fired;
-    /* The deadline passed before the slop crossing.  The gesture can no
-     * longer become a drag; without a right entry it stays a tap. */
-    uint8_t locked;
     /* The card or the button under the press point changed while the finger
      * was down.  The rest of the contact is swallowed and posts nothing. */
     uint8_t aborted;
@@ -516,18 +516,15 @@ static int dt_command_commit(uint32_t width, uint32_t height)
     return 1;
 }
 
-/* Long-press deadline.  The right click (autocast toggle) is posted only when
- * the button under the press point still has a right entry.  Returns 1 when
- * the click was posted.  The gesture is locked to the long branch either way:
- * without a right entry the release is a plain tap, never a drag. */
-static int dt_command_try_autocast(uint32_t width, uint32_t height)
+/* Long-press branch, resolved on release.  The right click on the button
+ * toggles autocast.  It is deliberately not posted at the deadline: a legacy
+ * button that also has a swipe holds the long action until the finger lifts,
+ * so a swipe that starts after the deadline can still win
+ * (core/long_press.c, LONG_PRESS_DEFERRED).  Returns 1 when the click was
+ * posted.  The card page may have been rebuilt while the finger was down, so
+ * the live bar and the button under the press point are re-checked. */
+static int dt_command_autocast(uint32_t width, uint32_t height)
 {
-    if (!g_cmd.active || g_cmd.committed || g_cmd.long_fired ||
-        g_cmd.aborted) {
-        return 0;
-    }
-    g_cmd.locked = 1;
-
     uint32_t bar = 0;
     if (!dt_command_context(&bar, 0, 1) || bar != g_cmd.bar) {
         dt_trace("cmd-long-context", g_cmd.button, bar);
@@ -558,7 +555,6 @@ static int dt_command_try_autocast(uint32_t width, uint32_t height)
     }
 
     dt_native_right_click((left + right) * 0.5f, (top + bottom) * 0.5f);
-    g_cmd.long_fired = 1;
 #if WC3_DEBUG && WC3_DEBUG_INPUT
     dt_log("cmd long button=%08X data=%08X held=%llu long=%d", button, data,
            (unsigned long long)dt_command_held_ms(dt_now_ms()),
@@ -580,12 +576,16 @@ static void dt_command_abandon(void)
     dt_command_target_reset();
 }
 
-/* The recognizer emits only raw phases on the NATIVE route, so the long-press
- * deadline is timed here at the message-pump boundary.  Runs on the main guest
- * thread and only posts native input, never guest code. */
+/* Resolve the confirmation or cancel queued by a drag release.  Runs on the
+ * main guest thread at the message-pump boundary and only posts native input,
+ * never guest code.  The gesture itself needs no tick: the release decides
+ * between drag, hold and tap from its own timestamp, so a slow pump cannot
+ * turn a swipe into an autocast. */
 void dt_command_gesture_tick(CPU *c, uint32_t width, uint32_t height)
 {
     (void)c;
+    (void)width;
+    (void)height;
     /* A drag release queued either a confirming field click or a cancel for a
      * release that ended on the HUD.  Wait until the game's own update has
      * left the select mode for target mode, then resolve; an instant command
@@ -630,20 +630,6 @@ void dt_command_gesture_tick(CPU *c, uint32_t width, uint32_t height)
             }
         }
     }
-
-    if (!g_cmd.active || g_cmd.committed || g_cmd.long_fired ||
-        g_cmd.locked || g_cmd.aborted) {
-        return;
-    }
-    /* The deadline is the same configured long-press timeout the battlefield
-     * recognizer uses; the shared getter is the one source of that value. */
-    if (dt_command_held_ms(dt_now_ms()) <
-        (uint64_t)wc3_direct_touch_long_press_ms()) {
-        return;
-    }
-    dt_trace("cmd-tick", (uint32_t)dt_command_held_ms(dt_now_ms()),
-             (uint32_t)wc3_direct_touch_long_press_ms());
-    (void)dt_command_try_autocast(width, height);
 }
 
 /*
@@ -684,12 +670,10 @@ static int dt_command_tap_click(uint32_t bar, uint32_t button, float down_x,
     return 1;
 }
 
-/* Resolve the release.  The tap click is posted here, on UP.  A committed
- * drag (the slop was crossed before the deadline) already posted the left
- * click that selects the command and, for a targeted/area command, entered
- * target mode, so its release only confirms the aimed point or cancels the
- * mode.  The deadline branch, when the pump has not run it yet, is executed
- * here with the same rules as the tick. */
+/* Resolve the release with the legacy button order (element_button_up):
+ * travel first, then the deferred long press, then the plain tap.  A
+ * committed drag already posted the selecting left click, so its release
+ * only confirms the aimed point or cancels the mode. */
 static void dt_command_finish(CPU *c, const Wc3DirectTouchEvent *ev,
                               uint32_t width, uint32_t height)
 {
@@ -700,63 +684,45 @@ static void dt_command_finish(CPU *c, const Wc3DirectTouchEvent *ev,
     const float down_x = g_cmd.down_x;
     const float down_y = g_cmd.down_y;
     const int committed = g_cmd.committed;
+    const uint64_t held = dt_command_held_ms(dt_command_event_ms(ev));
 
     if (g_cmd.aborted) {
         dt_command_reset();
         return;
     }
 
-    if (g_cmd.long_fired) {
-        /* The long press toggled autocast; it never enters a target mode, so
-         * there is nothing to confirm. */
-        dt_trace("cmd-long-release", button, 0);
-        dt_command_reset();
-        return;
-    }
-
     /* The recognizer routes a MOVE that leaves the HUD over the field path,
-     * so the command handler may never see it.  Recompute the movement from
-     * the DOWN and UP points; otherwise a drag into the field is mistaken for
-     * a tap and the target click is never posted.  A deadline that already
-     * passed keeps the gesture on the long branch: moving after the timer
-     * expired is not a drag. */
+     * so the command handler may never see it.  Recompute the travel from
+     * the DOWN and UP points; otherwise a drag into the field is mistaken
+     * for a tap and the target click is never posted.  The UP point is also
+     * the only chance to see a fast swipe that Android coalesced into
+     * DOWN+UP.  Travel wins at any time, including after the deadline. */
     const int moved =
-        !g_cmd.locked &&
-        (committed ||
-         wc3_dt_command_moved(down_x, down_y, ev->x, ev->y,
-                              DT_CMD_TAP_SLOP));
-    int tap_release = 0;
+        committed ||
+        wc3_dt_command_moved(down_x, down_y, ev->x, ev->y,
+                             DT_CMD_TAP_SLOP);
 
-    if (!committed && !g_cmd.locked &&
-        dt_command_held_ms(dt_command_event_ms(ev)) >=
-            (uint64_t)wc3_direct_touch_long_press_ms()) {
-        /* The pump tick normally posts the autocast click at the deadline.
-         * When the release and the deadline land in the same pump, the tick
-         * may not have run after the last MOVE; run the same branch here. */
-        if (dt_command_try_autocast(width, height)) {
-            dt_trace("cmd-long-release", button, 0);
-            dt_command_reset();
-            return;
-        }
-        if (g_cmd.has_right) {
-            /* The card or the button under the press is gone.  Never post a
-             * click into a stale page. */
-            dt_trace("cmd-context", button, 0);
-            dt_command_reset();
-            return;
-        }
-        /* No right entry: the deadline branch is a plain tap.  The deadline
-         * wins over the movement, so a finger that only travelled after the
-         * timer expired still releases as the tap (the click goes to the
-         * button centre, never to the release point). */
-        tap_release = 1;
-    }
+    dt_trace("cmd-release", (uint32_t)held,
+             (uint32_t)((moved ? 1u : 0u) | (committed ? 2u : 0u)));
 
-    dt_trace("cmd-release",
-             (uint32_t)dt_command_held_ms(dt_command_event_ms(ev)),
-             (uint32_t)((moved ? 1u : 0u) | (tap_release ? 2u : 0u) |
-                        (committed ? 4u : 0u)));
-    if (!moved || tap_release) {
+    if (!moved) {
+        /* The finger never left the button: the deadline makes the release a
+         * hold, otherwise it is a tap.  A button with no right entry has no
+         * long action and always taps. */
+        if (held >= (uint64_t)wc3_direct_touch_long_press_ms()) {
+            if (dt_command_autocast(width, height)) {
+                dt_trace("cmd-long-release", button, 0);
+                dt_command_reset();
+                return;
+            }
+            if (g_cmd.has_right) {
+                /* The card or the button under the press is gone.  Never
+                 * post a click into a stale page. */
+                dt_trace("cmd-context", button, 0);
+                dt_command_reset();
+                return;
+            }
+        }
         if (dt_command_tap_click(bar, button, down_x, down_y, width,
                                  height)) {
             dt_trace("cmd-tap", button, data);
@@ -767,9 +733,17 @@ static void dt_command_finish(CPU *c, const Wc3DirectTouchEvent *ev,
         return;
     }
 
-    /* The commit click is already in the queue: it selected the command and,
-     * for a targeted/area command, the game is aiming now.  The release only
-     * needs the release point. */
+    if (!committed && !dt_command_commit(width, height)) {
+        /* The card or the button under the press point changed while the
+         * contact was down.  The rest of it posts nothing. */
+        dt_trace("cmd-pick-context", button, 0);
+        dt_command_reset();
+        return;
+    }
+
+    /* The commit click is now in the queue: it selected the command and, for
+     * a targeted/area command, the game is aiming.  The release only needs
+     * the release point. */
 
     /* A targeted command dragged onto the portrait targets the unit shown
      * there (or the primary selection).  The portrait is below the field
@@ -951,21 +925,16 @@ int dt_command_pointer(CPU *c, const Wc3DirectTouchEvent *ev,
     case WC3_DIRECT_TOUCH_POINTER_MOVE:
         if (!g_cmd.active) return 0;
         if (ev->pointer_id != g_cmd.pointer) return 1;
-        if (!g_cmd.committed && !g_cmd.long_fired && !g_cmd.locked &&
-            !g_cmd.aborted &&
+        if (!g_cmd.committed && !g_cmd.aborted &&
             wc3_dt_command_moved(g_cmd.down_x, g_cmd.down_y, ev->x, ev->y,
                                  DT_CMD_TAP_SLOP)) {
-            /* One line per gesture: who wins the crossing, the finger or
-             * the deadline.  dt_trace is compiled out in release. */
+            /* Travel wins over the long press at any time.  The deadline
+             * only marks the release as a hold, so a swipe that starts after
+             * it still commits the command. */
             dt_trace("cmd-cross",
                      (uint32_t)dt_command_held_ms(dt_command_event_ms(ev)),
                      (uint32_t)wc3_direct_touch_long_press_ms());
-            if (dt_command_held_ms(dt_command_event_ms(ev)) >=
-                (uint64_t)wc3_direct_touch_long_press_ms()) {
-                /* The timer expired while the finger moved: the deadline
-                 * wins and this gesture can never become a drag. */
-                (void)dt_command_try_autocast(width, height);
-            } else if (!dt_command_commit(width, height)) {
+            if (!dt_command_commit(width, height)) {
                 /* The card or the button under the press point changed.  The
                  * rest of the contact is swallowed and posts nothing. */
                 g_cmd.aborted = 1;
