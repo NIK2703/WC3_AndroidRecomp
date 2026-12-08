@@ -140,6 +140,16 @@ static void test_queue(void)
     assert(wc3_direct_touch_pop(&output) == 0);
 
     wc3_direct_touch_set_wake(NULL, NULL);
+
+    /* The battlefield recognizer and the command-card gesture share one
+     * long-press deadline.  The getter always returns a usable value; an
+     * unpublished profile falls back to the authored default. */
+    wc3_direct_touch_set_long_press_ms(0);
+    assert(wc3_direct_touch_long_press_ms() == WC3_DT_LONG_PRESS_DEFAULT_MS);
+    wc3_direct_touch_set_long_press_ms(180);
+    assert(wc3_direct_touch_long_press_ms() == 180);
+    wc3_direct_touch_set_long_press_ms(0);
+    assert(wc3_direct_touch_long_press_ms() == WC3_DT_LONG_PRESS_DEFAULT_MS);
 }
 
 static Wc3DirectTouch make_recognizer(void)
@@ -2546,9 +2556,22 @@ static void test_beacon_release_resolution(void)
 
 static void test_command_release_resolution(void)
 {
-    /* The DOWN already selected the command.  Only a drag from a targeted
-     * command that ends over the field confirms the target; a tap, a
-     * non-targeted command, or a release outside the field is a no-op. */
+    /* A press posts nothing on DOWN: the timer and the moved distance decide
+     * between autocast, aim and tap.  The deadline wins over movement; a
+     * button without a right entry falls back to the tap. */
+    assert(wc3_dt_command_hold(0, 0, 120, 1) == WC3_DT_COMMAND_HOLD_TAP);
+    assert(wc3_dt_command_hold(0, 100, 120, 1) == WC3_DT_COMMAND_HOLD_TAP);
+    assert(wc3_dt_command_hold(1, 100, 120, 1) == WC3_DT_COMMAND_HOLD_DRAG);
+    assert(wc3_dt_command_hold(0, 120, 120, 1) == WC3_DT_COMMAND_HOLD_AUTOCAST);
+    assert(wc3_dt_command_hold(1, 120, 120, 1) == WC3_DT_COMMAND_HOLD_AUTOCAST);
+    assert(wc3_dt_command_hold(0, 500, 120, 1) == WC3_DT_COMMAND_HOLD_AUTOCAST);
+    assert(wc3_dt_command_hold(0, 500, 120, 0) == WC3_DT_COMMAND_HOLD_TAP);
+    assert(wc3_dt_command_hold(1, 500, 120, 0) == WC3_DT_COMMAND_HOLD_TAP);
+    assert(wc3_dt_command_hold(1, 119, 120, 0) == WC3_DT_COMMAND_HOLD_DRAG);
+
+    /* The drag commit posted the selecting click.  Only a drag from a
+     * targeted command that ends over the field confirms the target; a tap,
+     * a non-targeted command, or a release outside the field is a no-op. */
     assert(wc3_dt_command_release(0, 1, 1) == WC3_DT_COMMAND_NONE);
     assert(wc3_dt_command_release(1, 0, 1) == WC3_DT_COMMAND_NONE);
     assert(wc3_dt_command_release(1, 1, 0) == WC3_DT_COMMAND_NONE);

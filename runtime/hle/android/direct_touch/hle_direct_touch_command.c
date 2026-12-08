@@ -1,12 +1,28 @@
 /*
  * hle_direct_touch_command.c - command-card gesture and queued confirmation.
  *
- * The command card is a native HUD control: a press on a button is replayed
- * as a native left click on DOWN, a drag follows the cursor, a release over
- * the field confirms a targeted command, and a long press posts the native
- * right click for autocast.  The queued confirming click is command state,
- * not field state; it is posted by the pump after the game switches to target
- * mode.  The gesture state is private to this unit.  Main guest thread only.
+ * The command card is a native HUD control.  A press on a button posts
+ * nothing: the gesture is decided by the long-press timer and by how far the
+ * finger travels, so a tap never selects a command on DOWN.
+ *
+ *   - Release before the configured deadline and within the tap slop: one
+ *     native left click on the button centre, exactly like a mouse tap.
+ *   - Deadline reached without crossing the slop: the native right click on
+ *     the button toggles autocast.  A button with no right entry falls back to
+ *     the tap on release.  The deadline is the settings screen's long-press
+ *     timeout, published by the controls layer: the same timer the battlefield
+ *     long press uses.
+ *   - Slop crossed before the deadline: the native left click is posted then,
+ *     which selects the command (and enters target mode for a targeted/area
+ *     command), the cursor follows the finger, and the release confirms the
+ *     aimed point.  A release over another HUD panel cancels the live target
+ *     mode with the native right click so it cannot fire on the next world
+ *     tap.
+ *
+ * The queued confirming click (or the queued cancel of a release that ended
+ * on a HUD panel) is command state, not field state; it is posted by the pump
+ * after the game switches to target mode.  The gesture state is private to
+ * this unit.  Main guest thread only.
  */
 #include "hle_direct_touch_internal.h"
 #include "hle_direct_touch_intent.h"
@@ -38,7 +54,6 @@
 #define DT_CMD_TARGET_FLAGS  0x00000281u
 #define DT_CMD_MAX_ROWS      4u
 #define DT_CMD_MAX_COLS      4u
-#define DT_CMD_LONG_PRESS_MS 450u
 #define DT_CMD_TAP_SLOP      0.02f
 
 /* A drag release queues the confirming field click.  The game switches modes
@@ -54,28 +69,44 @@
 #define DT_CMD_HIT_MARGIN_RIGHT 0.017f
 
 
-/* Command-card gesture.  A touch that starts on a command button is consumed
- * and immediately replayed as a native left click, so the command is selected
- * on finger-down.  A drag follows the finger with the native cursor; a release
- * over the field from a targeted/area command confirms the target there.  A
- * long press posts the native right click, which is the autocast toggle.  Main
+/* Command-card gesture.  Nothing is posted while the finger holds; the
+ * deadline and the slop crossing decide between autocast, aim and tap.  Main
  * guest thread only. */
-static int g_cmd_active;
-static uint32_t g_cmd_pointer;
-static uint32_t g_cmd_bar;
-static uint32_t g_cmd_button;
-static uint32_t g_cmd_data;
-static uint32_t g_cmd_type;
-static float g_cmd_down_x;
-static float g_cmd_down_y;
-static uint64_t g_cmd_down_ms;
-static int g_cmd_moved;
-static int g_cmd_long_pending;
-static int g_cmd_long_fired;
-/* Confirming field click queued by a drag release.  It is posted by the pump
- * tick, after the game has switched to target mode. */
+typedef struct {
+    uint8_t active;
+    /* The selecting left click was posted at the slop crossing: for a
+     * targeted/area command the game is now aiming, and the release confirms
+     * or cancels the target. */
+    uint8_t committed;
+    /* The long-press right click (autocast toggle) was posted. */
+    uint8_t long_fired;
+    /* The deadline passed before the slop crossing.  The gesture can no
+     * longer become a drag; without a right entry it stays a tap. */
+    uint8_t locked;
+    /* The card or the button under the press point changed while the finger
+     * was down.  The rest of the contact is swallowed and posts nothing. */
+    uint8_t aborted;
+    /* The command data has a right entry (the autocast toggle). */
+    uint8_t has_right;
+    uint8_t pointer;
+    uint32_t bar;
+    uint32_t button;
+    uint32_t data;
+    uint32_t type;
+    float down_x;
+    float down_y;
+    uint64_t down_ms;
+} DtCommandGesture;
+
+static DtCommandGesture g_cmd;
+/* Confirming field click queued by a drag release, or a queued cancel when
+ * the drag ended on a HUD panel.  Both wait for the game to switch to the
+ * command's target mode; the pump tick resolves them. */
 typedef struct {
     uint8_t pending;
+    /* 1: the release was not a world point, so end the target mode with the
+     * native right click instead of confirming at x/y. */
+    uint8_t cancel;
     uint32_t bar;
     uint32_t button;
     uint32_t data;
@@ -103,18 +134,7 @@ static DtCommandTarget g_cmd_target;
  */
 void dt_command_reset(void)
 {
-    g_cmd_active = 0;
-    g_cmd_pointer = 0;
-    g_cmd_bar = 0;
-    g_cmd_button = 0;
-    g_cmd_data = 0;
-    g_cmd_type = 0;
-    g_cmd_down_x = 0.0f;
-    g_cmd_down_y = 0.0f;
-    g_cmd_down_ms = 0;
-    g_cmd_moved = 0;
-    g_cmd_long_pending = 0;
-    g_cmd_long_fired = 0;
+    memset(&g_cmd, 0, sizeof(g_cmd));
 }
 
 /* The queued confirming click outlives the card gesture, so a context change
@@ -124,6 +144,7 @@ void dt_command_reset(void)
 void dt_command_target_reset(void)
 {
     g_cmd_target.pending = 0;
+    g_cmd_target.cancel = 0;
     g_cmd_target.bar = 0;
     g_cmd_target.x = 0.0f;
     g_cmd_target.y = 0.0f;
@@ -232,6 +253,30 @@ static int dt_command_targeting(void)
         return 1;
     }
     return g_cmd_target.mode == active;
+}
+
+/* Milliseconds since the gesture DOWN, or 0 when the clock or stamp is
+ * unusable.  The pump tick, MOVE and UP all use this one age so the branch
+ * cannot disagree at the deadline boundary. */
+static uint64_t dt_command_held_ms(void)
+{
+    const uint64_t now = dt_now_ms();
+    if (!now || !g_cmd.down_ms || now < g_cmd.down_ms) return 0;
+    return now - g_cmd.down_ms;
+}
+
+/*
+ * End a live command target mode with the native cancel gesture.  A right
+ * click on the battlefield cancels the pending order.  The point is the
+ * screen centre, never the release point: a release over the command card or
+ * the inventory would turn the cancel into an autocast toggle or an item
+ * action.
+ */
+static void dt_command_cancel_target(void)
+{
+    if (!dt_command_targeting()) return;
+    dt_native_right_click(0.5f, 0.5f);
+    dt_trace("cmd-target-cancel", 0, 0);
 }
 
 /*
@@ -419,28 +464,76 @@ static void dt_command_dump_bar(uint32_t bar, uint32_t width, uint32_t height)
 }
 #endif
 
-/* Long press on a command button.  The right-click entry is the autocast
- * toggle; when the data has none the gesture is swallowed so the release
- * cannot turn into a second click. */
-static void dt_command_long_press(uint32_t width, uint32_t height)
+/* Post the native left click that selects the command.  The click is what
+ * enters target mode for a targeted/area command and what runs an instant
+ * command; it is deliberately posted at the slop crossing, not on DOWN, so a
+ * tap never selects and the deadline can still win the gesture.  The card
+ * must still be the same live bar and the same button under the press point;
+ * a rebuilt page must not be clicked. */
+static int dt_command_commit(uint32_t width, uint32_t height)
 {
     uint32_t bar = 0;
-    if (!dt_command_context(&bar, 0, 1) || bar != g_cmd_bar) {
-        dt_trace("cmd-long-context", g_cmd_button, bar);
-        g_cmd_long_pending = 0;
-        g_cmd_long_fired = 1;
-        return;
+    if (!dt_command_context(&bar, 0, 1) || bar != g_cmd.bar) {
+        dt_trace("cmd-pick-context", g_cmd.button, bar);
+        return 0;
+    }
+    uint32_t button = 0;
+    const uint32_t data = dt_command_button_at(bar, g_cmd.down_x,
+                                               g_cmd.down_y, width, height,
+                                               &button);
+    if (!data || button != g_cmd.button) {
+        dt_trace("cmd-pick-moved", g_cmd.button, button);
+        return 0;
+    }
+    float left = 0.0f;
+    float top = 0.0f;
+    float right = 0.0f;
+    float bottom = 0.0f;
+    if (!dt_console_rect_read(button, width, height, &left, &top,
+                              &right, &bottom)) {
+        return 0;
+    }
+    dt_native_left_click((left + right) * 0.5f, (top + bottom) * 0.5f);
+    g_cmd.committed = 1;
+#if WC3_DEBUG && WC3_DEBUG_INPUT
+    dt_log("cmd pick button=%08X data=%08X center=%.4f,%.4f hle_tgt=%d",
+           button, data, (left + right) * 0.5f, (top + bottom) * 0.5f,
+           dt_command_targeted(data));
+#endif
+    dt_trace("cmd-pick", button, data);
+    return 1;
+}
+
+/* Long-press deadline.  The right click (autocast toggle) is posted only when
+ * the button under the press point still has a right entry.  Returns 1 when
+ * the click was posted.  The gesture is locked to the long branch either way:
+ * without a right entry the release is a plain tap, never a drag. */
+static int dt_command_try_autocast(uint32_t width, uint32_t height)
+{
+    if (!g_cmd.active || g_cmd.committed || g_cmd.long_fired ||
+        g_cmd.aborted) {
+        return 0;
+    }
+    g_cmd.locked = 1;
+
+    uint32_t bar = 0;
+    if (!dt_command_context(&bar, 0, 1) || bar != g_cmd.bar) {
+        dt_trace("cmd-long-context", g_cmd.button, bar);
+        return 0;
     }
 
     uint32_t button = 0;
-    const uint32_t data = dt_command_button_at(bar, g_cmd_down_x, g_cmd_down_y,
-                                               width, height, &button);
-    if (!data || button != g_cmd_button ||
-        dt_command_entry(data, DT_CMD_ENTRY_RIGHT) < 0) {
-        dt_trace("cmd-long-none", g_cmd_button, data);
-        g_cmd_long_pending = 0;
-        g_cmd_long_fired = 1;
-        return;
+    const uint32_t data = dt_command_button_at(bar, g_cmd.down_x,
+                                               g_cmd.down_y, width, height,
+                                               &button);
+    if (!data || button != g_cmd.button) {
+        dt_trace("cmd-long-moved", g_cmd.button, button);
+        return 0;
+    }
+    g_cmd.has_right = dt_command_entry(data, DT_CMD_ENTRY_RIGHT) >= 0;
+    if (!g_cmd.has_right) {
+        dt_trace("cmd-long-none", g_cmd.button, data);
+        return 0;
     }
 
     float left = 0.0f;
@@ -449,143 +542,209 @@ static void dt_command_long_press(uint32_t width, uint32_t height)
     float bottom = 0.0f;
     if (!dt_console_rect_read(button, width, height, &left, &top,
                               &right, &bottom)) {
-        g_cmd_long_pending = 0;
-        g_cmd_long_fired = 1;
-        return;
+        return 0;
     }
 
     dt_native_right_click((left + right) * 0.5f, (top + bottom) * 0.5f);
-    g_cmd_long_pending = 0;
-    g_cmd_long_fired = 1;
+    g_cmd.long_fired = 1;
     dt_trace("cmd-long", button, data);
+    return 1;
 }
 
-/* The recognizer emits only raw phases on the NATIVE route, so the long press
- * is timed here at the message-pump boundary.  Runs on the main guest thread
- * and only posts native input, never guest code. */
+/* Drop the gesture without posting anything.  Used when the contact ends in a
+ * way that must not click into whatever replaced it: CANCEL from a route or UI
+ * transition, and a recycled pointer id whose release never arrived.  The
+ * replacement event (the new native press, the pause menu) is what the game
+ * resolves its live mode with, exactly as it would for a mouse, so a
+ * synthetic cancel click here would only duplicate that work. */
+static void dt_command_abandon(void)
+{
+    dt_command_reset();
+    dt_command_target_reset();
+}
+
+/* The recognizer emits only raw phases on the NATIVE route, so the long-press
+ * deadline is timed here at the message-pump boundary.  Runs on the main guest
+ * thread and only posts native input, never guest code. */
 void dt_command_gesture_tick(CPU *c, uint32_t width, uint32_t height)
 {
-    /* A drag release queued a confirming field click.  Wait until the game's
-     * own update has left the select mode for target mode, then post it; an
-     * instant command leaves select active and the queued click is dropped by
-     * the timeout.  The card page can be rebuilt or the map can change while
-     * the queue waits, so the same world/bar identity used at release is
-     * re-checked here.  A new gesture in the event queue wins: let the service
-     * process it first, then the event loop cancels this confirmation. */
+    (void)c;
+    /* A drag release queued either a confirming field click or a cancel for a
+     * release that ended on the HUD.  Wait until the game's own update has
+     * left the select mode for target mode, then resolve; an instant command
+     * leaves select active and the queued entry is dropped by the timeout.
+     * The card page can be rebuilt or the map can change while the queue
+     * waits, so a confirmation re-checks the same world/bar identity used at
+     * release.  A new gesture in the event queue wins: let the service process
+     * it first, then the event loop cancels this entry. */
     if (g_cmd_target.pending && wc3_direct_touch_pending() == 0) {
         const int targeted = dt_command_targeting();
-        uint32_t live_bar = 0;
-        const int context_ok = dt_command_context(&live_bar, 1, 0);
         const uint64_t now = dt_now_ms();
-        if (!context_ok || live_bar != g_cmd_target.bar) {
-            dt_trace("cmd-target-context", g_cmd_target.button, live_bar);
-            dt_command_target_reset();
-        } else if (wc3_dt_command_release(1, targeted, 1) ==
-                   WC3_DT_COMMAND_TARGET) {
-            dt_native_left_click(g_cmd_target.x, g_cmd_target.y);
-            dt_log("cmd target button=%08X data=%08X x=%.4f y=%.4f",
-                   g_cmd_target.button, g_cmd_target.data,
-                   g_cmd_target.x, g_cmd_target.y);
-            dt_trace("cmd-drag", g_cmd_target.button, g_cmd_target.data);
-            dt_command_target_reset();
-        } else if (g_cmd_target.ms && now && now >= g_cmd_target.ms &&
-                   now - g_cmd_target.ms >= DT_CMD_TARGET_TIMEOUT_MS) {
-            dt_trace("cmd-target-timeout", g_cmd_target.button,
-                     g_cmd_target.data);
-            dt_command_target_reset();
+        if (g_cmd_target.cancel) {
+            if (targeted) {
+                dt_command_cancel_target();
+                dt_command_target_reset();
+            } else if (g_cmd_target.ms && now && now >= g_cmd_target.ms &&
+                       now - g_cmd_target.ms >= DT_CMD_TARGET_TIMEOUT_MS) {
+                dt_trace("cmd-cancel-timeout", g_cmd_target.button, 0);
+                dt_command_target_reset();
+            }
+        } else {
+            uint32_t live_bar = 0;
+            const int context_ok = dt_command_context(&live_bar, 1, 0);
+            if (!context_ok || live_bar != g_cmd_target.bar) {
+                dt_trace("cmd-target-context", g_cmd_target.button, live_bar);
+                dt_command_cancel_target();
+                dt_command_target_reset();
+            } else if (wc3_dt_command_release(1, targeted, 1) ==
+                       WC3_DT_COMMAND_TARGET) {
+                dt_native_left_click(g_cmd_target.x, g_cmd_target.y);
+                dt_log("cmd target button=%08X data=%08X x=%.4f y=%.4f",
+                       g_cmd_target.button, g_cmd_target.data,
+                       g_cmd_target.x, g_cmd_target.y);
+                dt_trace("cmd-drag", g_cmd_target.button, g_cmd_target.data);
+                dt_command_target_reset();
+            } else if (g_cmd_target.ms && now && now >= g_cmd_target.ms &&
+                       now - g_cmd_target.ms >= DT_CMD_TARGET_TIMEOUT_MS) {
+                dt_trace("cmd-target-timeout", g_cmd_target.button,
+                         g_cmd_target.data);
+                dt_command_cancel_target();
+                dt_command_target_reset();
+            }
         }
     }
 
-    if (!g_cmd_active || !g_cmd_long_pending || g_cmd_long_fired) return;
-    if (g_cmd_moved) {
-        g_cmd_long_pending = 0;
+    if (!g_cmd.active || g_cmd.committed || g_cmd.long_fired ||
+        g_cmd.locked || g_cmd.aborted) {
         return;
     }
-
-    const uint64_t now = dt_now_ms();
-    if (!now || !g_cmd_down_ms || now < g_cmd_down_ms) return;
-    if (now - g_cmd_down_ms < DT_CMD_LONG_PRESS_MS) return;
-
-    dt_command_long_press(width, height);
+    /* The deadline is the same configured long-press timeout the battlefield
+     * recognizer uses; the shared getter is the one source of that value. */
+    if (dt_command_held_ms() < (uint64_t)wc3_direct_touch_long_press_ms()) {
+        return;
+    }
+    (void)dt_command_try_autocast(width, height);
 }
 
-/* Resolve the release.  The DOWN already posted the native left click that
- * selects the command and, for a targeted/area command, enters target mode,
- * so a tap release is a no-op.  A drag into the field posts one native left
- * click at the release point to confirm the target.  Any other drag
- * cancels. */
+/*
+ * Post the tap click on release.  A gesture that never crossed the slop and
+ * never reached the deadline is a plain mouse tap on the pressed button.  The
+ * card page may have been rebuilt while the finger was down, so the live bar
+ * and the button under the press point are re-checked and the click goes to
+ * the centre of that button, not to the finger.
+ */
+static int dt_command_tap_click(uint32_t bar, uint32_t button, float down_x,
+                                float down_y, uint32_t width,
+                                uint32_t height)
+{
+    uint32_t live_bar = 0;
+    if (!dt_command_context(&live_bar, 0, 0) || live_bar != bar) return 0;
+
+    uint32_t live_button = 0;
+    const uint32_t live_data =
+        dt_command_button_at(live_bar, down_x, down_y, width, height,
+                             &live_button);
+    if (!live_data || live_button != button) return 0;
+
+    float left = 0.0f;
+    float top = 0.0f;
+    float right = 0.0f;
+    float bottom = 0.0f;
+    if (!dt_console_rect_read(button, width, height, &left, &top, &right,
+                              &bottom)) {
+        return 0;
+    }
+#if WC3_DEBUG && WC3_DEBUG_INPUT
+    wc3_hle_direct_touch_probe_begin("cmd-tap", button, live_data);
+#endif
+    dt_native_left_click((left + right) * 0.5f, (top + bottom) * 0.5f);
+#if WC3_DEBUG && WC3_DEBUG_INPUT
+    wc3_hle_direct_touch_probe_mark("cmd-click-post", button, live_data);
+#endif
+    return 1;
+}
+
+/* Resolve the release.  The tap click is posted here, on UP.  A committed
+ * drag (the slop was crossed before the deadline) already posted the left
+ * click that selects the command and, for a targeted/area command, entered
+ * target mode, so its release only confirms the aimed point or cancels the
+ * mode.  The deadline branch, when the pump has not run it yet, is executed
+ * here with the same rules as the tick. */
 static void dt_command_finish(CPU *c, const Wc3DirectTouchEvent *ev,
                               uint32_t width, uint32_t height)
 {
-#if !(WC3_DEBUG && WC3_DEBUG_INPUT)
-    (void)width;
-    (void)height;
-#endif
-    const uint32_t bar = g_cmd_bar;
-    const uint32_t button = g_cmd_button;
-    const uint32_t data = g_cmd_data;
-    const uint32_t type = g_cmd_type;
-    const float down_x = g_cmd_down_x;
-    const float down_y = g_cmd_down_y;
-    int moved = g_cmd_moved;
-    const int long_fired = g_cmd_long_fired;
+    const uint32_t bar = g_cmd.bar;
+    const uint32_t button = g_cmd.button;
+    const uint32_t data = g_cmd.data;
+    const uint32_t type = g_cmd.type;
+    const float down_x = g_cmd.down_x;
+    const float down_y = g_cmd.down_y;
+    const int committed = g_cmd.committed;
 
-    if (long_fired) {
-        /* The long press toggled autocast or was swallowed; it never enters a
-         * target mode, so there is nothing to confirm. */
+    if (g_cmd.aborted) {
+        dt_command_reset();
+        return;
+    }
+
+    if (g_cmd.long_fired) {
+        /* The long press toggled autocast; it never enters a target mode, so
+         * there is nothing to confirm. */
         dt_trace("cmd-long-release", button, 0);
         dt_command_reset();
         return;
     }
 
-    /* The UI may have been replaced between DOWN and UP.  Never post a click
-     * into a new command page or a menu.  The pressed button itself may be
-     * rebuilt by the command the DOWN click ran, so it is not used as a
-     * second hit-test gate; only the bar identity decides the context. */
-    uint32_t live_bar = 0;
-    /* The command's target mode closes the click gate, so the release only
-     * requires the world/bar identity, not the gate. */
-    if (!dt_command_context(&live_bar, 1, 0) || live_bar != bar) {
-        dt_trace("cmd-context", button, live_bar);
-        dt_command_reset();
-        return;
-    }
-#if WC3_DEBUG && WC3_DEBUG_INPUT
-    {
-        uint32_t live_button = 0;
-        const uint32_t live_data =
-            dt_command_button_at(live_bar, down_x, down_y, width, height,
-                                 &live_button);
-        if (!live_data || live_button != button) {
-            dt_log("cmd-source-moved button=%08X live=%08X data=%08X "
-                   "down=%.4f,%.4f", button, live_button, live_data,
-                   down_x, down_y);
-        }
-    }
-#endif
-
     /* The recognizer routes a MOVE that leaves the HUD over the field path,
      * so the command handler may never see it.  Recompute the movement from
-     * the DOWN and UP points; otherwise a drag into the field is mistaken
-     * for a tap and the target click is never posted. */
-    if (!moved &&
-        wc3_dt_command_moved(down_x, down_y, ev->x, ev->y,
-                             DT_CMD_TAP_SLOP)) {
-        moved = 1;
-        g_cmd_moved = 1;
-        g_cmd_long_pending = 0;
+     * the DOWN and UP points; otherwise a drag into the field is mistaken for
+     * a tap and the target click is never posted.  A deadline that already
+     * passed keeps the gesture on the long branch: moving after the timer
+     * expired is not a drag. */
+    const int moved =
+        !g_cmd.locked &&
+        (committed ||
+         wc3_dt_command_moved(down_x, down_y, ev->x, ev->y,
+                              DT_CMD_TAP_SLOP));
+    int tap_release = 0;
+
+    if (!committed && !g_cmd.locked &&
+        dt_command_held_ms() >= (uint64_t)wc3_direct_touch_long_press_ms()) {
+        /* The pump tick normally posts the autocast click at the deadline.
+         * When the release and the deadline land in the same pump, the tick
+         * may not have run after the last MOVE; run the same branch here. */
+        if (dt_command_try_autocast(width, height)) {
+            dt_trace("cmd-long-release", button, 0);
+            dt_command_reset();
+            return;
+        }
+        if (g_cmd.has_right) {
+            /* The card or the button under the press is gone.  Never post a
+             * click into a stale page. */
+            dt_trace("cmd-context", button, 0);
+            dt_command_reset();
+            return;
+        }
+        /* No right entry: the deadline branch is a plain tap.  The deadline
+         * wins over the movement, so a finger that only travelled after the
+         * timer expired still releases as the tap (the click goes to the
+         * button centre, never to the release point). */
+        tap_release = 1;
     }
 
-    /* The DOWN click selected the command and, for a targeted/area command,
-     * entered target mode.  A tap is complete: a targeted command stays in
-     * target mode for the next field tap, and a non-targeted one already
-     * ran.  Do not post a second card click; it would cancel target mode or
-     * run the command twice. */
-    if (!moved) {
-        dt_trace("cmd-tap", button, data);
+    if (!moved || tap_release) {
+        if (dt_command_tap_click(bar, button, down_x, down_y, width,
+                                 height)) {
+            dt_trace("cmd-tap", button, data);
+        } else {
+            dt_trace("cmd-context", button, 0);
+        }
         dt_command_reset();
         return;
     }
+
+    /* The commit click is already in the queue: it selected the command and,
+     * for a targeted/area command, the game is aiming now.  The release only
+     * needs the release point. */
 
     /* A targeted command dragged onto the portrait targets the unit shown
      * there (or the primary selection).  The portrait is below the field
@@ -679,9 +838,24 @@ static void dt_command_finish(CPU *c, const Wc3DirectTouchEvent *ev,
         return;
     }
 
-    /* Outside the field: keep the command selected and post no world
-     * click.  A targeted command stays in target mode for the next field
-     * tap. */
+    /* The release is neither a world point nor a unit target.  The command
+     * was selected and may be aiming, so cancel that target mode instead of
+     * leaving it armed for the next field tap.  The cancel goes to the screen
+     * centre, never the release point: over the card it would toggle
+     * autocast, over the inventory it would use an item.  The game may not
+     * have switched to target mode yet; queue the cancel for the pump tick,
+     * which waits for the live mode. */
+    if (dt_command_targeting()) {
+        dt_command_cancel_target();
+        dt_command_target_reset();
+    } else {
+        g_cmd_target.pending = 1;
+        g_cmd_target.cancel = 1;
+        g_cmd_target.bar = bar;
+        g_cmd_target.button = button;
+        g_cmd_target.ms = dt_now_ms();
+        dt_trace("cmd-cancel-queued", button, 0);
+    }
     dt_trace("cmd-cancel", button, (uint32_t)moved);
     dt_command_reset();
 }
@@ -693,7 +867,22 @@ int dt_command_pointer(CPU *c, const Wc3DirectTouchEvent *ev,
 
     switch (ev->kind) {
     case WC3_DIRECT_TOUCH_POINTER_DOWN: {
-        if (g_cmd_active) return 1;
+        if (g_cmd.active) {
+            /* A real second finger must not take over the gesture. */
+            if (ev->pointer_id != g_cmd.pointer) return 1;
+            /* Android recycled the id: the previous contact ended without a
+             * release.  Forget it without a click; this DOWN is then
+             * classified like any other press, and in a live target mode it
+             * stays native so the game handles it the way it handles a
+             * mouse press (cancel/replace), instead of us posting a cancel
+             * and then forwarding a press that would confirm at the centre. */
+            dt_trace("cmd-recycle", g_cmd.button, g_cmd.committed);
+            dt_command_abandon();
+        }
+        /* A grid gesture already owns the screen contact; let it swallow this
+         * second DOWN instead of starting a second gesture here. */
+        if (dt_grid_gesture_active()) return 0;
+
         uint32_t bar = 0;
         if (!dt_command_context(&bar, 0, 1)) return 0;
         uint32_t button = 0;
@@ -705,8 +894,7 @@ int dt_command_pointer(CPU *c, const Wc3DirectTouchEvent *ev,
             dt_command_dump_bar(bar, width, height);
             /* A background press on the command bar is still a panel
              * interaction.  Start the sequence here so the next world tap is
-             * traced; the previous probe used to wait for a command button
-             * and missed this repro. */
+             * traced. */
             wc3_hle_direct_touch_probe_begin("cmd-contact", bar, 0);
 #endif
             return 0;
@@ -715,73 +903,60 @@ int dt_command_pointer(CPU *c, const Wc3DirectTouchEvent *ev,
         /* A new card gesture supersedes a still-waiting confirmation from an
          * earlier drag; the user is selecting a different command. */
         dt_command_target_reset();
-        g_cmd_active = 1;
-        g_cmd_pointer = ev->pointer_id;
-        g_cmd_bar = bar;
-        g_cmd_button = button;
-        g_cmd_data = data;
-        g_cmd_type = wc3_rd32g(data + DT_CMD_DATA_TYPE);
-        g_cmd_down_x = ev->x;
-        g_cmd_down_y = ev->y;
-        g_cmd_down_ms = dt_now_ms();
-        g_cmd_moved = 0;
-        g_cmd_long_pending = 1;
-        g_cmd_long_fired = 0;
-
-        /* Select the command as soon as the finger lands: the left-click
-         * equivalent is posted here, not on release.  A successful click on
-         * the button is what enters the game's target mode for a targeted
-         * command, so the drag only moves the cursor and the field release
-         * confirms the target.  The old second "arm" click is not posted:
-         * it would either cancel target mode or run the command twice. */
-        float left = 0.0f;
-        float top = 0.0f;
-        float right = 0.0f;
-        float bottom = 0.0f;
-        if (dt_console_rect_read(button, width, height, &left, &top,
-                                 &right, &bottom)) {
-            const float center_x = (left + right) * 0.5f;
-            const float center_y = (top + bottom) * 0.5f;
+        dt_command_reset();
+        g_cmd.active = 1;
+        g_cmd.pointer = (uint8_t)ev->pointer_id;
+        g_cmd.bar = bar;
+        g_cmd.button = button;
+        g_cmd.data = data;
+        g_cmd.type = wc3_rd32g(data + DT_CMD_DATA_TYPE);
+        g_cmd.down_x = ev->x;
+        g_cmd.down_y = ev->y;
+        g_cmd.down_ms = dt_now_ms();
+        g_cmd.has_right = dt_command_entry(data, DT_CMD_ENTRY_RIGHT) >= 0;
 #if WC3_DEBUG && WC3_DEBUG_INPUT
-            wc3_hle_direct_touch_probe_begin("cmd-select", button, data);
-            wc3_hle_direct_touch_probe_mark("cmd-click-pre",
-                                            dt_bits(center_x),
-                                            dt_bits(center_y));
+        wc3_hle_direct_touch_probe_begin("cmd-down", button, data);
 #endif
-            dt_native_left_click(center_x, center_y);
-            dt_log("cmd select button=%08X data=%08X type=%u "
-                   "center=%.4f,%.4f hle_tgt=%d",
-                   button, data, g_cmd_type, center_x, center_y,
-                   dt_command_targeted(data));
-#if WC3_DEBUG && WC3_DEBUG_INPUT
-            wc3_hle_direct_touch_probe_mark("cmd-click-post", button, data);
-#endif
-        }
+        /* Nothing is posted on DOWN.  The gesture is a tap, a drag or an
+         * autocast toggle; only the timer and the moved distance decide, so
+         * a press that is still undecided must not select the command. */
         dt_trace("cmd-down", button, data);
         return 1;
     }
     case WC3_DIRECT_TOUCH_POINTER_MOVE:
-        if (!g_cmd_active || ev->pointer_id != g_cmd_pointer) return 0;
-        /* Follow the finger with the native cursor.  In target mode this is
-         * the targeting cursor; outside it is a plain hover move.  The DOWN
-         * click already selected/armed the command, so no extra click is
-         * posted here. */
-        hle_android_mouse_move(ev->x, ev->y);
-        if (!g_cmd_moved &&
-            wc3_dt_command_moved(g_cmd_down_x, g_cmd_down_y, ev->x, ev->y,
+        if (!g_cmd.active) return 0;
+        if (ev->pointer_id != g_cmd.pointer) return 1;
+        if (!g_cmd.committed && !g_cmd.long_fired && !g_cmd.locked &&
+            !g_cmd.aborted &&
+            wc3_dt_command_moved(g_cmd.down_x, g_cmd.down_y, ev->x, ev->y,
                                  DT_CMD_TAP_SLOP)) {
-            g_cmd_moved = 1;
-            g_cmd_long_pending = 0;
+            if (dt_command_held_ms() >=
+                (uint64_t)wc3_direct_touch_long_press_ms()) {
+                /* The timer expired while the finger moved: the deadline
+                 * wins and this gesture can never become a drag. */
+                (void)dt_command_try_autocast(width, height);
+            } else if (!dt_command_commit(width, height)) {
+                /* The card or the button under the press point changed.  The
+                 * rest of the contact is swallowed and posts nothing. */
+                g_cmd.aborted = 1;
+            }
         }
+        /* Follow the finger with the native cursor.  After the commit this is
+         * the targeting cursor; before it, a plain hover move. */
+        dt_native_move(ev->x, ev->y);
         return 1;
     case WC3_DIRECT_TOUCH_POINTER_UP:
-        if (!g_cmd_active || ev->pointer_id != g_cmd_pointer) return 0;
+        if (!g_cmd.active) return 0;
+        if (ev->pointer_id != g_cmd.pointer) return 1;
         dt_command_finish(c, ev, width, height);
         return 1;
     case WC3_DIRECT_TOUCH_POINTER_CANCEL:
-        if (!g_cmd_active || ev->pointer_id != g_cmd_pointer) return 0;
-        dt_trace("cmd-abort", g_cmd_button, 0);
-        dt_command_reset();
+        if (!g_cmd.active) return 0;
+        if (ev->pointer_id != g_cmd.pointer) return 1;
+        /* A UI/route transition: forget the gesture, but do not click into
+         * the UI that replaced it. */
+        dt_trace("cmd-abort", g_cmd.button, 0);
+        dt_command_abandon();
         return 1;
     default:
         return 0;

@@ -64,6 +64,23 @@ uint32_t wc3_direct_touch_pending(void)
     return head - tail;
 }
 
+/* One published setting, not queue state: the controls layer writes it from
+ * its configure step and the command-card gesture reads it on the main guest
+ * thread.  A release store is enough; the value never changes during a
+ * gesture in any way the deadline check must observe partially. */
+static int g_long_press_ms;
+
+void wc3_direct_touch_set_long_press_ms(int ms)
+{
+    __atomic_store_n(&g_long_press_ms, ms, __ATOMIC_RELEASE);
+}
+
+int wc3_direct_touch_long_press_ms(void)
+{
+    const int ms = __atomic_load_n(&g_long_press_ms, __ATOMIC_ACQUIRE);
+    return ms > 0 ? ms : WC3_DT_LONG_PRESS_DEFAULT_MS;
+}
+
 void wc3_direct_touch_clear(void)
 {
     const uint32_t head = __atomic_load_n(&g_head, __ATOMIC_ACQUIRE);

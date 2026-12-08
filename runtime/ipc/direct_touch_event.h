@@ -242,6 +242,26 @@ int wc3_direct_touch_pop(Wc3DirectTouchEvent *event);
 /* Number of queued events.  Safe for a wake-up predicate on either side. */
 uint32_t wc3_direct_touch_pending(void);
 
+/*
+ * Effective long-press deadline in milliseconds, shared by the battlefield
+ * recognizer and the guest-side command-card gesture.  The recognizer
+ * publishes the profile's configured value from its configure step (the
+ * settings screen's long-press timeout, clamped to 50..200 ms by the profile
+ * converter), and the command card uses the same deadline, so a long tap on
+ * a button toggles autocast exactly when the field long press fires.
+ *
+ * WC3_DT_LONG_PRESS_DEFAULT_MS is the profile's authored default.  It is the
+ * only place the fallback is defined: the controls layer starts from it when
+ * the profile has no value, and the getter returns it while no profile has
+ * been applied yet (headless/T0).
+ */
+#define WC3_DT_LONG_PRESS_DEFAULT_MS 120
+
+/* Producer: the controls layer.  Consumer: the main guest thread.  Lock-free. */
+void wc3_direct_touch_set_long_press_ms(int ms);
+/* The deadline the next press must use.  Never returns 0. */
+int wc3_direct_touch_long_press_ms(void);
+
 /* Drop all queued events.  Used when the game leaves the in-game UI or the
  * guest UI singleton changes, so a stale tap cannot hit the next map.
  * Consumer-only: call from the main guest thread, or while the producer is
