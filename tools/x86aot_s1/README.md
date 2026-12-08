@@ -125,7 +125,8 @@ covers the high-byte-preserving getbyte return, `ret`, `ret 4`, the frame
 argument, and zero-extending loads. T1 on MARBLE: ok.
 
 Differential evidence: `tests/a64_guest_war3_wide_diff.c` uses the reference
-lifter (`tools/lift/lift_one.py`) to generate C bodies for all nine VAs. It
+lifter (`tools/lift/lift_one.py`) with `tests/a64_guest_war3_wide.catalog` to
+generate C bodies for all nine VAs. It
 runs each C body and the product-prefixed A64 table on an identical guest
 image and compares all GPRs, the six modelled flags, and the object, stack and
 out bytes. The older corpus `seed.c` has only three of these VAs and lifts them

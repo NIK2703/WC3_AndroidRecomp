@@ -17,11 +17,10 @@
  *
  *   $env:PYTHONPATH = 'tools/lift'
  *   python -m tools.lift.lift_one --image <war3.exe> \
- *       --funcs build/t1_wide_diff/wide_ref.catalog \
+ *       --funcs tests/a64_guest_war3_wide.catalog \
  *       --out build/t1_wide_diff/wide_ref.c
  *
- * The catalog is the nine `0xVA size` lines from
- * tests/a64_guest_war3_wide.c.  Build on an AArch64 host with:
+ * Build on an AArch64 host with:
  *
  *   clang -std=c11 -O2 -Wall -Wextra -Werror -pthread \
  *       -Iruntime/cpu -Iruntime/guest \
