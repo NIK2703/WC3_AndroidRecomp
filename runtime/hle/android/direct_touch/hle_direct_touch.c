@@ -195,6 +195,19 @@
 #define DT_FN_ORDER_FEEDBACK   0x6F690D70u
 #define DT_ORDER_ATTACK        0xD000Fu
 #define DT_POINT_TARGET        6u
+/* Point-order modifier word.  Before 0x6F3CBD70 both native point callers
+ * assemble the same flag word the receiver reads back from the packet:
+ *   bit 0 - 0x6F0731A0(0) != 0
+ *   bit 1 - target-mode descriptor only; the ground path never sets it
+ *   bit 2 - 0x6F3B03C0(mode) != 0
+ *   bit 3 - selection count > 1 and 0x6F68C190(primary, 1) == 0
+ *   bit 4 - bit 3 holds and 0x6F3DC4E0(mode) != 0
+ * The ground path builds it in L_6F39469B/0x6F3947B2, the target-mode path in
+ * L_6F3C3B27.  Bit 3/bit 4 are the group modifiers: dropping them turns one
+ * group point order into independent per-unit orders. */
+#define DT_FN_ORDER_PRIMARY_SPECIAL 0x6F68C190u
+#define DT_FN_ORDER_GROUP_MODE      0x6F3DC4E0u
+#define DT_FN_ORDER_MODE_FLAG       0x6F3B03C0u
 #define DT_FN_UNIT_POSITION    0x6F058900u
 /* Cursor-free camera drag.  CSimpleMessageFrame at CGameUI+0x250 owns the
  * native drag state; CDragScrollManager at +0x24C only provides the +0xA0
@@ -3988,6 +4001,59 @@ static int dt_attack_selection_allowed(CPU *c, const DtContext *ctx,
 }
 
 /*
+ * Rebuild the native point-order flag word for the live selection.
+ *
+ * The call order mirrors L_6F39469B exactly: selection count, primary,
+ * 0x6F0731A0(0), then the group predicates and 0x6F3B03C0(mode).  Flags are
+ * behaviour modifiers, not a validity gate: a zero word still issues the
+ * order, but a group point order without bit 3/bit 4 no longer behaves as one
+ * group order.  The direct attack path must therefore carry the same word the
+ * native ground path would compute for the same selection.
+ */
+static uint32_t dt_point_order_flags(CPU *c, const DtContext *ctx)
+{
+    uint32_t flags = 0u;
+    uint32_t count = 0u;
+    uint32_t primary = 0u;
+
+    if (ctx->manager) {
+        const uint32_t selection = dt_selection(c, ctx);
+        if (selection && dt_selection_nonempty(c, selection)) {
+            count = dt_call_thiscall(c, selection, DT_FN_SELECTION_COUNT, 0,
+                                     NULL);
+            primary = dt_call_thiscall(c, selection,
+                                       DT_FN_SELECTION_PRIMARY_UNIT, 0, NULL);
+        }
+    }
+
+    if (dt_call_thiscall(c, 0u, DT_FN_SMART_PREP, 0, NULL) != 0u) {
+        flags |= 0x1u;
+    }
+
+    if (primary && count > 1u) {
+        const uint32_t one = 1u;
+        const uint32_t special = dt_call_thiscall(
+            c, primary, DT_FN_ORDER_PRIMARY_SPECIAL, 1, &one);
+        if (special == 0u) {
+            flags |= 0x8u;
+            if (dt_call_thiscall(c, ctx->mode, DT_FN_ORDER_GROUP_MODE, 0,
+                                 NULL) != 0u) {
+                flags |= 0x10u;
+            }
+        }
+    }
+
+    if (dt_call_thiscall(c, ctx->mode, DT_FN_ORDER_MODE_FLAG, 0,
+                         NULL) != 0u) {
+        flags |= 0x4u;
+    }
+
+    dt_log("order attack flags=%08X count=%u primary=%08X mode=%08X",
+           flags, count, primary, ctx->mode);
+    return flags;
+}
+
+/*
  * Issue an attack order directly to the selected units at a world point.
  * This is the native point-order call used by the ground path and by the
  * target-mode point branch.  The wrapper does not return a meaningful
@@ -3996,8 +4062,9 @@ static int dt_attack_selection_allowed(CPU *c, const DtContext *ctx,
 static void dt_order_attack_point(CPU *c, const DtContext *ctx,
                                   uint32_t wx_bits, uint32_t wy_bits)
 {
+    const uint32_t flags = dt_point_order_flags(c, ctx);
     const uint32_t args[7] = {
-        DT_ORDER_ATTACK, 0u, wx_bits, wy_bits, 0u, DT_POINT_TARGET, 0u
+        DT_ORDER_ATTACK, 0u, wx_bits, wy_bits, 0u, DT_POINT_TARGET, flags
     };
     (void)dt_call_thiscall(c, ctx->mode, DT_FN_POINT_ORDER, 7, args);
 }
@@ -6454,6 +6521,18 @@ void wc3_dt_test_order_attack_point(CPU *c, uint32_t mode,
     memset(&ctx, 0, sizeof ctx);
     ctx.mode = mode;
     dt_order_attack_point(c, &ctx, wx_bits, wy_bits);
+}
+
+/* Host-test entry point for the native point-order flag word.  The scenario
+ * drives the selection/primary/group predicates through the lifted-stub
+ * knobs and pins the exact bits the direct attack call must carry. */
+uint32_t wc3_dt_test_point_order_flags(CPU *c, uint32_t mode, uint32_t manager)
+{
+    DtContext ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.mode = mode;
+    ctx.manager = manager;
+    return dt_point_order_flags(c, &ctx);
 }
 
 int wc3_dt_test_attack_selection_allowed(CPU *c, uint32_t manager)

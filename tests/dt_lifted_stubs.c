@@ -144,6 +144,9 @@ uint32_t dt_lifted_player_object;
 uint32_t dt_lifted_selection_count;
 uint32_t dt_lifted_selection_primary;
 uint32_t dt_lifted_unit_controllable;
+uint32_t dt_lifted_primary_special;
+uint32_t dt_lifted_group_mode;
+uint32_t dt_lifted_order_mode_flag;
 uint32_t dt_lifted_last_order;
 uint32_t dt_lifted_last_player;
 uint32_t dt_lifted_last_source;
@@ -330,6 +333,9 @@ static const DtStubSpec kStubs[] = {
     { 0x6F1E0EA0u, 1, "local player by id" },
     { 0x6F290270u, 0, "selection count" },
     { 0x6F290240u, 0, "selection primary unit" },
+    { 0x6F68C190u, 1, "primary special-unit predicate" },
+    { 0x6F3DC4E0u, 0, "group formation setting" },
+    { 0x6F3B03C0u, 0, "order mode flag" },
     { 0x6F66EC60u, 0, "unit controllable" },
     /* The Replenish wrapper's accept path tail-jumps here with its own frame
      * and two arguments still on the stack.  nargs=-1 tells dispatch() not to
@@ -501,6 +507,15 @@ static void stub_call(CPU *c, uint32_t target)
         break;
     case 0x6F290240u:
         c->eax = dt_lifted_selection_primary;
+        break;
+    case 0x6F68C190u:
+        c->eax = dt_lifted_primary_special;
+        break;
+    case 0x6F3DC4E0u:
+        c->eax = dt_lifted_group_mode;
+        break;
+    case 0x6F3B03C0u:
+        c->eax = dt_lifted_order_mode_flag;
         break;
     case 0x6F66EC60u:
         c->eax = dt_lifted_unit_controllable;
@@ -1085,6 +1100,9 @@ void dt_lifted_guest_reset(void)
     dt_lifted_selection_count = 0;
     dt_lifted_selection_primary = 0;
     dt_lifted_unit_controllable = 0;
+    dt_lifted_primary_special = 0;
+    dt_lifted_group_mode = 0;
+    dt_lifted_order_mode_flag = 0;
     dt_lifted_last_order = 0;
     dt_lifted_last_player = 0;
     dt_lifted_last_source = 0;
