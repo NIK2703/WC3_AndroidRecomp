@@ -6089,8 +6089,14 @@ void wc3_hle_direct_touch_service(CPU *c, uint32_t width, uint32_t height)
     }
     /* The command-card long press has no semantic event: the recognizer emits
      * only raw phases on the NATIVE route.  Time it at the pump boundary so
-     * the right-click autocast toggle fires while the finger is still down. */
-    dt_command_tick(c, width, height);
+     * the right-click autocast toggle fires while the finger is still down.
+     * Never tick while touch events are still queued: those events are older
+     * than this pass and each one is timed by its own stub, so applying them
+     * first is what lets a swipe that crossed the slop before the deadline
+     * commit the command instead of losing the race to a slow pump. */
+    if (wc3_direct_touch_pending() == 0) {
+        dt_command_tick(c, width, height);
+    }
     dt_portrait_service_release(c);
     /* Applied-input barrier.  A command-card click selects the command and
      * may change CGameUI's input mode.  The change exists only after the

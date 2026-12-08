@@ -255,14 +255,24 @@ static int dt_command_targeting(void)
     return g_cmd_target.mode == active;
 }
 
-/* Milliseconds since the gesture DOWN, or 0 when the clock or stamp is
- * unusable.  The pump tick, MOVE and UP all use this one age so the branch
- * cannot disagree at the deadline boundary. */
-static uint64_t dt_command_held_ms(void)
+/* Milliseconds the contact has been down at the event's own timestamp, or 0
+ * when the timestamp is unusable.  The gesture must be timed by the touch
+ * event, not by the pump: a slow pump can process a MOVE seconds after the
+ * finger produced it, and reading the pump clock there would turn a swipe
+ * that crossed the slop before the deadline into a long press.  The pump
+ * tick is the only caller with no event; it passes the current clock. */
+static uint64_t dt_command_held_ms(uint64_t at_ms)
 {
-    const uint64_t now = dt_now_ms();
-    if (!now || !g_cmd.down_ms || now < g_cmd.down_ms) return 0;
-    return now - g_cmd.down_ms;
+    if (!at_ms || !g_cmd.down_ms || at_ms < g_cmd.down_ms) return 0;
+    return at_ms - g_cmd.down_ms;
+}
+
+/* The event's monotonic stamp.  A producer that left it zero (a test or an
+ * old path) falls back to the pump clock so the gesture still times. */
+static uint64_t dt_command_event_ms(const Wc3DirectTouchEvent *ev)
+{
+    if (ev && ev->time_ms) return ev->time_ms;
+    return dt_now_ms();
 }
 
 /*
@@ -496,9 +506,11 @@ static int dt_command_commit(uint32_t width, uint32_t height)
     dt_native_left_click((left + right) * 0.5f, (top + bottom) * 0.5f);
     g_cmd.committed = 1;
 #if WC3_DEBUG && WC3_DEBUG_INPUT
-    dt_log("cmd pick button=%08X data=%08X center=%.4f,%.4f hle_tgt=%d",
-           button, data, (left + right) * 0.5f, (top + bottom) * 0.5f,
-           dt_command_targeted(data));
+    dt_log("cmd pick button=%08X data=%08X center=%.4f,%.4f hle_tgt=%d "
+           "held=%llu long=%d", button, data, (left + right) * 0.5f,
+           (top + bottom) * 0.5f, dt_command_targeted(data),
+           (unsigned long long)dt_command_held_ms(dt_now_ms()),
+           wc3_direct_touch_long_press_ms());
 #endif
     dt_trace("cmd-pick", button, data);
     return 1;
@@ -547,6 +559,11 @@ static int dt_command_try_autocast(uint32_t width, uint32_t height)
 
     dt_native_right_click((left + right) * 0.5f, (top + bottom) * 0.5f);
     g_cmd.long_fired = 1;
+#if WC3_DEBUG && WC3_DEBUG_INPUT
+    dt_log("cmd long button=%08X data=%08X held=%llu long=%d", button, data,
+           (unsigned long long)dt_command_held_ms(dt_now_ms()),
+           wc3_direct_touch_long_press_ms());
+#endif
     dt_trace("cmd-long", button, data);
     return 1;
 }
@@ -620,9 +637,12 @@ void dt_command_gesture_tick(CPU *c, uint32_t width, uint32_t height)
     }
     /* The deadline is the same configured long-press timeout the battlefield
      * recognizer uses; the shared getter is the one source of that value. */
-    if (dt_command_held_ms() < (uint64_t)wc3_direct_touch_long_press_ms()) {
+    if (dt_command_held_ms(dt_now_ms()) <
+        (uint64_t)wc3_direct_touch_long_press_ms()) {
         return;
     }
+    dt_trace("cmd-tick", (uint32_t)dt_command_held_ms(dt_now_ms()),
+             (uint32_t)wc3_direct_touch_long_press_ms());
     (void)dt_command_try_autocast(width, height);
 }
 
@@ -708,7 +728,8 @@ static void dt_command_finish(CPU *c, const Wc3DirectTouchEvent *ev,
     int tap_release = 0;
 
     if (!committed && !g_cmd.locked &&
-        dt_command_held_ms() >= (uint64_t)wc3_direct_touch_long_press_ms()) {
+        dt_command_held_ms(dt_command_event_ms(ev)) >=
+            (uint64_t)wc3_direct_touch_long_press_ms()) {
         /* The pump tick normally posts the autocast click at the deadline.
          * When the release and the deadline land in the same pump, the tick
          * may not have run after the last MOVE; run the same branch here. */
@@ -731,6 +752,10 @@ static void dt_command_finish(CPU *c, const Wc3DirectTouchEvent *ev,
         tap_release = 1;
     }
 
+    dt_trace("cmd-release",
+             (uint32_t)dt_command_held_ms(dt_command_event_ms(ev)),
+             (uint32_t)((moved ? 1u : 0u) | (tap_release ? 2u : 0u) |
+                        (committed ? 4u : 0u)));
     if (!moved || tap_release) {
         if (dt_command_tap_click(bar, button, down_x, down_y, width,
                                  height)) {
@@ -912,7 +937,7 @@ int dt_command_pointer(CPU *c, const Wc3DirectTouchEvent *ev,
         g_cmd.type = wc3_rd32g(data + DT_CMD_DATA_TYPE);
         g_cmd.down_x = ev->x;
         g_cmd.down_y = ev->y;
-        g_cmd.down_ms = dt_now_ms();
+        g_cmd.down_ms = dt_command_event_ms(ev);
         g_cmd.has_right = dt_command_entry(data, DT_CMD_ENTRY_RIGHT) >= 0;
 #if WC3_DEBUG && WC3_DEBUG_INPUT
         wc3_hle_direct_touch_probe_begin("cmd-down", button, data);
@@ -930,7 +955,12 @@ int dt_command_pointer(CPU *c, const Wc3DirectTouchEvent *ev,
             !g_cmd.aborted &&
             wc3_dt_command_moved(g_cmd.down_x, g_cmd.down_y, ev->x, ev->y,
                                  DT_CMD_TAP_SLOP)) {
-            if (dt_command_held_ms() >=
+            /* One line per gesture: who wins the crossing, the finger or
+             * the deadline.  dt_trace is compiled out in release. */
+            dt_trace("cmd-cross",
+                     (uint32_t)dt_command_held_ms(dt_command_event_ms(ev)),
+                     (uint32_t)wc3_direct_touch_long_press_ms());
+            if (dt_command_held_ms(dt_command_event_ms(ev)) >=
                 (uint64_t)wc3_direct_touch_long_press_ms()) {
                 /* The timer expired while the finger moved: the deadline
                  * wins and this gesture can never become a drag. */

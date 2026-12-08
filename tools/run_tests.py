@@ -3851,6 +3851,7 @@ def test_direct_touch_command() -> int:
     for token in ("test_tap_posts_on_release(",
                   "test_long_press_toggles_autocast(",
                   "test_long_without_right_entry_taps_after_move(",
+                  "test_swipe_before_deadline_survives_slow_pump(",
                   "test_move_after_deadline_is_not_drag(",
                   "test_drag_commits_once_and_confirms(",
                   "test_drag_release_on_hud_cancels(",

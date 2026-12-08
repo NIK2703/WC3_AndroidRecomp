@@ -350,8 +350,8 @@ static int near(float a, float b)
 
 static Wc3DirectTouchEvent g_ev_scratch;
 
-static Wc3DirectTouchEvent *ev_make(uint32_t kind, uint32_t pointer,
-                                    float x, float y)
+static Wc3DirectTouchEvent *ev_make_at(uint32_t kind, uint32_t pointer,
+                                       float x, float y, uint64_t time_ms)
 {
     Wc3DirectTouchEvent *ev = &g_ev_scratch;
     memset(ev, 0, sizeof(*ev));
@@ -360,7 +360,30 @@ static Wc3DirectTouchEvent *ev_make(uint32_t kind, uint32_t pointer,
     ev->route = WC3_DIRECT_TOUCH_ROUTE_NATIVE;
     ev->x = x;
     ev->y = y;
+    ev->time_ms = time_ms;
     return ev;
+}
+
+static Wc3DirectTouchEvent *ev_make(uint32_t kind, uint32_t pointer,
+                                    float x, float y)
+{
+    return ev_make_at(kind, pointer, x, y, 0);
+}
+
+static Wc3DirectTouchEvent *ev_down_at(uint32_t p, float x, float y,
+                                       uint64_t t)
+{
+    return ev_make_at(WC3_DIRECT_TOUCH_POINTER_DOWN, p, x, y, t);
+}
+static Wc3DirectTouchEvent *ev_move_at(uint32_t p, float x, float y,
+                                       uint64_t t)
+{
+    return ev_make_at(WC3_DIRECT_TOUCH_POINTER_MOVE, p, x, y, t);
+}
+static Wc3DirectTouchEvent *ev_up_at(uint32_t p, float x, float y,
+                                     uint64_t t)
+{
+    return ev_make_at(WC3_DIRECT_TOUCH_POINTER_UP, p, x, y, t);
 }
 
 static Wc3DirectTouchEvent *ev_down(uint32_t p, float x, float y)
@@ -487,6 +510,62 @@ static void test_long_without_right_entry_taps_after_move(void)
     CHECK(count_kind('R') == 0);
     CHECK(near(nth_kind('L', 0)->x, BTN_CX(0)));
     CHECK(near(nth_kind('L', 0)->y, BTN_CY));
+}
+
+/* The gesture is timed by the touch event, not by the pump clock.  A slow
+ * pump delivers the MOVE 80 ms late, long after the deadline has passed on
+ * the wall clock, but the finger crossed the slop 10 ms after DOWN: the
+ * swipe must commit, not fall into the long-press autocast branch. */
+static void test_swipe_before_deadline_survives_slow_pump(void)
+{
+    const int right[DT_TEST_BUTTONS] = {1, 1};
+    reset_world();
+    set_card(right);
+    wc3_direct_touch_set_long_press_ms(TEST_LONG_MS);
+    clear_log();
+
+    const uint64_t t0 = 1000000u;
+    CHECK(dt_command_pointer(NULL, ev_down_at(1, BTN_CX(0), BTN_CY, t0),
+                             1000, 1000));
+    usleep(80 * 1000); /* the pump did not run while the finger moved */
+    CHECK(dt_command_pointer(NULL, ev_move_at(1, 0.50f, 0.40f, t0 + 10),
+                             1000, 1000));
+    CHECK(count_kind('L') == 1);
+    CHECK(count_kind('R') == 0);
+    CHECK(near(nth_kind('L', 0)->x, BTN_CX(0)));
+
+    enter_target_mode();
+    CHECK(dt_command_pointer(NULL, ev_up_at(1, 0.50f, 0.40f, t0 + 30),
+                             1000, 1000));
+    CHECK(count_kind('L') == 2);
+    CHECK(near(nth_kind('L', 1)->x, 0.50f));
+    CHECK(count_kind('R') == 0);
+}
+
+/* The other side of the same rule: a MOVE whose own stamp is past the
+ * deadline takes the long branch even when the pump runs it immediately. */
+static void test_move_stamped_after_deadline_is_autocast(void)
+{
+    const int right[DT_TEST_BUTTONS] = {1, 1};
+    reset_world();
+    set_card(right);
+    wc3_direct_touch_set_long_press_ms(TEST_LONG_MS);
+    clear_log();
+
+    const uint64_t t0 = 2000000u;
+    CHECK(dt_command_pointer(NULL, ev_down_at(1, BTN_CX(0), BTN_CY, t0),
+                             1000, 1000));
+    CHECK(dt_command_pointer(NULL, ev_move_at(1, 0.50f, 0.40f, t0 + 60),
+                             1000, 1000));
+    CHECK(count_kind('R') == 1);
+    CHECK(count_kind('L') == 0);
+    CHECK(near(nth_kind('R', 0)->x, BTN_CX(0)));
+
+    /* The finger is locked to the long branch: the release posts nothing. */
+    CHECK(dt_command_pointer(NULL, ev_up_at(1, 0.50f, 0.40f, t0 + 90),
+                             1000, 1000));
+    CHECK(count_kind('L') == 0);
+    CHECK(count_kind('R') == 1);
 }
 
 /* A finger that only starts moving after the timer expired is not a drag: the
@@ -697,6 +776,8 @@ int main(void)
     test_long_press_toggles_autocast();
     test_long_without_right_entry_is_tap();
     test_long_without_right_entry_taps_after_move();
+    test_swipe_before_deadline_survives_slow_pump();
+    test_move_stamped_after_deadline_is_autocast();
     test_move_after_deadline_is_not_drag();
     test_late_pump_deadline_on_release();
     test_drag_commits_once_and_confirms();
