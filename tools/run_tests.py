@@ -4217,13 +4217,13 @@ def test_direct_touch_inventory() -> int:
 
 
 def test_direct_touch_command() -> int:
-    """T0: command-card press, long-press autocast, drag commit and cancel.
+    """T0: command-card press, hold autocast, drag commit and cancel.
 
     The unit is compiled alone with a guest word map and recording stubs, so
-    the branch order (nothing on DOWN, one tap click on release, one autocast
-    right click at the configured deadline, one commit click at the slop and
-    one confirm click on a field release) is executable without a guest image
-    or a device.
+    the legacy branch order is executable without a guest image or a device:
+    nothing on DOWN, travel first (commit at the slop or on a coalesced
+    release), then the hold resolved on release (one autocast right click),
+    then the tap (one left click on the button centre).
     """
     cc = gcc()
     if not cc:
@@ -4233,10 +4233,12 @@ def test_direct_touch_command() -> int:
     test_src = (ROOT / "tests" / "direct_touch_command_test.c").read_text(
         encoding="utf-8", errors="replace")
     for token in ("test_tap_posts_on_release(",
-                  "test_long_press_toggles_autocast(",
-                  "test_long_without_right_entry_taps_after_move(",
+                  "test_hold_posts_autocast_on_release(",
+                  "test_hold_without_right_entry_travels_as_drag(",
                   "test_swipe_before_deadline_survives_slow_pump(",
-                  "test_move_after_deadline_is_not_drag(",
+                  "test_move_stamped_after_deadline_commits(",
+                  "test_hold_then_drag_wins_over_autocast(",
+                  "test_coalesced_swipe_up_commits(",
                   "test_drag_commits_once_and_confirms(",
                   "test_drag_release_on_hud_cancels(",
                   "test_recycled_id_forgets_without_click(",
