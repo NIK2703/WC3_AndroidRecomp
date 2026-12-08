@@ -3716,6 +3716,62 @@ def test_direct_touch() -> int:
     return run([str(exe)])
 
 
+def test_direct_touch_minimap() -> int:
+    """T0: native minimap contact lifetime and the recycled-id reset.
+
+    The unit is compiled alone with recording stubs for the core's native
+    gateway and the published panel/frame rects, so the rule that a drag can
+    never outlive its contact (and that a refused press is swallowed) is
+    executable without a guest image or a device.
+    """
+    cc = gcc()
+    if not cc:
+        print("direct_touch_minimap: unavailable (no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    test_src = (ROOT / "tests" / "direct_touch_minimap_test.c").read_text(
+        encoding="utf-8", errors="replace")
+    for token in ("test_lost_release_recycled_id(", "test_refused_press_is_swallowed(",
+                  "test_pause_ends_drag(", "dt_minimap_native_pause(",
+                  "dt_native_abort("):
+        if token not in test_src:
+            print(f"direct_touch_minimap: test lost {token}", file=sys.stderr)
+            return 1
+    sources = [
+        str(ROOT / "runtime" / "hle" / "android" / "direct_touch"
+            / "hle_direct_touch_minimap.c"),
+        str(ROOT / "tests" / "direct_touch_minimap_test.c"),
+    ]
+    exe = BUILD / "direct_touch_minimap_test.exe"
+    rc = run([
+        cc,
+        "-std=gnu11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-DWC3_DEBUG=0",
+        "-I" + str(ROOT / "runtime" / "cpu"),
+        "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "hle" / "android"),
+        "-I" + str(ROOT / "runtime" / "hle" / "android" / "direct_touch"),
+        "-I" + str(ROOT / "runtime" / "ipc"),
+        "-I" + str(ROOT / "runtime" / "diag"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "platform" / "android"),
+        "-I" + str(ROOT / "tests" / "host_shims"),
+        "-I" + str(BUILD),
+        "-include", str(ROOT / "tests" / "host_shims" / "open_memstream.h"),
+        *sources,
+        "-lm",
+        "-o",
+        str(exe),
+    ])
+    if rc != 0:
+        return rc
+    return run([str(exe)])
+
+
 def test_direct_touch_lifted() -> int:
     """T0: execute the curated lifted native bodies on a fixed guest arena."""
     cc = gcc()
@@ -5882,6 +5938,7 @@ TESTS = {
     "controls_idle": test_controls_idle,
     "controls_mode": test_controls_mode,
     "direct_touch": test_direct_touch,
+    "direct_touch_minimap": test_direct_touch_minimap,
     "direct_touch_lifted": test_direct_touch_lifted,
     "direct_touch_production": test_direct_touch_production,
     "direct_touch_live_empty_burrow": test_direct_touch_live_empty_burrow,
