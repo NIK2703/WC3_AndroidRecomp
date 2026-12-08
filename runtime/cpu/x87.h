@@ -636,6 +636,73 @@ static inline double x87_div(CPU *c, double a, double b) {
     return a;
 }
 
+/* ---- Q1b: fold `fld1; fmul m32` ---------------------------------------
+ *
+ * 1.0 * x is x for every finite normal x.  Zero, infinity, NaN, SNaN and
+ * subnormal values take the exact software multiply path below.  The generated
+ * `fld1; fmul` pair still has to keep the x87 stack, tag and raw slot semantics
+ * of the push.  These helpers do exactly that:
+ *
+ *   - the overflow check and the raw-slot/tag/top update match fpush();
+ *   - the multiplication still runs through x87_mul() for NaN, SNaN,
+ *     subnormal and any other non-normal operand, so IE and the payload keep
+ *     the exact software path;
+ *   - the store helper performs the same x87_st_f32() + pop sequence as the
+ *     generated VS_LOAD/VS_FST/VS_POP/VS_FLUSH block, including the raw slot
+ *     value and the final TOP.
+ *
+ * The fast path is therefore an instruction-count change, not a new numeric
+ * model.  Call sites are emitted by the hot_opt patch stage only. */
+static inline double x87_ld_f32_bits(uint32_t bits) {
+    float f;
+    memcpy(&f, &bits, 4);
+    return x87_from_f64((double)f);
+}
+
+static inline double x87_mul1_f32(CPU *c, uint32_t f32_bits, double m) {
+    const uint32_t e = f32_bits & 0x7F800000u;
+    if (e != 0u && e != 0x7F800000u)
+        return m;                       /* finite normal f32, no exception */
+    return x87_mul(c, 1.0, m);          /* NaN/SNaN/zero/subnormal/inf */
+}
+
+static inline void x87_fld1_mul_f32_push(CPU *c, uint32_t mul_addr) {
+    const int p = (c->fpu_top - 1) & 7;
+    if (x87_tag(c, p) != 3) x87_stack_fault(c);   /* stack overflow, as fpush */
+    {
+        uint32_t bits;
+        double m;
+        double r;
+        memcpy(&bits, guest_host_ptr(mul_addr), 4);
+        m = x87_ld_f32_bits(bits);                /* fmul operand after the push */
+        r = x87_mul1_f32(c, bits, m);
+        c->fpu_top = p;
+        c->st[p].v.d = r;
+        x87_set_tag(c, p, x87_tag_for(r));
+        x87_set_top(c);
+    }
+}
+
+static inline void x87_fld1_mul_f32_store_pop(CPU *c, uint32_t mul_addr,
+                                              uint32_t dst_addr) {
+    x87_fld1_mul_f32_push(c, mul_addr);
+    x87_st_f32(c, dst_addr, *fst(c, 0));
+    fpop(c);
+}
+
+static inline void x87_fld1_mul_f32_add_f32_store_pop(CPU *c,
+                                                      uint32_t mul_addr,
+                                                      uint32_t add_addr,
+                                                      uint32_t dst_addr) {
+    x87_fld1_mul_f32_push(c, mul_addr);
+    {
+        const double r = x87_add(c, *fst(c, 0), x87_ld_f32(add_addr));
+        *fst(c, 0) = r;
+        x87_st_f32(c, dst_addr, r);
+    }
+    fpop(c);
+}
+
 /* Outlined twins used by the x87_invalid_outline patch stage.  The inline
  * versions above remain the exact fallback for small functions, headless/x86
  * and configurations where the patch stage is disabled. */

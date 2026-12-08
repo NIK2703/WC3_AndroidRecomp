@@ -50,12 +50,58 @@ _Static_assert(offsetof(Wc3A64ThreadState, gs_base) == 52,
 _Static_assert(offsetof(Wc3A64ThreadState, memory_size) == 64,
                "A64 memory_size offset moved");
 
-/* Per-guest-thread context.  x87_reserved is an untyped M1 reserve for
- * X87ThreadState (M2, ADR-042); the C core does not initialise or read it. */
+/* Opaque A64 x87 state (ADR-042).  This is the representation the new
+ * backend addresses directly: eight 64-bit significands, eight 16-bit
+ * sign/exponent words, one tag byte per register, TOP, status and control.
+ * The C corpus stores a narrower double-only view in CPU, so the bridge
+ * converts at an HLE boundary; A64 code never reads the CPU layout directly. */
+typedef struct Wc3A64X87State {
+    uint64_t sig[8];    /* offset 0: 64-bit significands */
+    uint16_t se[8];     /* offset 64: sign/exponent words */
+    uint8_t tag[8];     /* offset 80: one 2-bit tag per register */
+    uint8_t top;        /* offset 88 */
+    uint8_t pad0;       /* offset 89 */
+    uint16_t status;    /* offset 90: x87 status word */
+    uint16_t control;   /* offset 92: x87 control word */
+    uint16_t pad1;      /* offset 94 */
+} Wc3A64X87State;
+
+_Static_assert(sizeof(Wc3A64X87State) == 96,
+               "A64 x87 state must stay 96 bytes");
+_Static_assert(offsetof(Wc3A64X87State, se) == 64,
+               "A64 x87 exponent block moved");
+_Static_assert(offsetof(Wc3A64X87State, tag) == 80,
+               "A64 x87 tag block moved");
+_Static_assert(offsetof(Wc3A64X87State, top) == 88,
+               "A64 x87 TOP moved");
+_Static_assert(offsetof(Wc3A64X87State, status) == 90,
+               "A64 x87 status word moved");
+_Static_assert(offsetof(Wc3A64X87State, control) == 92,
+               "A64 x87 control word moved");
+
+/* Opaque A64 XMM + MXCSR state.  xmm0..xmm7 occupy the first 128 bytes at
+ * the CPU's 16-byte stride; MXCSR is at offset 128, matching the text
+ * backend's kMxcsrStateOffset. */
+typedef struct Wc3A64XmmState {
+    uint64_t reg[16];   /* offset 0: eight 128-bit registers */
+    uint32_t mxcsr;     /* offset 128 */
+    uint32_t pad;       /* offset 132 */
+} Wc3A64XmmState;
+
+_Static_assert(sizeof(Wc3A64XmmState) == 136,
+               "A64 XMM state must stay 136 bytes");
+_Static_assert(offsetof(Wc3A64XmmState, mxcsr) == 128,
+               "A64 MXCSR offset moved");
+
+/* Per-guest-thread context.  x0 at host entry is &ctx->ts; x1 points at
+ * ctx->x87 and x2 at ctx->xmm.  The layout is host-only, but the offsets are
+ * part of the trampoline and are asserted here. */
 typedef struct Wc3A64Context {
     Wc3A64ThreadState ts;
     CPU *cpu;
-    uint64_t x87_reserved[31];
+    Wc3A64X87State x87;
+    Wc3A64XmmState xmm;
+    uint64_t state_reserved[2];
 } Wc3A64Context;
 
 _Static_assert(sizeof(void *) == 8,
@@ -66,8 +112,10 @@ _Static_assert(offsetof(Wc3A64Context, ts) == 0,
                "x0 at host entry must be the context base");
 _Static_assert(offsetof(Wc3A64Context, cpu) == 72,
                "A64 context CPU pointer must sit at offset 72");
-_Static_assert(offsetof(Wc3A64Context, x87_reserved) == 80,
-               "A64 x87 reserve must sit at offset 80");
+_Static_assert(offsetof(Wc3A64Context, x87) == 80,
+               "A64 x87 state must sit at offset 80");
+_Static_assert(offsetof(Wc3A64Context, xmm) == 176,
+               "A64 XMM state must sit at offset 176");
 _Static_assert(sizeof(Wc3A64Context) == 328,
                "A64 context must stay 328 bytes");
 
@@ -124,6 +172,24 @@ _Static_assert(offsetof(Wc3A64GuestCall, shadow_top) == 72,
 _Static_assert(sizeof(Wc3A64GuestCall) == 80,
                "A64 call payload must stay 80 bytes");
 
+/* One guest VA -> emitted A64 entry.  The full-corpus module table is a
+ * sorted array of these; the table is immutable after bootstrap and the
+ * lookup takes no lock.  This type is deliberately outside the AArch64 guard:
+ * the table layout and its coverage contract are testable on the headless
+ * host as well. */
+typedef struct Wc3A64Entry {
+    uint32_t va;
+    void (*fn)(void);
+} Wc3A64Entry;
+
+/* Runtime indirect-transfer resolver used by `wc3_a64_guest_dispatch`.
+ * Returns the emitted A64 entry for a guest VA, `1` for a VA in the registered
+ * HLE thunk window (the caller transfers to `wc3_a64_host_entry`), or `0` for
+ * an unknown target.  It is a leaf lookup: no guest memory is touched and no
+ * lock is taken.  The A64 shim calls it with the target VA in w0 and branches
+ * to the result, so it must not depend on guest working-copy registers. */
+uintptr_t wc3_a64_resolve_target(uint32_t va);
+
 typedef enum Wc3A64Result {
     WC3_A64_OK = 0,
     WC3_A64_FATAL_NULL = 1,
@@ -133,8 +199,17 @@ typedef enum Wc3A64Result {
 
 typedef void (*Wc3A64HleCall)(uint32_t thunk, CPU *cpu);
 
+/* Optional query: does this HLE row use the x87 register stack?  The A64
+ * state is authoritative, so the bridge converts only for rows that actually
+ * touch ST(0..7); a kernel32/file import must not round an 80-bit value. */
+typedef int (*Wc3A64HleX87Call)(uint32_t thunk);
+
 /* Install the HLE dispatcher once per process.  NULL restores fail-closed. */
 void wc3_a64_bridge_set_hle_call(Wc3A64HleCall fn);
+
+/* Install the x87-ABI classifier.  NULL means "no HLE row uses x87" and the
+ * bridge never narrows the A64 stack. */
+void wc3_a64_bridge_set_hle_x87(Wc3A64HleX87Call fn);
 
 /* Initialise ctx from a guest CPU.  The CPU must outlive the context. */
 void wc3_a64_context_init(Wc3A64Context *ctx, CPU *cpu, uint64_t rng_seed);
@@ -157,16 +232,10 @@ int wc3_a64_bridge_publish_entry(void);
  * dispatch imports itself; they go through the published host entry. */
 int wc3_a64_call_guest(Wc3A64Context *ctx, Wc3A64GuestCall *call);
 
-/* Immutable VA -> emitted-function table for the product dispatcher.  The
- * generated slice table is installed once at bootstrap, before any guest
- * thread; lookups take no lock.  Only integer slices belong here until the
- * M2 numeric/x87 state contract (ADR-042) is resolved. */
+/* Legacy small-table API, retained only for the A64 emitter unit tests.  The
+ * product path is the full-corpus module table in a64_module.h; a product
+ * build must not install a slice through this function. */
 #define WC3_A64_DISPATCH_MAX 256
-
-typedef struct Wc3A64Entry {
-    uint32_t va;
-    void (*fn)(void);
-} Wc3A64Entry;
 
 /* Copy the table.  Returns 0, or -1 for NULL/zero/oversized entries. */
 int wc3_a64_dispatch_set_entries(const Wc3A64Entry *entries, size_t count);

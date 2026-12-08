@@ -1,0 +1,52 @@
+{
+  "schema": 2,
+  "id": "stack_flags",
+  "rev": 4,
+  "description": "Apply the full pinned 803-site stack/epilogue rewrite set after esp_local, including the 582 exit-flags-dead sites gated by the trust-exit map; every site is keyed by function and guest VA and a missing or changed site fails the build.",
+  "engine": "stack_flags",
+  "kind": "transform",
+  "mode": "batch",
+  "scope": "all",
+  "order": 90,
+  "after": [
+    "esp_local"
+  ],
+  "output_layout": "flat",
+  "command": {
+    "args": [
+      "--inputs",
+      "{inputs}",
+      "--out-dir",
+      "{out_dir}",
+      "--sites",
+      "{root}/tools/lift/patches/stack_sites_all.tsv",
+      "--report",
+      "{report}",
+      "--jobs",
+      "0",
+      "--quiet"
+    ]
+  },
+  "assertions": [
+    {
+      "kind": "field_equals",
+      "path": "verdict",
+      "equals": "pass"
+    },
+    {
+      "kind": "field_equals",
+      "path": "sites",
+      "equals": 803
+    },
+    {
+      "kind": "field_equals",
+      "path": "applied",
+      "equals": 803
+    },
+    {
+      "kind": "field_equals",
+      "path": "missing",
+      "equals": 0
+    }
+  ]
+}

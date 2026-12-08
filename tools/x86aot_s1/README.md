@@ -19,6 +19,11 @@ suite.
 | `slice_table.py` | import-free integer slice: text `--program`, direct-closure guards, `<name>.s`, `<name>_table.c` (`wc3_a64_slice_install`), hashed manifest |
 | `object_link_smoke.py` | eight-fixture object/link smoke; requires the x86 emitter binary and NDK, and accepts a prebuilt helper object |
 | `bin_out_resolve_diff.py` | raw `--bin-out` helper used by `object_link_smoke.py` |
+| `a64_module_table.c` | C tool: closed-corpus entry generation, `stubs` extraction, code-span detection, coverage gate and `a64_modules.c`/JSON table |
+| `module_table.py` | Python replacement for the corpus path: same coverage gate, records the emitter flag profile, and an emitter cache hit is impossible when the profile changes |
+| `emit_corpus.ps1` | driver for one full corpus emission: profile, closure union with a reference corpus, module table and the verified split |
+| `a64_emit_cache.c` | C tool: content-addressed cache for one emitter invocation (miss emits and stores, hit restores outputs without running the emitter) |
+| `a64_split_asm.c` | C tool: byte-preserving split of one emitted `.s` at whole-function boundaries, plus `verify` of the reconstruction |
 
 ## Run
 
@@ -71,6 +76,140 @@ object-derived manifest byte for byte. The same run publishes the generated
 entry candidate and host/guest lookups. Evidence:
 `build/x86aot_s1_object_link_smoke_e2e_2026-12-06.log`. The Python self-tests
 above do not use Unicorn or execute guest code.
+
+## Emission profile
+
+`module_table.py` picks the emitter flag set from `--emit-profile` and records
+both the name and the exact flags in the manifest (`emit_profile`,
+`emit_args`). Two tables with the same schema are not interchangeable when the
+flags differ, so a consumer can tell from the manifest which one it has.
+
+| Profile | Flags | What changes |
+|---|---|---|
+| `stack` (default) | `--elide-unused-frame` | every SSA value owns a host frame slot and is reloaded at each use; this is the profile the shipped corpus was emitted with |
+| `peephole` | `+ --dce --coalesce --fold-immediates --fold-addresses --layout-blocks` | local rewrites only; a value still lives in a slot |
+| `optimized` | `+ --regalloc-linear --elide-flags --fuse-logic-flags` | block-local linear register allocation replaces most slot traffic, and provably dead flags are not materialised |
+
+`--emit-arg` still appends one-off flags on top of the profile. The default is
+`stack` so an existing command line keeps producing the same bytes.
+
+The `optimized` set is the canonical profile measured in the x86 tree
+(`docs/IMPLEMENTATION_STATUS.md`, S1.41 and the density slices): the four
+frozen roots shrink from 816/1488/768/576 bytes to 448/816/448/416 with the
+same 16 binary and assembly hashes accepted, the full `xra_tests` suite passes,
+and the per-instruction differentials run every profile. Because the cache key
+includes the command line after `--`, switching profile is a full re-emit, not
+a cache hit.
+
+Measure on the corpus before trusting a number: emit one hot module both ways
+and compare `wc3_a64` symbol sizes, since the share of slot traffic, not the
+flag list, decides the gain for a given function.
+
+The gap is structural, not a flag that was left out. `regalloc_supports_op`
+does not accept a call and `emit_function_text` disables the profile for a
+whole function that contains one (`!has_call_transfer`) or touches XMM
+(`function_uses_xmm`), so only leaf blocks without FP or wide multiply/divide
+are allocated. On `Mssfast_a35` that is 16.9% of the functions and 3.6% of the
+instructions; the measured corpus gain is 2.5–3.3% of the instructions on
+`war3`, `Storm_a35` and `Mss32_a35` and 5.8% on `ijl15`. The rest of the 45%
+seen on the frozen roots needs a call-aware allocator in the x86 tree.
+
+## Closure union
+
+`--union-with NAME=PATH` adds every function symbol of a reference emission
+that the current seed set does not declare as an extra entry. The closure
+follows call sites and relocation-like references; a VA the guest reaches only
+through a data table is invisible to that scan, and dropping it turns a working
+indirect transfer into an unknown dispatch target. The emitter at HEAD drops 48
+such entries that the shipped corpus carried (`war3` 5 import trampolines with
+absolute pointers into the image, plus spurious mid-instruction starts in
+`game`, `Storm_a35` and `ijl15`), so the product emission passes the shipped
+corpus as the reference.
+
+The union changes only the seed set: the extra VAs are lifted by the same
+emitter with the same flags, so the corpus stays one emission.
+
+## Corpus emission driver
+
+`tools/x86aot_s1/emit_corpus.ps1` runs the step end to end: it emits all eight
+guest images with the requested profile, applies the closure union, writes the
+module table and its manifest, splits the 1 GiB game module at whole-function
+boundaries, verifies the reconstruction, and writes `build-args.txt` with the
+`-DWC3_A64_MODULE_TABLE`/`-DWC3_A64_MODULE_ASM` values the product configure
+takes.
+
+```powershell
+.\tools\x86aot_s1\emit_corpus.ps1                      # optimized profile
+.\tools\x86aot_s1\emit_corpus.ps1 -Profile stack       # the shipped flag set
+.\tools\x86aot_s1\emit_corpus.ps1 -UnionWith ''        # bare closure, no union
+```
+
+With `-Profile stack` the output is byte-identical to the shipped corpus on a
+module whose closure did not change (`Mssfast_a35`, SHA-256 `8930AE62…`, the
+value `reemit.log` recorded); the modules listed above differ only by the
+union entries.
+
+## Emission cache
+
+
+`a64_emit_cache.c` wraps one `x86aot_s1emit` call. The key is SHA-256 over a
+schema tag, the emitter binary hash, the full command line after `--`, and the
+hash plus size of every `--input` file. A hit copies the stored outputs to
+`--out`/`--extra` without starting the emitter; a miss runs the command and
+publishes `<cache>/<key>/` with `COMPLETE` only after exit 0 and all declared
+outputs exist. Because the emitter binary is part of the key, any code
+generator change invalidates every module, while runtime, app, docs and test
+changes still hit.
+
+```powershell
+cc -c -O2 -I tools/lift/csrc_local -o build/tmp/a64_emit_cache.o tools/x86aot_s1/a64_emit_cache.c
+cc -c -O2 -o build/tmp/sha256.o tools/lift/csrc_local/sha256.c
+cc -o build/tmp/a64_emit_cache.exe build/tmp/a64_emit_cache.o build/tmp/sha256.o
+
+build/tmp/a64_emit_cache.exe emit --cache-dir build/a64-cache `
+  --out build/a64-full/asm/<module>.s `
+  --extra build/a64-full/asm/<module>.entry.txt `
+  --input <image> --input <seeds> --input <ref> ... -- `
+  x86aot_s1emit --image <image> --va <base> --size <n> --program `
+  --runtime-dispatch --elide-unused-frame --entry-file <seeds> `
+  --refs-image <ref> ... --threads 0 --entries-out <entry> --out <module>.s
+```
+
+Outputs are copied, never hard-linked: a later direct emitter run on the same
+path truncates the inode and would corrupt the store.
+
+## Assembly split
+
+`a64_split_asm.c` cuts one emitted module into several translation units
+without touching the code. It only breaks in front of a
+`    .global L_<VA>` line, repeats the file header (comments, `.text`,
+`.p2align 2`) in every part, and never splits a function, so a part can exceed
+`--max-bytes` by the size of its last function. `verify` re-reads the parts in
+list order and proves that they are byte identical to the input and cover it
+completely.
+
+```powershell
+cc -c -O2 -I tools/lift/csrc_local -o build/tmp/a64_split_asm.o tools/x86aot_s1/a64_split_asm.c
+cc -o build/tmp/a64_split_asm.exe build/tmp/a64_split_asm.o build/tmp/sha256.o
+
+build/tmp/a64_split_asm.exe split --in build/a64-full/asm/game.s `
+  --out-dir build/a64-full/asm/split --base game --max-bytes 125829120 `
+  --manifest build/a64-full/asm/split/game.json `
+  --list build/a64-full/asm/split/game.parts.txt
+build/tmp/a64_split_asm.exe verify --in build/a64-full/asm/game.s `
+  --list build/a64-full/asm/split/game.parts.txt
+```
+
+Why it exists: `game.s` is 1 053 894 757 bytes with 253 052 functions, and the
+NDK clang integrated assembler runs out of memory on it (about 9 GiB of private
+set before the failure). Nine parts of 126 MB each assemble in 44.9 s with a
+0.47 GiB peak and a 25.1 MB object, and ninja assembles them in parallel.
+`build_app.ps1` picks the part list up automatically when it exists and falls
+back to the single `game.s` otherwise.
+
+The invariant is checked on objects, not only on text: for `ver` the `.text` of
+the objects built from the parts, concatenated, equals the `.text` of the object
+built from the whole file (`sha256 E5F4AD25…`, 270 764 bytes, 332 symbols).
 
 ## Integer slice table
 

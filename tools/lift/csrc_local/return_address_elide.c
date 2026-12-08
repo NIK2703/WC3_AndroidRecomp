@@ -518,7 +518,7 @@ static int hex8_at(const char *s, size_t n, size_t p, char out[9])
 static int direct_call_name_at(const char *s, size_t n, size_t p, size_t *end)
 {
     static const char *const suffixes[] = {
-        "_DEPTH", "_LEAF", "_BARE", "_CLEAN", NULL
+        "_DEPTH", "_LEAF", "_BARE", "_CLEAN", "_CLEAN_ALWAYS", NULL
     };
     size_t i, k;
     if (p + 15 > n || memcmp(s + p, "WC3_DIRECT_CALL", 15) != 0) return 0;
@@ -537,6 +537,30 @@ static int direct_call_name_at(const char *s, size_t n, size_t p, size_t *end)
     }
     *end = i;
     return 1;
+}
+
+/* Match the clean-helper call-site macros:
+ * WC3_CLEAN_CALL_HELPER, WC3_CLEAN_CALL_GENERIC,
+ * WC3_CLEAN_CALL_GENERIC_ALWAYS. */
+static int clean_call_name_at(const char *s, size_t n, size_t p, size_t *end)
+{
+    static const char *const suffixes[] = {
+        "_HELPER", "_GENERIC", "_GENERIC_ALWAYS", NULL
+    };
+    size_t i, k;
+    if (p + 14 > n || memcmp(s + p, "WC3_CLEAN_CALL", 14) != 0) return 0;
+    if (p > 0 && is_word((unsigned char)s[p - 1])) return 0;
+    i = p + 14;
+    if (i >= n || s[i] != '_') return 0;
+    for (k = 0; suffixes[k]; k++) {
+        size_t m = strlen(suffixes[k]);
+        if (i + m <= n && memcmp(s + i, suffixes[k], m) == 0 &&
+            (i + m == n || !is_word((unsigned char)s[i + m]))) {
+            *end = i + m;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* Match a direct-tail macro name, including _LEAF, _BARE and _DEPTH. */
@@ -587,6 +611,7 @@ static int read_match_at(const char *s, size_t n, size_t p, const char *reg,
     if (i + 2 <= n && s[i] == '1' && s[i + 1] == '6') i += 2;
     else if (i + 2 <= n && s[i] == '3' && s[i + 1] == '2') i += 2;
     else if (i + 2 <= n && s[i] == '6' && s[i + 1] == '4') i += 2;
+    else if (i + 2 <= n && s[i] == 's' && s[i + 1] == 's') i += 2;
     else if (i + 1 <= n && s[i] == '8') i += 1;
     else return 0;
     i = skip_ws(s, n, i);
@@ -933,14 +958,18 @@ static int has_esp_assign_ebp(const char *s, size_t n)
         i = skip_ws(s, n, p + 6);
         if (i >= n || s[i] != '=') { p++; continue; }
         i = skip_ws(s, n, i + 1);
-        if (i < n && s[i] == '(') { i = skip_ws(s, n, i + 1); }
-        if (!word_at(s, n, i, "uint32_t", &i)) { p++; continue; }
-        i = skip_ws(s, n, i);
-        if (i < n && s[i] == ')') { i = skip_ws(s, n, i + 1); }
-        if (i < n && s[i] == '(') { i = skip_ws(s, n, i + 1); }
+        if (i < n && s[i] == '(') {
+            size_t after = skip_ws(s, n, i + 1);
+            if (word_at(s, n, after, "uint32_t", &after)) {
+                i = skip_ws(s, n, after);
+                if (i < n && s[i] == ')') i = skip_ws(s, n, i + 1);
+            }
+        }
+        if (i < n && s[i] == '(') i = skip_ws(s, n, i + 1);
         if (i + 6 <= n && memcmp(s + i, "c->ebp", 6) == 0) {
             size_t e = i + 6;
-            if (e >= n || !is_word((unsigned char)s[e])) return 1;
+            size_t z = skip_ws(s, n, e);
+            if (z >= n || s[z] == ';' || s[z] == ')') return 1;
         }
         p++;
     }
@@ -990,6 +1019,48 @@ static int find_flags_add(const char *s, size_t n, long *value)
     return 0;
 }
 
+/* `c->esp = add32(c->esp, N, 4)` / `c->esp = sub32(c->esp, N, 4)`.
+ * The lift emits these for the promoted-ESP form; the plain c->esp +=/-=
+ * path is handled separately. */
+static int find_esp_arith(const char *s, size_t n, long *value)
+{
+    size_t p = 0;
+    while (p + 6 <= n) {
+        size_t i;
+        int sign = 0;
+        if (memcmp(s + p, "c->esp", 6) != 0 ||
+            (p > 0 && is_word((unsigned char)s[p - 1]))) {
+            p++;
+            continue;
+        }
+        i = skip_ws(s, n, p + 6);
+        if (i >= n || s[i] != '=') { p++; continue; }
+        i = skip_ws(s, n, i + 1);
+        if (word_at(s, n, i, "add32", &i)) sign = 1;
+        else if (word_at(s, n, i, "sub32", &i)) sign = -1;
+        else { p++; continue; }
+        i = skip_ws(s, n, i);
+        if (i >= n || s[i] != '(') { p++; continue; }
+        i = skip_ws(s, n, i + 1);
+        if (i + 6 > n || memcmp(s + i, "c->esp", 6) != 0) { p++; continue; }
+        i = skip_ws(s, n, i + 6);
+        if (i >= n || s[i] != ',') { p++; continue; }
+        i = skip_ws(s, n, i + 1);
+        if (!parse_number_at(s, n, i, value, &i)) { p++; continue; }
+        i = skip_ws(s, n, i);
+        if (i >= n || s[i] != ',') { p++; continue; }
+        i = skip_ws(s, n, i + 1);
+        if (i >= n || s[i] != '4') { p++; continue; }
+        i = skip_ws(s, n, i + 1);
+        if (i >= n || s[i] != ')') { p++; continue; }
+        i = skip_ws(s, n, i + 1);
+        if (i >= n || s[i] != ';') { p++; continue; }
+        *value *= sign;
+        return 1;
+    }
+    return 0;
+}
+
 static char *replace_literal(const char *s, size_t n, const char *lit)
 {
     Buf b = {0};
@@ -1007,11 +1078,206 @@ static char *replace_literal(const char *s, size_t n, const char *lit)
     return buf_take(&b);
 }
 
+/* ---- local-esp normalization ------------------------------------------ *
+ *
+ * The lift promotes ESP into a local `uint32_t esp = c->esp;` and writes it
+ * back with `c->esp = esp;`.  The old analyzer only understood direct c->esp
+ * accesses, so every function using the promoted form fell back to "unknown"
+ * and no return-address store was elided there.  Normalize the generated
+ * local form to the direct c->esp form before the stack walk:
+ *
+ *   uint32_t esp = c->esp;       -> removed (initial delta is already 0)
+ *   esp = c->esp;                -> removed (reload after a call)
+ *   c->esp = esp;                -> removed (the local is now c->esp)
+ *   esp -= N / esp += N          -> c->esp -= N / c->esp += N
+ *   esp = add32/sub32(esp, ...)  -> c->esp = add32/sub32(c->esp, ...)
+ *   WC3_POP_ESP(c, esp)          -> pop32(c)
+ *   rd32((esp + N))              -> rd32((c->esp + N))
+ *
+ * This is analysis-only: generated C is not rewritten by this function.  A
+ * leftover unhandled use of the local becomes c->esp and stays conservative
+ * in the existing `strstr(rest, "c->esp")` guard. */
+
+static int local_esp_at(const char *s, size_t n, size_t p)
+{
+    if (p + 3 > n || memcmp(s + p, "esp", 3) != 0) return 0;
+    if (p > 0 && is_word((unsigned char)s[p - 1])) return 0;
+    if (p + 3 < n && is_word((unsigned char)s[p + 3])) return 0;
+    if (p >= 2 && s[p - 2] == '-' && s[p - 1] == '>') return 0;
+    return 1;
+}
+
+/* `uint32_t esp = c->esp;` */
+static int match_uint32_esp_copy(const char *s, size_t n, size_t p,
+                                 size_t *end)
+{
+    size_t i, e;
+    if (!word_at(s, n, p, "uint32_t", &e)) return 0;
+    i = skip_ws(s, n, e);
+    if (!local_esp_at(s, n, i)) return 0;
+    i = skip_ws(s, n, i + 3);
+    if (i >= n || s[i] != '=') return 0;
+    i = skip_ws(s, n, i + 1);
+    if (i + 6 > n || memcmp(s + i, "c->esp", 6) != 0) return 0;
+    i = skip_ws(s, n, i + 6);
+    if (i >= n || s[i] != ';') return 0;
+    *end = i + 1;
+    return 1;
+}
+
+/* `esp = c->esp;` */
+static int match_esp_copy(const char *s, size_t n, size_t p, size_t *end)
+{
+    size_t i;
+    if (!local_esp_at(s, n, p)) return 0;
+    i = skip_ws(s, n, p + 3);
+    if (i >= n || s[i] != '=') return 0;
+    i = skip_ws(s, n, i + 1);
+    if (i + 6 > n || memcmp(s + i, "c->esp", 6) != 0) return 0;
+    i = skip_ws(s, n, i + 6);
+    if (i >= n || s[i] != ';') return 0;
+    *end = i + 1;
+    return 1;
+}
+
+/* `c->esp = esp;` and the explicit-cast spellings. */
+static int match_c_esp_local_copy(const char *s, size_t n, size_t p,
+                                  size_t *end)
+{
+    size_t i;
+    if (p + 6 > n || memcmp(s + p, "c->esp", 6) != 0 ||
+        (p > 0 && is_word((unsigned char)s[p - 1]))) return 0;
+    i = skip_ws(s, n, p + 6);
+    if (i >= n || s[i] != '=') return 0;
+    i = skip_ws(s, n, i + 1);
+    if (i < n && s[i] == '(') {
+        size_t after = skip_ws(s, n, i + 1);
+        if (word_at(s, n, after, "uint32_t", &after)) {
+            i = skip_ws(s, n, after);
+            if (i < n && s[i] == ')') i = skip_ws(s, n, i + 1);
+        }
+    }
+    if (i < n && s[i] == '(') i = skip_ws(s, n, i + 1);
+    if (!local_esp_at(s, n, i)) return 0;
+    i = skip_ws(s, n, i + 3);
+    if (i < n && s[i] == ')') i = skip_ws(s, n, i + 1);
+    if (i >= n || s[i] != ';') return 0;
+    *end = i + 1;
+    return 1;
+}
+
+/* `WC3_POP_ESP(c, esp)` */
+static int match_wc3_pop_esp(const char *s, size_t n, size_t p, size_t *end)
+{
+    size_t i, e;
+    if (!word_at(s, n, p, "WC3_POP_ESP", &e)) return 0;
+    i = skip_ws(s, n, e);
+    if (i >= n || s[i] != '(') return 0;
+    i = skip_ws(s, n, i + 1);
+    if (i >= n || s[i] != 'c') return 0;
+    i = skip_ws(s, n, i + 1);
+    if (i >= n || s[i] != ',') return 0;
+    i = skip_ws(s, n, i + 1);
+    if (!local_esp_at(s, n, i)) return 0;
+    i = skip_ws(s, n, i + 3);
+    if (i >= n || s[i] != ')') return 0;
+    *end = i + 1;
+    return 1;
+}
+
+static void blank_span(char *s, size_t start, size_t end)
+{
+    size_t i;
+    for (i = start; i < end; i++) s[i] = ' ';
+}
+
+static char *normalize_local_esp_line(const char *s, size_t n)
+{
+    char *tmp = xstrndup(s, n);
+    size_t p;
+    Buf out = {0};
+
+    for (p = 0; p < n; p++) {
+        size_t e;
+        if (match_uint32_esp_copy(tmp, n, p, &e) ||
+            match_esp_copy(tmp, n, p, &e) ||
+            match_c_esp_local_copy(tmp, n, p, &e)) {
+            blank_span(tmp, p, e);
+            /* The loop's p++ advances to e.  Setting p = e here would skip
+             * the token immediately following the removed statement. */
+            p = e - 1u;
+        }
+    }
+    p = 0;
+    while (p < n) {
+        size_t e;
+        if (match_wc3_pop_esp(tmp, n, p, &e)) {
+            buf_str(&out, "pop32(c)");
+            p = e;
+        } else if (local_esp_at(tmp, n, p)) {
+            buf_str(&out, "c->esp");
+            p += 3;
+        } else {
+            buf_ch(&out, tmp[p]);
+            p++;
+        }
+    }
+    free(tmp);
+    return buf_take(&out);
+}
+
+/* Strip wr8/wr16/wr32/wr64 calls.  Stack reads are removed first, so this is
+ * only removing stores (their values cannot contain an unvisited stack read).
+ * The remaining address may contain c->esp; it is a stack address, not a read
+ * of the entry return-address slot. */
+static int stack_write_at(const char *s, size_t n, size_t p, size_t *end)
+{
+    static const char *const names[] = { "wr8", "wr16", "wr32", "wr64", NULL };
+    int k;
+    for (k = 0; names[k]; k++) {
+        size_t e, i, q;
+        int depth = 0;
+        if (!word_at(s, n, p, names[k], &e)) continue;
+        i = skip_ws(s, n, e);
+        if (i >= n || s[i] != '(') continue;
+        for (q = i; q < n; q++) {
+            if (s[q] == '(') depth++;
+            else if (s[q] == ')') {
+                depth--;
+                if (depth == 0) {
+                    *end = q + 1;
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static char *strip_stack_writes(const char *s, size_t n)
+{
+    Buf b = {0};
+    size_t p = 0;
+    while (p < n) {
+        size_t e;
+        if (stack_write_at(s, n, p, &e)) {
+            buf_ch(&b, ' ');
+            p = e;
+        } else {
+            buf_ch(&b, s[p]);
+            p++;
+        }
+    }
+    return buf_take(&b);
+}
+
 static int has_call(const char *s, size_t n)
 {
     size_t p = 0;
     static const char *const names[] = {
         "dispatch", "dispatch_jmp", "WC3_DIRECT_CALL", "WC3_DIRECT_TAIL",
+        "WC3_CLEAN_CALL_HELPER", "WC3_CLEAN_CALL_GENERIC",
+        "WC3_CLEAN_CALL_GENERIC_ALWAYS", "WC3_CALL_GS_COOKIE",
         "wc3_legacy_hle_call", "hle_call", NULL
     };
     while (p < n) {
@@ -1147,6 +1413,15 @@ static int line_call_cleanup(const char *s, size_t n,
                    memcmp(s + start, "WC3_DIRECT_CALL", 15) == 0 &&
                    (end - start == 15 || s[start + 15] == '_')) {
             kind = 3;
+        } else if (end - start >= 15 &&
+                   memcmp(s + start, "WC3_CLEAN_CALL", 14) == 0 &&
+                   s[start + 14] == '_') {
+            kind = 5;
+        } else if (end - start == 18 &&
+                   memcmp(s + start, "WC3_CALL_GS_COOKIE", 18) == 0) {
+            /* The /GS helper owns a clean frame and may drain an arbitrary
+             * fail target; its stack effect is not a fixed literal here. */
+            kind = 6;
         } else if ((end - start == 19 &&
                     memcmp(s + start, "wc3_legacy_hle_call", 19) == 0) ||
                    (end - start == 8 &&
@@ -1159,7 +1434,10 @@ static int line_call_cleanup(const char *s, size_t n,
         i = skip_ws(s, n, end);
         if (i >= n || s[i] != '(') continue;
         ncalls++;
-        if (kind == 2 || kind == 4) { unknown = 1; continue; }
+        if (kind == 2 || kind == 4 || kind == 6) {
+            unknown = 1;
+            continue;
+        }
         if (kind == 1) {
             i = skip_ws(s, n, i + 1);
             if (i >= n || s[i] != 'c') { unknown = 1; continue; }
@@ -1198,6 +1476,30 @@ static int line_call_cleanup(const char *s, size_t n,
             continue;
         }
         if (kind == 3) {
+            char va[9];
+            i = skip_ws(s, n, i + 1);
+            if (i + 2 > n || s[i] != 'L' || s[i + 1] != '_') {
+                unknown = 1;
+                continue;
+            }
+            i += 2;
+            if (!hex8_at(s, n, i, va)) { unknown = 1; continue; }
+            i += 8;
+            i = skip_ws(s, n, i);
+            if (i >= n || s[i] != ',') { unknown = 1; continue; }
+            i = skip_ws(s, n, i + 1);
+            if (i >= n || s[i] != 'c') { unknown = 1; continue; }
+            i = skip_ws(s, n, i + 1);
+            if (i >= n || s[i] != ')') { unknown = 1; continue; }
+            {
+                FuncInfo *f = cleanup ? info_lookup((InfoVec *)cleanup, va) : NULL;
+                if (f != NULL && f->cleanup_known) total += f->cleanup;
+                else unknown = 1;
+            }
+            p = i + 1;
+            continue;
+        }
+        if (kind == 5) {
             char va[9];
             i = skip_ws(s, n, i + 1);
             if (i + 2 > n || s[i] != 'L' || s[i + 1] != '_') {
@@ -1416,8 +1718,11 @@ static void analyze_body(const char *body, size_t body_len,
     int depth = 0;
 
     for (i = 0; i < n; i++) {
+        size_t len;
         clean_line_inplace(raw[i]);
-        lines[i] = raw[i];
+        len = strlen(raw[i]);
+        lines[i] = normalize_local_esp_line(raw[i], len);
+        free(raw[i]);
     }
     free(raw);
     if (n == 0) {
@@ -1521,7 +1826,7 @@ static void analyze_body(const char *body, size_t body_len,
             size_t nreads, r;
             size_t push_start, push_end, arg_start, arg_end;
             size_t op_start, op_end;
-            long add;
+            long add, arith;
             char *stripped;
 
             if (si == snap.n) {
@@ -1558,6 +1863,9 @@ static void analyze_body(const char *body, size_t body_len,
                 free(rest);
                 rest = tmp;
             }
+            tmp = strip_stack_writes(rest, strlen(rest));
+            free(rest);
+            rest = tmp;
 
             if (find_push32(rest, strlen(rest), 0, &push_start, &push_end,
                             &arg_start, &arg_end)) {
@@ -1613,6 +1921,11 @@ static void analyze_body(const char *body, size_t body_len,
 
             if (find_flags_add(rest, strlen(rest), &add)) {
                 delta = (delta == LONG_MIN) ? LONG_MIN : delta + add;
+                tmp = remove_esp_assign(rest, strlen(rest));
+                free(rest);
+                rest = tmp;
+            } else if (find_esp_arith(rest, strlen(rest), &arith)) {
+                delta = (delta == LONG_MIN) ? LONG_MIN : delta + arith;
                 tmp = remove_esp_assign(rest, strlen(rest));
                 free(rest);
                 rest = tmp;
@@ -2695,6 +3008,31 @@ static int call_site_at(const char *s, size_t n, size_t from, CallSite *out)
                 return 1;
             }
         }
+        {
+            size_t name_end;
+            if (clean_call_name_at(s, n, i, &name_end)) {
+                char target[9];
+                i = skip_ws(s, n, name_end);
+                if (i >= n || s[i] != '(') { p++; continue; }
+                i = skip_ws(s, n, i + 1);
+                if (i + 2 > n || s[i] != 'L' || s[i + 1] != '_') {
+                    p++;
+                    continue;
+                }
+                i += 2;
+                if (!hex8_at(s, n, i, target)) { p++; continue; }
+                i += 8;
+                i = skip_ws(s, n, i);
+                if (i >= n || s[i] != ',') { p++; continue; }
+                i = skip_ws(s, n, i + 1);
+                if (i >= n || s[i] != 'c') { p++; continue; }
+                i = skip_ws(s, n, i + 1);
+                if (i >= n || s[i] != ')') { p++; continue; }
+                out->end = i + 1;
+                memcpy(out->target, target, 9);
+                return 1;
+            }
+        }
         if (word_at(s, n, i, "dispatch", &i)) {
             char target[9];
             i = skip_ws(s, n, i);
@@ -3049,6 +3387,18 @@ static int verify_text(const char *text, size_t n, Report *report)
                     continue;
                 }
             } else if (direct_call_name_at(text, n, i, &i)) {
+                char va[9];
+                i = skip_ws(text, n, i);
+                if (i >= n || text[i] != '(') { p++; continue; }
+                i = skip_ws(text, n, i + 1);
+                if (i + 2 > n || text[i] != 'L' || text[i + 1] != '_') {
+                    p++;
+                    continue;
+                }
+                i += 2;
+                if (!hex8_at(text, n, i, va)) { p++; continue; }
+                target = strtoul(va, NULL, 16);
+            } else if (clean_call_name_at(text, n, i, &i)) {
                 char va[9];
                 i = skip_ws(text, n, i);
                 if (i >= n || text[i] != '(') { p++; continue; }
@@ -3443,6 +3793,57 @@ static const char SELF_TEST_META[] =
     "    c->ebp = c->esp;\n"
     "    if (rd32(c->ebp + 4) != 0u) { c->eax = 1u; }\n"
     "    c->esp += 4; return;\n"
+    "}\n"
+    "void L_00401400(CPU *c)\n"
+    "{\n"
+    "    uint32_t esp = c->esp;\n"
+    "    c->eax = rd32((esp));\n"
+    "    c->esp = esp;\n"
+    "    c->esp += 4; return;\n"
+    "}\n"
+    "void L_00401410(CPU *c)\n"
+    "{\n"
+    "    uint32_t esp = c->esp;\n"
+    "    { esp -= 4u; wr32(STACK_BASE(c) + esp, (c->ebx)); };\n"
+    "    c->esp = esp;\n"
+    "    c->eax = rd32((esp + 0x8u));\n"
+    "    c->esp += 4; return;\n"
+    "}\n"
+    "void L_00401420(CPU *c)\n"
+    "{\n"
+    "    uint32_t esp = c->esp;\n"
+    "    c->ebx = (uint32_t)(WC3_POP_ESP(c, esp));\n"
+    "    c->esp = esp;\n"
+    "    c->esp += 4; return;\n"
+    "}\n"
+    "void L_00401430(CPU *c)\n"
+    "{\n"
+    "    uint32_t esp = c->esp;\n"
+    "    esp = sub32(esp, 0x8u, 4);\n"
+    "    c->esp = esp;\n"
+    "    c->eax = rd32((esp + 0xCu));\n"
+    "    c->esp += 4; return;\n"
+    "}\n"
+    "void L_00401440(CPU *c)\n"
+    "{\n"
+    "    uint32_t esp = c->esp;\n"
+    "    esp -= 4u;\n"
+    "    c->ebp = esp;\n"
+    "    c->esp = esp;\n"
+    "    esp = c->ebp;\n"
+    "    c->esp = esp;\n"
+    "    c->eax = rd32((esp + 0x8u));\n"
+    "    c->ebp = (uint32_t)(WC3_POP_ESP(c, esp));\n"
+    "    c->esp = esp;\n"
+    "    c->esp += 4; return;\n"
+    "}\n"
+    "void L_00401450(CPU *c)\n"
+    "{\n"
+    "    uint32_t esp = c->esp;\n"
+    "    push32(c, 0x00401460u); WC3_CLEAN_CALL_GENERIC(L_00401000, c);\n"
+    "    esp = c->esp;\n"
+    "    c->eax = rd32((esp + 0x4u));\n"
+    "    c->esp += 4; return;\n"
     "}\n";
 
 static int self_test(void)
@@ -3574,6 +3975,12 @@ static int self_test(void)
             { "00401240", 1, 1, 4 },
             { "00401250", 1, 1, 4 },
             { "00401300", 0, 1, 4 },
+            { "00401400", 0, 1, 4 },
+            { "00401410", 1, 1, 4 },
+            { "00401420", 0, 1, 4 },
+            { "00401430", 1, 1, 4 },
+            { "00401440", 1, 1, 4 },
+            { "00401450", 1, 1, 4 },
             { NULL, 0, 0, 0 }
         };
         InfoVec mmeta = index_meta(SELF_TEST_META,

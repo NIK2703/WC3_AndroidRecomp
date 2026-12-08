@@ -19,13 +19,23 @@
  * include the generated direct-call macros, not only dispatch(c, va): a callee
  * must observe the guest FPCR/FPSR and may execute fldcw/fclex/fstsw.
  *
- * Usage: x87_fpsr --inputs FILE --out-dir DIR [--report JSON] [--quiet]
+ * Chunks are independent.  The Windows-hosted tool processes them with one
+ * worker per logical CPU by default; `--jobs 1` is the serial reference and
+ * `--jobs 0` selects the default.
+ *
+ * Usage: x87_fpsr --inputs FILE --out-dir DIR [--report JSON] [--jobs N]
+ *                  [--quiet]
  *        x87_fpsr --self-test
  */
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 static void die(const char *m)
 {
@@ -618,20 +628,185 @@ static void rewrite(const char *text, size_t n, const char *out_path,
     free(visit);
 }
 
+typedef struct {
+    size_t funcs;
+    size_t rewritten;
+    size_t size_skipped;
+} JobStats;
+
+static void process_one(const char *path, const char *out_dir,
+                        int use_size_policy, JobStats *st)
+{
+    size_t n;
+    char *text = read_file(path, &n);
+    char *outp = (char *)malloc(strlen(out_dir) + strlen(path_base(path)) + 4);
+
+    if (!outp)
+        die("out of memory");
+    sprintf(outp, "%s/%s", out_dir, path_base(path));
+    rewrite(text, n, outp, &st->funcs, &st->rewritten, &st->size_skipped,
+            use_size_policy);
+    free(outp);
+    free(text);
+}
+
+static void load_paths(const char *inputs, char ***out_paths, size_t *out_count)
+{
+    FILE *in = fopen(inputs, "rb");
+    char line[8192];
+    char **paths = NULL;
+    size_t count = 0, cap = 0;
+
+    if (!in) die(inputs);
+    while (fgets(line, sizeof line, in)) {
+        char *p = line;
+        size_t n;
+        while (*p == ' ' || *p == '\t') p++;
+        n = strlen(p);
+        while (n && (p[n - 1] == '\n' || p[n - 1] == '\r')) p[--n] = 0;
+        if (!n) continue;
+        if (count == cap) {
+            cap = cap ? cap * 2 : 64;
+            paths = (char **)realloc(paths, cap * sizeof(*paths));
+            if (!paths) die("out of memory");
+        }
+        paths[count] = (char *)malloc(n + 1);
+        if (!paths[count]) die("out of memory");
+        memcpy(paths[count], p, n + 1);
+        count++;
+    }
+    fclose(in);
+    *out_paths = paths;
+    *out_count = count;
+}
+
+static void stats_merge(JobStats *dst, const JobStats *src)
+{
+    dst->funcs += src->funcs;
+    dst->rewritten += src->rewritten;
+    dst->size_skipped += src->size_skipped;
+}
+
+#if defined(_WIN32)
+typedef struct {
+    char **paths;
+    size_t count;
+    const char *out_dir;
+    int use_size_policy;
+    volatile LONG next;
+    JobStats *stats;
+} Pool;
+
+typedef struct {
+    Pool *pool;
+    size_t index;
+} Worker;
+
+static size_t default_jobs(void)
+{
+    SYSTEM_INFO si;
+    size_t n;
+    GetSystemInfo(&si);
+    n = (size_t)si.dwNumberOfProcessors;
+    if (n < 1) n = 1;
+    if (n > 64) n = 64; /* WaitForMultipleObjects limit */
+    return n;
+}
+
+static DWORD WINAPI worker_main(LPVOID arg)
+{
+    Worker *w = (Worker *)arg;
+    Pool *pool = w->pool;
+    for (;;) {
+        LONG n = InterlockedIncrement(&pool->next) - 1;
+        if (n < 0 || (size_t)n >= pool->count)
+            break;
+        process_one(pool->paths[(size_t)n], pool->out_dir,
+                    pool->use_size_policy, &pool->stats[w->index]);
+    }
+    return 0;
+}
+
+static void run_jobs(char **paths, size_t count, const char *out_dir,
+                     int use_size_policy, size_t jobs, JobStats *st)
+{
+    Pool pool;
+    Worker *workers;
+    HANDLE *threads;
+    size_t i;
+
+    if (jobs <= 1) {
+        for (i = 0; i < count; i++)
+            process_one(paths[i], out_dir, use_size_policy, st);
+        return;
+    }
+
+    memset(&pool, 0, sizeof(pool));
+    pool.paths = paths;
+    pool.count = count;
+    pool.out_dir = out_dir;
+    pool.use_size_policy = use_size_policy;
+    pool.next = -1;
+    pool.stats = (JobStats *)calloc(jobs, sizeof(*pool.stats));
+    workers = (Worker *)calloc(jobs, sizeof(*workers));
+    threads = (HANDLE *)calloc(jobs, sizeof(*threads));
+    if (!pool.stats || !workers || !threads)
+        die("out of memory");
+
+    for (i = 0; i < jobs; i++) {
+        workers[i].pool = &pool;
+        workers[i].index = i;
+        threads[i] = CreateThread(NULL, 0, worker_main, &workers[i], 0, NULL);
+        if (!threads[i])
+            die("cannot create worker thread");
+    }
+    WaitForMultipleObjects((DWORD)jobs, threads, TRUE, INFINITE);
+    for (i = 0; i < jobs; i++)
+        CloseHandle(threads[i]);
+    for (i = 0; i < jobs; i++)
+        stats_merge(st, &pool.stats[i]);
+
+    free(threads);
+    free(workers);
+    free(pool.stats);
+}
+#else
+static size_t default_jobs(void)
+{
+    return 1;
+}
+
+static void run_jobs(char **paths, size_t count, const char *out_dir,
+                     int use_size_policy, size_t jobs, JobStats *st)
+{
+    size_t i;
+    (void)jobs;
+    for (i = 0; i < count; i++)
+        process_one(paths[i], out_dir, use_size_policy, st);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     const char *inputs = NULL, *out_dir = NULL, *report = NULL;
+    long jobs_arg = -1;
     int quiet = 0, want_self_test = 0, use_size_policy = 1, i;
-    char *text;
-    size_t n, count = 0, funcs = 0, rewritten = 0, size_skipped = 0;
-    FILE *in;
-    char line[2048];
+    char **paths = NULL;
+    size_t count = 0, jobs, k;
+    JobStats st = {0};
     FILE *rep;
 
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--inputs") && i + 1 < argc) inputs = argv[++i];
         else if (!strcmp(argv[i], "--out-dir") && i + 1 < argc) out_dir = argv[++i];
         else if (!strcmp(argv[i], "--report") && i + 1 < argc) report = argv[++i];
+        else if (!strcmp(argv[i], "--jobs") && i + 1 < argc) {
+            char *end = NULL;
+            long n = strtol(argv[++i], &end, 10);
+            if (!end || *end != 0 || n < 0 || n > 64)
+                die("--jobs must be an integer in 0..64");
+            jobs_arg = n;
+        }
         else if (!strcmp(argv[i], "--quiet")) quiet = 1;
         else if (!strcmp(argv[i], "--no-size-policy")) use_size_policy = 0;
         else if (!strcmp(argv[i], "--self-test")) want_self_test = 1;
@@ -640,26 +815,21 @@ int main(int argc, char **argv)
     if (want_self_test)
         return self_test() ? 0 : 1;
     if (!inputs || !out_dir) die("--inputs and --out-dir are required");
-    in = fopen(inputs, "rb");
-    if (!in) die(inputs);
-    while (fgets(line, sizeof line, in)) {
-        char *p = line, *outp;
-        size_t pl;
-        while (*p == ' ' || *p == '\t') p++;
-        pl = strlen(p);
-        while (pl && (p[pl - 1] == '\n' || p[pl - 1] == '\r')) p[--pl] = 0;
-        if (!pl) continue;
-        text = read_file(p, &n);
-        outp = (char *)malloc(strlen(out_dir) + strlen(path_base(p)) + 4);
-        sprintf(outp, "%s/%s", out_dir, path_base(p));
-        rewrite(text, n, outp, &funcs, &rewritten, &size_skipped,
-                use_size_policy);
-        free(outp);
-        free(text);
-        count++;
-    }
-    fclose(in);
+    load_paths(inputs, &paths, &count);
     if (!count) die("no inputs");
+    jobs = jobs_arg <= 0 ? default_jobs() : (size_t)jobs_arg;
+    if (jobs > count)
+        jobs = count;
+    if (jobs < 1)
+        jobs = 1;
+#if !defined(_WIN32)
+    jobs = 1;
+#endif
+    run_jobs(paths, count, out_dir, use_size_policy, jobs, &st);
+    for (k = 0; k < count; k++)
+        free(paths[k]);
+    free(paths);
+
     if (report) {
         rep = fopen(report, "wb");
         if (!rep) die(report);
@@ -668,12 +838,12 @@ int main(int argc, char **argv)
                 "\"rewritten\":%zu,\"size_skipped\":%zu,"
                 "\"size_policy\":\"line_budget_10_8_or_one_op_two_ends\","
                 "\"engine\":\"x87_fpsr\"}\n",
-                count, funcs, rewritten, size_skipped);
+                count, st.funcs, st.rewritten, st.size_skipped);
         fclose(rep);
     }
     if (!quiet)
         printf("x87_fpsr: %zu inputs, %zu functions, %zu rewritten, "
                "%zu skipped by size policy\n",
-               count, funcs, rewritten, size_skipped);
+               count, st.funcs, st.rewritten, st.size_skipped);
     return 0;
 }

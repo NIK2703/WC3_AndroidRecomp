@@ -18,7 +18,15 @@
 #ifndef WC3_WITH_X86AOT
 #define WC3_WITH_X86AOT 0
 #endif
+#ifndef WC3_A64_EXCLUSIVE
+#define WC3_A64_EXCLUSIVE 0
+#endif
+#if WC3_WITH_X86AOT
+#include "a64_module.h"
+#endif
+#if !WC3_A64_EXCLUSIVE
 #include "dyn_x86.h"
+#endif
 #include "direct_call.h"
 #include "convert_hle.h"
 #include "crt_hle.h"
@@ -75,13 +83,16 @@ void wc3_watch_dispatch(CPU *c, uint32_t target);
 void wc3_battle_net_dispatch(CPU *c, uint32_t target);
 #endif
 
+#if !WC3_A64_EXCLUSIVE
 #define X(a) void L_##a(CPU *c);
 #include "boot_dispatch_list.h"
 LIFTED_FUNCS(X)
 #undef X
+#endif
 
 uint32_t g_image_delta = 0;
 
+#if !WC3_A64_EXCLUSIVE
 typedef struct {
     uint32_t va;
     void (*fn)(CPU *);
@@ -95,6 +106,7 @@ typedef struct {
  * multiplier and linear probe order are unchanged.  No speed claim is made
  * until G-10/PM-19 measures cold_start. */
 #include "boot_dispatch_hash.h"
+#endif
 
 void wc3_dispatch_init(void)
 {
@@ -172,12 +184,21 @@ void wc3_dispatch_init(void)
      * C corpus.  The bridge itself keeps no HLE dependency. */
 #if WC3_WITH_X86AOT
     wc3_a64_bridge_set_hle_call(wc3_legacy_hle_call);
+    wc3_a64_bridge_set_hle_x87(wc3_legacy_hle_uses_x87);
 #if defined(__aarch64__)
-    /* The generated <slice>_table.c provides the strong install; the weak
-     * default in a64_bridge.c is inert.  A rejected table is a bootstrap
-     * configuration error, not a reason to fall back to another path. */
+#if WC3_A64_EXCLUSIVE
+    /* Product path: the generated full-corpus table provides the strong
+     * wc3_a64_modules_install().  A missing table is a link error and a
+     * rejected entry is a bootstrap coverage error; the C corpus and the old
+     * slice do not exist in this link graph. */
+    if (wc3_a64_modules_install() < 0)
+        abort();
+#else
+    /* Transitional/test path only.  The product build sets
+     * WC3_A64_EXCLUSIVE=ON and never links this branch. */
     if (wc3_a64_slice_install() < 0)
         abort();
+#endif
 #endif
     /* M2: publish &wc3_a64_host_entry into GUEST_AOT_SLOT_BASE after the
      * guest-memory owner commits that page.  The as-built boot path maps its
@@ -201,6 +222,7 @@ void wc3_dispatch_shutdown(void)
 {
 }
 
+#if !WC3_A64_EXCLUSIVE
 static inline void (*find_lifted(uint32_t va))(CPU *)
 {
     uint32_t h = (va * 2654435761u) >> (32 - LIFT_HASH_BITS);
@@ -214,6 +236,7 @@ static inline void (*find_lifted(uint32_t va))(CPU *)
     }
     return NULL;
 }
+#endif
 
 static void dispatch_unknown(CPU *c, uint32_t target, int tail)
 {
@@ -285,11 +308,11 @@ static void dispatch_common(CPU *c, uint32_t target, int tail,
                 wc3_legacy_hle_call(target, c);
             } else {
 #if WC3_WITH_X86AOT && defined(__aarch64__)
-                /* The generated integer slice is guest code, not HLE.  Run it
-                 * before the C lift table and the dynamic-x86 fallback; a
-                 * missing context or a failed boundary is fatal, never a
-                 * silent switch to a different implementation.  eip stays
-                 * untouched, exactly like the C dispatch path. */
+                /* The full-corpus module table is guest code, not HLE.  Run
+                 * it before any legacy path; a missing context or a failed
+                 * boundary is fatal, never a silent switch to another
+                 * implementation.  eip stays untouched, exactly like the
+                 * legacy dispatch path. */
                 int a64_rc = wc3_a64_dispatch_step(c, target);
                 if (a64_rc < 0) {
 #if WC3_DEBUG && WC3_DEBUG_HLE
@@ -302,6 +325,12 @@ static void dispatch_common(CPU *c, uint32_t target, int tail,
                 if (a64_rc > 0)
                     goto a64_dispatched;
 #endif
+#if WC3_A64_EXCLUSIVE
+                /* There is no C corpus in the exclusive product.  The A64
+                 * table is the only guest-code source; the old C lookup and
+                 * the dynamic-x86 fallback are deliberately compiled out. */
+                dispatch_unknown(c, target, tail || chained);
+#else
                 void (*fn)(CPU *) = find_lifted(target);
                 if (!fn) {
                     /* ver-IX86-3 compiles CheckRevision's equation into a
@@ -315,6 +344,7 @@ static void dispatch_common(CPU *c, uint32_t target, int tail,
                 } else {
                     fn(c);
                 }
+#endif
             }
         }
 #if WC3_WITH_X86AOT && defined(__aarch64__)
@@ -356,16 +386,32 @@ void dispatch_jmp(CPU *c, uint32_t target)
 
 wc3_lifted_fn wc3_dispatch_resolve(uint32_t target)
 {
+#if WC3_A64_EXCLUSIVE
+    /* There are no C lifted functions in the exclusive product.  HLE
+     * callbacks must go through dispatch()/the A64 module table instead of
+     * caching a C entry pointer. */
+    (void)target;
+    return NULL;
+#else
     /* HLE thunks live outside the generated lift table, so find_lifted()
      * already returns NULL for them; this is the same fail-closed result as
      * the normal dispatcher path. */
     return target ? find_lifted(target) : NULL;
+#endif
 }
 
 void wc3_dispatch_resolved(CPU *c, wc3_lifted_fn fn)
 {
+#if WC3_A64_EXCLUSIVE
+    /* A C lifted entry cannot be a product guest-code source.  This is a
+     * programming error in an HLE module that bypassed the A64 dispatcher. */
+    (void)c;
+    (void)fn;
+    abort();
+#else
     /* A NULL target must be handled by the caller with dispatch(); silently
      * skipping a callback would change guest-visible completion semantics. */
     if (!c || !fn) abort();
     dispatch_common(c, 0u, 0, fn);
+#endif
 }

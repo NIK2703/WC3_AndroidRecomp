@@ -159,6 +159,30 @@ if(NOT WC3_ESP_LOCAL_EXE)
         "before configuring the relifted corpus")
 endif()
 
+if(WC3_STACK_FLAGS_PATCH)
+    find_program(WC3_STACK_FLAGS_EXE
+        NAMES stack_flags stack_flags.exe
+        HINTS "${WC3_ROOT}/build/lift-tools"
+        NO_DEFAULT_PATH)
+    if(NOT WC3_STACK_FLAGS_EXE)
+        message(FATAL_ERROR
+            "stack_flags.exe missing; run tools/lift/build_tools.ps1 "
+            "before configuring the relifted corpus")
+    endif()
+endif()
+
+if(WC3_HOT_OPT)
+    find_program(WC3_HOT_OPT_EXE
+        NAMES hot_opt hot_opt.exe
+        HINTS "${WC3_ROOT}/build/lift-tools"
+        NO_DEFAULT_PATH)
+    if(NOT WC3_HOT_OPT_EXE)
+        message(FATAL_ERROR
+            "hot_opt.exe missing; run tools/lift/build_tools.ps1 "
+            "before configuring with -DWC3_HOT_OPT=ON")
+    endif()
+endif()
+
 find_program(WC3_PARALLEL_RAYCAST_EXE
     NAMES parallel_raycast parallel_raycast.exe
     HINTS "${WC3_ROOT}/build/lift-tools"
@@ -839,6 +863,14 @@ if(WC3_PATCH_PIPELINE)
         "${WC3_ROOT}/tools/lift/csrc_local/leaf_call.c")
     wc3_require_fresh_pass("${WC3_ESP_LOCAL_EXE}"
         "${WC3_ROOT}/tools/lift/csrc_local/esp_local.c")
+    if(WC3_STACK_FLAGS_PATCH)
+        wc3_require_fresh_pass("${WC3_STACK_FLAGS_EXE}"
+            "${WC3_ROOT}/tools/lift/csrc_local/stack_flags.c")
+    endif()
+    if(WC3_HOT_OPT)
+        wc3_require_fresh_pass("${WC3_HOT_OPT_EXE}"
+            "${WC3_ROOT}/tools/lift/csrc_local/hot_opt.c")
+    endif()
     if(WC3_X87_FPSR)
         wc3_require_fresh_pass("${WC3_X87_FPSR_EXE}"
             "${WC3_ROOT}/tools/lift/csrc_local/x87_fpsr.c")
@@ -910,12 +942,23 @@ if(WC3_PATCH_PIPELINE)
     if(WC3_GUEST_BASE_LOCAL)
         list(APPEND _patch_stage_args --patch local_base)
     endif()
-    # Must be last: every earlier stage matches exact generated-C templates,
-    # and esp_local inserts its own synchronisation lines.
+    # esp_local is the boundary between the two template forms: the stages above
+    # match the pre-promotion generated C, while stack_flags and hot_opt below
+    # match the local-esp form that esp_local emits.
     list(APPEND _patch_stage_args --patch esp_local)
+    if(WC3_STACK_FLAGS_PATCH)
+        list(APPEND _patch_stage_args --patch stack_flags)
+    endif()
+    if(WC3_HOT_OPT)
+        list(APPEND _patch_stage_args --patch hot_opt)
+    endif()
     set(_patch_param_args)
     file(SHA256 "${WC3_ROOT}/tools/lift/patch_pipeline.py" _patch_pipeline_sha)
+    file(SHA256 "${WC3_ROOT}/tools/lift/patches/stack_sites_all.tsv"
+         _stack_sites_sha)
     list(APPEND _patch_param_args --param "pipeline_sha=${_patch_pipeline_sha}")
+    list(APPEND _patch_param_args
+         --param "stack_sites_sha=${_stack_sites_sha}")
     list(APPEND _patch_param_args --param
          "x87_invalid_outline_min_sites=${WC3_X87_INVALID_OUTLINE_MIN_SITES}")
     if(WC3_LEAF_GS_COOKIE)
@@ -923,14 +966,26 @@ if(WC3_PATCH_PIPELINE)
     else()
         list(APPEND _patch_param_args --param "gs_cookie=0")
     endif()
-    # Always on (owner decision 2026-11-30): one hidden helper TU plus the
-    # shared generic fallback.  There is no configuration that omits them.
+    # Opt-in (2026-11-30): helpers are off in the standard build because the
+    # generic helper slows down hot wrappers; see
+    # docs/RECOMP_L_6F1431D0_OPTIMIZATION_2026-11-30.md.
     set(_wc3_clean_helper_file "${_patch_out}/wc3_clean_helpers.c")
-    list(APPEND _patch_param_args
-         --param "clean_helper=1"
-         --param "clean_helper_scope=global"
-         --param "clean_helper_generic=1"
-         --param "clean_helper_out=${_wc3_clean_helper_file}")
+    if(WC3_LEAF_CLEAN_HELPER)
+        list(APPEND _patch_param_args
+             --param "clean_helper=1"
+             --param "clean_helper_scope=global"
+             --param "clean_helper_generic=${_wc3_clean_helper_generic}"
+             --param "clean_helper_out=${_wc3_clean_helper_file}")
+    else()
+        # The manifest defaults keep the opt-in global helper enabled.  When
+        # the product build disables it, every dependent parameter must be
+        # reset as well; leaf_call rejects global scope with helper=0.
+        list(APPEND _patch_param_args
+             --param "clean_helper=0"
+             --param "clean_helper_scope=tu"
+             --param "clean_helper_generic=0"
+             --param "clean_helper_out=")
+    endif()
     if(WC3_W3L_COMPAT)
         list(APPEND _patch_param_args
              --param "profile=${WC3_W3L_PROFILE}"
@@ -958,7 +1013,8 @@ if(WC3_PATCH_PIPELINE)
     # The global helper file is an extra leaf_call output, not one of the
     # overlay chunks.  The pipeline's reuse cache cannot see it, so drop the
     # cache marker when it is missing and let --force rebuild the overlay.
-    if(NOT EXISTS "${_wc3_clean_helper_file}" AND
+    if(WC3_LEAF_CLEAN_HELPER AND
+       NOT EXISTS "${_wc3_clean_helper_file}" AND
        EXISTS "${_patch_out}/overlay.json")
         file(REMOVE "${_patch_out}/overlay.json")
     endif()
@@ -992,12 +1048,14 @@ if(WC3_PATCH_PIPELINE)
                "${_patch_manifest}" chunks ${_patch_i} chunk)
         list(APPEND WC3_RELIFTED_SOURCES "${_patch_out}/${_patch_chunk}")
     endforeach()
-    if(NOT EXISTS "${_wc3_clean_helper_file}")
-        message(FATAL_ERROR
-            "leaf_call did not write the global clean helper: "
-            "${_wc3_clean_helper_file}")
+    if(WC3_LEAF_CLEAN_HELPER)
+        if(NOT EXISTS "${_wc3_clean_helper_file}")
+            message(FATAL_ERROR
+                "leaf_call did not write the global clean helper: "
+                "${_wc3_clean_helper_file}")
+        endif()
+        list(APPEND WC3_RELIFTED_SOURCES "${_wc3_clean_helper_file}")
     endif()
-    list(APPEND WC3_RELIFTED_SOURCES "${_wc3_clean_helper_file}")
     message(STATUS
         "patch pipeline: ${_patch_nchunks} chunk(s) -> ${_patch_out}")
 else()
@@ -1076,9 +1134,12 @@ endif()
 if(WC3_SELECTION)
     string(APPEND _wc3_leaf_tag "-layout40")
 endif()
-# Always on: keep the helper variant in the incremental tag so a tree built
-# before the integration cannot be reused as if it had the helper.
-string(APPEND _wc3_leaf_tag "-cleanhelper-global-generic1")
+# Keep the helper variant in the incremental tag only when enabled, so an
+# opt-in tree cannot reuse output from a default (inline) build or vice versa.
+if(WC3_LEAF_CLEAN_HELPER)
+    string(APPEND _wc3_leaf_tag
+           "-cleanhelper-global-generic${_wc3_clean_helper_generic}")
+endif()
 set(_wc3_leaf_dir "${CMAKE_CURRENT_BINARY_DIR}/leaf_call/${_wc3_leaf_tag}")
 set(_wc3_leaf_list "${CMAKE_CURRENT_BINARY_DIR}/leaf_call_inputs.txt")
 set(_wc3_leaf_report "${WC3_ROOT}/reports/generated/leaf_call.json")
@@ -1086,7 +1147,7 @@ set(_wc3_leaf_stamp "${_wc3_leaf_dir}/.stamp")
 set(_wc3_leaf_fingerprint_file "${_wc3_leaf_dir}/.inputs")
 set(_wc3_clean_helper_file "${_wc3_leaf_dir}/wc3_clean_helpers.c")
 string(SHA256 _wc3_leaf_fingerprint
-    "${WC3_LEAF_CALL_EXE}|clean_helper=1|scope=global|generic=1|${WC3_RELIFTED_SOURCES}")
+    "${WC3_LEAF_CALL_EXE}|clean_helper=${_wc3_clean_helper}|scope=global|generic=${_wc3_clean_helper_generic}|${WC3_RELIFTED_SOURCES}")
 set(_wc3_leaf_outputs)
 foreach(_wc3_src IN LISTS WC3_RELIFTED_SOURCES)
     get_filename_component(_wc3_base "${_wc3_src}" NAME)
@@ -1131,7 +1192,8 @@ if(NOT _wc3_leaf_need)
         endif()
     endforeach()
 endif()
-if(NOT _wc3_leaf_need AND NOT EXISTS "${_wc3_clean_helper_file}")
+if(WC3_LEAF_CLEAN_HELPER AND
+   NOT _wc3_leaf_need AND NOT EXISTS "${_wc3_clean_helper_file}")
     set(_wc3_leaf_need 1)
 endif()
 
@@ -1145,12 +1207,16 @@ if(_wc3_leaf_need)
         string(APPEND _wc3_leaf_list_text "${_wc3_src}\n")
     endforeach()
     file(WRITE "${_wc3_leaf_list}" "${_wc3_leaf_list_text}")
-    # Always on; no conditional path can drop the helper arguments.
-    set(_wc3_leaf_args
-        --clean-helper=1
-        --clean-helper-scope=global
-        --clean-helper-generic=1
-        --clean-helper-out=${_wc3_clean_helper_file})
+    set(_wc3_leaf_args)
+    if(WC3_LEAF_CLEAN_HELPER)
+        list(APPEND _wc3_leaf_args
+             --clean-helper=1
+             --clean-helper-scope=global
+             --clean-helper-generic=${_wc3_clean_helper_generic}
+             --clean-helper-out=${_wc3_clean_helper_file})
+    else()
+        list(APPEND _wc3_leaf_args --clean-helper=0)
+    endif()
     string(TIMESTAMP _wc3_leaf_t0 "%s")
     execute_process(
         COMMAND "${WC3_LEAF_CALL_EXE}"
@@ -1295,20 +1361,21 @@ endif()
 endif()
 
 # A global clean-helper library is one shared translation unit, not a corpus
-# chunk.  Append it after the chunk passes so no chunk transform tries to
-# rewrite it, and keep its object tied to the leaf_call stamp when that stamp
-# exists (the non-pipeline path).  Mandatory in both build paths.
-if(NOT EXISTS "${_wc3_clean_helper_file}")
-    message(FATAL_ERROR
-        "leaf_call did not write the global clean helper: "
-        "${_wc3_clean_helper_file}")
-endif()
-if(NOT "${_wc3_clean_helper_file}" IN_LIST WC3_RELIFTED_SOURCES)
-    list(APPEND WC3_RELIFTED_SOURCES "${_wc3_clean_helper_file}")
-endif()
-if(DEFINED _wc3_leaf_stamp)
-    set_property(SOURCE "${_wc3_clean_helper_file}"
-        PROPERTY OBJECT_DEPENDS "${_wc3_leaf_stamp}")
+# chunk.  Append it after the chunk passes only when the opt-in is enabled;
+# the standard build has no helper symbol and keeps inline clean calls.
+if(WC3_LEAF_CLEAN_HELPER)
+    if(NOT EXISTS "${_wc3_clean_helper_file}")
+        message(FATAL_ERROR
+            "leaf_call did not write the global clean helper: "
+            "${_wc3_clean_helper_file}")
+    endif()
+    if(NOT "${_wc3_clean_helper_file}" IN_LIST WC3_RELIFTED_SOURCES)
+        list(APPEND WC3_RELIFTED_SOURCES "${_wc3_clean_helper_file}")
+    endif()
+    if(DEFINED _wc3_leaf_stamp)
+        set_property(SOURCE "${_wc3_clean_helper_file}"
+            PROPERTY OBJECT_DEPENDS "${_wc3_leaf_stamp}")
+    endif()
 endif()
 
 add_library(wc3_corpus_relifted STATIC ${WC3_RELIFTED_SOURCES})

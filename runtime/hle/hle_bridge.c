@@ -95,6 +95,36 @@ const char *wc3_legacy_hle_describe(uint32_t thunk)
     return hle_describe(thunk);
 }
 
+static int ascii_equal_ci(const char *a, const char *b);
+
+/* HLE rows whose API is defined on the x87 stack.  The as-built table and
+ * the target math module use these names; matching by name keeps the flag
+ * independent of registration order and of which module installed the row. */
+static const char *const g_x87_hle_names[] = {
+    "_CIsqrt", "_CIlog10", "_CIpow", "_CIfmod", "_CIatan2",
+    "_CIexp", "_CIsin", "_CIcos", "_CItan", "_CIlog",
+    "ceil", "floor", "fabs", "sqrt", "sin", "cos", "tan",
+    "asin", "acos", "atan", "exp", "log", "log10", "pow", "fmod",
+    "atan2", "_hypot", "frexp", "modf", "ldexp", "_scalb", "_logb",
+    "_nextafter", "_chgsign", "_copysign",
+};
+
+int wc3_legacy_hle_uses_x87(uint32_t thunk)
+{
+    if (thunk < GUEST_HLE_BASE) return 0;
+    uint32_t off = thunk - GUEST_HLE_BASE;
+    if ((off % HLE_STRIDE) != 0u) return 0;
+    uint32_t slot = off / HLE_STRIDE;
+    if (slot >= g_hle_count) return 0;
+    const char *name = g_hle[slot].name;
+    if (!name[0]) return 0;
+    for (size_t i = 0; i < sizeof g_x87_hle_names / sizeof g_x87_hle_names[0];
+         ++i) {
+        if (ascii_equal_ci(name, g_x87_hle_names[i])) return 1;
+    }
+    return 0;
+}
+
 static int ascii_equal_ci(const char *a, const char *b)
 {
     if (!a || !b) return 0;

@@ -45,7 +45,15 @@
       "enabled": false
     },
     "parallel_raycast.json",
-    "esp_local.json"
+    "esp_local.json",
+    {
+      "manifest": "stack_flags.json",
+      "enabled": false
+    },
+    {
+      "manifest": "hot_opt.json",
+      "enabled": false
+    }
   ],
   "reserved": [
     {

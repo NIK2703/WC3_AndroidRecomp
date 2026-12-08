@@ -1,0 +1,55 @@
+{
+  "schema": 2,
+  "id": "hot_opt",
+  "rev": 2,
+  "description": "Apply pinned Q1a/Q1b/Q2/Q3/Q5 rewrites for L_6F1BB6F0 and its fld1 helper, followed by generalized Q1g/Q3g/Q5g exact-template passes over the whole corpus. Pinned sites remain an 8/8 gate; generalized matches are reported and zero matches are not an error. Q4/Q6/Q7 are intentionally absent.",
+  "engine": "hot_opt",
+  "kind": "transform",
+  "mode": "batch",
+  "scope": "all",
+  "order": 95,
+  "after": [
+    "esp_local"
+  ],
+  "output_layout": "flat",
+  "command": {
+    "args": [
+      "--inputs",
+      "{inputs}",
+      "--out-dir",
+      "{out_dir}",
+      "--modes",
+      "q1a,q1b,q3,q5,q2,q1g,q3g,q5g",
+      "--report",
+      "{report}",
+      "--quiet"
+    ]
+  },
+  "assertions": [
+    {
+      "kind": "field_equals",
+      "path": "verdict",
+      "equals": "pass"
+    },
+    {
+      "kind": "field_equals",
+      "path": "sites",
+      "equals": 8
+    },
+    {
+      "kind": "field_equals",
+      "path": "applied",
+      "equals": 8
+    },
+    {
+      "kind": "field_equals",
+      "path": "missing",
+      "equals": 0
+    },
+    {
+      "kind": "field_equals",
+      "path": "failed",
+      "equals": 0
+    }
+  ]
+}

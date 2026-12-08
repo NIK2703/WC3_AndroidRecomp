@@ -1451,6 +1451,165 @@ def test_leaf_call_pass() -> int:
     return run_host_tool("leaf_call", ["--self-test"])
 
 
+def test_sibling_merge_pass() -> int:
+    """P1 source check: only external-free tail fragments merge into a group."""
+    return run_host_tool("sibling_merge", ["--self-test"])
+
+
+def test_sibling_merge_stats() -> int:
+    """P1 stats JSON survives Windows path separators."""
+    exe = host_tool("sibling_merge")
+    if not exe.is_file():
+        print("sibling_merge: unavailable (run tools/lift/build_tools.ps1)")
+        return 2
+    work = BUILD / "sibling_merge_stats_test"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    src = work / "closed.c"
+    src.write_text(
+        "void L_10000000(CPU *restrict c)\n"
+        "{\n"
+        "    c->eax = 1; /* 10000000: mov eax, 1 */\n"
+        "    dispatch_jmp(c, 0x10000010u); return; /* 10000005: jmp 10000010 */\n"
+        "}\n"
+        "void L_10000010(CPU *restrict c)\n"
+        "{\n"
+        "    c->eax = 2; /* 10000010: mov eax, 2 */\n"
+        "    return; /* 10000015: ret */\n"
+        "}\n",
+        encoding="utf-8")
+    out = work / "closed.merged.c"
+    stats = work / "stats.json"
+    proc = subprocess.run(
+        [str(exe), "--in", str(src), "--out", str(out),
+         "--allow", "0x10000000,0x10000010", "--stats", str(stats)],
+        cwd=ROOT,
+        text=True,
+        capture_output=True)
+    if proc.returncode != 0:
+        print(f"sibling_merge stats failed: {proc.stderr.strip()}")
+        return proc.returncode
+    try:
+        data = json.loads(stats.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"sibling_merge stats is not valid JSON: {exc}")
+        return 1
+    if data.get("input") != str(src) or data.get("group") != 2:
+        print(f"sibling_merge stats mismatch: {data!r}")
+        return 1
+    merged = out.read_text(encoding="utf-8")
+    if "dispatch_jmp(c, 0x10000010u)" in merged or "L_10000010:" not in merged:
+        print("sibling_merge stats fixture did not merge the tail jump")
+        return 1
+    print("sibling_merge: stats JSON is valid and paths round-trip")
+    return 0
+
+
+def test_sibling_merge_auto() -> int:
+    """P1b: structural auto-merge is deterministic across worker counts."""
+    exe = host_tool("sibling_merge")
+    if not exe.is_file():
+        print("sibling_merge: unavailable (run tools/lift/build_tools.ps1)")
+        return 2
+    work = BUILD / "sibling_merge_auto_test"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    src = work / "closed.c"
+    pieces = []
+    for i in range(3):
+        base = 0x20000000 + i * 0x100
+        pieces.append(
+            f"void L_{base:08X}(CPU *restrict c)\n"
+            "{\n"
+            f"    push32(c, c->ebp); /* {base:08X}: push ebp */\n"
+            f"    c->ebp = c->esp; /* {base + 1:08X}: mov ebp, esp */\n"
+            f"    dispatch_jmp(c, 0x{base + 0x10:08X}u); return; "
+            f"/* {base + 3:08X}: jmp */\n"
+            "}\n"
+            f"void L_{base + 0x10:08X}(CPU *restrict c)\n"
+            "{\n"
+            f"    c->eax = {i + 2}; /* {base + 0x10:08X}: mov eax, {i + 2} */\n"
+            f"    return; /* {base + 0x15:08X}: ret */\n"
+            "}\n")
+    src.write_text("".join(pieces), encoding="utf-8")
+    outputs = []
+    for jobs in (1, 4):
+        out = work / f"closed_{jobs}.c"
+        stats = work / f"stats_{jobs}.json"
+        proc = subprocess.run(
+            [str(exe), "--in", str(src), "--out", str(out), "--auto",
+             "--jobs", str(jobs), "--stats", str(stats)],
+            cwd=ROOT, text=True, capture_output=True)
+        if proc.returncode != 0:
+            print(f"sibling_merge auto --jobs {jobs} failed: {proc.stderr.strip()}")
+            return proc.returncode
+        data = json.loads(stats.read_text(encoding="utf-8"))
+        if data.get("merged_groups") != 3 or data.get("merged_fragments") != 3:
+            print(f"sibling_merge auto stats mismatch: {data!r}")
+            return 1
+        outputs.append(out.read_bytes())
+    if outputs[0] != outputs[1]:
+        print("sibling_merge auto: --jobs 1 and --jobs 4 produced different output")
+        return 1
+    text = outputs[0].decode("ascii")
+    for i in range(3):
+        base = 0x20000000 + i * 0x100
+        if f"void L_{base + 0x10:08X}" in text:
+            print("sibling_merge auto: fragment was not removed")
+            return 1
+    if text.count("goto L_") != 3:
+        print("sibling_merge auto: intra-group tail jump was not rewritten")
+        return 1
+    print("sibling_merge auto: deterministic and structurally merged")
+    return 0
+
+
+def test_known_parallel() -> int:
+    """Known: --jobs 1 and --jobs N produce the same deduplicated catalog."""
+    exe = host_tool("known")
+    if not exe.is_file():
+        print("known: unavailable (run tools/lift/build_tools.ps1)")
+        return 2
+    work = BUILD / "known_parallel_test"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "a.c").write_text(
+        "void L_10000000(CPU *c) { }\n"
+        "void L_10000010(CPU *c) { }\n",
+        encoding="utf-8")
+    (work / "b.c").write_text(
+        "void L_10000010(CPU *c) { }\n"
+        "void L_10000020(CPU *c) { }\n",
+        encoding="utf-8")
+    outputs = []
+    for jobs in (1, 4):
+        out = work / f"list_{jobs}.h"
+        funcs = work / f"funcs_{jobs}.txt"
+        proc = subprocess.run(
+            [str(exe), str(work), "--list", str(out), "--funcs", str(funcs),
+             "--jobs", str(jobs), "--quiet"],
+            cwd=ROOT,
+            text=True,
+            capture_output=True)
+        if proc.returncode != 0:
+            print(f"known --jobs {jobs} failed: {proc.stderr.strip()}")
+            return proc.returncode
+        outputs.append((out.read_bytes(), funcs.read_bytes()))
+    if outputs[0] != outputs[1]:
+        print("known: --jobs 1 and --jobs 4 produced different output")
+        return 1
+    text = outputs[0][0].decode("ascii")
+    for addr in ("10000000", "10000010", "10000020"):
+        if f"X({addr})" not in text:
+            print(f"known: missing {addr}")
+            return 1
+    if text.count("X(") != 3:
+        print("known: duplicate definitions were not deduplicated")
+        return 1
+    print("known: parallel scan is deterministic and deduplicated")
+    return 0
+
+
 def test_elf_ab() -> int:
     """ELF A/B measurement: sections, function totals and self-test."""
     return run_host_tool("elf_ab", ["--self-test"])
@@ -1478,6 +1637,60 @@ def test_patch_pipeline() -> int:
                               "patch_pipeline.py"), "self-test"],
         cwd=ROOT,
     )
+
+
+def test_hot_opt_general() -> int:
+    """Generalized Q1g/Q3g/Q5g accept exact templates and reject near misses."""
+    exe = host_tool("hot_opt")
+    if not exe.is_file():
+        print("hot_opt_general: unavailable (run tools/lift/build_tools.ps1)")
+        return 2
+    work = BUILD / "hot_opt_general"
+    shutil.rmtree(work, ignore_errors=True)
+    out_dir = work / "out"
+    out_dir.mkdir(parents=True)
+    inputs = work / "inputs.txt"
+    report = work / "report.json"
+    fixture = ROOT / "tests" / "fixtures" / "hot_opt_general" / "input.c"
+    inputs.write_text(str(fixture) + "\n", encoding="ascii")
+    rc = subprocess.call([
+        str(exe),
+        "--inputs", str(inputs),
+        "--out-dir", str(out_dir),
+        "--modes", "q1g,q3g,q5g",
+        "--report", str(report),
+        "--quiet",
+    ], cwd=ROOT)
+    if rc != 0:
+        print(f"hot_opt_general: hot_opt exited {rc}")
+        return 1
+    data = json.loads(report.read_text(encoding="utf-8"))
+    general = data.get("general", {})
+    expected = {"q1g": 1, "q3g": 1, "q5g": 1, "q3g_wrappers": 1}
+    problems = []
+    for key, value in expected.items():
+        if general.get(key) != value:
+            problems.append(f"{key}={general.get(key)!r}, expected {value}")
+    output = (out_dir / fixture.name).read_text(encoding="utf-8")
+    positive = [
+        "fpush(c, x87_ld_f32((GVA(0x6FCE4A38))));",
+        "_wc3_xmm_local[0].f64[0] = (double)(uint32_t)c->eax;",
+        "WC3_DIRECT_CALL_COLLAPSED_TAIL(L_10004000, c);",
+        "extern void L_10004000(CPU *c);",
+    ]
+    for needle in positive:
+        if needle not in output:
+            problems.append(f"missing rewrite: {needle}")
+    if output.count("c->eax = 0;") != 1:
+        problems.append("near-miss Q1g function was rewritten")
+    if output.count("WC3_DIRECT_TAIL(L_10004000, c); return;") != 1:
+        problems.append("Q3g wrapper definition was changed")
+    if problems:
+        for problem in problems:
+            print(f"hot_opt_general: {problem}")
+        return 1
+    print("hot_opt_general: exact templates accepted, near miss rejected")
+    return 0
 
 
 def test_lift_cond_fold() -> int:
@@ -6195,6 +6408,204 @@ def test_group_chord() -> int:
     return 0
 
 
+def test_a64_emit_cache() -> int:
+    """E1: the emission cache stores, restores, self-heals and fails closed."""
+    cc = gcc()
+    if not cc:
+        print("a64_emit_cache: unavailable (no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    exe = BUILD / "a64_emit_cache_test.exe"
+    local = ROOT / "tools" / "lift" / "csrc_local"
+    rc = run([cc, "-std=c11", "-O2", "-Wall", "-Wextra",
+              "-I" + str(local),
+              str(ROOT / "tools" / "x86aot_s1" / "a64_emit_cache.c"),
+              str(local / "sha256.c"), "-o", str(exe)])
+    if rc != 0:
+        return rc
+
+    work = BUILD / "a64_emit_cache_case"
+    if work.exists():
+        shutil.rmtree(work)
+    (work / "out").mkdir(parents=True)
+    cache = work / "cache"
+    corpus = work / "input.txt"
+    corpus.write_text("corpus\n", encoding="ascii")
+    runs = work / "runs.txt"
+    body = "L_00401000:\n    ret\n"
+    fake = work / "fake_emit.py"
+    fake.write_text(
+        "import pathlib\n"
+        "import sys\n"
+        f"pathlib.Path({str(runs)!r}).open('a').write('run\\n')\n"
+        "for arg in sys.argv[1:]:\n"
+        f"    pathlib.Path(arg).write_text({body!r})\n",
+        encoding="ascii")
+    failing = work / "fake_fail.py"
+    failing.write_text("raise SystemExit(3)\n", encoding="ascii")
+    silent = work / "fake_silent.py"
+    silent.write_text("raise SystemExit(0)\n", encoding="ascii")
+
+    out_s = work / "out" / "case.s"
+    out_extra = work / "out" / "case.entry"
+
+    def emit(command_tail: list[str], out: Path, extra: Path) -> int:
+        cmd = [str(exe), "emit", "--cache-dir", str(cache),
+               "--out", str(out), "--extra", str(extra),
+               "--input", str(corpus), "--"] + command_tail
+        return run(cmd, cwd=work)
+
+    def store_dirs() -> list[Path]:
+        if not cache.exists():
+            return []
+        return sorted(path for path in cache.glob("*") if path.is_dir())
+
+    def run_count() -> int:
+        return runs.read_text(encoding="ascii").count("run") \
+            if runs.exists() else 0
+
+    rc = emit([sys.executable, str(fake), str(out_s), str(out_extra)],
+              out_s, out_extra)
+    if rc != 0 or not out_s.is_file() \
+            or out_s.read_text(encoding="ascii") != body:
+        print("a64_emit_cache: the first emission did not store its outputs")
+        return 1
+    stores = store_dirs()
+    if len(stores) != 1 or not (stores[0] / "COMPLETE").is_file():
+        print("a64_emit_cache: a miss did not publish a complete store")
+        return 1
+    if run_count() != 1:
+        print("a64_emit_cache: a miss did not run the command exactly once")
+        return 1
+
+    out_s.unlink()
+    out_extra.unlink()
+    rc = emit([sys.executable, str(fake), str(out_s), str(out_extra)],
+              out_s, out_extra)
+    if rc != 0 or not out_s.is_file() \
+            or out_s.read_text(encoding="ascii") != body:
+        print("a64_emit_cache: a hit did not restore the outputs")
+        return 1
+    if run_count() != 1:
+        print("a64_emit_cache: a hit ran the emitter again")
+        return 1
+
+    (stores[0] / "out.0").write_text("corrupt\n", encoding="ascii")
+    out_s.unlink()
+    rc = emit([sys.executable, str(fake), str(out_s), str(out_extra)],
+              out_s, out_extra)
+    if rc != 0 or run_count() != 2:
+        print("a64_emit_cache: a store that fails its own hash is not rebuilt")
+        return 1
+    if not (stores[0] / "COMPLETE").is_file():
+        print("a64_emit_cache: the rebuilt store is incomplete")
+        return 1
+
+    bad_out = work / "out" / "bad.s"
+    bad_extra = work / "out" / "bad.entry"
+    rc = emit([sys.executable, str(failing)], bad_out, bad_extra)
+    if rc == 0 or bad_out.exists():
+        print("a64_emit_cache: a failing command published an output")
+        return 1
+    before = len(store_dirs())
+    rc = emit([sys.executable, str(silent)], bad_out, bad_extra)
+    if rc == 0 or bad_out.exists():
+        print("a64_emit_cache: an empty run was accepted as a store")
+        return 1
+    if len(store_dirs()) != before or before != 1:
+        print("a64_emit_cache: a failed run left a store or a temp directory")
+        return 1
+
+    print("a64_emit_cache: miss stores, hit restores, corrupt heals, "
+          "failures stay unpublished")
+    return 0
+
+
+def test_a64_split_asm() -> int:
+    """E2: the assembly split is byte preserving and verify catches damage."""
+    cc = gcc()
+    if not cc:
+        print("a64_split_asm: unavailable (no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    exe = BUILD / "a64_split_asm_test.exe"
+    local = ROOT / "tools" / "lift" / "csrc_local"
+    rc = run([cc, "-std=c11", "-O2", "-Wall", "-Wextra",
+              "-I" + str(local),
+              "-I" + str(ROOT / "tools" / "x86aot_s1"),
+              str(ROOT / "tools" / "x86aot_s1" / "a64_split_asm.c"),
+              str(local / "sha256.c"), "-o", str(exe)])
+    if rc != 0:
+        return rc
+
+    work = BUILD / "a64_split_asm_case"
+    if work.exists():
+        shutil.rmtree(work)
+    (work / "out").mkdir(parents=True)
+    header = ("// Generated by x86aot S1 textual backend\n"
+              "    .text\n"
+              "    .p2align 2\n")
+    body = []
+    for i in range(6):
+        va = 0x401000 + i * 0x10
+        body.append(f"    .global L_{va:08X}\n")
+        body.append(f"    .type L_{va:08X}, %function\n")
+        body.append(f"L_{va:08X}:\n")
+        for k in range(12):
+            body.append(f"    add w{k}, w{k}, #{k}\n")
+        body.append(f"    .size L_{va:08X}, .-L_{va:08X}\n")
+    source = work / "corpus.s"
+    source.write_text(header + "".join(body), encoding="ascii")
+
+    listing = work / "parts.txt"
+    manifest = work / "split.json"
+    rc = run([str(exe), "split", "--in", str(source),
+              "--out-dir", str(work / "out"), "--base", "case",
+              "--max-bytes", "500", "--manifest", str(manifest),
+              "--list", str(listing)])
+    if rc != 0:
+        return rc
+    parts = [line.strip() for line in
+             listing.read_text(encoding="ascii").splitlines() if line.strip()]
+    if len(parts) < 2:
+        print(f"a64_split_asm: expected several parts, got {len(parts)}")
+        return 1
+    restored = []
+    for part in parts:
+        text = Path(part).read_text(encoding="ascii")
+        if not text.startswith(header):
+            print("a64_split_asm: a part does not repeat the file header")
+            return 1
+        restored.append(text[len(header):])
+    if "".join(restored) != "".join(body):
+        print("a64_split_asm: the parts do not reconstruct the input")
+        return 1
+
+    rc = run([str(exe), "verify", "--in", str(source), "--list", str(listing)])
+    if rc != 0:
+        print("a64_split_asm: verify rejected an intact split")
+        return 1
+
+    damaged = Path(parts[1])
+    original = damaged.read_bytes()
+    flipped = bytearray(original)
+    flipped[len(header) + 4] ^= 0x01
+    damaged.write_bytes(bytes(flipped))
+    rc = run([str(exe), "verify", "--in", str(source), "--list", str(listing)])
+    if rc == 0:
+        print("a64_split_asm: verify accepted a damaged part")
+        return 1
+    damaged.write_bytes(original)
+    rc = run([str(exe), "verify", "--in", str(source), "--list", str(listing)])
+    if rc != 0:
+        print("a64_split_asm: verify rejected the restored split")
+        return 1
+
+    print("a64_split_asm: parts repeat the header, reconstruct the input, "
+          "and damage is detected")
+    return 0
+
+
 TESTS = {
     "native_press_barrier": test_native_press_barrier,
     "group_chord": test_group_chord,
@@ -6213,7 +6624,12 @@ TESTS = {
     "devirtualize_pass": test_devirtualize_pass,
     "dead_flags_pass": test_dead_flags_pass,
     "patch_pipeline": test_patch_pipeline,
+    "hot_opt_general": test_hot_opt_general,
     "leaf_call_pass": test_leaf_call_pass,
+    "sibling_merge_pass": test_sibling_merge_pass,
+    "sibling_merge_stats": test_sibling_merge_stats,
+    "sibling_merge_auto": test_sibling_merge_auto,
+    "known_parallel": test_known_parallel,
     "elf_ab": test_elf_ab,
     "tree_hash": test_tree_hash,
     "x87_fpsr_pass": test_x87_fpsr_pass,
@@ -6323,6 +6739,8 @@ TESTS = {
     "splitcorpus_packing": test_splitcorpus_packing,
     "splitcorpus_order": test_splitcorpus_order,
     "splitcorpus_source_order": test_splitcorpus_source_order,
+    "a64_emit_cache": test_a64_emit_cache,
+    "a64_split_asm": test_a64_split_asm,
     "dxvk3_gate": test_dxvk3_gate,
     "dxvk_probe_cache": test_dxvk_probe_cache,
     "vulkan_driver_package": test_vulkan_driver_package,

@@ -63,12 +63,25 @@ param(
     [string]$W3LCompat = 'rubattle',
     [ValidateRange(30, 255)]
     [int]$W3LLatency = 100,
+    # Selection profile is a native-build input; expose it here so a
+    # non-default selection setting is checked against the same value that
+    # build_app.ps1 passes to CMake instead of being overridden by CMakeArgs.
+    [ValidateSet('auto', 'on', 'off')]
+    [string]$Selection = 'auto',
     [string]$Serial = '',
     [string]$GamesActivityAar = '',
     [string]$AdrenotoolsDir = '',
     # Product builds use the relifted corpus by default.  Pass -CorpusRoot ''
     # together with -W3LCompat off for the legacy exact-baseline build.
     [string]$CorpusRoot = 'build/corpus-full',
+    # Full-A64 product input.  Forwarded to build_app.ps1.  The A64 link graph
+    # has no C corpus and no W3L/selection profile, so -CorpusRoot and an
+    # explicit -W3LCompat/-Selection request are rejected here.
+    [switch]$A64,
+    [string]$A64ModuleTable = 'build/a64-full/a64_modules.c',
+    [string]$A64ModuleAsm = '',
+    [string]$X86AotSourceDir = '',
+    [string]$X86AotDriver = '',
     # Extra CMake configure arguments forwarded to build_app.ps1, e.g.
     # -DWC3_PARALLEL_RAYCAST=ON for a performance-test APK.  Kept as a string
     # so callers can pass several -D options without changing this script.
@@ -100,6 +113,23 @@ if ($isDebug -and $Pgo -ne 'off') {
 }
 if ($isRelease -and -not $PSBoundParameters.ContainsKey('Pgo')) {
     $Pgo = 'use'
+}
+if ($A64) {
+    if ($PSBoundParameters.ContainsKey('CorpusRoot')) {
+        Write-Host '[apk] -CorpusRoot is a C-corpus input; -A64 builds the ' +
+                   'full A64 module table only'
+        exit 1
+    }
+    if ($PSBoundParameters.ContainsKey('W3LCompat') -and $W3LCompat -ne 'off') {
+        Write-Host '[apk] -W3LCompat rubattle/pvpgn is a C-corpus feature; ' +
+                   'an -A64 build has no C corpus'
+        exit 1
+    }
+    if ($PSBoundParameters.ContainsKey('Selection') -and $Selection -ne 'off') {
+        Write-Host '[apk] -Selection is a C-corpus feature; an -A64 build has ' +
+                   'no C corpus'
+        exit 1
+    }
 }
 # The training pass is not a variant: it keeps -Variant release for Gradle and
 # WC3_VARIANT, but writes a separate native directory and APK artifact.
@@ -296,16 +326,28 @@ if ($CMakeArgs) { $nativeParams['CMakeArgs'] = $CMakeArgs }
 if ($NativeBuildArgs) { $nativeParams['NativeBuildArgs'] = $NativeBuildArgs }
 if ($GamesActivityAar) { $nativeParams['GamesActivityAar'] = $GamesActivityAar }
 if ($AdrenotoolsDir) { $nativeParams['AdrenotoolsDir'] = $AdrenotoolsDir }
-# Always forward the value, including an explicit empty string: the empty
-# value is the legacy exact-baseline escape hatch and must override the
-# build_app default.
-$nativeParams['CorpusRoot'] = $CorpusRoot
 $nativeParams['TlsModel'] = $TlsModel
 if ($NoHostHardening) { $nativeParams['NoHostHardening'] = $true }
-# Forward the compat choice on every APK build; build_app resolves auto
-# against CorpusRoot and passes ON/OFF explicitly to CMake.
-$nativeParams['W3LCompat'] = $W3LCompat
-$nativeParams['W3LLatency'] = $W3LLatency
+if ($A64) {
+    # The A64 build has no C corpus, so the C-only inputs are not forwarded.
+    # build_app.ps1 forces W3LCompat/Selection off and rejects an explicit
+    # request; passing the C defaults here would make every A64 APK fail.
+    $nativeParams['A64'] = $true
+    if ($A64ModuleTable) { $nativeParams['A64ModuleTable'] = $A64ModuleTable }
+    if ($A64ModuleAsm) { $nativeParams['A64ModuleAsm'] = $A64ModuleAsm }
+    if ($X86AotSourceDir) { $nativeParams['X86AotSourceDir'] = $X86AotSourceDir }
+    if ($X86AotDriver) { $nativeParams['X86AotDriver'] = $X86AotDriver }
+} else {
+    # Always forward the value, including an explicit empty string: the empty
+    # value is the legacy exact-baseline escape hatch and must override the
+    # build_app default.
+    $nativeParams['CorpusRoot'] = $CorpusRoot
+    # Forward the compat choice on every APK build; build_app resolves auto
+    # against CorpusRoot and passes ON/OFF explicitly to CMake.
+    $nativeParams['W3LCompat'] = $W3LCompat
+    $nativeParams['W3LLatency'] = $W3LLatency
+    $nativeParams['Selection'] = $Selection
+}
 if ($isRelease) {
     $nativeParams['Pgo'] = $Pgo
     $nativeParams['PgoProfile'] = $PgoProfile
@@ -554,9 +596,12 @@ if (-not (Test-Path -LiteralPath $fixReport)) {
 }
 $fixes = Get-Content -LiteralPath $fixReport -Raw | ConvertFrom-Json
 if ($null -eq $fixes.fixes.save_list_display -or
-    [int]$fixes.fixes.save_list_display.sites -lt 1 -or
     $null -eq $fixes.fixes.overlapped_save_io) {
     Write-Host '[apk] required-fix report does not declare both save fixes'
+    exit 1
+}
+if (-not $A64 -and [int]$fixes.fixes.save_list_display.sites -lt 1) {
+    Write-Host '[apk] required-fix report declares no save-list display sites'
     exit 1
 }
 $strings = Join-Path $ndkRoot 'toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-strings.exe'
@@ -565,9 +610,12 @@ if (-not (Test-Path $strings)) {
     exit 2
 }
 $packagedStrings = (& $strings $jniSo 2>&1) -join "`n"
-if ($packagedStrings -notmatch 'WC3_SAVE_LIST_STRIP_W3Z') {
+if (-not $A64 -and $packagedStrings -notmatch 'WC3_SAVE_LIST_STRIP_W3Z') {
     Write-Host '[apk] save-list display fix marker is absent from the packaged .so'
     exit 1
+}
+if ($A64) {
+    Write-Host '[apk] A64 corpus: C LiftPass save-list marker is not expected'
 }
 # -SkipNative must not ship a stale DXVK.  The native build checks the
 # same markers; this also covers APKs assembled from an existing .so.

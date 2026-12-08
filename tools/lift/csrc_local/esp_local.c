@@ -1,10 +1,19 @@
 /* Standalone prototype of the lift-time esp promotion pass (write-through).
  * Analysis helper only. Once validated it is ported into liftcore.c.
+ *
+ * Chunks are independent.  The Windows-hosted tool processes them with one
+ * worker per logical CPU by default; `--jobs 1` is the serial reference and
+ * `--jobs 0` selects the default.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 static const void *esp_memmem(const void *hay, size_t n,
                               const void *needle, size_t m)
@@ -526,21 +535,160 @@ static void write_report(const char *path, const Stats *st)
     fclose(f);
 }
 
+static void process_one(const char *path, const char *out_dir, Stats *st)
+{
+    size_t n;
+    char *text = read_file(path, &n);
+    char *out = NULL;
+    char *before = (char *)malloc(n + 1);
+    size_t need = strlen(out_dir) + strlen(path_base(path)) + 2;
+    char *out_path = (char *)malloc(need);
+
+    if (!before || !out_path)
+        die("out of memory");
+    memcpy(before, text, n);
+    before[n] = 0;
+    transform_text(text, n, &out, st);
+    snprintf(out_path, need, "%s/%s", out_dir, path_base(path));
+    write_file(out_path, out, strlen(out));
+    if (strcmp(before, out))
+        st->files_rewritten++;
+    free(out_path);
+    free(before);
+    free(out);
+    free(text);
+}
+
+#if defined(_WIN32)
+static void stats_merge(Stats *dst, const Stats *src)
+{
+    dst->files_rewritten += src->files_rewritten;
+    dst->functions += src->functions;
+    dst->functions_rewritten += src->functions_rewritten;
+}
+
+typedef struct {
+    char **paths;
+    size_t count;
+    const char *out_dir;
+    volatile LONG next;
+    Stats *stats;
+} Pool;
+
+typedef struct {
+    Pool *pool;
+    size_t index;
+} Worker;
+
+static size_t default_jobs(void)
+{
+    SYSTEM_INFO si;
+    size_t n;
+    GetSystemInfo(&si);
+    n = (size_t)si.dwNumberOfProcessors;
+    if (n < 1)
+        n = 1;
+    if (n > 64)
+        n = 64; /* WaitForMultipleObjects limit */
+    return n;
+}
+
+static DWORD WINAPI worker_main(LPVOID arg)
+{
+    Worker *w = (Worker *)arg;
+    Pool *pool = w->pool;
+    for (;;) {
+        LONG n = InterlockedIncrement(&pool->next) - 1;
+        if (n < 0 || (size_t)n >= pool->count)
+            break;
+        process_one(pool->paths[(size_t)n], pool->out_dir,
+                    &pool->stats[w->index]);
+    }
+    return 0;
+}
+
+static void run_jobs(char **paths, size_t count, const char *out_dir,
+                     size_t jobs, Stats *st)
+{
+    Pool pool;
+    Worker *workers;
+    HANDLE *threads;
+    size_t i;
+
+    if (jobs <= 1) {
+        for (i = 0; i < count; i++)
+            process_one(paths[i], out_dir, st);
+        return;
+    }
+
+    memset(&pool, 0, sizeof(pool));
+    pool.paths = paths;
+    pool.count = count;
+    pool.out_dir = out_dir;
+    pool.next = -1;
+    pool.stats = (Stats *)calloc(jobs, sizeof(*pool.stats));
+    workers = (Worker *)calloc(jobs, sizeof(*workers));
+    threads = (HANDLE *)calloc(jobs, sizeof(*threads));
+    if (!pool.stats || !workers || !threads)
+        die("out of memory");
+
+    for (i = 0; i < jobs; i++) {
+        workers[i].pool = &pool;
+        workers[i].index = i;
+        threads[i] = CreateThread(NULL, 0, worker_main, &workers[i], 0, NULL);
+        if (!threads[i])
+            die("cannot create worker thread");
+    }
+    WaitForMultipleObjects((DWORD)jobs, threads, TRUE, INFINITE);
+    for (i = 0; i < jobs; i++)
+        CloseHandle(threads[i]);
+    for (i = 0; i < jobs; i++)
+        stats_merge(st, &pool.stats[i]);
+
+    free(threads);
+    free(workers);
+    free(pool.stats);
+}
+#else
+static size_t default_jobs(void)
+{
+    return 1;
+}
+
+static void run_jobs(char **paths, size_t count, const char *out_dir,
+                     size_t jobs, Stats *st)
+{
+    size_t i;
+    (void)jobs;
+    for (i = 0; i < count; i++)
+        process_one(paths[i], out_dir, st);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     const char *inputs = NULL, *out_dir = NULL, *report = NULL;
+    long jobs_arg = -1;
     int quiet = 0;
     char **paths = NULL;
-    size_t count = 0, i;
+    size_t count = 0, i, jobs;
     Stats st = {0};
 
     for (i = 1; i < (size_t)argc; i++) {
         if (!strcmp(argv[i], "--inputs") && i + 1 < (size_t)argc) inputs = argv[++i];
         else if (!strcmp(argv[i], "--out-dir") && i + 1 < (size_t)argc) out_dir = argv[++i];
         else if (!strcmp(argv[i], "--report") && i + 1 < (size_t)argc) report = argv[++i];
+        else if (!strcmp(argv[i], "--jobs") && i + 1 < (size_t)argc) {
+            char *end = NULL;
+            long n = strtol(argv[++i], &end, 10);
+            if (!end || *end != 0 || n < 0 || n > 64)
+                die("--jobs must be an integer in 0..64");
+            jobs_arg = n;
+        }
         else if (!strcmp(argv[i], "--quiet")) quiet = 1;
         else if (!strcmp(argv[i], "--help")) {
-            puts("esp_local --inputs FILE --out-dir DIR [--report JSON] [--quiet]");
+            puts("esp_local --inputs FILE --out-dir DIR [--report JSON] "
+                 "[--jobs N] [--quiet]");
             return 0;
         } else die("unknown argument");
     }
@@ -548,27 +696,15 @@ int main(int argc, char **argv)
     load_paths(inputs, &paths, &count);
     st.inputs = count;
     st.files = count;
-
-    for (i = 0; i < count; i++) {
-        size_t n, on;
-        char *text = read_file(paths[i], &n);
-        char *out = NULL;
-        char *before = (char *)malloc(n + 1);
-        size_t need = strlen(out_dir) + strlen(path_base(paths[i])) + 2;
-        char *out_path = (char *)malloc(need);
-        memcpy(before, text, n);
-        before[n] = 0;
-        transform_text(text, n, &out, &st);
-        snprintf(out_path, need, "%s/%s", out_dir, path_base(paths[i]));
-        write_file(out_path, out, strlen(out));
-        if (strcmp(before, out)) st.files_rewritten++;
-        on = strlen(out);
-        (void)on;
-        free(out_path);
-        free(before);
-        free(out);
-        free(text);
-    }
+    jobs = jobs_arg <= 0 ? default_jobs() : (size_t)jobs_arg;
+    if (jobs > count)
+        jobs = count;
+    if (jobs < 1)
+        jobs = 1;
+#if !defined(_WIN32)
+    jobs = 1;
+#endif
+    run_jobs(paths, count, out_dir, jobs, &st);
     if (!quiet)
         fprintf(stderr, "esp_local: %zu files, %zu rewritten, %zu functions, %zu rewritten\n",
                 st.files, st.files_rewritten, st.functions, st.functions_rewritten);

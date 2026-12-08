@@ -57,6 +57,19 @@ static void f_c(CPU *c) { note(c, 3); }
 static void f_b(CPU *c) { note(c, 2); WC3_DIRECT_TAIL(f_c, c); return; }
 static void f_a(CPU *c) { note(c, 1); WC3_DIRECT_TAIL(f_b, c); return; }
 
+/* A clean-frame callee that publishes nothing: the pending-valid fast path
+ * must skip the drain, leave the caller's slot empty and restore draining. */
+static uint32_t g_clean_probe_depth;
+static uint32_t g_clean_probe_draining;
+static uint32_t g_clean_probe_pending;
+static void clean_probe(CPU *c)
+{
+    g_clean_probe_depth = c->disp_depth;
+    g_clean_probe_draining = c->disp_draining;
+    g_clean_probe_pending = c->disp_pending_valid;
+    note(c, 20);
+}
+
 static void g_caller(CPU *c) {
     note(c, 0);
     WC3_DIRECT_CALL(f_a, c);
@@ -166,6 +179,24 @@ static void leaf_ret_caller(CPU *c) {
     return;
 }
 
+/* Q3: an L_6F78EA10-shaped register-only wrapper publishes the real target.
+ * The collapsed form must call that target at the caller's depth, with the
+ * same dispatch fields the clean frame's drain would produce. */
+static uint32_t g_q3_depth, g_q3_draining, g_q3_pending;
+static void q3_leaf(CPU *c) { note(c, 22); }
+static void q3_target(CPU *c) {
+    g_q3_depth = c->disp_depth;
+    g_q3_draining = c->disp_draining;
+    g_q3_pending = c->disp_pending_valid;
+    note(c, 21);
+    WC3_DIRECT_TAIL(q3_leaf, c);
+    return;
+}
+static void q3_wrapper(CPU *c) {
+    WC3_DIRECT_TAIL(q3_target, c);
+    return;
+}
+
 /* D4g: the shared generic helper owns the same clean frame as the direct
  * form.  The generated helper file defines this body once; the test keeps a
  * local copy to check the contract. */
@@ -173,6 +204,12 @@ __attribute__((noinline)) WC3_CLEAN_HIDDEN
 void wc3_clean_call(wc3_lifted_fn fn, CPU *c)
 {
     WC3_DIRECT_CALL_CLEAN(fn, c);
+}
+
+__attribute__((noinline)) WC3_CLEAN_HIDDEN
+void wc3_clean_call_always(wc3_lifted_fn fn, CPU *c)
+{
+    WC3_DIRECT_CALL_CLEAN_ALWAYS(fn, c);
 }
 
 int main(void)
@@ -288,6 +325,81 @@ int main(void)
     CHECK(c.disp_draining == 1u);
     c.disp_draining = 0u;
 
+    /* 12c. clean frame with no published tail: the callee sees depth + 1 and
+     * a fresh draining flag, then the caller's depth/draining are restored.
+     * This is the pending-empty fast path. */
+    c.n = 0;
+    c.disp_draining = 1u;
+    g_clean_probe_depth = 0xFFFFFFFFu;
+    g_clean_probe_draining = 0xFFFFFFFFu;
+    g_clean_probe_pending = 0xFFFFFFFFu;
+    WC3_DIRECT_CALL_CLEAN(clean_probe, &c);
+    CHECK(c.n == 1 && c.log[0] == 20);
+    CHECK(g_clean_probe_depth == 1u);
+    CHECK(g_clean_probe_draining == 0u);
+    CHECK(g_clean_probe_pending == 0u);
+    CHECK(wc3_guest_depth_get(&c) == 0u);
+    CHECK(c.disp_pending_valid == 0u);
+    CHECK(c.disp_draining == 1u);
+    c.disp_draining = 0u;
+
+    /* 12d. the generic helper has the same empty-pending path. */
+    c.n = 0;
+    c.disp_draining = 1u;
+    g_clean_probe_depth = 0xFFFFFFFFu;
+    g_clean_probe_draining = 0xFFFFFFFFu;
+    g_clean_probe_pending = 0xFFFFFFFFu;
+    WC3_CLEAN_CALL_GENERIC(clean_probe, &c);
+    CHECK(c.n == 1 && c.log[0] == 20);
+    CHECK(g_clean_probe_depth == 1u);
+    CHECK(g_clean_probe_draining == 0u);
+    CHECK(g_clean_probe_pending == 0u);
+    CHECK(wc3_guest_depth_get(&c) == 0u);
+    CHECK(c.disp_pending_valid == 0u);
+    CHECK(c.disp_draining == 1u);
+    c.disp_draining = 0u;
+
+    /* 12e. always-publishes form: no pending check, but the exact same drain
+     * and frame.  f_a publishes a chain; clean_probe proves an incorrect
+     * summary still drains an empty slot correctly. */
+    c.n = 0;
+    c.disp_draining = 1u;
+    WC3_DIRECT_CALL_CLEAN_ALWAYS(f_a, &c);
+    CHECK(c.n == 3);
+    CHECK(c.log[0] == 1 && c.log[1] == 2 && c.log[2] == 3);
+    CHECK(wc3_guest_depth_get(&c) == 0u);
+    CHECK(c.disp_pending_valid == 0u);
+    CHECK(c.disp_draining == 1u);
+    c.n = 0;
+    g_clean_probe_depth = 0xFFFFFFFFu;
+    WC3_DIRECT_CALL_CLEAN_ALWAYS(clean_probe, &c);
+    CHECK(c.n == 1 && c.log[0] == 20);
+    CHECK(g_clean_probe_depth == 1u);
+    CHECK(wc3_guest_depth_get(&c) == 0u);
+    CHECK(c.disp_pending_valid == 0u);
+    CHECK(c.disp_draining == 1u);
+    c.disp_draining = 0u;
+
+    /* 12f. generic always helper: same frame as 12e, with the pending check
+     * removed.  It must still restore depth/draining and drain an empty slot. */
+    c.n = 0;
+    c.disp_draining = 1u;
+    WC3_CLEAN_CALL_GENERIC_ALWAYS(f_a, &c);
+    CHECK(c.n == 3);
+    CHECK(c.log[0] == 1 && c.log[1] == 2 && c.log[2] == 3);
+    CHECK(wc3_guest_depth_get(&c) == 0u);
+    CHECK(c.disp_pending_valid == 0u);
+    CHECK(c.disp_draining == 1u);
+    c.n = 0;
+    g_clean_probe_depth = 0xFFFFFFFFu;
+    WC3_CLEAN_CALL_GENERIC_ALWAYS(clean_probe, &c);
+    CHECK(c.n == 1 && c.log[0] == 20);
+    CHECK(g_clean_probe_depth == 1u);
+    CHECK(wc3_guest_depth_get(&c) == 0u);
+    CHECK(c.disp_pending_valid == 0u);
+    CHECK(c.disp_draining == 1u);
+    c.disp_draining = 0u;
+
     /* 13. bare leaf: no depth increment at the call boundary */
     c.n = 0;
     g_bare_depth = 0xFFFFFFFFu;
@@ -324,7 +436,47 @@ int main(void)
     CHECK(wc3_guest_depth_get(&c) == 0u);
     CHECK(c.disp_pending_valid == 0u);
 
+    /* 15. Q3 collapsed wrapper: compare the original clean-always wrapper with
+     * the direct pending-target form.  Both must call the target at depth 0,
+     * while a drain is active, with an empty pending slot, and restore the
+     * caller's draining flag after the target's own tail drains. */
+    c.n = 0;
+    c.disp_draining = 1u;
+    c.disp_depth = 5u;
+    g_q3_depth = g_q3_draining = g_q3_pending = 0xFFFFFFFFu;
+    WC3_DIRECT_CALL_CLEAN_ALWAYS(q3_wrapper, &c);
+    {
+        int ref_n = c.n;
+        int ref_log0 = c.log[0], ref_log1 = c.log[1];
+        uint32_t ref_depth = g_q3_depth;
+        uint32_t ref_draining = g_q3_draining;
+        uint32_t ref_pending = g_q3_pending;
+        CHECK(ref_n == 2 && ref_log0 == 21 && ref_log1 == 22);
+        CHECK(ref_depth == 5u);
+        CHECK(ref_draining == 1u);
+        CHECK(ref_pending == 0u);
+        CHECK(c.disp_pending_valid == 0u);
+        CHECK(c.disp_draining == 1u);
+        CHECK(c.disp_depth == 5u);
+
+        c.n = 0;
+        g_q3_depth = g_q3_draining = g_q3_pending = 0xFFFFFFFFu;
+        WC3_DIRECT_CALL_COLLAPSED_TAIL(q3_target, &c);
+        CHECK(c.n == ref_n &&
+              c.log[0] == ref_log0 && c.log[1] == ref_log1);
+        CHECK(g_q3_depth == ref_depth);
+        CHECK(g_q3_draining == ref_draining);
+        CHECK(g_q3_pending == ref_pending);
+        CHECK(c.disp_pending_valid == 0u);
+        CHECK(c.disp_draining == 1u);
+        CHECK(wc3_guest_depth_get(&c) == 5u);
+    }
+    c.disp_draining = 0u;
+    c.disp_depth = 0u;
+
     printf("direct_call_test: OK (tail chain, nesting, depth/bare/clean/leaf-tail "
-           "frames, depth-safe tail, return-address pop, 100000 hops)\n");
+           "frames, empty-pending fast path, always-publish form, collapsed Q3 "
+           "wrapper, depth-safe "
+           "tail, return-address pop, 100000 hops)\n");
     return 0;
 }

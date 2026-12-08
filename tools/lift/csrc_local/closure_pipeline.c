@@ -1378,6 +1378,38 @@ int main(int argc, char **argv)
         r.seed_c_bytes = file_bytes(seed_c);
         hash_into(seed_c, r.seed_c_sha);
     }
+
+    /* Optional P1 structural merge.  The allowlist is deliberately external:
+     * only addresses reviewed as fragments (not real guest entries) are
+     * merged.  Off by default so an ordinary corpus build is unchanged. */
+    {
+        const char *allow = getenv("WC3_SIBLING_MERGE_ALLOW");
+        if (allow && *allow) {
+            char merged_c[DIR_MAX_PATH], merged_list[DIR_MAX_PATH];
+            char merge_stats[DIR_MAX_PATH];
+            join(merged_c, sizeof merged_c, "%s/closed.merged.c", o.out_dir);
+            join(merged_list, sizeof merged_list, "%s/closed_list.merged.h", o.out_dir);
+            join(merge_stats, sizeof merge_stats, "%s/step_sibling_merge.json", o.out_dir);
+            join(log, sizeof log, "%s/step_sibling_merge.log", o.out_dir);
+            rc = run_step(log,
+                          "\"%s/sibling_merge.exe\" --in \"%s\" --out \"%s\" "
+                          "--allow \"%s\" --list \"%s\" --list-out \"%s\" "
+                          "--stats \"%s\"",
+                          o.tools, closed_c, merged_c, allow, closed_list,
+                          merged_list, merge_stats);
+            if (rc != 0) {
+                fprintf(stderr, "sibling_merge.exe failed (see %s)\n", log);
+                return 1;
+            }
+            remove(closed_c);
+            if (rename(merged_c, closed_c) != 0)
+                die("cannot replace closed.c after sibling merge");
+            remove(closed_list);
+            if (rename(merged_list, closed_list) != 0)
+                die("cannot replace closed_list.h after sibling merge");
+        }
+    }
+
     r.closed_c_bytes = file_bytes(closed_c);
     hash_into(closed_c, r.closed_c_sha);
 
