@@ -1,10 +1,11 @@
 /*
- * hle_direct_touch_camera_math.h - pure two-finger camera math.
+ * hle_direct_touch_camera_math.h - pure camera math.
  *
- * The executor captures the raw AoA/rotation fields and the centroid travel;
- * this header turns that snapshot into absolute targets and a release-glide
- * duration.  It has no guest addresses, no platform calls and no state, so
- * the host production test can check it directly.
+ * The two-finger executor captures the raw AoA/rotation fields and the
+ * centroid travel; this header turns that snapshot into absolute targets and a
+ * release-glide duration.  It also holds the one-finger pan step and the
+ * zoom-ladder interpolation.  No guest addresses, no platform calls and no
+ * state, so the host production test can check it directly.
  */
 #ifndef WC3_HLE_DIRECT_TOUCH_CAMERA_MATH_H
 #define WC3_HLE_DIRECT_TOUCH_CAMERA_MATH_H
@@ -187,6 +188,43 @@ static inline Wc3CameraScrollTarget wc3_dt_camera_scroll_targets(
     }
     out.rotate_raw = target_rotate;
     return out;
+}
+
+/*
+ * One-finger pan amplification.
+ *
+ * 0x6F399CB0 applies exactly `frame.target -= world_under_mouse - frame.world`
+ * and then stores the mouse world point back into `frame.world`.  The frame's
+ * `world` field is an input of the call: the caller writes it before
+ * dispatching.  That makes the anchor, not the cursor, the knob.  The native
+ * 1:1 drag writes the previous ground point, so the applied step is
+ * `prev - now`, which moves the camera against the finger and drags the map.
+ * Putting the anchor `speed` steps behind the finger instead,
+ * `out = now - speed * (now - prev)`, leaves the cursor on the finger while
+ * making the same native update apply `speed` times the world step.  The
+ * finger never leaves the surface, so only the map's own camera bounds
+ * (0x6F35F1A0) can stop the pan, not the screen edge.
+ *
+ * `prev` and `now` are the ground points under the previous and the current
+ * finger position, both unprojected under the current camera.  `out` is the
+ * anchor to write into frame+0x78.  The z stays at the live unprojection plane
+ * so 0x6F391F80, which reads frame+0x80 as its height, keeps the same plane.
+ */
+static inline void wc3_dt_camera_pan_amplified_anchor(const float now[3],
+                                                      const float prev[3],
+                                                      float speed,
+                                                      float out[3])
+{
+    /* 1.0 is the native anchor bit for bit; the arithmetic below would round. */
+    if (speed == 1.0f) {
+        out[0] = prev[0];
+        out[1] = prev[1];
+        out[2] = now[2];
+        return;
+    }
+    out[0] = now[0] - speed * (now[0] - prev[0]);
+    out[1] = now[1] - speed * (now[1] - prev[1]);
+    out[2] = now[2];
 }
 
 #endif /* WC3_HLE_DIRECT_TOUCH_CAMERA_MATH_H */

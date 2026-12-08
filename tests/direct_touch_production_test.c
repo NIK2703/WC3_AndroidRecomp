@@ -274,6 +274,66 @@ static void test_camera_scroll_zoom_ladder(void)
     assert(!wc3_dt_camera_scroll_ladder_valid(&zero_distance));
 }
 
+static void test_camera_pan_amplified_anchor(void)
+{
+    /* 1.0 is the native anchor: 0x6F399CB0 gets the previous ground point
+     * bit for bit, which is the shipped 1:1 drag (prev - now). */
+    const float now[3] = { 1234.5f, -678.25f, 42.0f };
+    const float prev[3] = { 1200.0f, -700.0f, 42.0f };
+    float anchor[3];
+    wc3_dt_camera_pan_amplified_anchor(now, prev, 1.0f, anchor);
+    assert(memcmp(&anchor[0], &prev[0], sizeof anchor[0]) == 0);
+    assert(memcmp(&anchor[1], &prev[1], sizeof anchor[1]) == 0);
+    assert(anchor[2] == now[2]);
+
+    /* 0x6F399CB0 applies target -= (now - anchor).  For every factor the
+     * applied step must be exactly `factor` times the 1:1 step and keep its
+     * sign, so the camera still drags the map against the finger while the
+     * cursor stays on it.  Only the world step grows, never the touch point,
+     * so the surface edge cannot clip the pan. */
+    const float factors[] = { 1.0f, 1.1f, 1.5f, 2.0f, 3.0f, 4.0f };
+    for (unsigned f = 0; f < sizeof factors / sizeof factors[0]; f++) {
+        wc3_dt_camera_pan_amplified_anchor(now, prev, factors[f], anchor);
+        expect_near_float("step x",
+                          anchor[0] - now[0],
+                          -factors[f] * (now[0] - prev[0]), 1e-3f);
+        expect_near_float("step y",
+                          anchor[1] - now[1],
+                          -factors[f] * (now[1] - prev[1]), 1e-3f);
+        /* The height stays on the live unprojection plane; 0x6F391F80 reads
+         * frame+0x80 as its unproject height. */
+        assert(anchor[2] == now[2]);
+    }
+
+    /* A long slide accumulates linearly, with no saturation: the camera ends
+     * up `factor` times as far as the finger's own ground travel, in the
+     * native direction (against the finger). */
+    for (unsigned f = 0; f < sizeof factors / sizeof factors[0]; f++) {
+        float camera[3] = { 0.0f, 0.0f, 0.0f };
+        float p[3] = { 0.0f, 0.0f, 10.0f };
+        for (int step = 1; step <= 40; step++) {
+            float q[3] = { 40.0f * (float)step, 25.0f * (float)step, 10.0f };
+            wc3_dt_camera_pan_amplified_anchor(q, p, factors[f], anchor);
+            for (int i = 0; i < 2; i++)
+                camera[i] -= (q[i] - anchor[i]);
+            p[0] = q[0];
+            p[1] = q[1];
+        }
+        expect_near_float("pan x", camera[0],
+                          -factors[f] * 40.0f * 40.0f, 1e-2f);
+        expect_near_float("pan y", camera[1],
+                          -factors[f] * 25.0f * 40.0f, 1e-2f);
+    }
+
+    /* A reversal answers at once: the step follows the same k-times law, so
+     * the camera turns back immediately instead of spending an over-travel. */
+    float q[3] = { now[0], now[1], now[2] };
+    float back[3] = { prev[0], prev[1], prev[2] };
+    wc3_dt_camera_pan_amplified_anchor(back, q, 4.0f, anchor);
+    expect_near_float("reversal x", anchor[0] - back[0],
+                      -4.0f * (back[0] - q[0]), 1e-3f);
+}
+
 /* Production dependencies that the host test replaces. */
 uint32_t wc3_hle_call_guest(CPU *c, uint32_t fn, int argc,
                             const uint32_t *args);
@@ -3185,6 +3245,7 @@ int main(void)
 {
     test_camera_scroll_math();
     test_camera_scroll_zoom_ladder();
+    test_camera_pan_amplified_anchor();
 
     const int init = dt_lifted_guest_init();
     if (init != 0) {
