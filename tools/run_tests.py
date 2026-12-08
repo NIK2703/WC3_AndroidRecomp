@@ -3772,6 +3772,66 @@ def test_direct_touch_minimap() -> int:
     return run([str(exe)])
 
 
+def test_direct_touch_inventory() -> int:
+    """T0: inventory drag takes at the pickup and confirms once on release.
+
+    The unit is compiled alone with a guest word map and recording stubs, so
+    the gesture order (a right click when the finger leaves the source slot,
+    exactly one confirming left click on UP) is executable without a guest
+    image or a device.
+    """
+    cc = gcc()
+    if not cc:
+        print("direct_touch_inventory: unavailable (no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    test_src = (ROOT / "tests" / "direct_touch_inventory_test.c").read_text(
+        encoding="utf-8", errors="replace")
+    for token in ("test_drag_to_slot(",
+                  "test_release_ignores_empty_source_and_target_mode(",
+                  "test_recycled_id_puts_back(",
+                  "test_second_finger_is_swallowed(",
+                  "dt_inventory_pointer(", "dt_native_right_click(",
+                  "dt_native_move("):
+        if token not in test_src:
+            print(f"direct_touch_inventory: test lost {token}",
+                  file=sys.stderr)
+            return 1
+    sources = [
+        str(ROOT / "runtime" / "hle" / "android" / "direct_touch"
+            / "hle_direct_touch_inventory.c"),
+        str(ROOT / "tests" / "direct_touch_inventory_test.c"),
+    ]
+    exe = BUILD / "direct_touch_inventory_test.exe"
+    rc = run([
+        cc,
+        "-std=gnu11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-DWC3_DEBUG=0",
+        "-I" + str(ROOT / "runtime" / "cpu"),
+        "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "hle" / "android"),
+        "-I" + str(ROOT / "runtime" / "hle" / "android" / "direct_touch"),
+        "-I" + str(ROOT / "runtime" / "ipc"),
+        "-I" + str(ROOT / "runtime" / "diag"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "platform" / "android"),
+        "-I" + str(ROOT / "tests" / "host_shims"),
+        "-I" + str(BUILD),
+        "-include", str(ROOT / "tests" / "host_shims" / "open_memstream.h"),
+        *sources,
+        "-lm",
+        "-o",
+        str(exe),
+    ])
+    if rc != 0:
+        return rc
+    return run([str(exe)])
+
+
 def test_direct_touch_lifted() -> int:
     """T0: execute the curated lifted native bodies on a fixed guest arena."""
     cc = gcc()
@@ -5628,10 +5688,18 @@ def test_inventory_gesture() -> int:
         body = finish[1].split("\n}\n", 1)[0]
         if "wc3_dt_inventory_release(" not in body:
             errors.append("inventory finish bypasses the pure release rule")
-        if "DT_INV_TAP_SLOP" not in body:
-            errors.append("inventory finish has no tap slop")
         if "dt_inventory_hud_contains(" not in body:
             errors.append("inventory finish has no HUD exclusion")
+        # The release posts exactly one confirming click.  The taking right
+        # click belongs to the move that leaves the source slot, and the
+        # release must not re-read the slot contents or the target mode: a
+        # real drag has already emptied the slot and turned the mode on.
+        if "dt_native_right_click(" in body:
+            errors.append("inventory finish still pairs the clicks on UP")
+        if "dt_native_left_click(" not in body:
+            errors.append("inventory finish posts no confirming click")
+        if "dt_inventory_slot_at(bar, down_x, down_y" in body:
+            errors.append("inventory finish re-validates the source slot")
 
     hud = hle.split("int dt_inventory_hud_contains(", 1)
     if len(hud) != 2:
@@ -5656,6 +5724,12 @@ def test_inventory_gesture() -> int:
             errors.append("inventory pointer does not require the NATIVE route")
         if "height, 1, NULL)" not in block:
             errors.append("inventory press does not require an occupied slot")
+        if "dt_native_right_click(" not in block:
+            errors.append("inventory pointer never takes the item")
+        if "dt_native_move(" not in block:
+            errors.append("inventory drag does not follow the finger")
+        if "inv-recycle" not in block:
+            errors.append("inventory pointer never closes a recycled contact")
 
     route = controls.split("static Wc3DirectTouchRoute direct_touch_route_for(", 1)
     if len(route) != 2:
@@ -5939,6 +6013,7 @@ TESTS = {
     "controls_mode": test_controls_mode,
     "direct_touch": test_direct_touch,
     "direct_touch_minimap": test_direct_touch_minimap,
+    "direct_touch_inventory": test_direct_touch_inventory,
     "direct_touch_lifted": test_direct_touch_lifted,
     "direct_touch_production": test_direct_touch_production,
     "direct_touch_live_empty_burrow": test_direct_touch_live_empty_burrow,

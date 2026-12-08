@@ -2581,42 +2581,44 @@ static void test_command_release_resolution(void)
 
 static void test_inventory_release_resolution(void)
 {
-    /* A stale source cancels before any destination rule. */
-    assert(wc3_dt_inventory_release(-1, 0, 1, 1, 1, 0) ==
+    /* A stale source never clicks, with or without a taken item. */
+    assert(wc3_dt_inventory_release(0, -1, 0, 1, 1, 0) ==
            WC3_DT_INV_CANCEL);
-    assert(wc3_dt_inventory_release(-1, -1, 0, 1, 1, 0) ==
+    assert(wc3_dt_inventory_release(1, -1, -1, 0, 0, 0) ==
            WC3_DT_INV_CANCEL);
 
-    /* Same slot is a tap/use even when every other condition would also
-     * match a drop. */
-    assert(wc3_dt_inventory_release(2, 2, 1, 0, 1, 1) ==
+    /* Without a pickup the gesture never left the slot: it is a tap and uses
+     * the item even when the release point is over another slot or the
+     * world. */
+    assert(wc3_dt_inventory_release(0, 2, 2, 1, 1, 0) ==
+           WC3_DT_INV_USE);
+    assert(wc3_dt_inventory_release(0, 2, 3, 1, 1, 0) ==
+           WC3_DT_INV_USE);
+    assert(wc3_dt_inventory_release(0, 2, -1, 0, 1, 0) ==
            WC3_DT_INV_USE);
 
-    /* A destination slot wins over the tap slop: a short deliberate drag to
-     * an adjacent slot must move, not use. */
-    assert(wc3_dt_inventory_release(2, 3, 1, 1, 1, 1) ==
+    /* Returning to the source slot puts the taken item back, even when the
+     * release point would also match a drop. */
+    assert(wc3_dt_inventory_release(1, 2, 2, 1, 1, 0) ==
+           WC3_DT_INV_RETURN);
+
+    /* Another slot is a move; its rect gates the confirming click. */
+    assert(wc3_dt_inventory_release(1, 2, 3, 1, 1, 1) ==
            WC3_DT_INV_MOVE_SLOT);
 
-    /* A destination slot without a readable button rect must cancel, not
-     * fall through to a world drop at the same point. */
-    assert(wc3_dt_inventory_release(2, 3, 0, 0, 1, 0) ==
-           WC3_DT_INV_CANCEL);
-    assert(wc3_dt_inventory_release(2, 3, 0, 1, 1, 0) ==
-           WC3_DT_INV_CANCEL);
+    /* A destination slot without a readable button rect puts the item back,
+     * never a world drop at the same point. */
+    assert(wc3_dt_inventory_release(1, 2, 3, 0, 1, 0) ==
+           WC3_DT_INV_RETURN);
 
-    /* A tap that drifted out of the slot still uses the item. */
-    assert(wc3_dt_inventory_release(2, -1, 0, 1, 1, 0) ==
-           WC3_DT_INV_USE);
-    assert(wc3_dt_inventory_release(2, -1, 0, 1, 0, 0) ==
-           WC3_DT_INV_USE);
-
-    /* A real drag to the battlefield drops only outside every HUD panel. */
-    assert(wc3_dt_inventory_release(2, -1, 0, 0, 1, 0) ==
+    /* A taken item is dropped only on the battlefield outside every HUD
+     * panel; any other release puts it back. */
+    assert(wc3_dt_inventory_release(1, 2, -1, 0, 1, 0) ==
            WC3_DT_INV_DROP_FIELD);
-    assert(wc3_dt_inventory_release(2, -1, 0, 0, 1, 1) ==
-           WC3_DT_INV_CANCEL);
-    assert(wc3_dt_inventory_release(2, -1, 0, 0, 0, 0) ==
-           WC3_DT_INV_CANCEL);
+    assert(wc3_dt_inventory_release(1, 2, -1, 0, 1, 1) ==
+           WC3_DT_INV_RETURN);
+    assert(wc3_dt_inventory_release(1, 2, -1, 0, 0, 0) ==
+           WC3_DT_INV_RETURN);
 }
 
 static void test_command_target_mode(void)

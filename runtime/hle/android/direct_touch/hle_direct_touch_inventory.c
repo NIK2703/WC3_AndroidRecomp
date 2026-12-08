@@ -1,17 +1,26 @@
 /*
- * hle_direct_touch_inventory.c - inventory item gesture.
+ * hle_direct_touch_inventory.c - inventory item drag.
  *
  * The native inventory button registers 0x30065: a left click uses the item,
- * a right click enters move mode, and the next left click on a slot or in the
- * world confirms the move.  Direct touch consumes a gesture that starts on an
- * occupied slot and replays that click pair on release.  Item use, swap and
- * drop then stay on the exact native path instead of re-deriving the
- * target-mode fields.
+ * a right click takes it and enters move mode, and the next left click on a
+ * slot or in the world puts it down.  Direct touch starts a gesture on an
+ * occupied slot and replays those native steps in the same order: the right
+ * click is posted the moment the finger leaves the source slot, the cursor
+ * follows every later move, and UP posts exactly one left click (destination
+ * slot, world point, or the source slot for a put-back).  Item use, swap,
+ * drop and the target-mode bookkeeping then stay on the exact native path.
+ *
+ * Posting both clicks on UP was the old shape.  The guest had not dispatched
+ * the right click yet, so the left click arrived in the same pump while the
+ * right button was still marked down, and the release re-validated the source
+ * slot and the target mode that a real drag has already changed.  The gesture
+ * now commits at pickup and the release never re-reads the slot contents or
+ * the target mode.
  *
  * Only the pointer that landed on the item owns the gesture.  A second DOWN
- * is swallowed; a MOVE/UP from another pointer is forwarded so a native
- * button cannot stay held.  The gesture state is private to this unit.  Main
- * guest thread only.
+ * is swallowed with all its later phases; a recycled id closes the previous
+ * contact (putting a taken item back) before the new one is classified.  The
+ * gesture state is private to this unit.  Main guest thread only.
  */
 #include "hle_direct_touch_internal.h"
 #include "hle_direct_touch_intent.h"
@@ -20,10 +29,12 @@
  * button data is at +0x190 and its item pointer at +0x5C0. */
 #define DT_INV_ENTRY_ITEM 0x00000000u
 #define DT_INV_DATA_ITEM  0x000005C0u
-#define DT_INV_TAP_SLOP   0.02f
 
 typedef struct {
     uint8_t active;
+    /* The right click was posted and the item is on the cursor.  From here
+     * on the release must post one confirming left click. */
+    uint8_t picked;
     uint8_t pointer;
     uint8_t slot;
     uint32_t bar;
@@ -36,6 +47,7 @@ static DtInventoryGesture g_inv;
 void dt_inventory_reset(void)
 {
     g_inv.active = 0;
+    g_inv.picked = 0;
     g_inv.pointer = 0;
     g_inv.bar = 0;
     g_inv.slot = 0;
@@ -75,6 +87,17 @@ static int dt_inventory_context(uint32_t *bar_out)
 
     *bar_out = bar;
     return 1;
+}
+
+/* The same live inventory bar is still on screen.  This is the pickup gate:
+ * nothing has been committed yet, so a bar rebuild must cancel instead of
+ * taking an item from a stale slot.  The release cannot use it, because the
+ * gesture itself takes the item off the bar and turns the target mode on. */
+static int dt_inventory_bar_alive(uint32_t bar)
+{
+    uint32_t ui = 0;
+    if (!bar || !dt_live_ui_ready(&ui) || !ui) return 0;
+    return dt_inventory_live_bar() == bar;
 }
 
 static int dt_inventory_has_item(uint32_t entry, uint32_t button)
@@ -129,6 +152,65 @@ static int dt_inventory_slot_at(uint32_t bar, float nx, float ny,
     return -1;
 }
 
+/* The button of one slot, without a rect test. */
+static uint32_t dt_inventory_slot_button(uint32_t bar, int slot)
+{
+    if (!bar || slot < 0) return 0;
+    if (!dt_guest_readable(bar, DT_INV_ARRAY + 4u)) return 0;
+    const uint32_t cap = wc3_rd32g(bar + DT_INV_CAP);
+    if (!cap || cap > DT_INV_MAX_SLOTS || (uint32_t)slot >= cap) return 0;
+    const uint32_t array = wc3_rd32g(bar + DT_INV_ARRAY);
+    if (!array || !dt_guest_readable(array, cap * 8u)) return 0;
+    return wc3_rd32g(array + (uint32_t)slot * 8u + DT_INV_ENTRY_BUTTON);
+}
+
+/* Click the centre of one slot.  Returns 0 when the slot button or its rect
+ * cannot be read; the caller then falls back to the stored press point. */
+static int dt_inventory_click_slot(uint32_t bar, int slot,
+                                   uint32_t width, uint32_t height)
+{
+    const uint32_t button = dt_inventory_slot_button(bar, slot);
+    if (!button) return 0;
+    float left = 0.0f;
+    float top = 0.0f;
+    float right = 0.0f;
+    float bottom = 0.0f;
+    if (!dt_console_rect_read(button, width, height, &left, &top,
+                              &right, &bottom)) {
+        return 0;
+    }
+    dt_native_left_click((left + right) * 0.5f, (top + bottom) * 0.5f);
+    return 1;
+}
+
+/* A contact that ended without a release.  A recycled pointer id proves the
+ * game is live, so a taken item is put back before the new contact starts.
+ * An explicit cancel is a UI/route transition (pause menu, profile switch,
+ * surface loss); a click there could land in the new UI, so the gesture is
+ * only forgotten and the next real click puts the item down. */
+static void dt_inventory_abandon(int put_back, uint32_t width,
+                                 uint32_t height)
+{
+    const int picked = g_inv.picked;
+    const uint32_t bar = g_inv.bar;
+    const int slot = (int)g_inv.slot;
+    const float down_x = g_inv.down_x;
+    const float down_y = g_inv.down_y;
+
+    dt_inventory_reset();
+    if (!picked || !put_back) return;
+
+    uint32_t ui = 0;
+    if (!dt_live_ui_ready(&ui)) {
+        dt_trace("inv-cancel", (uint32_t)slot, 0);
+        return;
+    }
+    if (!dt_inventory_click_slot(bar, slot, width, height)) {
+        dt_native_left_click(down_x, down_y);
+    }
+    dt_trace("inv-abort", (uint32_t)slot, 0);
+}
+
 /* A release over a live HUD panel is never a battlefield point.  The command
  * card, inventory bar and unit grid all overlap the field rectangle at the
  * bottom edge; without this exclusion a release on their top row would turn
@@ -146,40 +228,26 @@ static int dt_inventory_hud_contains(float nx, float ny)
 }
 
 /*
- * Resolve the release through the pure release rule.  Same slot is a tap and
- * uses the item; another slot is a swap/move confirmed by a left click on
- * that slot; a field point is a drop confirmed by a left click at the world
- * position.  A HUD release cancels, and a tap that drifted out of its slot
- * still uses the item.  The destination rect is read once and supplies both
- * the decision and the native click centre.
+ * Resolve the release through the pure release rule and post exactly one
+ * confirming click.  A gesture that never left the source slot is a tap and
+ * uses the item.  A taken item is put down on the destination slot, at the
+ * world point, or back into its source slot; a HUD release and a vanished
+ * destination rect put it back, so the target mode always ends on UP.
  */
 static void dt_inventory_finish(const Wc3DirectTouchEvent *ev,
                                 uint32_t width, uint32_t height)
 {
     const uint32_t bar = g_inv.bar;
-    const uint32_t src_slot = g_inv.slot;
+    const int src_slot = (int)g_inv.slot;
+    const int picked = g_inv.picked;
     const float down_x = g_inv.down_x;
     const float down_y = g_inv.down_y;
 
-    /* The UI may have been replaced between DOWN and UP.  Never post a click
-     * into a new inventory bar or a menu, and never start a move from a slot
-     * that no longer holds an item. */
-    uint32_t live_bar = 0;
-    if (!dt_inventory_context(&live_bar) || live_bar != bar) {
-        dt_trace("inv-context", src_slot, live_bar);
-        dt_inventory_reset();
-        return;
-    }
-    if (dt_inventory_slot_at(bar, down_x, down_y, width, height, 1,
-                             NULL) != (int)src_slot) {
-        dt_trace("inv-source", src_slot, 0);
-        dt_inventory_reset();
-        return;
-    }
-
     uint32_t dest_button = 0;
-    const int dest_slot = dt_inventory_slot_at(bar, ev->x, ev->y, width,
-                                               height, 0, &dest_button);
+    const int dest_slot = picked
+        ? dt_inventory_slot_at(bar, ev->x, ev->y, width, height, 0,
+                               &dest_button)
+        : -1;
     float dest_left = 0.0f;
     float dest_top = 0.0f;
     float dest_right = 0.0f;
@@ -191,40 +259,48 @@ static void dt_inventory_finish(const Wc3DirectTouchEvent *ev,
                                             &dest_right, &dest_bottom);
     }
 
-    const int tap_slop_ok = !wc3_dt_past_slop(down_x, down_y, ev->x, ev->y,
-                                              DT_INV_TAP_SLOP);
     const int inside_field = dt_field_contains(ev->x, ev->y);
     const int inside_hud = dt_inventory_hud_contains(ev->x, ev->y);
     const Wc3DtInventoryRelease action =
-        wc3_dt_inventory_release((int)src_slot, dest_slot, dest_rect_ok,
-                                 tap_slop_ok, inside_field, inside_hud);
+        wc3_dt_inventory_release(picked, src_slot, dest_slot, dest_rect_ok,
+                                 inside_field, inside_hud);
+
+    /* A taken item is confirmed even though the target mode the gesture
+     * created is live: dt_live_ui_ready() only proves the in-game UI is up.
+     * A tap re-reads the bar because nothing was committed yet, so a bar
+     * rebuild under the finger cannot click a new slot. */
+    uint32_t ui = 0;
+    const int ui_ready = action != WC3_DT_INV_CANCEL && dt_live_ui_ready(&ui);
+    const int context_ok =
+        ui_ready && (picked != 0 || dt_inventory_live_bar() == bar);
     dt_inventory_reset();
+    if (!context_ok) {
+        dt_trace("inv-context", (uint32_t)src_slot, 0);
+        return;
+    }
 
     switch (action) {
     case WC3_DT_INV_USE:
         dt_native_left_click(down_x, down_y);
-        dt_trace("inv-tap", src_slot, 0);
+        dt_trace("inv-tap", (uint32_t)src_slot, 0);
         return;
     case WC3_DT_INV_MOVE_SLOT:
-        dt_native_right_click(down_x, down_y);
         dt_native_left_click((dest_left + dest_right) * 0.5f,
                              (dest_top + dest_bottom) * 0.5f);
-        dt_trace("inv-slot", src_slot, (uint32_t)dest_slot);
+        dt_trace("inv-slot", (uint32_t)src_slot, (uint32_t)dest_slot);
         return;
     case WC3_DT_INV_DROP_FIELD:
-        dt_native_right_click(down_x, down_y);
         dt_native_left_click(ev->x, ev->y);
-        dt_trace("inv-drop", src_slot, 0);
+        dt_trace("inv-drop", (uint32_t)src_slot, 0);
+        return;
+    case WC3_DT_INV_RETURN:
+        if (!dt_inventory_click_slot(bar, src_slot, width, height)) {
+            dt_native_left_click(down_x, down_y);
+        }
+        dt_trace("inv-return", (uint32_t)src_slot, 0);
         return;
     case WC3_DT_INV_CANCEL:
     default:
-        if (dest_slot >= 0 && !dest_rect_ok) {
-            dt_trace("inv-dest-rect", src_slot, (uint32_t)dest_slot);
-        } else if (inside_hud) {
-            dt_trace("inv-hud", src_slot, 0);
-        } else {
-            dt_trace("inv-cancel", src_slot, 0);
-        }
         return;
     }
 }
@@ -236,7 +312,16 @@ int dt_inventory_pointer(const Wc3DirectTouchEvent *ev,
 
     switch (ev->kind) {
     case WC3_DIRECT_TOUCH_POINTER_DOWN: {
-        if (g_inv.active) return 1;
+        if (g_inv.active) {
+            /* A real second finger must not take over the gesture. */
+            if (ev->pointer_id != g_inv.pointer) return 1;
+            /* Android recycled the id: the previous contact ended without a
+             * release.  Close it before this DOWN is classified, otherwise a
+             * taken item stays on the cursor and the inventory is locked out
+             * for the rest of the match. */
+            dt_trace("inv-recycle", g_inv.slot, g_inv.picked);
+            dt_inventory_abandon(1, width, height);
+        }
         /* A grid gesture already owns the screen contact; let the grid
          * handler swallow this second DOWN instead of starting a second
          * gesture here. */
@@ -249,9 +334,10 @@ int dt_inventory_pointer(const Wc3DirectTouchEvent *ev,
         if (slot < 0) return 0;
 
         g_inv.active = 1;
+        g_inv.picked = 0;
         g_inv.pointer = ev->pointer_id;
         g_inv.bar = bar;
-        g_inv.slot = (uint32_t)slot;
+        g_inv.slot = (uint8_t)slot;
         g_inv.down_x = ev->x;
         g_inv.down_y = ev->y;
 #if WC3_DEBUG && WC3_DEBUG_INPUT
@@ -260,17 +346,39 @@ int dt_inventory_pointer(const Wc3DirectTouchEvent *ev,
         dt_trace("inv-down", (uint32_t)slot, bar);
         return 1;
     }
-    case WC3_DIRECT_TOUCH_POINTER_MOVE:
-        if (!g_inv.active || ev->pointer_id != g_inv.pointer) return 0;
+    case WC3_DIRECT_TOUCH_POINTER_MOVE: {
+        if (!g_inv.active) return 0;
+        if (ev->pointer_id != g_inv.pointer) return 1;
+        if (!g_inv.picked) {
+            /* Stay a tap while the finger is still inside the source slot.
+             * The first move out of it takes the item, exactly like the
+             * native right click, so the guest dispatches the right click
+             * before the confirming left click instead of after it. */
+            const int slot = dt_inventory_slot_at(g_inv.bar, ev->x, ev->y,
+                                                  width, height, 0, NULL);
+            if (slot == (int)g_inv.slot) return 1;
+            if (!dt_inventory_bar_alive(g_inv.bar)) {
+                dt_trace("inv-context", g_inv.slot, 0);
+                dt_inventory_reset();
+                return 1;
+            }
+            dt_native_right_click(g_inv.down_x, g_inv.down_y);
+            g_inv.picked = 1;
+            dt_trace("inv-pick", g_inv.slot, 0);
+        }
+        /* Keep the held item under the finger. */
+        dt_native_move(ev->x, ev->y);
         return 1;
+    }
     case WC3_DIRECT_TOUCH_POINTER_UP:
-        if (!g_inv.active || ev->pointer_id != g_inv.pointer) return 0;
+        if (!g_inv.active) return 0;
+        if (ev->pointer_id != g_inv.pointer) return 1;
         dt_inventory_finish(ev, width, height);
         return 1;
     case WC3_DIRECT_TOUCH_POINTER_CANCEL:
-        if (!g_inv.active || ev->pointer_id != g_inv.pointer) return 0;
-        dt_trace("inv-abort", g_inv.slot, 0);
-        dt_inventory_reset();
+        if (!g_inv.active) return 0;
+        if (ev->pointer_id != g_inv.pointer) return 1;
+        dt_inventory_abandon(0, width, height);
         return 1;
     default:
         return 0;

@@ -39,8 +39,9 @@ typedef enum {
      * selected-unit grid and the inventory bar also arrive as these phases.
      * The guest-side executor claims a gesture that starts on a grid button
      * (drives the native 0x50065 behavior on DOWN/MOVE) or on an occupied
-     * inventory slot (replays the native left/right click pair on UP), and
-     * otherwise posts the mouse click.  The portrait has its own
+     * inventory slot (posts the taking right click when the finger leaves the
+     * slot, follows with native moves, and posts one confirming left click on
+     * UP), and otherwise posts the mouse click.  The portrait has its own
      * FOLLOW_START/HOLD_RELEASE events instead. */
     WC3_DIRECT_TOUCH_POINTER_DOWN = 3,
     WC3_DIRECT_TOUCH_POINTER_MOVE = 4,
