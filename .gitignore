@@ -88,6 +88,7 @@ Thumbs.db
 /core.[0-9]*
 /vgcore.[0-9]*
 /device_logcat*.txt
+/dt_trace.txt
 /game_mode*.txt
 /grid_*.png
 /logcat*.txt
