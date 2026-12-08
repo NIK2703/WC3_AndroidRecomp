@@ -169,6 +169,25 @@ static inline int wc3_dt_context_switch_relevant(int pause_menu)
     return !pause_menu;
 }
 
+/*
+ * A minimap drag is bound to exactly one contact.  Android recycles pointer
+ * ids, so a DOWN for the tracked id is proof that the previous contact ended
+ * even when its release never reached the service (dropped queue entry, menu
+ * transition, context cut).  The drag must be closed before the new contact
+ * is classified; otherwise the new MOVE phases match the stale id and are
+ * clamped into the panel, which reads as "the world touch was absorbed by the
+ * minimap".
+ *
+ * `active` and `tracked` are the current gesture state, `kind`/`pointer` the
+ * arriving event.
+ */
+static inline int wc3_dt_minimap_contact_ended(int active, int tracked,
+                                               uint32_t kind, int pointer)
+{
+    return active && kind == WC3_DIRECT_TOUCH_POINTER_DOWN &&
+           pointer == tracked;
+}
+
 /* Total release outcome for a field contact that reached the guest. */
 typedef enum {
     WC3_DT_FIELD_RELEASE_SEMANTIC = 0,

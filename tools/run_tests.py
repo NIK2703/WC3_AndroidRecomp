@@ -4986,6 +4986,7 @@ def test_direct_touch_wiring() -> int:
                 ("dt_grid_reset", "dt_hero_reset", "dt_inventory_reset",
                  "dt_command_reset", "dt_command_target_reset",
                  "dt_field_reset", "dt_camera_pan_reset",
+                 "dt_minimap_native_pause",
                  "g_native_up_pending", "dt_native_abort",
                  "g_field_defer_active", "dt_field_click_reset",
                  "dt_beacon_cancel", "dt_portrait_request_release_if_active"),
@@ -4996,6 +4997,23 @@ def test_direct_touch_wiring() -> int:
                  "dt_command_target_reset", "dt_field_click_reset",
                  "dt_native_release"),
                 "reset STALE")
+
+    # A minimap drag is one contact bound to one pointer id.  The dispatch
+    # must close a stale drag before any consumer sees the new DOWN, resolve
+    # the MINIMAP route before the HUD/tap paths, and end the drag on the
+    # pause transition.
+    dispatch = function_body("static void dt_dispatch(")
+    if not dispatch:
+        errors.append("dt_dispatch definition missing")
+    else:
+        require_order(
+            dispatch,
+            ("dt_minimap_note_down", "g_pause_menu_active",
+             "dt_beacon_pointer", "WC3_DIRECT_TOUCH_ROUTE_MINIMAP",
+             "dt_minimap_native_pointer(c, ev, width, height)"),
+            "dispatch minimap")
+    if "wc3_dt_minimap_contact_ended(" not in dt:
+        errors.append("minimap contact lifetime rule is not applied")
 
     # Phase 1 snapshot: the three pump boundaries must publish the same
     # frames in the same order.
