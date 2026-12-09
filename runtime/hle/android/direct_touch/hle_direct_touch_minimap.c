@@ -1,38 +1,62 @@
 /*
- * hle_direct_touch_minimap.c - native minimap gesture and panel mapping.
+ * hle_direct_touch_minimap.c - cursor-free minimap camera follow and panel
+ * mapping.
  *
  * A contact on the minimap is one camera follow: DOWN starts it, every MOVE
- * keeps the point in panel space, UP/CANCEL ends it.  There is no tap/drag
- * threshold.  Owned contacts arrive with the MINIMAP route, which is
- * authoritative; the rectangle backstop below only exists for a stale route
- * snapshot that delivered the same press as NATIVE.  The gesture is bound to
- * one pointer id and can never outlive its contact: Android recycles pointer
- * ids, so a DOWN for the tracked id closes a drag whose release was lost.
- * It owns the minimap gesture state and the panel mapping used by beacon
- * placement.  The core keeps the native button state and the release
- * orchestration; it only queries this unit for pressed/active state and the
- * last clamped point.  Main guest thread only.
+ * is clamped to the panel, UP/CANCEL ends it.  There is no tap/drag threshold.
+ * The follow owns no mouse button and posts no mouse message, so a second
+ * finger keeps the full world: it can select, order, long-press or target
+ * while the first finger moves the camera.
+ *
+ * Native path.  CMinimap vtable+0x40 (0x6F3C0690) is the right-drag entry; its
+ * continuation 0x6F3C06DE converts the pick-event mouse point with the inverse
+ * matrix at CMinimap+0x72C and sends command 0x10065.  The command handler
+ * 0x6F3BD968 resolves the live UI and calls 0x6F36B210(ui, world_x, world_y),
+ * the native immediate camera setter.  This unit reproduces that conversion
+ * and that call without WM_* input or the shared left button.  The inverse
+ * matrix is the engine's own, not a rectangle heuristic: the same code path
+ * maps the full minimap container, including the button row.
+ *
+ * Owned contacts arrive with the MINIMAP route, which is authoritative; the
+ * rectangle backstop below only exists for a stale route snapshot that
+ * delivered the same press as NATIVE.  The gesture is bound to one pointer id
+ * and can never outlive its contact: Android recycles pointer ids, so a DOWN
+ * for the tracked id closes a drag whose release was lost.  It owns the
+ * minimap gesture state and the panel mapping used by beacon placement.  Main
+ * guest thread only.
  */
 #include "hle_direct_touch_internal.h"
 #include "hle_direct_touch_intent.h"
 
+#include <math.h>
+
+/* Native CMinimap inverse matrix: pick-event mouse point -> world point.
+ * 0x6F3C06DE reads the six coefficients below; 0x734/0x740/0x74C are the
+ * unused third column of the same affine matrix. */
+#define DT_MINIMAP_INV_MATRIX 0x0000072Cu
+#define DT_MINIMAP_INV_END    0x0000074Cu
+
+/* Native immediate camera set: 0x6F3BD968 calls it after resolving CGameUI.
+ * It performs the native lock check (0x6F360990), map clamp and follow
+ * release internally. */
+#define DT_FN_CAMERA_SET      0x6F36B210u
+
 /* Native minimap backstop.  The controls layer marks a minimap-owned DOWN
  * with the MINIMAP route, but a stale/empty snapshot can still deliver it as
- * NATIVE.  Track a DOWN that lands in the published minimap rectangle, keep
- * every later phase inside it, and force the release: the native frame
- * manager only delivers the button-up to the minimap while the cursor is
- * over the frame, and SetCapture is a no-op in this HLE.  Main guest thread
+ * NATIVE.  Track a DOWN that lands in the published minimap rectangle and
+ * claim every later phase for the cursor-free follow.  Main guest thread
  * only. */
 typedef struct {
     uint8_t active;
     uint8_t pointer;
-    uint8_t pressed;
-    /* The contact is owned but its native press was refused because another
-     * gesture holds the shared left button.  Its phases are swallowed so a
-     * panel-space point can never be forwarded as a raw world move. */
-    uint8_t swallow;
+    /* One coalesced camera update awaits the service pump.  The final point
+     * stays pending after UP so the last MOVE/UP is still applied; a new
+     * contact or a reset drops it. */
+    uint8_t pending;
     float x;
     float y;
+    float pending_x;
+    float pending_y;
 } DtMinimapGesture;
 
 static DtMinimapGesture g_minimap;
@@ -41,10 +65,9 @@ static DtMinimapGesture g_minimap;
  * Convert a point claimed by the full minimap input area into the smaller
  * native map frame.  This is used only for beacon signal placement, whose
  * AddSignal matrix is defined in the child frame's local space.  It must NOT
- * be used for pointer phases: the native camera handler maps the whole
- * container at CGameUI+0x41C to the map, so compressing a DOWN/MOVE into the
- * child frame makes the camera jump to its top edge (~65% of the panel)
- * before the real point.  Native phases use dt_minimap_input_clamp.
+ * be used for camera phases: the native camera handler maps the whole
+ * container at CGameUI+0x41C, and the inverse matrix already includes that
+ * mapping.
  */
 void dt_minimap_input_point(float x, float y,
                             float *out_x, float *out_y)
@@ -99,13 +122,13 @@ static int dt_minimap_inner_rect(int use_input, uint32_t width,
 }
 
 /*
- * Clamp a native minimap pointer to a point strictly inside the published
- * frame.  The snapshot and the controls layer use inclusive normalised
- * bounds, while the native frame manager tests its rectangle with Win32
- * RECT semantics (exclusive right/bottom).  One client pixel of inset keeps
- * the release inside after hle_android_mouse_move maps the fraction back to
- * client pixels.  A vanished frame (UI transition) reuses the last in-rect
- * point so the native handler still receives a coherent release.
+ * Clamp a minimap point to a point strictly inside the published native
+ * frame.  This is the fallback when the full container rectangle is
+ * unavailable.  The snapshot and the controls layer use inclusive normalised
+ * bounds, while the frame bounds follow Win32 RECT semantics (exclusive
+ * right/bottom).  One client pixel of inset keeps the mapped point inside.
+ * A vanished frame (UI transition) reuses the last in-rect point so a camera
+ * update never receives a stale outside point.
  */
 static void dt_minimap_native_clamp(float *x, float *y,
                                     uint32_t width, uint32_t height)
@@ -130,11 +153,10 @@ static void dt_minimap_native_clamp(float *x, float *y,
 
 /*
  * Clamp a minimap drag point to the full visible panel (the container frame),
- * not to the smaller +0xB4 map image.  The native camera handler maps the
- * container to the whole map; once the DOWN has started a drag, the guest
- * keeps receiving moves even when the point leaves the child frame.  Keeping
- * the raw finger coordinate in container space therefore lets an upward drag
- * reach the north edge instead of stopping at the child frame's top edge.
+ * not to the smaller +0xB4 map image.  The native camera action maps the
+ * container to the whole map; the cursor-free follow applies the clamped
+ * point, so an upward drag reaches the north edge instead of stopping at the
+ * child frame's top edge.
  */
 static void dt_minimap_input_clamp(float *x, float *y,
                                    uint32_t width, uint32_t height)
@@ -158,50 +180,17 @@ void dt_minimap_native_reset(void)
 {
     g_minimap.active = 0;
     g_minimap.pointer = 0;
-    g_minimap.pressed = 0;
-    g_minimap.swallow = 0;
-}
-
-
-int dt_minimap_pressed(void)
-{
-    return g_minimap.pressed;
+    g_minimap.pending = 0;
 }
 
 int dt_minimap_active(void)
 {
-    /* A swallowed contact owns no native cursor, so release orchestration
-     * must not move the cursor into the panel for it. */
-    return g_minimap.active && !g_minimap.swallow;
-}
-
-void dt_minimap_cursor(float *x, float *y)
-{
-    if (x) *x = g_minimap.x;
-    if (y) *y = g_minimap.y;
+    return g_minimap.active;
 }
 
 /*
- * End the drag outside its own release phase (a recycled pointer id, a pause
- * menu entry).  The press is released at the last clamped panel point so the
- * native frame manager still routes the UP to the minimap, then the gesture
- * is dropped; a later world contact can no longer match its pointer id.
- */
-static void dt_minimap_drop_drag(void)
-{
-    if (g_minimap.pressed) {
-        hle_android_mouse_move(g_minimap.x, g_minimap.y);
-        /* The press may still be armed behind the idle hover pass (a pause
-         * edge can be seen before the gateway flush).  Cancel that copy
-         * instead of posting a lone UP ahead of its DOWN. */
-        dt_native_abort();
-    }
-    dt_minimap_native_reset();
-}
-
-/*
- * One contact owns the drag.  Android recycles pointer ids, so a DOWN for the
- * tracked id proves the previous contact ended even when its release was
+ * One contact owns the follow.  Android recycles pointer ids, so a DOWN for
+ * the tracked id proves the previous contact ended even when its release was
  * lost (queue drop, menu transition, context cut).  Close it before any
  * consumer classifies the new contact: otherwise the new contact's MOVE
  * phases would be clamped into the panel and the camera would jump to the
@@ -214,36 +203,111 @@ void dt_minimap_note_down(const Wc3DirectTouchEvent *ev)
                                       ev->kind, ev->pointer_id)) {
         return;
     }
-    dt_log("minimap-recycled ptr=%u pressed=%d swallow=%d",
-           ev->pointer_id, g_minimap.pressed, g_minimap.swallow);
-    dt_trace("minimap-recycled", ev->pointer_id, g_minimap.pressed);
-    dt_minimap_drop_drag();
+    dt_log("minimap-recycled ptr=%u active=%d pending=%d",
+           ev->pointer_id, g_minimap.active, g_minimap.pending);
+    dt_trace("minimap-recycled", ev->pointer_id, g_minimap.active);
+    dt_minimap_native_reset();
 }
 
 /*
- * A pause-menu entry ends every game gesture.  A minimap drag is a native
- * press on the panel and must not survive into the menu: it would keep the
- * shared left button down and its pointer id would later be recycled by the
- * first menu or world contact.
+ * A pause-menu entry ends every game gesture.  A minimap follow must not
+ * survive into the menu: its pointer id would later be recycled by the first
+ * menu or world contact, and a pending camera update would write a stale
+ * world point into the new UI.
  */
 void dt_minimap_native_pause(void)
 {
-    if (!g_minimap.active) return;
-    dt_log("minimap-pause ptr=%u pressed=%d swallow=%d", g_minimap.pointer,
-           g_minimap.pressed, g_minimap.swallow);
-    dt_trace("minimap-pause", g_minimap.pointer, g_minimap.pressed);
-    dt_minimap_drop_drag();
+    if (!g_minimap.active && !g_minimap.pending) return;
+    dt_log("minimap-pause ptr=%u active=%d pending=%d", g_minimap.pointer,
+           g_minimap.active, g_minimap.pending);
+    dt_trace("minimap-pause", g_minimap.pointer, g_minimap.active);
+    dt_minimap_native_reset();
+}
+
+/*
+ * Native right-drag camera update.  The six coefficients are read from the
+ * live CMinimap; a missing/recycled object or a degenerate matrix drops the
+ * update instead of moving the camera to a bogus world point.  The pick-event
+ * conversion is the same one the field gestures and the camera pan use.
+ */
+static int dt_minimap_camera_move(CPU *c, uint32_t minimap,
+                                  float nx, float ny,
+                                  uint32_t width, uint32_t height)
+{
+    if (!c || !minimap ||
+        !dt_guest_readable(minimap, DT_MINIMAP_INV_END)) {
+        return 0;
+    }
+
+    const float m00 = dt_float(wc3_rd32g(minimap + DT_MINIMAP_INV_MATRIX));
+    const float m01 = dt_float(wc3_rd32g(minimap + DT_MINIMAP_INV_MATRIX + 4u));
+    const float m10 = dt_float(wc3_rd32g(minimap + DT_MINIMAP_INV_MATRIX + 12u));
+    const float m11 = dt_float(wc3_rd32g(minimap + DT_MINIMAP_INV_MATRIX + 16u));
+    const float tx = dt_float(wc3_rd32g(minimap + DT_MINIMAP_INV_MATRIX + 24u));
+    const float ty = dt_float(wc3_rd32g(minimap + DT_MINIMAP_INV_MATRIX + 28u));
+    const float det = m00 * m11 - m10 * m01;
+    if (!isfinite(m00) || !isfinite(m01) || !isfinite(m10) ||
+        !isfinite(m11) || !isfinite(tx) || !isfinite(ty) ||
+        !isfinite(det) || fabsf(det) < 1e-12f) {
+        return 0;
+    }
+
+    const uint32_t point = dt_scratch_alloc();
+    if (!point) return 0;
+    if (!dt_event_point(c, nx, ny, width, height, point)) {
+        dt_scratch_free(point);
+        return 0;
+    }
+    const float ex = dt_float(wc3_rd32g(point));
+    const float ey = dt_float(wc3_rd32g(point + 4u));
+    dt_scratch_free(point);
+    if (!isfinite(ex) || !isfinite(ey)) return 0;
+
+    /* 0x6F3C06DE: x = m00*ex + m10*ey + tx,
+     *              y = m01*ex + m11*ey + ty. */
+    const float wx = m00 * ex + m10 * ey + tx;
+    const float wy = m01 * ex + m11 * ey + ty;
+    if (!isfinite(wx) || !isfinite(wy)) return 0;
+
+    const uint32_t ui = dt_guest_readable(DT_UI_GLOBAL, 4u)
+        ? wc3_rd32g(DT_UI_GLOBAL) : 0u;
+    if (!dt_camera(ui)) return 0;
+
+    const uint32_t args[2] = { dt_bits(wx), dt_bits(wy) };
+    (void)dt_call_thiscall(c, ui, DT_FN_CAMERA_SET, 2, args);
+    return 1;
+}
+
+/*
+ * One camera update per pump.  A 120 Hz touch stream is coalesced exactly
+ * like the one-finger camera pan, and no host lock is held around the guest
+ * call.  The minimap object is re-read because the UI may have been recycled
+ * between the event and the pump.
+ */
+void dt_minimap_camera_apply(CPU *c, uint32_t width, uint32_t height)
+{
+    if (!g_minimap.pending) return;
+    const float nx = g_minimap.pending_x;
+    const float ny = g_minimap.pending_y;
+    g_minimap.pending = 0;
+
+    const uint32_t minimap = dt_minimap_object();
+    if (!dt_minimap_camera_move(c, minimap, nx, ny, width, height)) {
+        dt_trace("minimap-camera-blocked", dt_bits(nx), dt_bits(ny));
+        return;
+    }
+    dt_trace("minimap-camera", dt_bits(nx), dt_bits(ny));
 }
 
 /*
  * Native minimap entry.  The controls layer owns a minimap contact for its
  * whole lifetime and marks every phase with the MINIMAP route; that route is
- * authoritative, so the press always starts the camera follow on DOWN and no
- * tap/drag classification is made here.  Only a NON-minimap press needs the
- * rectangle backstop: a stale/empty snapshot at DOWN could deliver the panel
- * press as NATIVE, and the native frame manager only sees the release while
- * the cursor is over the panel.  The UP is forced because the logical left
- * bit may already be clear by the time the raw phase arrives.
+ * authoritative, so the follow always starts on DOWN and no tap/drag
+ * classification is made here.  Only a NON-minimap press needs the rectangle
+ * backstop: a stale/empty snapshot at DOWN could deliver the panel press as
+ * NATIVE.  The follow no longer posts a press, so the old shared-button and
+ * release bookkeeping is gone; a contact that cannot claim the backstop is
+ * forwarded to the native gateway unchanged.
  */
 void dt_minimap_native_pointer(CPU *c,
                                const Wc3DirectTouchEvent *ev,
@@ -268,24 +332,21 @@ void dt_minimap_native_pointer(CPU *c,
             wc3_hle_direct_touch_minimap_input_rect(&il, &it, &ir, &ib);
         const int native_present =
             wc3_hle_direct_touch_minimap_rect(&ml, &mt, &mr, &mb);
-        /* A routed contact is owned unconditionally: the controls layer
-         * already decided it is a minimap press, so the shared left button
-         * and the field-select state must not split the two layers into
-         * different owners.  If the press cannot be posted, the contact is
-         * swallowed instead of being forwarded as a raw world move. */
+        /* A routed contact is owned unconditionally.  A stale NATIVE press
+         * is claimed only when no other native gesture or field selection
+         * already owns the world; the camera follow must not steal a drag. */
         const int inside =
             routed ||
             (!dt_native_is_down() && !dt_field_select_active() &&
-             (!hle_android_mouse_is_down(0) || dt_native_release_left()) &&
+             !hle_android_mouse_is_down(0) &&
              input_present && native_present &&
              wc3_dt_minimap_input_contains(ev->x, ev->y, il, it, ir, ib));
-        dt_log("minimap-native-down ptr=%u n=%.4f,%.4f routed=%d inside=%d "
-               "native_down=%d field_select=%d "
-               "up_pending=%d hw_down=%d rect=%.4f,%.4f..%.4f,%.4f "
-               "input=%.4f,%.4f..%.4f,%.4f",
+        dt_log("minimap-down ptr=%u n=%.4f,%.4f routed=%d inside=%d "
+               "native_down=%d field_select=%d hw_down=%d "
+               "rect=%.4f,%.4f..%.4f,%.4f input=%.4f,%.4f..%.4f,%.4f",
                ev->pointer_id, ev->x, ev->y, routed, inside,
                dt_native_is_down(), dt_field_select_active(),
-               dt_native_release_left(), hle_android_mouse_is_down(0),
+               hle_android_mouse_is_down(0),
                ml, mt, mr, mb, il, it, ir, ib);
         if (!inside) {
             dt_native_pointer(c, ev);
@@ -294,24 +355,15 @@ void dt_minimap_native_pointer(CPU *c,
         Wc3DirectTouchEvent clamped = *ev;
         g_minimap.active = 1;
         g_minimap.pointer = ev->pointer_id;
-        g_minimap.pressed = 0;
-        g_minimap.swallow = 0;
-        /* Post the DOWN at the actual finger point in panel space.  Mapping
-         * it into the +0xB4 child frame first made the camera jump to the
-         * ~60% barrier on the tap, then to the tap point on the first MOVE.
-         * The whole visible panel is the native minimap's input area. */
+        g_minimap.pending = 1;
+        /* Post the DOWN point in panel space.  Mapping it into the +0xB4
+         * child frame first made the camera jump to the ~60% barrier on the
+         * tap, then to the tap point on the first MOVE.  The whole visible
+         * panel is the native minimap's input area. */
         dt_minimap_input_clamp(&clamped.x, &clamped.y, width, height);
-        const int was_down = dt_native_is_down();
-        dt_native_pointer(c, &clamped);
-        g_minimap.pressed = !was_down && dt_native_is_down();
-        g_minimap.swallow = !g_minimap.pressed;
-        dt_trace("minimap-native-down", dt_bits(clamped.x),
-                 dt_bits(clamped.y));
-        if (g_minimap.swallow) {
-            dt_log("minimap-native-inert ptr=%u bus=%d", ev->pointer_id,
-                   was_down);
-            dt_trace("minimap-native-inert", ev->pointer_id, was_down);
-        }
+        g_minimap.pending_x = clamped.x;
+        g_minimap.pending_y = clamped.y;
+        dt_trace("minimap-down", dt_bits(clamped.x), dt_bits(clamped.y));
         return;
     }
 
@@ -325,13 +377,12 @@ void dt_minimap_native_pointer(CPU *c,
         return;
     }
 
-    if (g_minimap.swallow) {
-        /* The press belongs to another gesture; publishing these phases
-         * would drag that owner's selection into the panel. */
-        if (ev->kind != WC3_DIRECT_TOUCH_POINTER_MOVE) {
-            dt_trace("minimap-native-inert-end", ev->kind, ev->pointer_id);
-            dt_minimap_native_reset();
-        }
+    if (ev->kind == WC3_DIRECT_TOUCH_POINTER_CANCEL) {
+        /* A cancel keeps the last MOVE pending but never moves the camera to
+         * the cancel point. */
+        dt_trace("minimap-cancel", ev->pointer_id, g_minimap.pending);
+        g_minimap.active = 0;
+        g_minimap.pointer = 0;
         return;
     }
 
@@ -339,27 +390,20 @@ void dt_minimap_native_pointer(CPU *c,
     /* Keep every phase of the drag in panel space so the native camera
      * handler reaches the full map without an intermediate frame-top jump. */
     dt_minimap_input_clamp(&clamped.x, &clamped.y, width, height);
+    g_minimap.pending = 1;
+    g_minimap.pending_x = clamped.x;
+    g_minimap.pending_y = clamped.y;
 
     if (ev->kind == WC3_DIRECT_TOUCH_POINTER_MOVE) {
-        dt_native_pointer(c, &clamped);
-        dt_trace("minimap-native-move", dt_bits(clamped.x),
-                 dt_bits(clamped.y));
+        dt_trace("minimap-move", dt_bits(clamped.x), dt_bits(clamped.y));
         return;
     }
 
-    /* UP or CANCEL.  Post the final panel-space move first, then the release.
-     * dt_native_pointer() would skip the release when g_native_down is
-     * already clear, which is exactly the latched-drag case this unit exists
-     * for. */
-    hle_android_mouse_move(clamped.x, clamped.y);
-    dt_log("minimap-native-release ptr=%u n=%.4f,%.4f kind=%s "
-           "native_down=%d pressed=%d",
-           ev->pointer_id, clamped.x, clamped.y, dt_kind_name(ev->kind),
-           dt_native_is_down(), g_minimap.pressed);
-    if (g_minimap.pressed) dt_native_end();
-    dt_minimap_native_reset();
-    dt_trace(ev->kind == WC3_DIRECT_TOUCH_POINTER_CANCEL
-                 ? "minimap-native-cancel" : "minimap-native-up",
-             dt_bits(clamped.x), dt_bits(clamped.y));
+    /* UP: keep the final point pending for the next pump, then release the
+     * pointer.  No mouse UP exists because the follow never posted a DOWN. */
+    dt_log("minimap-up ptr=%u n=%.4f,%.4f", ev->pointer_id,
+           clamped.x, clamped.y);
+    g_minimap.active = 0;
+    g_minimap.pointer = 0;
+    dt_trace("minimap-up", dt_bits(clamped.x), dt_bits(clamped.y));
 }
-

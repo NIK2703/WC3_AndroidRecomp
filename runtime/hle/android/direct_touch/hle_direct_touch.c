@@ -15,14 +15,16 @@
  *     smart order on a unit/decoration or attack-move on terrain, and a drag
  *     selects a box; without it a stationary release clicks one unit;
  *   - portrait: sticky-finger camera follow;
- *   - minimap: native pointer phases clamped to its frame;
+ *   - minimap: cursor-free camera follow from its clamped panel point;
  *   - selected-unit grid: a tap on an inactive subgroup activates it without
  *     collapsing the squad, a tap on the active subgroup selects that unit,
  *     and a drag switches the subgroup under the finger;
  *   - inventory: native click pairs for use/swap/move/drop;
  *   - command card: select on finger-down, targeted drag and autocast.
- * Native UI paths post the same Win32 mouse messages a real mouse
- * produces; the overlay touch engine is not involved.
+ * NATIVE-routed UI paths (command card, inventory, grid, menus and targeting)
+ * post the same Win32 mouse messages a real mouse produces; the overlay touch
+ * engine is not involved.  The minimap gesture reproduces the native camera
+ * action directly and posts no mouse message.
  *
  * The guest pointers below are addresses from the fixed 1.27.1.7085 image
  * base.  They are pinned in docs/research/DIRECT_TOUCH_CONTROL_ANALYSIS.md;
@@ -122,7 +124,6 @@
  * previous preview.  One 30 Hz frame is the smallest bound that covers both
  * the common 60 Hz and 30 Hz update rates. */
 #define DT_FIELD_TARGET_CLICK_DELAY_MS 33u
-#define DT_FIELD_TAP_SLOP 0.02f
 #define DT_WORLD_SELECT_GATE 0x000001A4u
 #define DT_WORLD_ALT_GATE    0x000001A8u
 
@@ -241,7 +242,6 @@
  * the local ring is added by the command receive path when the command is
  * processed. */
 #define DT_FN_SEND_ALLY_PING   0x6F3C4DE0u
-#define DT_BEACON_TAP_SLOP     0.02f
 /* CGameUI control-group action handlers.  These are the exact calls the
  * native digit hotkey handler makes in build/corpus-full/game/closed.c:
  *   plain digit: 0x6F3972D0([ui+0x24C], slot).  It rebuilds the group set
@@ -470,6 +470,8 @@ typedef struct {
     uint8_t from_button;
     float down_x;
     float down_y;
+    /* 8 dp converted with the density at DOWN, stable for the contact. */
+    float slop_px;
 } DtBeaconGesture;
 
 static DtBeaconGesture g_beacon;
@@ -483,6 +485,11 @@ static uint32_t g_last_world;
  * cached copy of dt_pause_menu_active(); the input thread sees the same state
  * as the MENU route in the published snapshot.  Main guest thread only. */
 static int g_pause_menu_active;
+/* Surface geometry from the current service pump.  dt_native_pointer() is
+ * shared by menu/minimap/field paths whose signatures do not carry it; the
+ * deferred field tap snapshots this pair at DOWN for its pixel radius. */
+static uint32_t g_service_surface_width = 1;
+static uint32_t g_service_surface_height = 1;
 /* A raw field press that is a tap candidate.  The native DOWN is held only
  * until the release so the gesture can be classified as a tap; the tap is
  * then dispatched immediately with the live route.  A drag falls back to the
@@ -491,6 +498,12 @@ static int g_field_defer_active;
 static uint32_t g_field_defer_pointer;
 static float g_field_defer_x;
 static float g_field_defer_y;
+/* 8 dp converted with the density at DOWN.  The tap-vs-drag radius must not
+ * move under the finger if the display configuration changes mid-contact. */
+static float g_field_defer_slop_px;
+/* Surface geometry captured with slop_px at DOWN. */
+static uint32_t g_field_defer_width;
+static uint32_t g_field_defer_height;
 static int g_field_defer_moved;
 static int g_field_defer_down_posted;
 /* Why a raw field press is being deferred.  The four cases are mutually
@@ -652,10 +665,6 @@ int dt_native_release_left(void)
  * cancelled before it reaches the guest; a press that already reached the
  * queue gets its matching UP.  A camera sequence in the same single pending
  * slot belongs to another gesture and is left alone. */
-/* Release a press that may still be armed behind the idle hover pass.  A
- * direct caller that has to end a native press outside its own release phase
- * (the minimap drag unit) must use this instead of dt_native_end(): posting a
- * lone UP ahead of the armed DOWN would leave the button held. */
 void dt_native_abort(void)
 {
     if (hle_android_mouse_press_pending()) {
@@ -1618,9 +1627,10 @@ static void dt_sync_idle_context(uint32_t width, uint32_t height)
 }
 
 /*
- * Exact readiness for the semantic executor.  Native pointer events do not
- * need this context: they only post Win32 mouse messages.  LEGACY here means
- * "no semantic field action", not "send the touch to the overlay engine".
+ * Exact readiness for the semantic executor.  NATIVE pointer events do not
+ * need this context: they post Win32 mouse messages, while the MINIMAP route
+ * reproduces the native camera action directly.  LEGACY here means "no
+ * semantic field action", not "send the touch to the overlay engine".
  */
 static Wc3DirectTouchRoute dt_ready_route_from_probe(
     CPU *c, DtContext *ctx, const DtUiProbe *probe, int pause_menu)
@@ -4517,21 +4527,14 @@ static void dt_native_release(void)
     g_native_up_pending = 0;
     g_native_up_wait = 0;
     g_native_up_modal = 0;
-    const int minimap_pressed = dt_minimap_pressed();
-    const int pressed = g_native_down || minimap_pressed;
-    if (pressed && dt_minimap_active()) {
-        /* Context change/stale release: put the cursor back at the last
-         * clamped minimap point before the UP, so the native frame manager
-         * still routes the release to the minimap. */
-        float mx = 0.0f;
-        float my = 0.0f;
-        dt_minimap_cursor(&mx, &my);
-        hle_android_mouse_move(mx, my);
-    }
+    /* The minimap follow owns no native button, so only the shared native
+     * press below needs a matching release.  Drop the follow state and its
+     * pending camera update before the new context can consume either. */
     dt_minimap_native_reset();
+    const int pressed = g_native_down;
     const int pending_cancelled = hle_android_mouse_cancel_pending_down();
     if (!pressed) return;
-    if (pending_cancelled && !minimap_pressed) {
+    if (pending_cancelled) {
         /* The press never reached the guest, so a lone UP could click the
          * control under the cancelled gesture.  Drop the direct-touch press
          * state without posting it. */
@@ -4690,6 +4693,10 @@ static int dt_native_defer_pointer(CPU *c, const Wc3DirectTouchEvent *ev)
             g_field_defer_pointer = ev->pointer_id;
             g_field_defer_x = ev->x;
             g_field_defer_y = ev->y;
+            g_field_defer_slop_px = wc3_dt_dp_to_px(
+                WC3_DT_FIELD_GESTURE_DP, wc3_direct_touch_density_milli());
+            g_field_defer_width = g_service_surface_width;
+            g_field_defer_height = g_service_surface_height;
             g_field_defer_moved = 0;
             g_field_defer_down_posted = 0;
             g_field_defer_kind =
@@ -4715,8 +4722,10 @@ static int dt_native_defer_pointer(CPU *c, const Wc3DirectTouchEvent *ev)
             hle_android_mouse_move(ev->x, ev->y);
         }
         if (!g_field_defer_moved) {
-            if (wc3_dt_past_slop(g_field_defer_x, g_field_defer_y, ev->x,
-                                 ev->y, DT_FIELD_TAP_SLOP)) {
+            if (wc3_dt_past_slop_px(g_field_defer_x, g_field_defer_y,
+                                    ev->x, ev->y, g_field_defer_width,
+                                    g_field_defer_height,
+                                    g_field_defer_slop_px)) {
                 g_field_defer_moved = 1;
                 if (g_field_defer_kind == WC3_DT_FIELD_DEFER_TARGET) {
                     /* Target/placement owns the release, not the press.
@@ -4919,6 +4928,8 @@ static int dt_beacon_pointer(CPU *c, const DtContext *ctx,
             g_beacon.pointer = ev->pointer_id;
             g_beacon.down_x = ev->x;
             g_beacon.down_y = ev->y;
+            g_beacon.slop_px = wc3_dt_dp_to_px(
+                WC3_DT_FIELD_GESTURE_DP, wc3_direct_touch_density_milli());
             g_beacon.moved = 0;
             g_beacon.from_button = 1;
             dt_trace("beacon-button-down", dt_bits(ev->x), dt_bits(ev->y));
@@ -4945,6 +4956,9 @@ static int dt_beacon_pointer(CPU *c, const DtContext *ctx,
                 g_beacon.pointer = ev->pointer_id;
                 g_beacon.down_x = ev->x;
                 g_beacon.down_y = ev->y;
+                g_beacon.slop_px = wc3_dt_dp_to_px(
+                    WC3_DT_FIELD_GESTURE_DP,
+                    wc3_direct_touch_density_milli());
                 g_beacon.moved = 0;
                 g_beacon.from_button = 0;
                 dt_trace("beacon-armed-down", dt_bits(ev->x),
@@ -4971,8 +4985,8 @@ static int dt_beacon_pointer(CPU *c, const DtContext *ctx,
 
     if (ev->kind == WC3_DIRECT_TOUCH_POINTER_MOVE) {
         if (!g_beacon.moved &&
-            wc3_dt_past_slop(g_beacon.down_x, g_beacon.down_y, ev->x, ev->y,
-                             DT_BEACON_TAP_SLOP)) {
+            wc3_dt_past_slop_px(g_beacon.down_x, g_beacon.down_y, ev->x,
+                                ev->y, width, height, g_beacon.slop_px)) {
             g_beacon.moved = 1;
         }
         return 1;
@@ -5009,7 +5023,8 @@ static int dt_beacon_pointer(CPU *c, const DtContext *ctx,
      * hold on the button was dragged onto the map. */
     const Wc3DtBeaconRelease release = wc3_dt_beacon_release_from_points(
         inside_button, inside_minimap, inside_portrait, inside_field,
-        g_beacon.down_x, g_beacon.down_y, ev->x, ev->y, DT_BEACON_TAP_SLOP);
+        g_beacon.down_x, g_beacon.down_y, ev->x, ev->y,
+        width, height, g_beacon.slop_px);
     dt_log("beacon-up ptr=%u n=%.4f,%.4f moved=%d from_button=%d button=%d"
            "(%.4f,%.4f..%.4f,%.4f) minimap=%d(%.4f,%.4f..%.4f,%.4f) "
            "portrait=%d(%.4f,%.4f..%.4f,%.4f) field=%d release=%d",
@@ -5081,7 +5096,9 @@ int dt_field_target_active(CPU *c, const DtContext *ctx)
 
 int dt_camera_conflict_active(void)
 {
-    return dt_portrait_follow_active() || dt_minimap_pressed();
+    /* The minimap follow is a camera owner from DOWN to UP even though it no
+     * longer holds a native button; a pan/scroll gesture must not fight it. */
+    return dt_portrait_follow_active() || dt_minimap_active();
 }
 
 /*
@@ -5593,10 +5610,9 @@ static void dt_state_reset(DtResetPolicy policy, CPU *c)
         dt_command_target_reset();
         dt_field_reset(c);
         dt_camera_pan_reset();
-        /* A minimap drag is a native press on the panel.  It must end with the
-         * game gesture: keeping it alive would hold the shared left button
-         * into the menu and let its recycled pointer id clamp the first menu
-         * or world contact into the panel. */
+        /* A minimap drag is a cursor-free follow.  It must end with the game
+         * gesture: keeping it alive would let its recycled pointer id claim
+         * the first menu or world contact and apply a stale camera point. */
         dt_minimap_native_pause();
         /* A field release may have armed its DOWN but not yet reached the
          * idle hover pass.  The pause entry supersedes that gesture; cancel
@@ -6042,6 +6058,8 @@ static int dt_event_starts_new_gesture(uint32_t kind)
 void wc3_hle_direct_touch_service(CPU *c, uint32_t width, uint32_t height)
 {
     if (!c || !wc3_hle_direct_touch_can_service()) return;
+    g_service_surface_width = width > 0 ? width : 1;
+    g_service_surface_height = height > 0 ? height : 1;
     dt_scratch_reset();
     /* Detect the pause entry edge before the deferred-press branch below.
      * That branch returns while a field DOWN waits for its idle hover pass,
@@ -6479,6 +6497,7 @@ void wc3_hle_direct_touch_service(CPU *c, uint32_t width, uint32_t height)
      * mouse message is posted. */
     dt_camera_pan_apply(c, &ctx, width, height);
     dt_camera_scroll_apply(c, &ctx, width, height);
+    dt_minimap_camera_apply(c, width, height);
 
     /* A native click can dismiss a modal or open a menu; refresh the frames
      * once at the end of the batch so the input thread sees the new UI.  An

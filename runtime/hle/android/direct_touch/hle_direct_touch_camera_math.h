@@ -35,11 +35,13 @@
  * same degree-based limits and sensitivity. */
 #define WC3_DT_CAMERA_SCROLL_DEG_PER_RAD 57.29577951308232f
 #define WC3_DT_CAMERA_SCROLL_DEG_FIELD_THRESHOLD 10.0f
-/* Centroid pixels to degrees.  Both axes use the same scale so a diagonal
- * two-finger drag changes tilt and heading by the same angular amount.  A
- * 300 px drag spans 45 degrees, enough to cover the 31-degree stock tilt
- * span while keeping small corrections controllable. */
-#define WC3_DT_CAMERA_SCROLL_DEG_PER_PX 0.15f
+/* Centroid travel to degrees, per whole dp.  Both axes use the same integer
+ * ratio (2/5 = 0.4 deg/dp), so a diagonal drag changes tilt and heading by the
+ * same angular amount and the physical distance does not depend on density.
+ * At the authored 2.625x reference density this is 0.152 deg/px, matching the
+ * old 0.15 deg/px tuning. */
+#define WC3_DT_CAMERA_SCROLL_DEG_PER_DP_NUM 2
+#define WC3_DT_CAMERA_SCROLL_DEG_PER_DP_DEN 5
 
 /* Absolute targets from the captured baseline, expressed in degrees so the
  * native preset span is the reference.  The original camera's zoom presets
@@ -157,11 +159,18 @@ static inline float wc3_dt_camera_scroll_return_duration(float current,
 
 static inline Wc3CameraScrollTarget wc3_dt_camera_scroll_targets(
     float baseline_aoa_raw, float baseline_rotate_raw, float deg_per_raw,
-    float total_dx_px, float total_dy_px)
+    float total_dx_px, float total_dy_px, int density_milli)
 {
     Wc3CameraScrollTarget out = {0};
     if (!(deg_per_raw > 0.0f) || !isfinite(deg_per_raw))
         deg_per_raw = WC3_DT_CAMERA_SCROLL_DEG_PER_RAD;
+    const float density = density_milli > 0
+        ? (float)density_milli / 1000.0f : 1.0f;
+    const float deg_per_dp =
+        (float)WC3_DT_CAMERA_SCROLL_DEG_PER_DP_NUM /
+        (float)WC3_DT_CAMERA_SCROLL_DEG_PER_DP_DEN;
+    const float dx_dp = total_dx_px / density;
+    const float dy_dp = total_dy_px / density;
 
     const float baseline_aoa_deg = baseline_aoa_raw * deg_per_raw;
     float lo_deg = WC3_DT_CAMERA_SCROLL_AOA_MIN_DEG;
@@ -169,16 +178,14 @@ static inline Wc3CameraScrollTarget wc3_dt_camera_scroll_targets(
     if (baseline_aoa_deg < lo_deg) lo_deg = baseline_aoa_deg;
     if (baseline_aoa_deg > hi_deg) hi_deg = baseline_aoa_deg;
 
-    const float raw_aoa_deg = baseline_aoa_deg +
-        (-total_dy_px) * WC3_DT_CAMERA_SCROLL_DEG_PER_PX;
+    const float raw_aoa_deg = baseline_aoa_deg + (-dy_dp) * deg_per_dp;
     float target_aoa_deg = raw_aoa_deg;
     if (target_aoa_deg < lo_deg) target_aoa_deg = lo_deg;
     if (target_aoa_deg > hi_deg) target_aoa_deg = hi_deg;
     out.aoa_clamped = target_aoa_deg != raw_aoa_deg;
     out.aoa_raw = target_aoa_deg / deg_per_raw;
 
-    float target_rotate = baseline_rotate_raw +
-        (total_dx_px * WC3_DT_CAMERA_SCROLL_DEG_PER_PX) / deg_per_raw;
+    float target_rotate = baseline_rotate_raw + (dx_dp * deg_per_dp) / deg_per_raw;
     /* Keep the target in the native angle range; equivalent orientations
      * differ by a full turn. */
     const float turn_raw = 360.0f / deg_per_raw;

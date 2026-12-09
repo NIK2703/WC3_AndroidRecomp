@@ -607,7 +607,7 @@ void dt_camera_scroll_apply(CPU *c, const DtContext *ctx,
     const Wc3CameraScrollTarget target = wc3_dt_camera_scroll_targets(
         g_camera_scroll.baseline_aoa, g_camera_scroll.baseline_rotate,
         deg_per_raw, g_camera_scroll.total_dx_px,
-        g_camera_scroll.total_dy_px);
+        g_camera_scroll.total_dy_px, wc3_direct_touch_density_milli());
     if (!g_camera_scroll.aoa_applied ||
         fabsf(target.aoa_raw - g_camera_scroll.applied_aoa_raw) > 1e-5f) {
         if (dt_camera_scroll_field_set(

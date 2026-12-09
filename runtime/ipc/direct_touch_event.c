@@ -81,6 +81,25 @@ int wc3_direct_touch_long_press_ms(void)
     return ms > 0 ? ms : WC3_DT_LONG_PRESS_DEFAULT_MS;
 }
 
+/* Display density in thousandths, published by the Android platform layer.
+ * The command card converts its dp trigger with it; a MOVE must observe the
+ * same value the platform wrote, so the plain release/acquire pair is enough
+ * and the value is never partially read (it is one int). */
+static int g_density_milli;
+
+void wc3_direct_touch_set_density_milli(int milli)
+{
+    if (milli < 500) milli = 500;        /* 0.5x: no real screen is smaller */
+    else if (milli > 8000) milli = 8000; /* 8x: xxxhdpi is 4.0x */
+    __atomic_store_n(&g_density_milli, milli, __ATOMIC_RELEASE);
+}
+
+int wc3_direct_touch_density_milli(void)
+{
+    const int milli = __atomic_load_n(&g_density_milli, __ATOMIC_ACQUIRE);
+    return milli > 0 ? milli : WC3_DT_DENSITY_DEFAULT_MILLI;
+}
+
 void wc3_direct_touch_clear(void)
 {
     const uint32_t head = __atomic_load_n(&g_head, __ATOMIC_ACQUIRE);

@@ -30,18 +30,20 @@ typedef enum {
      * kept for queued events from an older build; the field executor does
      * not run a semantic selection for it. */
     WC3_DIRECT_TOUCH_LONG_PRESS = 2,
-    /* Raw pointer phases for native UI: minimap, command card, resource
-     * bar, menus, and targeting/placement.  The guest-side service turns
-     * these into the same Win32 mouse messages a real mouse produces; it
-     * does not go through the overlay touch engine.  A minimap drag uses
-     * these phases too, but the controls layer clamps them to the published
-     * minimap rectangle so leaving the minimap does not end the drag.  The
-     * selected-unit grid and the inventory bar also arrive as these phases.
-     * The guest-side executor claims a gesture that starts on a grid button
-     * (drives the native 0x50065 behavior on DOWN/MOVE) or on an occupied
-     * inventory slot (posts the taking right click when the finger leaves the
-     * slot, follows with native moves, and posts one confirming left click on
-     * UP), and otherwise posts the mouse click.  The portrait has its own
+    /* Raw pointer phases for native UI: command card, resource bar, menus,
+     * targeting/placement, selected-unit grid and inventory.  NATIVE-routed
+     * phases become the same Win32 mouse messages a real mouse produces; they
+     * do not go through the overlay touch engine.  A MINIMAP-routed drag uses
+     * these phases too, but the guest consumes it as a cursor-free camera
+     * follow: the point is clamped to the published input area, the native
+     * inverse matrix and camera setter are called directly, and no mouse
+     * button or message is posted.  Leaving the panel therefore cannot latch
+     * a native drag, and a second finger keeps the world.  The guest-side
+     * executor claims a gesture that starts on a grid button (drives the
+     * native 0x50065 behavior on DOWN/MOVE) or on an occupied inventory slot
+     * (posts the taking right click when the finger leaves the slot, follows
+     * with native moves, and posts one confirming left click on UP), and
+     * otherwise posts the mouse click.  The portrait has its own
      * FOLLOW_START/HOLD_RELEASE events instead. */
     WC3_DIRECT_TOUCH_POINTER_DOWN = 3,
     WC3_DIRECT_TOUCH_POINTER_MOVE = 4,
@@ -147,10 +149,13 @@ typedef enum {
  *         finger is down even if it leaves the rectangle, and clear the
  *         follow on UP/cancel.  This is a separate route because the native
  *         portrait frame has no click action of its own.
- * MINIMAP: the touch started inside the visible minimap frame.  The native
- *         pointer phases stay owned by the minimap for the whole gesture and
- *         are clamped to its rectangle, so dragging the finger across the
- *         screen keeps moving the camera until the finger is released.
+ * MINIMAP: the touch started inside the minimap input area.  The guest
+ *         consumes its raw phases as one cursor-free camera follow:
+ *         DOWN/MOVE points are clamped to the panel, the native inverse
+ *         matrix converts them, and the native camera setter is called
+ *         without posting a mouse button or message.  UP/CANCEL ends the
+ *         follow; leaving the panel does not.  A second finger on FIELD
+ *         keeps selecting and ordering while the first moves the camera.
  * HERO:   the touch started on a visible upper-left hero-bar slot.  A short
  *         tap is replayed as the native left-button click so the bar keeps
  *         its selection action.  A long press is emitted as LONG_PRESS on
@@ -261,6 +266,24 @@ uint32_t wc3_direct_touch_pending(void);
 void wc3_direct_touch_set_long_press_ms(int ms);
 /* The deadline the next press must use.  Never returns 0. */
 int wc3_direct_touch_long_press_ms(void);
+
+/*
+ * Live display density in thousandths (densityDpi / 160 * 1000), shared by
+ * the recognizer and the guest-side command-card gesture.  Gesture trigger
+ * distances are authored in dp, a physical size: the same 6 dp is ~9 px on
+ * a 240 dpi screen and ~16 px on a 440 dpi screen, so a hard-coded pixel
+ * constant would make the gesture fire at a different physical distance on
+ * every device.  The Android platform publishes the density of the current
+ * configuration (the value DisplayMetrics reports, including a user density
+ * override); the host/T0 fallback is 1.0x.
+ */
+#define WC3_DT_DENSITY_DEFAULT_MILLI 1000
+
+/* Producer: the Android platform layer.  Consumer: the main guest thread.
+ * The setter clamps to 0.5x..8x; lock-free. */
+void wc3_direct_touch_set_density_milli(int milli);
+/* Density in thousandths; never returns 0. */
+int wc3_direct_touch_density_milli(void);
 
 /* Drop all queued events.  Used when the game leaves the in-game UI or the
  * guest UI singleton changes, so a stale tap cannot hit the next map.

@@ -117,10 +117,10 @@ void controls_set_direct_touch_portrait_gate(
  * the portrait gate.  It covers the whole visible minimap panel, whose top
  * edge reaches the console while the native mouse frame only covers its
  * lower part.  The input thread claims a touch that starts inside this
- * rectangle for the minimap and clamps every later pointer phase to it, so a
- * finger that leaves the minimap keeps dragging the camera until it is
- * released.  The guest service maps the clamped point into the native frame
- * before posting mouse messages.
+ * rectangle for the minimap and clamps every later point to it, so a finger
+ * that leaves the minimap keeps driving the cursor-free camera follow until
+ * it is released.  The guest applies the clamped point through the minimap
+ * camera action, not through a mouse move.
  */
 typedef Wc3DirectTouchRectGate Wc3DirectTouchMinimapRectGate;
 void controls_set_direct_touch_minimap_gate(
@@ -264,6 +264,15 @@ int controls_opacity_percent(void);
  */
 void controls_set_show_dpad(bool show);
 bool controls_show_dpad(void);
+
+/*
+ * Display density (densityDpi / 160) used to convert dp gesture thresholds,
+ * notably the command-card 6 dp trigger, into surface pixels.  The host must
+ * publish the live Android configuration value before the first profile
+ * apply and again on a configuration change; the 1.0x default is only the
+ * host/T0 fallback.  Values outside 0.5x..8x are rejected.
+ */
+void controls_set_display_density(float density);
 
 /* Rebuild the current layout at a new size.  Returns 0 on success. */
 int controls_resize(int width, int height);

@@ -304,22 +304,22 @@ void dt_native_end(void);
 /* End a native press that may still be armed behind the idle hover pass. */
 void dt_native_abort(void);
 
-/* ---- native minimap backstop unit (hle_direct_touch_minimap.c) -------- */
+/* ---- native minimap camera unit (hle_direct_touch_minimap.c) ---------- */
 
-/* The minimap unit owns the fallback gesture state and the panel mapping used
- * by beacon placement.  The core keeps the native button state and the
- * release orchestration; these accessors are the only shared surface. */
+/* The minimap unit owns the cursor-free camera follow state and the panel
+ * mapping used by beacon placement.  The core only forwards pointer phases
+ * and calls the coalesced camera update once per pump. */
 void dt_minimap_input_point(float x, float y, float *out_x, float *out_y);
 void dt_minimap_native_pointer(CPU *c, const Wc3DirectTouchEvent *ev,
                                uint32_t width, uint32_t height);
 void dt_minimap_native_reset(void);
-/* A DOWN for the tracked pointer id closes a drag whose release was lost. */
+/* One coalesced native camera update per pump; no mouse input is involved. */
+void dt_minimap_camera_apply(CPU *c, uint32_t width, uint32_t height);
+/* A DOWN for the tracked pointer id closes a follow whose release was lost. */
 void dt_minimap_note_down(const Wc3DirectTouchEvent *ev);
-/* The pause menu ends the drag: release its press and drop the state. */
+/* The pause menu ends the follow: drop its state and pending update. */
 void dt_minimap_native_pause(void);
-int dt_minimap_pressed(void);
 int dt_minimap_active(void);
-void dt_minimap_cursor(float *x, float *y);
 
 /* ---- camera pan unit (hle_direct_touch_camera_pan.c) ------------------- */
 

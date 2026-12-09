@@ -5,19 +5,30 @@
  * nothing: the gesture is decided by the long-press timer and by how far the
  * finger travels, so a tap never selects a command on DOWN.
  *
- *   - Release before the configured deadline and within the tap slop: one
+ *   - Release before the configured deadline and within the 6 dp trigger: one
  *     native left click on the button centre, exactly like a mouse tap.
- *   - Deadline reached without crossing the slop: the native right click on
- *     the button toggles autocast.  A button with no right entry falls back to
- *     the tap on release.  The deadline is the settings screen's long-press
- *     timeout, published by the controls layer: the same timer the battlefield
- *     long press uses.
- *   - Slop crossed before the deadline: the native left click is posted then,
- *     which selects the command (and enters target mode for a targeted/area
- *     command), the cursor follows the finger, and the release confirms the
- *     aimed point.  A release over another HUD panel cancels the live target
- *     mode with the native right click so it cannot fire on the next world
- *     tap.
+ *   - The finger moved past the 6 dp trigger before the deadline: a swipe.  The
+ *     native left click that selects the command (and enters target mode for a
+ *     targeted/area command) is posted at the crossing, or by the deadline
+ *     when the crossing is slower, and the release confirms the aimed point.
+ *     A swipe never toggles autocast.
+ *   - The deadline reached while the finger was still: the native right click
+ *     on the button toggles autocast.  The deadline claims the contact only
+ *     when that toggle is actually posted; a button with no right entry is
+ *     left open, so a swipe that starts later still selects and aims, and a
+ *     release without movement is the tap.  The deadline is the settings
+ *     screen's long-press timeout, published by the controls layer: the same
+ *     timer the battlefield long press uses.
+ *   - A release over another HUD panel cancels the live target mode with the
+ *     native right click so it cannot fire on the next world tap.
+ *
+ * The trigger is authored in dp, not in surface pixels: a dp is a physical
+ * size, so the same 6 dp maps to a different pixel distance on every screen
+ * (the Android configuration density, including a user override, is
+ * published through the shared IPC module).  A normalised radius would be
+ * worse still: it is anisotropic and made a vertical swipe, the direction a
+ * command drag leaves the bottom-right card, twice as long as a horizontal
+ * one, so the deadline could win a real swipe.
  *
  * The queued confirming click (or the queued cancel of a release that ended
  * on a HUD panel) is command state, not field state; it is posted by the pump
@@ -54,7 +65,19 @@
 #define DT_CMD_TARGET_FLAGS  0x00000281u
 #define DT_CMD_MAX_ROWS      4u
 #define DT_CMD_MAX_COLS      4u
-#define DT_CMD_TAP_SLOP      0.02f
+/* The command-card trigger is authored in dp, never in surface pixels: a dp
+ * value is a physical size, so the same 6 dp gesture fires at ~9 px on a
+ * 240 dpi screen and at ~16 px on a 440 dpi screen.  The Android platform
+ * publishes the live density (including a user density override) through
+ * the shared IPC module; wc3_dt_dp_to_px() converts it here.  A hard-coded
+ * pixel constant made the card feel different on every device, and a
+ * normalised fraction is worse: 0.02 is 48 px sideways but 21.6 px
+ * vertically on a 2400x1080 surface.
+ *
+ * One threshold decides both the swipe intent and the commit: the moment the
+ * finger travels 6 dp the command is selected and the game starts aiming,
+ * while a release that never left the radius is the tap. */
+#define DT_CMD_GESTURE_DP 6
 
 /* A drag release queues the confirming field click.  The game switches modes
  * on its own update, so the click is posted from a later pump tick.  Drop it
@@ -80,9 +103,6 @@ typedef struct {
     uint8_t committed;
     /* The long-press right click (autocast toggle) was posted. */
     uint8_t long_fired;
-    /* The deadline passed before the slop crossing.  The gesture can no
-     * longer become a drag; without a right entry it stays a tap. */
-    uint8_t locked;
     /* The card or the button under the press point changed while the finger
      * was down.  The rest of the contact is swallowed and posts nothing. */
     uint8_t aborted;
@@ -95,7 +115,17 @@ typedef struct {
     uint32_t type;
     float down_x;
     float down_y;
+    /* The 6 dp trigger converted with the density that was live at DOWN.
+     * One conversion per contact keeps the threshold stable if the display
+     * configuration changes under the finger, and it keeps the MOVE path
+     * free of a repeated dp->px conversion. */
+    float slop_px;
     uint64_t down_ms;
+    /* Event stamp of the first sample past the 6 dp trigger, or 0 while
+     * the finger has not swiped.  Compared with down_ms + the configured
+     * long-press timeout: a swipe that began before the deadline owns the
+     * gesture and the deadline must not toggle autocast. */
+    uint64_t drag_ms;
 } DtCommandGesture;
 
 static DtCommandGesture g_cmd;
@@ -273,6 +303,41 @@ static uint64_t dt_command_event_ms(const Wc3DirectTouchEvent *ev)
 {
     if (ev && ev->time_ms) return ev->time_ms;
     return dt_now_ms();
+}
+
+/* The 6 dp trigger in surface pixels for the live display.  Called once per
+ * gesture, at DOWN: the contact keeps the threshold it started with even if
+ * the user changes the display density while the finger is down. */
+static float dt_command_gesture_px(void)
+{
+    return wc3_dt_dp_to_px(DT_CMD_GESTURE_DP,
+                           wc3_direct_touch_density_milli());
+}
+
+/* 1 when the finger had already started a swipe before the long-press
+ * deadline.  Such a contact is a drag for its whole lifetime: the timer must
+ * not toggle autocast and the release aims or selects.  The stamp is the
+ * event's own, so a slow pump cannot turn an early swipe into a long press. */
+static int dt_command_swipe_began(void)
+{
+    return wc3_dt_command_drag_beat_deadline(
+        g_cmd.drag_ms != 0, g_cmd.down_ms, g_cmd.drag_ms,
+        (uint64_t)wc3_direct_touch_long_press_ms());
+}
+
+/* Record the first movement past the 6 dp trigger.  Returns 1 on the sample
+ * that establishes the swipe.  A finger that never crosses it stays a
+ * candidate for the tap/long press. */
+static int dt_command_note_drag(const Wc3DirectTouchEvent *ev,
+                                uint32_t width, uint32_t height)
+{
+    if (g_cmd.drag_ms) return 0;
+    if (!wc3_dt_past_slop_px(g_cmd.down_x, g_cmd.down_y, ev->x, ev->y,
+                             width, height, g_cmd.slop_px)) {
+        return 0;
+    }
+    g_cmd.drag_ms = dt_command_event_ms(ev);
+    return 1;
 }
 
 /*
@@ -518,15 +583,26 @@ static int dt_command_commit(uint32_t width, uint32_t height)
 
 /* Long-press deadline.  The right click (autocast toggle) is posted only when
  * the button under the press point still has a right entry.  Returns 1 when
- * the click was posted.  The gesture is locked to the long branch either way:
- * without a right entry the release is a plain tap, never a drag. */
+ * the click was posted.  Only a posted toggle locks the gesture to the long
+ * branch: a button without a right entry has nothing to toggle, so its
+ * contact must stay convertible to a swipe at any time.  Locking it before
+ * the right-entry check was a real defect: holding for a moment and then
+ * swiping armed the ability on release (a tap on the button centre) instead
+ * of aiming, because the late movement could no longer cross the slop. */
 static int dt_command_try_autocast(uint32_t width, uint32_t height)
 {
     if (!g_cmd.active || g_cmd.committed || g_cmd.long_fired ||
         g_cmd.aborted) {
         return 0;
     }
-    g_cmd.locked = 1;
+    /* The timer never toggles autocast on a finger that was already swiping
+     * before the deadline.  The callers make the same decision from their own
+     * event stamps; this guard keeps the invariant in one place. */
+    if (dt_command_swipe_began()) {
+        dt_trace("cmd-long-swipe", (uint32_t)dt_command_held_ms(dt_now_ms()),
+                 0);
+        return 0;
+    }
 
     uint32_t bar = 0;
     if (!dt_command_context(&bar, 0, 1) || bar != g_cmd.bar) {
@@ -632,13 +708,26 @@ void dt_command_gesture_tick(CPU *c, uint32_t width, uint32_t height)
     }
 
     if (!g_cmd.active || g_cmd.committed || g_cmd.long_fired ||
-        g_cmd.locked || g_cmd.aborted) {
+        g_cmd.aborted) {
         return;
     }
     /* The deadline is the same configured long-press timeout the battlefield
      * recognizer uses; the shared getter is the one source of that value. */
     if (dt_command_held_ms(dt_now_ms()) <
         (uint64_t)wc3_direct_touch_long_press_ms()) {
+        return;
+    }
+    /* The deadline claims the contact.  A finger that was already swiping
+     * must not toggle autocast: the swipe owns the gesture, so the deadline
+     * selects the command instead (the same click the slop crossing posts).
+     * This is the pump-side half of the rule; the MOVE and UP handlers make
+     * the identical decision from their own event stamps. */
+    if (dt_command_swipe_began()) {
+        dt_trace("cmd-tick-drag", (uint32_t)dt_command_held_ms(dt_now_ms()),
+                 (uint32_t)wc3_direct_touch_long_press_ms());
+        if (!dt_command_commit(width, height)) {
+            g_cmd.aborted = 1;
+        }
         return;
     }
     dt_trace("cmd-tick", (uint32_t)dt_command_held_ms(dt_now_ms()),
@@ -685,11 +774,12 @@ static int dt_command_tap_click(uint32_t bar, uint32_t button, float down_x,
 }
 
 /* Resolve the release.  The tap click is posted here, on UP.  A committed
- * drag (the slop was crossed before the deadline) already posted the left
- * click that selects the command and, for a targeted/area command, entered
- * target mode, so its release only confirms the aimed point or cancels the
- * mode.  The deadline branch, when the pump has not run it yet, is executed
- * here with the same rules as the tick. */
+ * drag (the slop was crossed) already posted the left click that selects the
+ * command and, for a targeted/area command, entered target mode, so its
+ * release only confirms the aimed point or cancels the mode.  A release that
+ * travelled without a MOVE reaching this handler commits here first.  The
+ * deadline branch, when the pump has not run it yet, is executed here with
+ * the same rules as the tick. */
 static void dt_command_finish(CPU *c, const Wc3DirectTouchEvent *ev,
                               uint32_t width, uint32_t height)
 {
@@ -699,7 +789,6 @@ static void dt_command_finish(CPU *c, const Wc3DirectTouchEvent *ev,
     const uint32_t type = g_cmd.type;
     const float down_x = g_cmd.down_x;
     const float down_y = g_cmd.down_y;
-    const int committed = g_cmd.committed;
 
     if (g_cmd.aborted) {
         dt_command_reset();
@@ -717,17 +806,34 @@ static void dt_command_finish(CPU *c, const Wc3DirectTouchEvent *ev,
     /* The recognizer routes a MOVE that leaves the HUD over the field path,
      * so the command handler may never see it.  Recompute the movement from
      * the DOWN and UP points; otherwise a drag into the field is mistaken for
-     * a tap and the target click is never posted.  A deadline that already
-     * passed keeps the gesture on the long branch: moving after the timer
-     * expired is not a drag. */
+     * a tap and the target click is never posted.  A long press that already
+     * posted autocast returned above; a deadline that had nothing to toggle
+     * (no right entry) does not claim the contact, so a swipe that starts late
+     * still aims. */
     const int moved =
-        !g_cmd.locked &&
-        (committed ||
-         wc3_dt_command_moved(down_x, down_y, ev->x, ev->y,
-                              DT_CMD_TAP_SLOP));
+        g_cmd.committed ||
+        wc3_dt_command_moved(down_x, down_y, ev->x, ev->y, width, height,
+                             g_cmd.slop_px);
+    /* A movement the MOVE handler never saw still has to select the command:
+     * the confirmation below is meaningless on a command that was never
+     * clicked.  Post the select click here, exactly where the crossing would
+     * have posted it, before any target branch runs. */
+    if (moved && !g_cmd.committed) {
+        if (!dt_command_commit(width, height)) {
+            dt_trace("cmd-release-context", button, 0);
+            dt_command_reset();
+            return;
+        }
+    }
+    const int committed = g_cmd.committed;
+    /* The swipe is decided by the first movement sample, not by the release
+     * distance: a finger that swiped before the deadline keeps the gesture
+     * even when it is released near the button.  Such a release is a tap
+     * click (selecting the command), never an autocast toggle. */
+    const int swiped_before_deadline = dt_command_swipe_began();
     int tap_release = 0;
 
-    if (!committed && !g_cmd.locked &&
+    if (!committed && !swiped_before_deadline &&
         dt_command_held_ms(dt_command_event_ms(ev)) >=
             (uint64_t)wc3_direct_touch_long_press_ms()) {
         /* The pump tick normally posts the autocast click at the deadline.
@@ -745,10 +851,9 @@ static void dt_command_finish(CPU *c, const Wc3DirectTouchEvent *ev,
             dt_command_reset();
             return;
         }
-        /* No right entry: the deadline branch is a plain tap.  The deadline
-         * wins over the movement, so a finger that only travelled after the
-         * timer expired still releases as the tap (the click goes to the
-         * button centre, never to the release point). */
+        /* No right entry and the finger never crossed the 6 dp trigger: the
+         * deadline branch is a plain tap.  A finger that did move far enough
+         * was already committed above, so it aims instead. */
         tap_release = 1;
     }
 
@@ -937,6 +1042,7 @@ int dt_command_pointer(CPU *c, const Wc3DirectTouchEvent *ev,
         g_cmd.type = wc3_rd32g(data + DT_CMD_DATA_TYPE);
         g_cmd.down_x = ev->x;
         g_cmd.down_y = ev->y;
+        g_cmd.slop_px = dt_command_gesture_px();
         g_cmd.down_ms = dt_command_event_ms(ev);
         g_cmd.has_right = dt_command_entry(data, DT_CMD_ENTRY_RIGHT) >= 0;
 #if WC3_DEBUG && WC3_DEBUG_INPUT
@@ -951,24 +1057,39 @@ int dt_command_pointer(CPU *c, const Wc3DirectTouchEvent *ev,
     case WC3_DIRECT_TOUCH_POINTER_MOVE:
         if (!g_cmd.active) return 0;
         if (ev->pointer_id != g_cmd.pointer) return 1;
-        if (!g_cmd.committed && !g_cmd.long_fired && !g_cmd.locked &&
-            !g_cmd.aborted &&
+        if (dt_command_note_drag(ev, width, height)) {
+            dt_trace("cmd-drag-start",
+                     (uint32_t)dt_command_held_ms(dt_command_event_ms(ev)),
+                     (uint32_t)wc3_direct_touch_long_press_ms());
+        }
+        if (!g_cmd.committed && !g_cmd.long_fired && !g_cmd.aborted &&
             wc3_dt_command_moved(g_cmd.down_x, g_cmd.down_y, ev->x, ev->y,
-                                 DT_CMD_TAP_SLOP)) {
+                                 width, height, g_cmd.slop_px)) {
             /* One line per gesture: who wins the crossing, the finger or
              * the deadline.  dt_trace is compiled out in release. */
             dt_trace("cmd-cross",
                      (uint32_t)dt_command_held_ms(dt_command_event_ms(ev)),
                      (uint32_t)wc3_direct_touch_long_press_ms());
-            if (dt_command_held_ms(dt_command_event_ms(ev)) >=
-                (uint64_t)wc3_direct_touch_long_press_ms()) {
-                /* The timer expired while the finger moved: the deadline
-                 * wins and this gesture can never become a drag. */
-                (void)dt_command_try_autocast(width, height);
-            } else if (!dt_command_commit(width, height)) {
-                /* The card or the button under the press point changed.  The
-                 * rest of the contact is swallowed and posts nothing. */
-                g_cmd.aborted = 1;
+            if (dt_command_swipe_began()) {
+                /* The swipe started before the deadline: the finger owns the
+                 * gesture even though this sample arrived after it.  Select
+                 * the command (aim) instead of toggling autocast. */
+                if (!dt_command_commit(width, height)) {
+                    /* The card or the button under the press point changed.
+                     * The rest of the contact is swallowed and posts
+                     * nothing. */
+                    g_cmd.aborted = 1;
+                }
+            } else if (!dt_command_try_autocast(width, height)) {
+                /* No toggle was posted: the button has no right entry, so
+                 * the deadline did not claim the contact.  The movement is
+                 * the user's decision now; select the command and aim.  The
+                 * right-entry case posted the toggle and `long_fired` keeps
+                 * the drag from starting. */
+                if (!g_cmd.committed && !g_cmd.long_fired && !g_cmd.aborted &&
+                    !dt_command_commit(width, height)) {
+                    g_cmd.aborted = 1;
+                }
             }
         }
         /* Follow the finger with the native cursor.  After the commit this is

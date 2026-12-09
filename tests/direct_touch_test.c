@@ -2154,6 +2154,11 @@ static void test_configured_long_press_and_threshold(void)
     assert(g_event_count == 2);
     assert(g_events[1].kind == WC3_DIRECT_TOUCH_FIELD_SELECT_MOVE);
 
+    /* The radius is captured at DOWN: raising it under the finger must not
+     * turn this contact's 12 px move into a no-op.  The new value applies to
+     * the next contact, not to the one already in progress. */
+    wc3_direct_touch_set_drag_threshold_px(&dt, 100.0f);
+
     /* 12 px from the hold point starts the selection rectangle. */
     wc3_direct_touch_move(&dt, 80, 112.0f, 100.0f, 70);
     assert(g_event_count == 4);
@@ -2538,36 +2543,74 @@ static void test_beacon_release_resolution(void)
      * turn the drag into a button tap or cancel it. */
     assert(wc3_dt_beacon_release_from_points(0, 1, 0, 0,
                                              0.160f, 0.900f,
-                                             0.080f, 0.830f, 0.02f) ==
+                                             0.080f, 0.830f,
+                                             1000u, 1000u, 10.0f) ==
            WC3_DT_BEACON_MINIMAP);
     assert(wc3_dt_beacon_release_from_points(0, 0, 1, 0,
                                              0.160f, 0.900f,
-                                             0.250f, 0.900f, 0.02f) ==
+                                             0.250f, 0.900f,
+                                             1000u, 1000u, 10.0f) ==
            WC3_DT_BEACON_PORTRAIT);
     assert(wc3_dt_beacon_release_from_points(0, 0, 0, 1,
                                              0.160f, 0.900f,
-                                             0.500f, 0.400f, 0.02f) ==
+                                             0.500f, 0.400f,
+                                             1000u, 1000u, 10.0f) ==
            WC3_DT_BEACON_FIELD);
     assert(wc3_dt_beacon_release_from_points(1, 0, 0, 0,
                                              0.160f, 0.900f,
-                                             0.165f, 0.902f, 0.02f) ==
+                                             0.165f, 0.902f,
+                                             1000u, 1000u, 10.0f) ==
            WC3_DT_BEACON_ARM);
+}
+
+/* A surface-normalised radius is anisotropic: 0.02 on a 2400x1080 surface is
+ * 48 px across but 21.6 px down.  The pixel-radius form must trigger at the
+ * same distance on both axes, otherwise a vertical drag becomes shorter than
+ * a horizontal one. */
+static void test_pixel_slop_is_isotropic(void)
+{
+    const uint32_t w = 2400u;
+    const uint32_t h = 1080u;
+    const float slop = 20.0f;
+    const float below = 15.0f;
+    const float above = 25.0f;
+    /* Normalised points that map to the same pixel distance on each axis. */
+    assert(!wc3_dt_past_slop_px(0.5f, 0.5f, 0.5f + below / 2400.0f, 0.5f,
+                                w, h, slop));
+    assert(!wc3_dt_past_slop_px(0.5f, 0.5f, 0.5f, 0.5f + below / 1080.0f,
+                                w, h, slop));
+    assert(wc3_dt_past_slop_px(0.5f, 0.5f, 0.5f + above / 2400.0f, 0.5f,
+                               w, h, slop));
+    assert(wc3_dt_past_slop_px(0.5f, 0.5f, 0.5f, 0.5f + above / 1080.0f,
+                               w, h, slop));
 }
 
 static void test_command_release_resolution(void)
 {
-    /* A press posts nothing on DOWN: the timer and the moved distance decide
-     * between autocast, aim and tap.  The deadline wins over movement; a
-     * button without a right entry falls back to the tap. */
+    /* A press posts nothing on DOWN: the timer and the movement decide
+     * between autocast, aim and tap.  A swipe that began before the deadline
+     * always wins over the timer, even when the release lands after it; the
+     * deadline only claims a finger that was still.  A button without a right
+     * entry falls back to the tap when the finger did not swipe. */
     assert(wc3_dt_command_hold(0, 0, 120, 1) == WC3_DT_COMMAND_HOLD_TAP);
     assert(wc3_dt_command_hold(0, 100, 120, 1) == WC3_DT_COMMAND_HOLD_TAP);
     assert(wc3_dt_command_hold(1, 100, 120, 1) == WC3_DT_COMMAND_HOLD_DRAG);
     assert(wc3_dt_command_hold(0, 120, 120, 1) == WC3_DT_COMMAND_HOLD_AUTOCAST);
-    assert(wc3_dt_command_hold(1, 120, 120, 1) == WC3_DT_COMMAND_HOLD_AUTOCAST);
+    assert(wc3_dt_command_hold(1, 120, 120, 1) == WC3_DT_COMMAND_HOLD_DRAG);
     assert(wc3_dt_command_hold(0, 500, 120, 1) == WC3_DT_COMMAND_HOLD_AUTOCAST);
     assert(wc3_dt_command_hold(0, 500, 120, 0) == WC3_DT_COMMAND_HOLD_TAP);
-    assert(wc3_dt_command_hold(1, 500, 120, 0) == WC3_DT_COMMAND_HOLD_TAP);
+    assert(wc3_dt_command_hold(1, 500, 120, 0) == WC3_DT_COMMAND_HOLD_DRAG);
     assert(wc3_dt_command_hold(1, 119, 120, 0) == WC3_DT_COMMAND_HOLD_DRAG);
+
+    /* The swipe is timed by the first movement sample, not by the release:
+     * only a sample strictly before down + timeout makes the contact a
+     * drag.  No movement, a sample at the deadline, and a sample after it are
+     * not swipes. */
+    assert(wc3_dt_command_drag_beat_deadline(0, 1000, 0, 120) == 0);
+    assert(wc3_dt_command_drag_beat_deadline(1, 1000, 1119, 120) == 1);
+    assert(wc3_dt_command_drag_beat_deadline(1, 1000, 1120, 120) == 0);
+    assert(wc3_dt_command_drag_beat_deadline(1, 1000, 1200, 120) == 0);
+    assert(wc3_dt_command_drag_beat_deadline(1, 0, 50, 120) == 0);
 
     /* The drag commit posted the selecting click.  Only a drag from a
      * targeted command that ends over the field confirms the target; a tap,
@@ -2842,13 +2885,45 @@ static void test_event_bumps_input_epoch(void)
 static void test_command_movement_slop(void)
 {
     /* The command handler can miss a MOVE that the recognizer routes over
-     * the field path, so the release recomputes movement from DOWN to UP. */
-    assert(wc3_dt_command_moved(0.5f, 0.5f, 0.5f, 0.5f, 0.02f) == 0);
-    assert(wc3_dt_command_moved(0.5f, 0.5f, 0.51f, 0.5f, 0.02f) == 0);
-    assert(wc3_dt_command_moved(0.5f, 0.5f, 0.51f, 0.51f, 0.02f) == 0);
-    assert(wc3_dt_command_moved(0.5f, 0.5f, 0.53f, 0.5f, 0.02f) == 1);
-    assert(wc3_dt_command_moved(0.5f, 0.5f, 0.5f, 0.53f, 0.02f) == 1);
-    assert(wc3_dt_command_moved(0.5f, 0.5f, 0.52f, 0.52f, 0.02f) == 1);
+     * the field path, so the release recomputes movement from DOWN to UP.
+     * The slop is a surface-pixel radius: 20 px on a 1000x1000 surface is
+     * 0.02 of either axis, and the per-axis scaling means a vertical drag
+     * gets the same physical threshold as a horizontal one. */
+    assert(wc3_dt_command_moved(0.5f, 0.5f, 0.5f, 0.5f, 1000, 1000,
+                                20.0f) == 0);
+    assert(wc3_dt_command_moved(0.5f, 0.5f, 0.51f, 0.5f, 1000, 1000,
+                                20.0f) == 0);
+    assert(wc3_dt_command_moved(0.5f, 0.5f, 0.51f, 0.51f, 1000, 1000,
+                                20.0f) == 0);
+    assert(wc3_dt_command_moved(0.5f, 0.5f, 0.53f, 0.5f, 1000, 1000,
+                                20.0f) == 1);
+    assert(wc3_dt_command_moved(0.5f, 0.5f, 0.5f, 0.53f, 1000, 1000,
+                                20.0f) == 1);
+    assert(wc3_dt_command_moved(0.5f, 0.5f, 0.52f, 0.52f, 1000, 1000,
+                                20.0f) == 1);
+    /* The same normalised delta on a 2400x1080 surface is 48 px sideways but
+     * only 21.6 px vertically; the pixel radius must not drift with the
+     * aspect ratio. */
+    assert(wc3_dt_command_moved(0.5f, 0.5f, 0.5042f, 0.5f, 2400, 1080,
+                                20.0f) == 0);
+    assert(wc3_dt_command_moved(0.5f, 0.5f, 0.5f, 0.5139f, 2400, 1080,
+                                20.0f) == 0);
+    assert(wc3_dt_command_moved(0.5f, 0.5f, 0.5f, 0.5240f, 2400, 1080,
+                                20.0f) == 1);
+    assert(wc3_dt_command_moved(0.5f, 0.5f, 0.5000f, 0.5108f, 2400, 1080,
+                                11.0f) == 1);
+
+    /* The command card authors its trigger in dp; the pure converter must
+     * scale by the live density (in thousandths), not by a fixed constant or
+     * a normalised fraction.  These are the densities of common buckets:
+     * mdpi, hdpi and a 420 dpi phone (2.625x). */
+    assert(wc3_dt_dp_to_px(6.0f, 1000) == 6.0f);
+    assert(wc3_dt_dp_to_px(6.0f, 1500) == 9.0f);
+    assert(wc3_dt_dp_to_px(6.0f, 2625) == 15.75f);
+    /* A missing density falls back to 1.0x instead of collapsing the trigger
+     * to zero pixels. */
+    assert(wc3_dt_dp_to_px(6.0f, 0) == 6.0f);
+    assert(wc3_dt_dp_to_px(6.0f, -2000) == 6.0f);
 }
 
 static void test_console_rect_scale(void)
@@ -3179,6 +3254,7 @@ int main(void)
     test_pointer_phases();
     test_portrait_gesture();
     test_beacon_release_resolution();
+    test_pixel_slop_is_isotropic();
     test_command_release_resolution();
     test_inventory_release_resolution();
     test_command_target_mode();
