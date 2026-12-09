@@ -15,16 +15,16 @@
  *     a portrait tap; a stale queued TAP is still resolved for compatibility.
  *     LONG_PRESS remains reserved for a queued event from an older build and
  *     no longer runs a semantic selection.
- *   - raw POINTER_DOWN/MOVE/UP/CANCEL: forwarded to the native Win32 mouse
- *     message path.  This is what makes minimap taps and drags, command-card
+ *   - raw POINTER_DOWN/MOVE/UP/CANCEL: NATIVE-routed contacts are forwarded
+ *     to the native Win32 mouse path, which is what makes command-card
  *     buttons, menus and targeting/placement work without the overlay touch
- *     engine.  A minimap-owned drag is clamped to the published minimap
- *     rectangle by the controls layer, and the executor keeps its own
- *     backstop: a DOWN inside the published rectangle stays minimap-owned
- *     until that pointer's UP/CANCEL, every phase is inset into the frame,
- *     and the release is forced even if another path already cleared the
- *     logical button bit.  Leaving the minimap therefore cannot latch the
- *     native camera drag.
+ *     engine.  A MINIMAP-routed contact is consumed here instead: the
+ *     executor clamps its DOWN/MOVE points to the published panel and applies
+ *     the native inverse-matrix camera action directly.  It posts no mouse
+ *     message and owns no button, so a second finger can keep selecting or
+ *     ordering.  A stale NATIVE press inside the published rectangle is
+ *     claimed only when no other native gesture or field selection owns the
+ *     world; its UP/CANCEL ends the follow.
  *   - FIELD_CAMERA_BEGIN/MOVE/END: the quick battlefield swipe.  The executor
  *     drives the native camera drag manager directly without a virtual mouse
  *     button.  Several fingers may own camera gestures at once; each keeps
@@ -132,10 +132,10 @@ int wc3_hle_direct_touch_portrait_rect(float *left, float *top,
                                        float *right, float *bottom);
 
 /* Lock-free snapshot of the visible minimap frame, same contract as the
- * portrait rectangle.  The controls layer claims a touch that starts inside
- * this rectangle and clamps its native pointer phases to it until release;
- * the guest-thread executor uses the same snapshot as a backstop so the
- * release stays inside the frame even when the controls route was NATIVE. */
+ * portrait rectangle.  The controls layer claims a touch over the larger
+ * input area below.  This visible frame is the backstop for a stale NATIVE
+ * press that would otherwise become a mouse drag; the cursor-free camera
+ * follow uses the input-area snapshot and posts no mouse message. */
 int wc3_hle_direct_touch_minimap_rect(float *left, float *top,
                                       float *right, float *bottom);
 
@@ -143,8 +143,8 @@ int wc3_hle_direct_touch_minimap_rect(float *left, float *top,
  * native frame's left/right/bottom edges but extends the top edge to the
  * console top, because the visible minimap panel reaches higher than the
  * frame the native mouse handler accepts.  The controls gate claims touches
- * in this rectangle; the guest service maps their coordinates back into the
- * native frame before posting mouse messages. */
+ * in this rectangle and the cursor-free camera follow clamps to it.
+ * Beacon placement maps its point into the visible child frame separately. */
 int wc3_hle_direct_touch_minimap_input_rect(float *left, float *top,
                                             float *right, float *bottom);
 

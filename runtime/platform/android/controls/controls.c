@@ -103,9 +103,9 @@ static bool g_button_down[8];
 #define DIRECT_OWNER_VENDOR 1
 #define DIRECT_OWNER_FIELD 2
 /* Raw pointer phases for native UI: command card, resource bar, menus,
- * targeting/placement.  The minimap has its own owner so its pointer can be
- * clamped to the minimap rectangle for the whole drag.  The portrait has its
- * own owner because it uses the portrait-follow events. */
+ * targeting/placement.  The minimap has its own owner so its point can be
+ * clamped to the minimap rectangle and drive the cursor-free camera follow.
+ * The portrait has its own owner because it uses the portrait-follow events. */
 #define DIRECT_OWNER_NATIVE 3
 /* A second pointer that arrived while a native gesture was active.  It is
  * swallowed instead of being handed to the overlay engine: the native HUD
@@ -115,9 +115,9 @@ static bool g_button_down[8];
 /* A gesture inside the visible portrait frame.  It starts the native camera
  * follow immediately and keeps it until the owning finger is released. */
 #define DIRECT_OWNER_PORTRAIT 5
-/* A gesture that started inside the visible minimap frame.  Its native
- * pointer phases stay clamped to the minimap until the finger is released,
- * even when the finger moves across the rest of the screen. */
+/* A gesture that started inside the visible minimap frame.  Its point is
+ * clamped to the minimap panel and applied by the cursor-free camera follow
+ * until the finger is released, even when it moves across the screen. */
 #define DIRECT_OWNER_MINIMAP 6
 
 typedef struct {
@@ -160,7 +160,80 @@ static int g_direct_touch_haptic_effect = 3;
  * still change it at runtime.  Keeping this outside Wc3DirectTouch lets a
  * resize reapply the same mode without losing an explicit choice. */
 static int g_camera_scroll_direct = -1;
+/* Display density (densityDpi / 160), set by the host from the live Android
+ * configuration before the first profile apply.  The guest-side command card
+ * authors its gesture trigger in dp and converts it with this value, so the
+ * physical distance never depends on the screen's pixel density.  The host
+ * fallback is 1.0x (mdpi), the same value the IPC module documents. */
+static float g_display_density = 1.0f;
+/* The field recognizer's authored tap-vs-drag radius.  A new profile carries
+ * dragThresholdDp; a legacy profile keeps its dragThreshold pixel value.  The
+ * converted radius is re-applied when the live density changes. */
+static float g_drag_threshold_dp;
+static float g_drag_threshold_px = 11.0f;
 static Wc3DirectTouch g_direct_touch;
+/* Whole-dp gesture thresholds from the profile.  The vendored engine still
+ * consumes pixels, so the controls boundary rounds dp * density to the
+ * nearest whole pixel.  A zero field keeps the legacy px value. */
+typedef struct {
+    int drag;
+    int gesture;
+    int gesture_fallback;
+    int double_tap;
+    int range_scroll;
+    int scroll;
+    int scroll_hold;
+    int cursor_accel;
+} Wc3OverlayDpThresholds;
+
+static Wc3OverlayDpThresholds g_overlay_dp;
+/* Last config installed in the engine; a live density change updates only
+ * the derived pixel thresholds and reinstalls it without a profile apply. */
+static TouchProcessorConfig g_overlay_config;
+static bool g_overlay_config_valid;
+
+static int wc3_dp_to_px_round(int dp, float density)
+{
+    if (dp <= 0) return 0;
+    const float px = (float)dp * density;
+    return (int)(px + 0.5f);
+}
+
+static void overlay_dp_apply(TouchProcessorConfig *config,
+                             const Wc3OverlayDpThresholds *dp,
+                             float density)
+{
+    if (dp->drag > 0)
+        config->drag_threshold_px = wc3_dp_to_px_round(dp->drag, density);
+    if (dp->gesture > 0)
+        config->gesture_threshold_px = wc3_dp_to_px_round(dp->gesture, density);
+    if (dp->gesture_fallback > 0)
+        config->gesture_threshold_px_fallback =
+            wc3_dp_to_px_round(dp->gesture_fallback, density);
+    if (dp->double_tap > 0)
+        config->double_tap_distance_px =
+            wc3_dp_to_px_round(dp->double_tap, density);
+    if (dp->range_scroll > 0)
+        config->range_scroll_threshold_px =
+            wc3_dp_to_px_round(dp->range_scroll, density);
+    if (dp->scroll > 0)
+        config->scroll_threshold_px = wc3_dp_to_px_round(dp->scroll, density);
+    if (dp->scroll_hold > 0)
+        config->scroll_hold_threshold_px =
+            wc3_dp_to_px_round(dp->scroll_hold, density);
+    if (dp->cursor_accel > 0)
+        config->cursor_acceleration_threshold =
+            wc3_dp_to_px_round(dp->cursor_accel, density);
+}
+
+static void overlay_dp_reapply(void)
+{
+    if (!g_initialized || !g_overlay_config_valid) return;
+    TouchProcessorConfig config = g_overlay_config;
+    overlay_dp_apply(&config, &g_overlay_dp, g_display_density);
+    touch_processor_update_config(&config);
+    g_overlay_config = config;
+}
 static DirectOwner g_direct_owners[DIRECT_OWNER_SLOTS];
 
 #if WC3_DEBUG && WC3_DEBUG_INPUT
@@ -275,6 +348,36 @@ void controls_set_show_dpad(bool show) {
 
 bool controls_show_dpad(void) {
     return g_show_dpad;
+}
+
+static float direct_touch_drag_threshold_px(void)
+{
+    if (g_drag_threshold_dp > 0.0f)
+        return g_drag_threshold_dp * g_display_density;
+    return g_drag_threshold_px > 0.0f ? g_drag_threshold_px : 1.0f;
+}
+
+static void direct_touch_apply_drag_threshold(void)
+{
+    if (!g_initialized) return;
+    wc3_direct_touch_set_drag_threshold_px(
+        &g_direct_touch, direct_touch_drag_threshold_px());
+}
+
+void controls_set_display_density(float density) {
+    /* A dp threshold is a physical size; density converts it to surface
+     * pixels.  Reject impossible values instead of letting one bad read
+     * collapse the gesture to a few pixels (or make it unreachable). */
+    if (!(density >= 0.5f && density <= 8.0f)) density = 1.0f;
+    g_display_density = density;
+    /* Publish immediately: a configuration change can arrive without a
+     * surface resize, and the next gesture must convert with the new
+     * density instead of waiting for the next profile apply.  Active
+     * contacts keep the radius captured at their own DOWN. */
+    wc3_direct_touch_set_density_milli(
+        (int)(g_display_density * 1000.0f + 0.5f));
+    direct_touch_apply_drag_threshold();
+    overlay_dp_reapply();
 }
 
 /* A move delivered by the engine, but not yet followed by an LMB press. */
@@ -730,6 +833,15 @@ static int controls_apply_profile(const ProfileData *profile, int width,
                               : 16;
 
     profile_to_config(profile, width, height, 1.0f, config);
+    g_overlay_dp.drag = profile->drag_threshold_dp;
+    g_overlay_dp.gesture = profile->gesture_threshold_dp;
+    g_overlay_dp.gesture_fallback = profile->gesture_threshold_fallback_dp;
+    g_overlay_dp.double_tap = profile->double_tap_distance_dp;
+    g_overlay_dp.range_scroll = profile->range_scroll_threshold_dp;
+    g_overlay_dp.scroll = profile->gesture_settings.scroll_threshold_dp;
+    g_overlay_dp.scroll_hold = profile->scroll_hold_threshold_dp;
+    g_overlay_dp.cursor_accel = profile->cursor_accel_threshold_dp;
+    overlay_dp_apply(config, &g_overlay_dp, g_display_density);
     config->direct_gesture_mode =
         wc3_overlay_mode_is_simple(mode) || !g_double_tap_enabled;
     config->xform_scale_x = xform_x > 0.0f ? xform_x : 1.0f;
@@ -757,6 +869,13 @@ static int controls_apply_profile(const ProfileData *profile, int width,
         }
         if (g_show_dpad || type != PROFILE_ELEM_DPAD) visible_count++;
     }
+
+    /* Snapshot the complete config only after every field is final and the
+     * element list has been validated.  A later density-only reapply rebuilds
+     * from this snapshot, so saving it earlier would revert mode/transform
+     * fields to their defaults or install a rejected profile. */
+    g_overlay_config = *config;
+    g_overlay_config_valid = true;
 
     /* touch_processor_set_elements() treats count 0 as "leave the current
      * elements alone", so an empty variant is installed through init(): it
@@ -933,7 +1052,8 @@ static void direct_owner_remove(int pointer_id) {
 
 /* A native HUD gesture and any extra pointers swallowed while it was active
  * form one unit: a new gesture must not start until every one of them is up.
- * A minimap drag is a native gesture too. */
+ * A minimap drag is an exclusive HUD gesture too; its second FIELD pointer
+ * is still allowed by the battlefield exception below. */
 static int direct_owner_native_gesture(void) {
     for (int i = 0; i < DIRECT_OWNER_SLOTS; i++) {
         if (g_direct_owners[i].owner == DIRECT_OWNER_NATIVE ||
@@ -1252,29 +1372,40 @@ static int camera_scroll_direct_mode(void) {
 
 static void direct_touch_configure(int width, int height,
                                    const ProfileData *profile) {
-    /* The battlefield gestures mirror the authored legacy profile: one drag
-     * threshold (11 px) decides tap vs. camera drag and hold vs. selection
-     * drag, the long-press timer is the profile's configured value (the
-     * authored default is 120 ms), and the hold plays gestureLongPressHaptic.
-     * A missing profile (host-only tests) keeps the same defaults. */
-    float drag_threshold = 11.0f;
+    /* The battlefield gestures mirror the authored profile: the tap-vs-drag
+     * radius is dragThresholdDp (8 dp in the authored profile), converted
+     * with the live display density; a legacy profile that only has
+     * dragThreshold keeps its pixel value.  The long-press timer is the
+     * configured value (the authored default is 120 ms), and the hold plays
+     * gestureLongPressHaptic.  A missing profile (host-only tests) uses the
+     * same 8 dp default. */
     int long_press_ms = WC3_DT_LONG_PRESS_DEFAULT_MS;
     int haptic_effect = 3;
+    g_drag_threshold_dp = 0.0f;
+    g_drag_threshold_px = 11.0f;
     if (profile) {
-        if (profile->drag_threshold_px > 0)
-            drag_threshold = (float)profile->drag_threshold_px;
+        if (profile->drag_threshold_dp > 0)
+            g_drag_threshold_dp = (float)profile->drag_threshold_dp;
+        else if (profile->drag_threshold_px > 0)
+            g_drag_threshold_px = (float)profile->drag_threshold_px;
         if (profile->gesture_settings.long_press_timeout_ms > 0)
             long_press_ms = profile->gesture_settings.long_press_timeout_ms;
         haptic_effect = profile->gesture_long_press_haptic;
+    } else {
+        g_drag_threshold_dp = 8.0f;
     }
+    const float drag_threshold = direct_touch_drag_threshold_px();
     g_direct_touch_haptic_effect = haptic_effect;
-    WC3_CTRL_LOG("dt configure size=%dx%d drag=%.1f long_press_ms=%d "
-                 "haptic=%d",
-                 width, height, drag_threshold, long_press_ms, haptic_effect);
+    WC3_CTRL_LOG("dt configure size=%dx%d drag=%.1f (dp=%.1f density=%.2f) "
+                 "long_press_ms=%d haptic=%d",
+                 width, height, drag_threshold, g_drag_threshold_dp,
+                 g_display_density, long_press_ms, haptic_effect);
     /* Publish the same deadline to the guest-side command-card gesture: a
      * long tap on a command button toggles autocast at the configured timer,
      * not at a private constant.  The value lives in the shared IPC module so
-     * neither layer depends on the other's headers. */
+     * neither layer depends on the other's headers.  The density for the
+     * card's dp trigger is published by controls_set_display_density(), the
+     * live configuration owner, so a config change does not need a resize. */
     wc3_direct_touch_set_long_press_ms(long_press_ms);
     wc3_direct_touch_init(&g_direct_touch, (float)width, (float)height,
                           drag_threshold, long_press_ms,
@@ -1541,11 +1672,11 @@ static uint64_t engine_tick_from_ms(uint64_t time_ms) {
 }
 
 /*
- * Keep a minimap-owned pointer inside the published minimap rectangle.  The
- * native minimap handler only receives mouse moves while the cursor is over
- * the minimap frame, so a finger that leaves the rectangle would otherwise
- * stop dragging.  Clamping keeps the drag alive and drives the camera to the
- * edge; the pointer remains owned by the minimap until it is released.
+ * Keep a minimap-owned point inside the published minimap rectangle.  The
+ * cursor-free camera follow maps the whole panel to the map; clamping keeps
+ * an upward drag reaching the north edge instead of stopping at the child
+ * frame.  The finger remains owned by the minimap until it is released, and
+ * no mouse move is posted.
  */
 static void direct_touch_clamp_minimap(float *x, float *y,
                                        const DirectOwner *owner) {
@@ -1559,8 +1690,8 @@ static void direct_touch_clamp_minimap(float *x, float *y,
                                      g_direct_touch_minimap_gate_user) ||
         !(right > left) || !(bottom > top)) {
         /* The frame disappeared while the drag was active (UI transition).
-         * Keep the last in-rect position so the native handler still sees a
-         * coherent release instead of a jump. */
+         * Keep the last in-rect position so the cursor-free follow applies a
+         * coherent final point instead of a jump. */
         *x = owner->last_x;
         *y = owner->last_y;
         return;
@@ -1807,10 +1938,9 @@ void controls_cancel_all(void) {
     if (!g_initialized) return;
 
     g_direct_touch_gate_route = WC3_DIRECT_TOUCH_ROUTE_LEGACY;
-    /* Release a native mouse button before the pointer table disappears.
-     * The guest-side service turns this into WM_LBUTTONUP; without it a
-     * cancelled minimap drag or command-card press could leave the button
-     * logically held. */
+    /* Cancel HUD ownership before the pointer table disappears: a native
+     * command-card press is released, and a minimap contact drops its
+     * cursor-free follow state. */
     direct_touch_native_cancel();
     wc3_direct_touch_reset(&g_direct_touch);
     direct_owners_clear();

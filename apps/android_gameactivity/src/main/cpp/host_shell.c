@@ -8,6 +8,7 @@
  * missing stage instead of pretending to run the game.
  */
 #include <android/asset_manager.h>
+#include <android/configuration.h>
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
@@ -2499,12 +2500,30 @@ static void apply_initial_game_state_mode(void)
     }
 }
 
+/*
+ * The live display density (densityDpi / 160).  GameActivity keeps app->config
+ * in sync with the activity configuration, including a user density override,
+ * so this is the same value Java's DisplayMetrics reports.  A dp gesture
+ * threshold must be converted with it: a fixed pixel count would fire at a
+ * different physical distance on every screen.
+ */
+static float host_display_density(void)
+{
+    const int dpi = (g_app && g_app->config)
+                        ? AConfiguration_getDensity(g_app->config)
+                        : 0;
+    return dpi > 0 ? (float)dpi / 160.0f : 1.0f;
+}
+
 static int overlay_input_start(int width, int height)
 {
     if (width <= 0 || height <= 0) return -1;
     /* The D-pad toggle changes the engine element list, so it must be known
      * before the first profile apply and before a resize reapplies it. */
     controls_set_show_dpad(g_show_dpad != 0);
+    /* The command-card gesture trigger is authored in dp; publish the live
+     * density before the profile configure step converts it to pixels. */
+    controls_set_display_density(host_display_density());
     if (atomic_load_explicit(&g_input_ready, memory_order_acquire)) {
         if (width == g_input_width && height == g_input_height) return 0;
         overlay_input_stop();
@@ -2856,6 +2875,16 @@ static void on_app_cmd(struct android_app *app, int32_t cmd)
             LOGI("window resized %ux%u", width, height);
             ime_pan_update(app->activity);
         }
+        break;
+    case APP_CMD_CONFIG_CHANGED:
+        /* Density is part of the configuration, and the manifest handles
+         * the change without recreating the activity.  Republish it so a
+         * mid-session display-size/density change moves the 6 dp gesture
+         * trigger with the screen instead of leaving a stale value. */
+        controls_set_display_density(host_display_density());
+#if WC3_DEBUG && WC3_DEBUG_INPUT
+        LOGI("configuration density %.2f", (double)host_display_density());
+#endif
         break;
     case APP_CMD_DESTROY: {
         ANativeWindow *window;

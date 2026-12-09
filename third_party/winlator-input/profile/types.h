@@ -186,6 +186,9 @@ typedef struct {
     // Scroll bindings [slot][direction]
     ProfileBind scroll_bindings[PROFILE_SCROLL_SLOT_COUNT][PROFILE_SCROLL_DIR_COUNT];
     int scroll_threshold_px;
+    // Integer dp equivalent of scroll_threshold_px at the 2.625x reference
+    // density, rounded to the nearest whole dp.  0 keeps the legacy px value.
+    int scroll_threshold_dp;
     bool scroll_hold_v[PROFILE_SCROLL_SLOT_COUNT];
     bool scroll_hold_h[PROFILE_SCROLL_SLOT_COUNT];
 } ProfileGestureSettings;
@@ -227,6 +230,9 @@ typedef struct {
     int range_scroll_threshold_px;    // range_button.c RANGE_SCROLL_THRESHOLD 10 (pixels)
     int gesture_threshold_px_fallback; // button.c GESTURE_THRESHOLD_FALLBACK 20 (pixels)
     int cursor_accel_threshold;       // was init.c DEFAULT_CURSOR_ACCEL_THRESHOLD 6
+    // Whole-dp equivalent of cursor_accel_threshold, converted with the live
+    // display density at the controls boundary.  0 keeps the legacy px value.
+    int cursor_accel_threshold_dp;
     float cursor_accel_factor;        // was init.c DEFAULT_CURSOR_ACCEL_FACTOR 1.25f
     int timer_interval_ms;            // 0 = use global default; ms per tick
     int button_long_press_haptic;
@@ -235,9 +241,21 @@ typedef struct {
     int scroll_bind_haptic;
     int scroll_hold_haptic;
     int scroll_hold_threshold_px;
+    // Whole-dp equivalents of the px thresholds below, converted with the
+    // live display density at the controls boundary.  0 keeps the legacy px
+    // value.  Values are integers: no decimal dp constants in the profile.
+    int scroll_hold_threshold_dp;
     int drag_threshold_px;
+    // Preferred tap-vs-drag radius for the direct field recognizer.  0 keeps
+    // the legacy drag_threshold_px pixels; >0 is converted with the live
+    // display density.  The overlay engine still consumes drag_threshold_px.
+    int drag_threshold_dp;
     int double_tap_distance_px;
+    int double_tap_distance_dp;
     int gesture_threshold_px;
+    int gesture_threshold_dp;
+    int gesture_threshold_fallback_dp;
+    int range_scroll_threshold_dp;
     float stroke_width;
     int fill_alpha_inactive;
     float corner_radius;

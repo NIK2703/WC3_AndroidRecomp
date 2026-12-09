@@ -85,9 +85,11 @@ static inline float wc3_dt_pick_axis(float client_px, float scale)
  * is still starting; then direct touch cannot claim the pointer yet.
  * Otherwise the native UI is up: a battlefield touch is semantic only when
  * CSelectMode is the active input mode and no targeting mode is active.
- * Everything else -- native HUD, menu, targeting/placement -- is forwarded
- * as raw pointer phases to the native mouse path.  It is never handed to the
- * overlay engine.
+ * Everything else -- native HUD, menu, targeting/placement -- starts as
+ * NATIVE and is forwarded as raw pointer phases to the native mouse path.  It
+ * is never handed to the overlay engine.  The controls layer may override a
+ * touch inside the minimap input area to MINIMAP; the guest then consumes the
+ * raw phases as the cursor-free camera follow instead of posting a mouse.
  */
 static inline Wc3DirectTouchRoute wc3_dt_route(int ui_ready,
                                                int select_active,
@@ -243,14 +245,37 @@ static inline int wc3_dt_field_drag_keep(Wc3DirectTouchRoute route,
     return drag_active || route == WC3_DIRECT_TOUCH_ROUTE_FIELD;
 }
 
-/* True when (x,y) is farther from (from_x,from_y) than the slop radius. */
-static inline int wc3_dt_past_slop(float from_x, float from_y,
-                                   float x, float y, float slop)
+/* Tap/drag radius in surface pixels.  Event coordinates are normalised by
+ * the surface, so a radius in normalised units is not a physical distance: on
+ * a 2400x1080 surface 0.02 is 48 px sideways but only 21.6 px vertically.
+ * Both axes must be scaled back before the distance is compared. */
+static inline int wc3_dt_past_slop_px(float from_x, float from_y,
+                                      float x, float y,
+                                      uint32_t width, uint32_t height,
+                                      float slop_px)
 {
-    const float dx = x - from_x;
-    const float dy = y - from_y;
-    return dx * dx + dy * dy > slop * slop;
+    const float dx = (x - from_x) * (float)width;
+    const float dy = (y - from_y) * (float)height;
+    return dx * dx + dy * dy > slop_px * slop_px;
 }
+
+/* Convert a dp gesture threshold to surface pixels with a display density
+ * given in thousandths (densityDpi / 160 * 1000, the shared IPC value).  A dp
+ * threshold is a physical size: hard-coding its pixel equivalent would make
+ * the same gesture fire at a different distance on every screen. */
+static inline float wc3_dt_dp_to_px(float dp, int density_milli)
+{
+    const int milli =
+        density_milli > 0 ? density_milli : WC3_DT_DENSITY_DEFAULT_MILLI;
+    return dp * (float)milli / 1000.0f;
+}
+
+/* Tap-vs-drag radius for the battlefield tap defer and the minimap signal
+ * button.  8 dp is the Android touch-slop standard: the finger may jitter
+ * while tapping without turning the contact into a camera drag.  The command
+ * card uses a tighter 6 dp because its swipe must enter target aiming as soon
+ * as it is intentional. */
+#define WC3_DT_FIELD_GESTURE_DP 8
 
 /* Half-open rectangle test in surface-normalised coordinates.  Published HUD
  * snapshots are half-open, matching the native frame hit test. */
@@ -427,14 +452,18 @@ static inline Wc3DtBeaconRelease wc3_dt_beacon_release(int inside_button,
  * press.  The raw MOVE phases can be deferred behind the input barrier or
  * coalesced away, so a hold on the signal button that ends over the minimap
  * or the world must still be classified as a drag.  Recomputing movement from
- * the two endpoints is the same rule the command-card release uses.
+ * the two endpoints is the same rule the command-card release uses.  The
+ * radius is in surface pixels, not a fraction of the screen: a normalised
+ * radius is anisotropic and turns a vertical drag into a much shorter one.
  */
 static inline Wc3DtBeaconRelease wc3_dt_beacon_release_from_points(
     int inside_button, int inside_minimap, int inside_portrait,
     int inside_field,
-    float down_x, float down_y, float up_x, float up_y, float slop)
+    float down_x, float down_y, float up_x, float up_y,
+    uint32_t width, uint32_t height, float slop_px)
 {
-    const int moved = wc3_dt_past_slop(down_x, down_y, up_x, up_y, slop);
+    const int moved = wc3_dt_past_slop_px(down_x, down_y, up_x, up_y,
+                                          width, height, slop_px);
     return wc3_dt_beacon_release(inside_button, inside_minimap,
                                  inside_portrait, inside_field, moved);
 }
@@ -443,28 +472,54 @@ static inline Wc3DtBeaconRelease wc3_dt_beacon_release_from_points(
  * Command-card movement threshold.  The recognizer routes a MOVE that leaves
  * the HUD over the field path, so the command handler may not see every MOVE
  * of a drag.  Recompute movement from the DOWN and UP points; otherwise a
- * drag into the field looks like a tap and the target click is lost.
+ * drag into the field looks like a tap and the target click is lost.  The
+ * radius is in surface pixels, not a fraction of the screen: a normalised
+ * radius is anisotropic and turns a vertical drag into a much shorter one.
  */
 static inline int wc3_dt_command_moved(float down_x, float down_y,
                                        float up_x, float up_y,
-                                       float slop)
+                                       uint32_t width, uint32_t height,
+                                       float slop_px)
 {
-    return wc3_dt_past_slop(down_x, down_y, up_x, up_y, slop);
+    return wc3_dt_past_slop_px(down_x, down_y, up_x, up_y, width, height,
+                               slop_px);
+}
+
+/*
+ * Command-card swipe intent.  The deadline must not turn a contact into a
+ * long press when the finger was already dragging: the user's swipe started
+ * before the timer expired and enters target selection.  `drag_ms` is the
+ * event stamp of the first sample past the dp gesture trigger; zero means no
+ * movement was seen.  Only a stamp strictly before the deadline counts, so a
+ * finger that starts moving after a recognised long press does not revoke it.
+ */
+static inline int wc3_dt_command_drag_beat_deadline(int have_drag,
+                                                    uint64_t down_ms,
+                                                    uint64_t drag_ms,
+                                                    uint64_t long_ms)
+{
+    if (!have_drag || !down_ms || !long_ms) return 0;
+    if (drag_ms < down_ms) return 0;
+    return drag_ms - down_ms < long_ms;
 }
 
 /*
  * Command-card hold branch.  A press on a command button posts nothing on
  * DOWN; the gesture is decided by the timer and the movement:
  *
- *   - the long-press deadline passed first: autocast (the native right click)
- *     when the button has a right entry, otherwise a plain tap on release;
- *   - the finger crossed the tap slop before the deadline: drag/aim, i.e. the
- *     native left click that selects the command is posted at the crossing and
- *     the release confirms the aimed target;
+ *   - the finger was already swiping before the deadline: drag/aim.  The
+ *     native left click that selects the command is posted at the deadline at
+ *     the latest, and the release confirms the aimed target;
+ *   - otherwise the long-press deadline passed first with a right entry to
+ *     toggle: autocast (the native right click).  The deadline claims the
+ *     contact only when it actually posts that toggle;
+ *   - a button without a right entry is never claimed by the deadline, so a
+ *     swipe that starts later still selects and aims;
  *   - neither: a tap, i.e. one native left click on the button on release.
  *
- * The deadline wins over the movement: a finger that only starts moving after
- * the timer expired never turns the gesture into a drag.
+ * The deadline wins only over a finger that was still and only when it has a
+ * toggle to post: once a drag has begun, or when there is nothing to toggle,
+ * the timer never decides the gesture.
  */
 typedef enum {
     WC3_DT_COMMAND_HOLD_TAP = 0,
@@ -472,21 +527,22 @@ typedef enum {
     WC3_DT_COMMAND_HOLD_DRAG
 } Wc3DtCommandHold;
 
-static inline Wc3DtCommandHold wc3_dt_command_hold(int moved,
+static inline Wc3DtCommandHold wc3_dt_command_hold(int drag_before_deadline,
                                                    uint64_t held_ms,
                                                    uint64_t long_ms,
                                                    int has_right)
 {
+    if (drag_before_deadline) return WC3_DT_COMMAND_HOLD_DRAG;
     if (held_ms >= long_ms) {
         return has_right ? WC3_DT_COMMAND_HOLD_AUTOCAST
                          : WC3_DT_COMMAND_HOLD_TAP;
     }
-    return moved ? WC3_DT_COMMAND_HOLD_DRAG : WC3_DT_COMMAND_HOLD_TAP;
+    return WC3_DT_COMMAND_HOLD_TAP;
 }
 
 /*
- * Command-card release.  The drag commit (the crossing of the tap slop) posts
- * the left click that selects the command and, for a targeted/area command,
+ * Command-card release.  The drag commit (the crossing of the dp gesture
+ * trigger) posts the left click that selects the command and, for a targeted/area command,
  * enters the game's target mode; the drag only moves the cursor afterwards.
  * `targeted` is the live target mode at release.  The release confirms the
  * target only when the drag ended over the field.  A tap, an unarmed command,
@@ -696,10 +752,12 @@ static inline int wc3_dt_event_bumps_input_epoch(uint32_t kind)
 /*
  * The visible minimap panel reaches the console top edge, while the native
  * map frame that receives mouse moves only covers its lower part.  A touch
- * must be claimed over the whole panel, then mapped into the smaller native
- * frame before it is posted as a mouse message.  The command card publishes
- * that console top edge on the same surface-normalised axis; use it instead
- * of a hardcoded fraction so the gate tracks UI layout changes.
+ * must be claimed over the whole panel.  The camera follow clamps to this
+ * container and applies the native inverse matrix; beacon placement maps its
+ * point into the smaller child frame before issuing its native action.  The
+ * command card publishes that console top edge on the same surface-normalised
+ * axis; use it instead of a hardcoded fraction so the gate tracks UI layout
+ * changes.
  */
 static inline int wc3_dt_minimap_input_rect(float map_left, float map_top,
                                             float map_right, float map_bottom,
@@ -792,12 +850,13 @@ static inline int wc3_dt_minimap_ddc_local_point(float nx, float ny,
 }
 
 /*
- * Clamp a native minimap drag point to the full visible panel.  The panel is
- * the container frame at CGameUI+0x41C; its +0xB4 child only covers the
- * lower map image.  The native camera handler maps the whole container to
- * the map, so a drag must keep its finger coordinate in the container space
- * instead of being compressed into the child frame.  This helper only
- * clamps; the caller applies the one-pixel Win32 RECT inset.
+ * Clamp a minimap camera point to the full visible panel.  The panel is the
+ * container frame at CGameUI+0x41C; its +0xB4 child only covers the lower map
+ * image.  The native camera handler maps the whole container to the map, so
+ * the follow must keep its finger coordinate in the container space instead
+ * of being compressed into the child frame.  This helper only clamps; the
+ * caller applies the one-pixel Win32 RECT inset when it uses the visible
+ * frame as a fallback.
  */
 static inline void wc3_dt_minimap_pointer_point(float x, float y,
                                                 float left, float top,

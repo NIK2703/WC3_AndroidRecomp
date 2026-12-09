@@ -73,6 +73,9 @@ typedef struct {
     int pointer_id;
     float down_x;
     float down_y;
+    /* Tap-vs-drag radius captured at DOWN.  A display-density change while
+     * the finger is down must not move the threshold under the contact. */
+    float drag_threshold_px;
     float last_x;
     float last_y;
     /* Point where the long-press deadline was recognized.  A post-deadline
@@ -165,15 +168,21 @@ typedef struct {
 } Wc3DirectTouch;
 
 /*
- * Configure a recognizer instance.  drag_threshold_px is the legacy
- * dragThreshold (11 px in the authored profile); it decides tap versus
- * camera drag and hold versus selection drag.  long_press_ms is the
- * profile's gesture longPressTimeout (120 ms in the authored profile).  A
+ * Configure a recognizer instance.  drag_threshold_px is the tap-vs-drag
+ * radius in surface pixels; the controls layer converts the authored 8 dp
+ * with the live display density and falls back to the legacy 11 px value for
+ * profiles that predate dragThresholdDp.  long_press_ms is the profile's
+ * gesture longPressTimeout (120 ms in the authored profile).  A
  * long_press_ms <= 0 arms the hold on the next tick.
  */
 void wc3_direct_touch_init(Wc3DirectTouch *dt, float width, float height,
                            float drag_threshold_px, int long_press_ms,
                            Wc3DirectTouchSink sink, void *user);
+
+/* Change the tap-vs-drag radius for the next contact, in surface pixels.
+ * Active contacts keep the radius captured at their DOWN, so a display
+ * density change cannot move the threshold under the finger. */
+void wc3_direct_touch_set_drag_threshold_px(Wc3DirectTouch *dt, float px);
 
 void wc3_direct_touch_set_sink(Wc3DirectTouch *dt, Wc3DirectTouchSink sink,
                                void *user);
@@ -291,10 +300,11 @@ int wc3_direct_touch_pointer_at(const Wc3DirectTouch *dt, int index,
  * this instead of the semantic recognizer: the guest-side service posts the
  * same Win32 mouse messages a real mouse produces, so command-card clicks,
  * menus and targeting/placement keep their native behaviour.  A minimap drag
- * uses this path too, but the controls adapter clamps its phases to the
- * published minimap rectangle so leaving the minimap does not end the drag.
- * The portrait does not use this path; it has its own FOLLOW_START/
- * HOLD_RELEASE events.  x,y are surface pixels, like the recognizer input.
+ * uses the MINIMAP route and a cursor-free camera follow; the controls
+ * adapter clamps its point to the published minimap rectangle so leaving the
+ * minimap does not end the drag.  The portrait does not use this path; it
+ * has its own FOLLOW_START/HOLD_RELEASE events.  x,y are surface pixels,
+ * like the recognizer input.
  */
 void wc3_direct_touch_emit_pointer(Wc3DirectTouch *dt,
                                    Wc3DirectTouchKind kind, int pointer_id,

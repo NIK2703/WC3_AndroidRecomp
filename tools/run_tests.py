@@ -3409,6 +3409,32 @@ def test_profile_simple() -> int:
     return run([str(exe)])
 
 
+def test_profile_dp() -> int:
+    """T0: the authored profile parses whole-dp gesture thresholds."""
+    cc = gcc()
+    if not cc:
+        print("profile_dp: unavailable (no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    vendor = ROOT / "third_party" / "winlator-input"
+    profile = (ROOT / "apps" / "android_gameactivity" / "app" / "src"
+               / "main" / "assets" / "Warcraft 3.icp")
+    exe = BUILD / "profile_dp_test.exe"
+    rc = run([
+        cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
+        "-Wno-unused-function",
+        "-I" + str(vendor),
+        str(ROOT / "tests" / "profile_dp_test.c"),
+        str(vendor / "profile" / "loader.c"),
+        str(vendor / "profile" / "json.c"),
+        str(vendor / "profile" / "bind.c"),
+        "-lm", "-o", str(exe),
+    ])
+    if rc != 0:
+        return rc
+    return run([str(exe), str(profile)])
+
+
 def test_mailbox_set() -> int:
     """P0-8: four concurrent producers, one consumer, zero loss, FIFO."""
     cc = gcc()
@@ -3717,11 +3743,12 @@ def test_direct_touch() -> int:
 
 
 def test_direct_touch_minimap() -> int:
-    """T0: native minimap contact lifetime and the recycled-id reset.
+    """T0: cursor-free minimap camera follow and the recycled-id reset.
 
-    The unit is compiled alone with recording stubs for the core's native
-    gateway and the published panel/frame rects, so the rule that a drag can
-    never outlive its contact (and that a refused press is swallowed) is
+    The unit is compiled alone with a guest word map and recording stubs for
+    the native camera setter, the pick-event conversion and the published
+    panel/frame rects, so the rules that the follow never posts a mouse button,
+    uses the native inverse matrix, and can never outlive its contact are
     executable without a guest image or a device.
     """
     cc = gcc()
@@ -3731,9 +3758,13 @@ def test_direct_touch_minimap() -> int:
     BUILD.mkdir(parents=True, exist_ok=True)
     test_src = (ROOT / "tests" / "direct_touch_minimap_test.c").read_text(
         encoding="utf-8", errors="replace")
-    for token in ("test_lost_release_recycled_id(", "test_refused_press_is_swallowed(",
-                  "test_pause_ends_drag(", "dt_minimap_native_pause(",
-                  "dt_native_abort("):
+    for token in ("test_routed_drag_is_cursor_free(",
+                  "test_lost_release_recycled_id(",
+                  "test_second_pointer_independent(",
+                  "test_pause_ends_follow(",
+                  "test_degenerate_matrix_drops_update(",
+                  "dt_minimap_camera_apply(", "DT_FN_CAMERA_SET",
+                  "dt_minimap_native_pause("):
         if token not in test_src:
             print(f"direct_touch_minimap: test lost {token}", file=sys.stderr)
             return 1
@@ -3837,9 +3868,9 @@ def test_direct_touch_command() -> int:
 
     The unit is compiled alone with a guest word map and recording stubs, so
     the branch order (nothing on DOWN, one tap click on release, one autocast
-    right click at the configured deadline, one commit click at the slop and
-    one confirm click on a field release) is executable without a guest image
-    or a device.
+    right click at the configured deadline, one commit click past the 6 dp
+    trigger and one confirm click on a field release) is executable without a
+    guest image or a device.
     """
     cc = gcc()
     if not cc:
@@ -3850,8 +3881,12 @@ def test_direct_touch_command() -> int:
         encoding="utf-8", errors="replace")
     for token in ("test_tap_posts_on_release(",
                   "test_long_press_toggles_autocast(",
-                  "test_long_without_right_entry_taps_after_move(",
+                  "test_late_swipe_without_right_entry_aims(",
+                  "test_late_release_without_move_commits(",
                   "test_swipe_before_deadline_survives_slow_pump(",
+                  "test_gesture_trigger_is_six_dp(",
+                  "test_density_change_mid_gesture_keeps_threshold(",
+                  "test_slow_crossing_before_deadline_commits(",
                   "test_move_after_deadline_is_not_drag(",
                   "test_drag_commits_once_and_confirms(",
                   "test_drag_release_on_hud_cancels(",
@@ -3859,7 +3894,8 @@ def test_direct_touch_command() -> int:
                   "test_second_finger_is_swallowed(",
                   "test_rebuilt_page_never_clicks(",
                   "dt_command_pointer(", "dt_command_gesture_tick(",
-                  "wc3_direct_touch_set_long_press_ms("):
+                  "wc3_direct_touch_set_long_press_ms(",
+                  "wc3_direct_touch_set_density_milli("):
         if token not in test_src:
             print(f"direct_touch_command: test lost {token}",
                   file=sys.stderr)
@@ -6043,6 +6079,7 @@ TESTS = {
     "state_hooks": test_state_hooks,
     "overlay_mode": test_overlay_mode,
     "profile_simple": test_profile_simple,
+    "profile_dp": test_profile_dp,
     "mailbox_set": test_mailbox_set,
     "hle_time": test_hle_time,
     "hle_process": test_hle_process,

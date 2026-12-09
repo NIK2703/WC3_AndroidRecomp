@@ -97,7 +97,7 @@ static void test_camera_scroll_targets(
 {
     const Wc3CameraScrollTarget target = wc3_dt_camera_scroll_targets(
         baseline_aoa, baseline_rotate, deg_per_raw, total_dx_px,
-        total_dy_px);
+        total_dy_px, 1000);
     if (aoa_raw) *aoa_raw = target.aoa_raw;
     if (rotate_raw) *rotate_raw = target.rotate_raw;
     if (aoa_clamped) *aoa_clamped = target.aoa_clamped != 0;
@@ -134,16 +134,16 @@ static void test_camera_scroll_math(void)
         &aoa, &rotate, &clamped);
     expect_near_float("radian baseline aoa", aoa * deg_per_rad, 304.0f,
                       0.01f);
-    /* Current tuning is 0.15 deg/px on both axes (the plan's 0.12 baseline
-     * was raised after device feel testing). */
-    expect_near_float("radian rotate", rotate * deg_per_rad, 240.0f, 0.01f);
+    /* Integer camera scale: 2/5 deg per dp at 1.0x density (0.4 deg/dp).
+     * The old 0.15 deg/px tuning is recovered at the 2.625x reference. */
+    expect_near_float("radian rotate", rotate * deg_per_rad, 130.0f, 0.01f);
     assert(!clamped);
 
     /* Crossing 0/360 keeps the equivalent angle in the native range. */
     test_camera_scroll_targets(
         baseline_aoa_rad, 350.0f / deg_per_rad, deg_per_rad,
         200.0f, 0.0f, &aoa, &rotate, &clamped);
-    expect_near_float("rotate seam", rotate * deg_per_rad, 20.0f, 0.01f);
+    expect_near_float("rotate seam", rotate * deg_per_rad, 70.0f, 0.01f);
 
     /* A pure axis changes only its own target. */
     test_camera_scroll_targets(
@@ -151,7 +151,7 @@ static void test_camera_scroll_math(void)
         0.0f, -100.0f, &aoa, &rotate, &clamped);
     expect_near_float("vertical keeps rotate", rotate * deg_per_rad, 90.0f,
                       0.01f);
-    expect_near_float("vertical aoa", aoa * deg_per_rad, 319.0f, 0.01f);
+    expect_near_float("vertical aoa", aoa * deg_per_rad, 335.0f, 0.01f);
     test_camera_scroll_targets(
         baseline_aoa_rad, 90.0f / deg_per_rad, deg_per_rad,
         100.0f, 0.0f, &aoa, &rotate, &clamped);

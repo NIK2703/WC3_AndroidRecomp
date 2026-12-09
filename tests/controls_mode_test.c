@@ -821,9 +821,9 @@ int main(int argc, char **argv)
     assert(direct_has_route(WC3_DIRECT_TOUCH_HOLD_RELEASE,
                             WC3_DIRECT_TOUCH_ROUTE_PORTRAIT));
 
-    /* Minimap: the finger that starts on the minimap keeps the drag until it
-     * is released.  Moves outside the rectangle are clamped to its edge so
-     * the native minimap handler still receives the drag. */
+    /* Minimap: the finger that starts on the minimap keeps the follow until
+     * it is released.  Moves outside the rectangle are clamped to its edge so
+     * the guest camera action keeps moving and never posts a native mouse. */
     actions_clear();
     direct_clear();
     assert(controls_touch(WC3_TOUCH_DOWN, 0, 850.0f, 800.0f, 6600) == 0);

@@ -22,9 +22,13 @@ void profile_data_init(ProfileData* profile) {
     profile->button_gesture_haptic = 5;
     profile->gesture_long_press_haptic = 3;
     profile->scroll_hold_threshold_px = 100;
+    profile->scroll_hold_threshold_dp = 0;
     profile->drag_threshold_px = 10;
+    profile->drag_threshold_dp = 0;
     profile->double_tap_distance_px = 50;
+    profile->double_tap_distance_dp = 0;
     profile->gesture_threshold_px = 20;
+    profile->gesture_threshold_dp = 0;
     profile->stroke_width = 0.15f;
     profile->fill_alpha_inactive = 50;
     profile->corner_radius = 0.8f;
@@ -43,8 +47,11 @@ void profile_data_init(ProfileData* profile) {
     profile->idle_interval_ms = 100;           // was idle_interval_ms
     profile->default_auto_repeat_interval_ms = 96; // 6 ticks @16ms timer
     profile->range_scroll_threshold_px = 10;   // was RANGE_SCROLL_THRESHOLD
+    profile->range_scroll_threshold_dp = 0;    // 0 keeps the legacy px value
     profile->gesture_threshold_px_fallback = 20; // was GESTURE_THRESHOLD_FALLBACK
+    profile->gesture_threshold_fallback_dp = 0;  // 0 keeps the legacy px value
     profile->cursor_accel_threshold = 6;       // was DEFAULT_CURSOR_ACCEL_THRESHOLD
+    profile->cursor_accel_threshold_dp = 0;    // 0 keeps the legacy px value
     profile->cursor_accel_factor = 1.25f;      // was DEFAULT_CURSOR_ACCEL_FACTOR
     profile->timer_interval_ms = 0;            // 0 = use global default
 
@@ -115,6 +122,7 @@ void profile_gesture_settings_init(ProfileGestureSettings* gs) {
     gs->double_tap_timeout_ms = 150;
     gs->long_press_timeout_ms = 200;
     gs->scroll_threshold_px = 50;
+    gs->scroll_threshold_dp = 0;   // 0 keeps the legacy px value
 
     for (int i = 0; i < PROFILE_GESTURE_COUNT; i++) {
         profile_bind_package_init(&gs->gesture_actions[i]);
@@ -686,6 +694,9 @@ static void parse_gesture_settings(TpJsonValue* gs_obj, ProfileGestureSettings* 
     gs->scroll_threshold_px = clamp_int(
         tp_json_get_int_def(gs_obj, "scrollThreshold", gs->scroll_threshold_px),
         SCROLL_THRESH_MIN, SCROLL_THRESH_MAX);
+    gs->scroll_threshold_dp = clamp_int(
+        tp_json_get_int_def(gs_obj, "scrollThresholdDp", gs->scroll_threshold_dp),
+        0, 1000);
 
     // --- Scroll hold arrays ---
     TpJsonValue* hold_v = tp_json_obj_get(gs_obj, "scrollHoldV");
@@ -803,18 +814,30 @@ int profile_load_from_string(const char* json_str, ProfileData* out_profile) {
     out_profile->scroll_hold_threshold_px = clamp_int(
         tp_json_get_int_def(root, "scrollHoldThreshold", out_profile->scroll_hold_threshold_px),
         SCROLL_HOLD_THRESH_MIN, SCROLL_HOLD_THRESH_MAX);
+    out_profile->scroll_hold_threshold_dp = clamp_int(
+        tp_json_get_int_def(root, "scrollHoldThresholdDp", out_profile->scroll_hold_threshold_dp),
+        0, 1000);
 
     out_profile->drag_threshold_px = clamp_int(
         tp_json_get_int_def(root, "dragThreshold", out_profile->drag_threshold_px),
         DRAG_THRESH_MIN, DRAG_THRESH_MAX);
+    out_profile->drag_threshold_dp = clamp_int(
+        tp_json_get_int_def(root, "dragThresholdDp", out_profile->drag_threshold_dp),
+        0, 100);
 
     out_profile->double_tap_distance_px = clamp_int(
         tp_json_get_int_def(root, "doubleTapDistance", out_profile->double_tap_distance_px),
         DOUBLE_TAP_DIST_MIN, DOUBLE_TAP_DIST_MAX);
+    out_profile->double_tap_distance_dp = clamp_int(
+        tp_json_get_int_def(root, "doubleTapDistanceDp", out_profile->double_tap_distance_dp),
+        0, 1000);
 
     out_profile->gesture_threshold_px = clamp_int(
         tp_json_get_int_def(root, "gestureThreshold", out_profile->gesture_threshold_px),
         GESTURE_THRESH_MIN, GESTURE_THRESH_MAX);
+    out_profile->gesture_threshold_dp = clamp_int(
+        tp_json_get_int_def(root, "gestureThresholdDp", out_profile->gesture_threshold_dp),
+        0, 1000);
 
     // Phantom delays promoted to profile-driven sources.
     out_profile->inter_bind_min_gap_ms = tp_json_get_int_def(root, "interBindMinGap", out_profile->inter_bind_min_gap_ms);
@@ -835,10 +858,19 @@ int profile_load_from_string(const char* json_str, ProfileData* out_profile) {
     out_profile->range_scroll_threshold_px = clamp_int(
         tp_json_get_int_def(root, "rangeScrollThreshold", out_profile->range_scroll_threshold_px),
         1, 1000);
+    out_profile->range_scroll_threshold_dp = clamp_int(
+        tp_json_get_int_def(root, "rangeScrollThresholdDp", out_profile->range_scroll_threshold_dp),
+        0, 1000);
     out_profile->gesture_threshold_px_fallback = clamp_int(
         tp_json_get_int_def(root, "gestureThresholdFallback", out_profile->gesture_threshold_px_fallback),
         1, 1000);
+    out_profile->gesture_threshold_fallback_dp = clamp_int(
+        tp_json_get_int_def(root, "gestureThresholdFallbackDp", out_profile->gesture_threshold_fallback_dp),
+        0, 1000);
     out_profile->cursor_accel_threshold = tp_json_get_int_def(root, "cursorAccelThreshold", out_profile->cursor_accel_threshold);
+    out_profile->cursor_accel_threshold_dp = clamp_int(
+        tp_json_get_int_def(root, "cursorAccelThresholdDp", out_profile->cursor_accel_threshold_dp),
+        0, 1000);
     out_profile->cursor_accel_factor = (float)tp_json_get_num_def(root, "cursorAccelFactor", (double)out_profile->cursor_accel_factor);
     out_profile->timer_interval_ms = tp_json_get_int_def(root, "touchTickRate", 0);
 

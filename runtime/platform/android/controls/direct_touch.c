@@ -192,17 +192,17 @@ static float distance_sq(float ax, float ay, float bx, float by)
     return dx * dx + dy * dy;
 }
 
-static float drag_threshold_sq(const Wc3DirectTouch *dt)
+static float drag_threshold_sq(const Wc3DirectTouchPointer *pointer)
 {
-    const float threshold = dt->drag_threshold_px > 0.0f
-        ? dt->drag_threshold_px : 1.0f;
+    const float threshold = pointer->drag_threshold_px > 0.0f
+        ? pointer->drag_threshold_px : 1.0f;
     return threshold * threshold;
 }
 
-static int drag_exceeded(const Wc3DirectTouch *dt, float x, float y,
-                         float ox, float oy)
+static int drag_exceeded(const Wc3DirectTouchPointer *pointer, float x,
+                         float y, float ox, float oy)
 {
-    return distance_sq(x, y, ox, oy) > drag_threshold_sq(dt);
+    return distance_sq(x, y, ox, oy) > drag_threshold_sq(pointer);
 }
 
 /* The one place that turns the configured long-press timeout into an
@@ -448,7 +448,7 @@ static int camera_scroll_pointer_eligible(const Wc3DirectTouch *dt,
            pointer->camera_claim &&
            !pointer->long_fired &&
            now_ms < hold_deadline_ms(dt, pointer) &&
-           !drag_exceeded(dt, pointer->last_x, pointer->last_y,
+           !drag_exceeded(pointer, pointer->last_x, pointer->last_y,
                           pointer->down_x, pointer->down_y);
 }
 
@@ -792,6 +792,12 @@ void wc3_direct_touch_init(Wc3DirectTouch *dt, float width, float height,
     dt->camera_scroll_b = -1;
 }
 
+void wc3_direct_touch_set_drag_threshold_px(Wc3DirectTouch *dt, float px)
+{
+    if (!dt) return;
+    dt->drag_threshold_px = px > 0.0f ? px : 1.0f;
+}
+
 void wc3_direct_touch_set_haptic(Wc3DirectTouch *dt,
                                  Wc3DirectTouchHaptic haptic, void *user,
                                  int effect)
@@ -868,6 +874,7 @@ void wc3_direct_touch_down_route(Wc3DirectTouch *dt, int pointer_id,
     pointer->pointer_id = pointer_id;
     pointer->down_x = x;
     pointer->down_y = y;
+    pointer->drag_threshold_px = dt->drag_threshold_px;
     pointer->last_x = x;
     pointer->last_y = y;
     pointer->down_ms = now_ms;
@@ -929,7 +936,7 @@ static int select_drag_begin_if_needed(Wc3DirectTouch *dt,
                                        float x, float y, uint64_t now_ms)
 {
     if (!pointer->drag_started &&
-        drag_exceeded(dt, x, y, pointer->hold_x, pointer->hold_y)) {
+        drag_exceeded(pointer, x, y, pointer->hold_x, pointer->hold_y)) {
         pointer->drag_started = 1;
         emit_pointer_event(dt, WC3_DIRECT_TOUCH_FIELD_SELECT_DRAG_BEGIN,
                            pointer, pointer->hold_x, pointer->hold_y,
@@ -996,7 +1003,7 @@ void wc3_direct_touch_move(Wc3DirectTouch *dt, int pointer_id,
            pointer_id, x, y, dt_mode_name(pointer->mode),
            dt_role_name(pointer->role), pointer->camera_claim,
            distance_sq(x, y, pointer->down_x, pointer->down_y),
-           drag_threshold_sq(dt), pointer->drag_started,
+           drag_threshold_sq(pointer), pointer->drag_started,
            dt_route_name(pointer->route));
     switch (pointer->mode) {
     case WC3_DIRECT_TOUCH_FIELD_CAMERA:
@@ -1012,7 +1019,7 @@ void wc3_direct_touch_move(Wc3DirectTouch *dt, int pointer_id,
     default:
         if (pointer->role == WC3_DT_CONTACT_UNASSIGNED &&
             pointer->camera_claim &&
-            drag_exceeded(dt, x, y, pointer->down_x, pointer->down_y)) {
+            drag_exceeded(pointer, x, y, pointer->down_x, pointer->down_y)) {
             claim_camera(dt, pointer, x, y, now_ms);
         }
         /* An ACTION contact that moved before the long-press deadline is a
@@ -1075,7 +1082,7 @@ void wc3_direct_touch_up(Wc3DirectTouch *dt, int pointer_id,
     DT_LOG("up-state ptr=%d moved_sq=%.1f threshold_sq=%.1f held_long=%d "
            "drag=%d hold_sq=%.1f",
            pointer_id, distance_sq(x, y, pointer->down_x, pointer->down_y),
-           drag_threshold_sq(dt), held_long, pointer->drag_started,
+           drag_threshold_sq(pointer), held_long, pointer->drag_started,
            distance_sq(x, y, pointer->hold_x, pointer->hold_y));
     TOUCH_LOG("up ptr=%d px=%.1f,%.1f n=%.4f,%.4f route=%s mode=%s "
               "long_fired=%d moved_sq=%.1f threshold_sq=%.1f "
@@ -1086,7 +1093,7 @@ void wc3_direct_touch_up(Wc3DirectTouch *dt, int pointer_id,
               dt_route_name(pointer->route), dt_mode_name(pointer->mode),
               pointer->long_fired,
               distance_sq(x, y, pointer->down_x, pointer->down_y),
-              drag_threshold_sq(dt), held_long,
+              drag_threshold_sq(pointer), held_long,
               (unsigned long long)now_ms);
 
     switch (pointer->mode) {
@@ -1124,7 +1131,7 @@ void wc3_direct_touch_up(Wc3DirectTouch *dt, int pointer_id,
             arm_hold(dt, pointer, x, y, now_ms);
             emit_pointer_event(dt, WC3_DIRECT_TOUCH_FIELD_SELECT_END,
                                pointer, x, y, now_ms);
-        } else if (!drag_exceeded(dt, x, y, pointer->down_x,
+        } else if (!drag_exceeded(pointer, x, y, pointer->down_x,
                                   pointer->down_y)) {
             /* A flick can arrive as DOWN+UP with no MOVE: the release
              * point must still be inside the tap slop, otherwise the tap
