@@ -104,6 +104,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
     private lateinit var gridCycleSlider: SeekBar
     private lateinit var gridCycleValue: TextView
     private lateinit var presentModeSpinner: Spinner
+    private lateinit var aaModeSpinner: Spinner
     private lateinit var presentBuffersSpinner: Spinner
     private lateinit var directUploadSwitch: SwitchCompat
 
@@ -131,6 +132,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
     private var driverOptions: List<DriverOption> = emptyList()
     private var dxvkOptions: List<ValueOption> = emptyList()
     private var presentModeOptions: List<ValueOption> = emptyList()
+    private var aaModeOptions: List<ValueOption> = emptyList()
     private var presentBufferOptions: List<ValueOption> = emptyList()
     private var drivers: List<VulkanDriverStore.DriverInfo> = emptyList()
     private var binding = false
@@ -209,6 +211,20 @@ class LaunchSettingsActivity : AppCompatActivity() {
             ValueOption(
                 LaunchContract.PRESENT_MODE_IMMEDIATE,
                 getString(R.string.launch_present_mode_immediate)
+            )
+        )
+        aaModeOptions = listOf(
+            ValueOption(
+                LaunchContract.AA_MODE_OFF,
+                getString(R.string.launch_aa_mode_off)
+            ),
+            ValueOption(
+                LaunchContract.AA_MODE_FXAA,
+                getString(R.string.launch_aa_mode_fxaa)
+            ),
+            ValueOption(
+                LaunchContract.AA_MODE_SMAA,
+                getString(R.string.launch_aa_mode_smaa)
             )
         )
         presentBufferOptions = listOf(
@@ -306,6 +322,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
         gridCycleSlider = videoPage.findViewById(R.id.grid_cycle_slider)
         gridCycleValue = videoPage.findViewById(R.id.grid_cycle_value)
         presentModeSpinner = videoPage.findViewById(R.id.present_mode_spinner)
+        aaModeSpinner = videoPage.findViewById(R.id.aa_mode_spinner)
         presentBuffersSpinner = videoPage.findViewById(R.id.present_buffers_spinner)
         directUploadSwitch = videoPage.findViewById(R.id.direct_upload_switch)
         driverSpinner = videoPage.findViewById(R.id.driver_spinner)
@@ -380,6 +397,14 @@ class LaunchSettingsActivity : AppCompatActivity() {
             this,
             R.layout.item_resolution,
             presentModeOptions.map { it.label }
+        ).apply {
+            setDropDownViewResource(R.layout.item_resolution_dropdown)
+        }
+
+        aaModeSpinner.adapter = ArrayAdapter(
+            this,
+            R.layout.item_resolution,
+            aaModeOptions.map { it.label }
         ).apply {
             setDropDownViewResource(R.layout.item_resolution_dropdown)
         }
@@ -491,6 +516,13 @@ class LaunchSettingsActivity : AppCompatActivity() {
         }
         presentModeSpinner.setSelection(
             if (presentModeIndex >= 0) presentModeIndex else 0,
+            false
+        )
+        val aaModeIndex = aaModeOptions.indexOfFirst {
+            it.value == settings.aaMode
+        }
+        aaModeSpinner.setSelection(
+            if (aaModeIndex >= 0) aaModeIndex else 0,
             false
         )
         val presentBuffersIndex = presentBufferOptions.indexOfFirst {
@@ -690,6 +722,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
         wireGridDarkenSlider()
         wireGridCycleSlider()
         wireSettingsSpinner(presentModeSpinner)
+        wireSettingsSpinner(aaModeSpinner)
         wireSettingsSpinner(presentBuffersSpinner)
 
         resolutionSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -1587,6 +1620,9 @@ class LaunchSettingsActivity : AppCompatActivity() {
             presentMode = presentModeOptions.getOrNull(
                 presentModeSpinner.selectedItemPosition
             )?.value ?: LaunchContract.DEFAULT_PRESENT_MODE,
+            aaMode = aaModeOptions.getOrNull(
+                aaModeSpinner.selectedItemPosition
+            )?.value ?: LaunchContract.DEFAULT_AA_MODE,
             presentBuffers = presentBufferOptions.getOrNull(
                 presentBuffersSpinner.selectedItemPosition
             )?.value?.toIntOrNull()

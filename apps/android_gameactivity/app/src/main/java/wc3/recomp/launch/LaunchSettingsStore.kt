@@ -83,6 +83,9 @@ class LaunchSettingsStore(context: Context) {
              * must stay empty. */
             dxvkConfig = prefs.getString(KEY_DXVK_CONFIG, null)
                 ?: LaunchContract.DEFAULT_DXVK_CONFIG,
+            aaMode = prefs.getString(KEY_AA_MODE, null)
+                ?.takeIf { it in LaunchContract.AA_MODES }
+                ?: LaunchContract.DEFAULT_AA_MODE,
             /* A file that predates both gesture keys gets the adaptive
              * direct-touch scheme. */
             gestureMode = gestureMode,
@@ -207,6 +210,7 @@ class LaunchSettingsStore(context: Context) {
             .putString(KEY_DRIVER_ID, settings.driverId)
             .putString(KEY_DXVK_VERSION, settings.dxvkVersion)
             .putString(KEY_DXVK_CONFIG, settings.dxvkConfig)
+            .putString(KEY_AA_MODE, settings.aaMode)
             .putBoolean(
                 KEY_DOUBLE_TAP_GESTURES,
                 settings.gestureMode.doubleTapGestures
@@ -279,6 +283,7 @@ class LaunchSettingsStore(context: Context) {
         const val KEY_DRIVER_ID = "vulkan_driver_id"
         const val KEY_DXVK_VERSION = "dxvk_version"
         const val KEY_DXVK_CONFIG = "dxvk_config"
+        private const val KEY_AA_MODE = "aa_mode"
         const val KEY_DOUBLE_TAP_GESTURES = "double_tap_gestures"
         const val KEY_DIRECT_TOUCH_ENABLED = "direct_touch_enabled"
         const val KEY_DOUBLE_TAP_TIMEOUT_MS = "double_tap_timeout_ms"

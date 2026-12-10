@@ -26,6 +26,8 @@ data class LaunchSettings(
      * android_main; both 1.10.3 and 3.1.1 read that contract.  The default is
      * the 60 FPS cap; an explicitly empty string means "no DXVK overrides". */
     val dxvkConfig: String = LaunchContract.DEFAULT_DXVK_CONFIG,
+    /* Depth-gated AA mode: off (default, exact copy/blit), fxaa or smaa. */
+    val aaMode: String = LaunchContract.DEFAULT_AA_MODE,
     /* One of the three product schemes: adaptive semantic direct touch (the
      * product default), authored double tap, or single tap with no double-tap
      * wait.  The enum is the single discriminator; the bundle publishes the
@@ -158,6 +160,11 @@ data class LaunchSettings(
         putString(LaunchContract.KEY_DRIVER_ID, driverId)
         putString(LaunchContract.KEY_DXVK_VERSION, dxvkVersion)
         putString(LaunchContract.KEY_DXVK_CONFIG, dxvkConfig)
+        putString(
+            LaunchContract.KEY_AA_MODE,
+            if (aaMode in LaunchContract.AA_MODES) aaMode
+            else LaunchContract.DEFAULT_AA_MODE
+        )
         putBoolean(
             LaunchContract.KEY_DOUBLE_TAP_GESTURES,
             gestureMode.doubleTapGestures

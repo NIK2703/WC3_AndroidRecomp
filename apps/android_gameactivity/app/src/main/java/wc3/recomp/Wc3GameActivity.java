@@ -91,7 +91,7 @@ public class Wc3GameActivity extends GameActivity {
             int gridDarkenPercent, int gridCycleSeconds, String presentScale,
             String presentMode, int presentBuffers, String workerCpus,
             int mainCpu, boolean directUpload, boolean showDpad,
-            int panSpeedPercent);
+            int panSpeedPercent, int aaMode);
 
     private native void nativeSetOverlaySurface(Surface surface, int width,
                                                 int height);
@@ -341,6 +341,9 @@ public class Wc3GameActivity extends GameActivity {
         final String dxvkConfig = settings.getString(
                 LaunchContract.KEY_DXVK_CONFIG,
                 LaunchContract.DEFAULT_DXVK_CONFIG);
+        final int aaMode = LaunchContract.AA_MODES.indexOf(
+                settings.getString(LaunchContract.KEY_AA_MODE,
+                        LaunchContract.DEFAULT_AA_MODE));
         /* A negative preference is the "auto" OLED default; resolve it once
          * here so the native grid layer only sees a concrete interval. */
         final int gridCycleSeconds = DisplayCapabilities.gridCycleSeconds(
@@ -352,7 +355,7 @@ public class Wc3GameActivity extends GameActivity {
                 .getAbsolutePath();
         final String hookDir = driverId == null || driverId.isEmpty()
                 ? "" : wc3.recomp.launch.VulkanDriverStore.ensureHookDir(this);
-        final String dxvkConfigPath = writeDxvkConfig(dxvkConfig);
+        final String dxvkConfigPath = writeDxvkConfig(dxvkConfig, aaMode > 0);
         final boolean gridEnabled = settings.getBoolean(
                 LaunchContract.KEY_GRID_ENABLED,
                 LaunchContract.DEFAULT_GRID_ENABLED);
@@ -428,7 +431,8 @@ public class Wc3GameActivity extends GameActivity {
                         LaunchContract.DEFAULT_SHOW_DPAD),
                 settings.getInt(
                         LaunchContract.KEY_PAN_SPEED_PERCENT,
-                        LaunchContract.DEFAULT_PAN_SPEED_PERCENT));
+                        LaunchContract.DEFAULT_PAN_SPEED_PERCENT),
+                aaMode);
     }
 
     /**
@@ -441,14 +445,31 @@ public class Wc3GameActivity extends GameActivity {
      * DXVK from falling back to an unrelated {@code dxvk.conf} in the current
      * working directory.  The temporary file and rename keep a failed write
      * from leaving half a config for the loader.</p>
+     *
+     * <p>With in-frame 3D antialiasing the text gets one extra line,
+     * {@code dxvk.tilerMode = False}.  DXVK 3.1.1 and the low-latency build
+     * pick tiler mode from the physical device and, on tiling drivers, record
+     * every render pass into a secondary command buffer: the primary command
+     * stream then sees a single {@code vkCmdBeginRendering} after all 3D and
+     * 2D draws, so the depth-bearing 3D phase cannot be split from the UI
+     * phase.  Forcing the inline path restores the per-draw boundary the AA
+     * layer needs.  DXVK 1.10.3 has no tiler path and ignores the key; a user
+     * line with the same name is overridden only while AA is on, because the
+     * option is appended last and DXVK keeps the last assignment.</p>
      */
-    private String writeDxvkConfig(final String config) {
+    private String writeDxvkConfig(final String config, final boolean antialiasing) {
         final File target = new File(getFilesDir(), "dxvk.conf");
         final File temporary = new File(getFilesDir(), "dxvk.conf.tmp");
-        final String text = config == null ? "" : config;
+        final StringBuilder text = new StringBuilder(config == null ? "" : config);
+        if (antialiasing) {
+            if (text.length() > 0 && text.charAt(text.length() - 1) != '\n') {
+                text.append('\n');
+            }
+            text.append("dxvk.tilerMode = False\n");
+        }
 
         try (FileOutputStream out = new FileOutputStream(temporary)) {
-            out.write(text.getBytes(StandardCharsets.UTF_8));
+            out.write(text.toString().getBytes(StandardCharsets.UTF_8));
             out.flush();
             out.getFD().sync();
         } catch (IOException ignored) {

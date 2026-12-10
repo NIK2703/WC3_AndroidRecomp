@@ -57,6 +57,10 @@
     <string name="launch_grid_cycle_label">Grid cycle interval (OLED)</string>
     <string name="launch_grid_cycle_value">%1$d s</string>
     <string name="launch_grid_cycle_off">Off</string>
+    <string name="launch_aa_mode_label">Antialiasing (3D only)</string>
+    <string name="launch_aa_mode_off">Off (exact)</string>
+    <string name="launch_aa_mode_fxaa">FXAA (depth-gated)</string>
+    <string name="launch_aa_mode_smaa">SMAA (depth edges)</string>
     <string name="launch_present_mode_label">Present mode</string>
     <string name="launch_present_mode_fifo">FIFO</string>
     <string name="launch_present_mode_fifo_relaxed">FIFO relaxed</string>

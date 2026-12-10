@@ -33,6 +33,7 @@
  */
 #include "present_pass.h"
 
+#include "present_aa.h"
 #include "platform.h"
 #include "present_scale.h"
 #include "present_target.h"
@@ -1190,6 +1191,12 @@ VKAPI_ATTR VkResult VKAPI_CALL pp_vkQueuePresentKHR(VkQueue queue,
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     g_dev.beginCommandBuffer(cmd, &begin);
 
+    /* The 3D antialiasing runs in-frame, inside DXVK's own rendering scope,
+     * before the game draws its 2D UI.  By the time Present is called the
+     * guest image already holds the finished frame, so this pass only copies
+     * it to the screen. */
+    const VkImage srcImage = guestImage;
+
     /* DXVK leaves its swap chain image in the layout of its own blit render
      * pass; PRESENT_SRC_KHR is the layout an acquired WSI image is defined to
      * have, and on Android both map to the same memory, so this transition is
@@ -1200,18 +1207,20 @@ VKAPI_ATTR VkResult VKAPI_CALL pp_vkQueuePresentKHR(VkQueue queue,
      * putting the layout transition on TOP_OF_PIPE let it run before the guest
      * render was complete, which loses the UBWC/tile contents on Adreno and
      * makes the blit read black. */
-    const VkPipelineStageFlags guestWriteStages =
+    VkPipelineStageFlags guestWriteStages =
         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
         VK_PIPELINE_STAGE_TRANSFER_BIT;
-    VkImageMemoryBarrier toSrc =
-        image_barrier(guestImage, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                      VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                          VK_ACCESS_TRANSFER_WRITE_BIT,
-                      VK_ACCESS_TRANSFER_READ_BIT);
-    g_dev.cmdPipelineBarrier(cmd, guestWriteStages,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
-                             nullptr, 1, &toSrc);
+    {
+        VkImageMemoryBarrier toSrc =
+            image_barrier(guestImage, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                              VK_ACCESS_TRANSFER_WRITE_BIT,
+                          VK_ACCESS_TRANSFER_READ_BIT);
+        g_dev.cmdPipelineBarrier(cmd, guestWriteStages,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                                 0, nullptr, 1, &toSrc);
+    }
 
     /* The whole screen image is overwritten every frame, so its previous
      * contents do not need to be preserved and UNDEFINED is both the cheapest
@@ -1242,7 +1251,7 @@ VKAPI_ATTR VkResult VKAPI_CALL pp_vkQueuePresentKHR(VkQueue queue,
         region.dstOffsets[1].x = (int32_t)plan.target_w;
         region.dstOffsets[1].y = (int32_t)plan.target_h;
         region.dstOffsets[1].z = 1;
-        g_dev.cmdBlitImage(cmd, guestImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        g_dev.cmdBlitImage(cmd, srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            screenImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                            &region, VK_FILTER_NEAREST);
     } else {
@@ -1255,18 +1264,20 @@ VKAPI_ATTR VkResult VKAPI_CALL pp_vkQueuePresentKHR(VkQueue queue,
         region.extent.width = plan.src_w;
         region.extent.height = plan.src_h;
         region.extent.depth = 1;
-        g_dev.cmdCopyImage(cmd, guestImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        g_dev.cmdCopyImage(cmd, srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            screenImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                            &region);
     }
 
-    VkImageMemoryBarrier backGuest =
-        image_barrier(guestImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_READ_BIT,
-                      0);
-    g_dev.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr,
-                             0, nullptr, 1, &backGuest);
+    {
+        VkImageMemoryBarrier backGuest =
+            image_barrier(guestImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                          VK_ACCESS_TRANSFER_READ_BIT, 0);
+        g_dev.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &backGuest);
+    }
 
     VkImageMemoryBarrier backScreen =
         image_barrier(screenImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -1499,6 +1510,7 @@ pp_vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
         (info->imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0;
     VkSwapchainCreateInfoKHR create = *info;
     create.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    wc3_aa_adjust_swapchain_usage(&create);
 
     VkResult result = real(device, &create, alloc, swapchain);
     if (result != VK_SUCCESS && addedTransferSrc) {
@@ -1518,6 +1530,12 @@ pp_vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
     g_guestSwapchain = *swapchain;
     g_guestExtent = create.imageExtent;
     g_guestFormat = create.imageFormat;
+    /* AA builds its own pipelines lazily for the real internal backbuffer,
+     * whose format can differ from the WSI format, so only the device is
+     * stored here. */
+    if (device == g_device && g_realGdpa)
+        wc3_aa_set_device(g_device, g_realGdpa, g_guestExtent.width,
+                          g_guestExtent.height);
 
     uint32_t count = 0;
     g_guestImages.clear();
@@ -1530,6 +1548,13 @@ pp_vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
             g_guestImages.resize(count);
         }
     }
+    /* DXVK draws the 3D layer straight into these images.  They never pass
+     * through vkCreateImage, so the in-frame AA tracker has to learn them
+     * here; otherwise every flush is a silent no-op. */
+    if (!g_guestImages.empty())
+        wc3_aa_note_swapchain_images(g_guestImages.data(), count,
+                                     g_guestFormat, g_guestExtent.width,
+                                     g_guestExtent.height);
 
     /* The old guest images are gone.  Their semaphores may still be waited on
      * by a present that was queued before this swap-chain recreation, so park
@@ -1592,6 +1617,7 @@ pp_vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *alloc)
         if (g_dev.deviceWaitIdle) g_dev.deviceWaitIdle(device);
 
         destroy_screen();
+        wc3_aa_shutdown(device);
 
         if (g_pool && g_dev.destroyCommandPool)
             g_dev.destroyCommandPool(device, g_pool, nullptr);
@@ -1706,6 +1732,15 @@ bool activate_pass(bool checkProducer)
         return false;
     }
 
+    /* Depth-gated AA runs on the same device.  It needs the physical device's
+     * memory types to place its scratch images; failure only disables AA.
+     * The pipelines are built later, in pp_vkCreateSwapchainKHR, because the
+     * format of the guest swap chain is only known there. */
+    wc3_aa_set_memory_properties(
+        g_phys,
+        reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+            g_realGipa(g_instance, "vkGetPhysicalDeviceMemoryProperties")));
+
     if (!probe(g_phys, guestW, guestH, checkProducer)) {
         PP_LOG("activate: probe rejected");
         return false;
@@ -1778,6 +1813,12 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL pp_gdpa(VkDevice device,
     if (!g_realGdpa) return nullptr;
     const PFN_vkVoidFunction fn = g_realGdpa(device, name);
     if (!name || !fn) return fn;
+
+    /* Depth-gated AA installs its own entry-point wrappers (image views,
+     * framebuffers, render passes, begin-render-pass) before the present
+     * pass' own hooks. */
+    PFN_vkVoidFunction aa = wc3_aa_wrap_device_proc(name, fn);
+    if (aa != fn) return aa;
 
     if (std::strcmp(name, "vkQueuePresentKHR") == 0) {
         g_dev.queuePresent = reinterpret_cast<PFN_vkQueuePresentKHR>(fn);

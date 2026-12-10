@@ -1549,7 +1549,7 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
     jint grid_darken_percent, jint grid_cycle_seconds, jstring present_scale,
     jstring present_mode, jint present_buffers, jstring worker_cpus,
     jint main_cpu, jboolean direct_upload, jboolean show_dpad,
-    jint pan_speed_percent)
+    jint pan_speed_percent, jint aa_mode)
 {
     /* JNI has no type checking between two jstring parameters.  Keep this
      * order identical to Wc3GameActivity.nativeApplyLaunchSettings: id before
@@ -1560,8 +1560,9 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
      * the grid toggle, darken percent and cycle seconds, the presentation
      * scale string, the screen present mode string plus buffering count, the
      * comma-separated worker CPU list, the main-thread CPU, the direct-upload
-     * toggle, the D-pad visibility toggle, and the direct-touch pan speed
-     * percent last, or values are copied into the wrong slot. */
+     * toggle, the D-pad visibility toggle, the direct-touch pan speed
+     * percent, and the AA mode last, or values are copied into the wrong
+     * slot. */
     (void)clazz;
     /* Enable the logcat tee before the first GPU/present log of this process.
      * Those lines arrive before android_main opens the boot log, so the tee
@@ -1596,6 +1597,13 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
     /* Direct-touch one-finger pan speed, in percent of the native 1:1 drag.
      * Zero keeps a diagnostic launch's own value; the camera unit clamps
      * 100..400 and latches the value on the first camera gesture. */
+    /* In-frame antialiasing of the 3D layer.  Values are the indices of
+     * LaunchContract.AA_MODES: 0 off, 1 fxaa, 2 smaa. */
+    {
+        const char *mode = aa_mode == 1 ? "fxaa"
+                         : aa_mode == 2 ? "smaa" : "off";
+        setenv("WC3_AA_MODE", mode, 1);
+    }
     if (g_pan_speed_percent > 0) {
         int speed = g_pan_speed_percent;
         if (speed < 100) speed = 100;

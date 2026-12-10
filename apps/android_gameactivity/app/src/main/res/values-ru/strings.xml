@@ -47,6 +47,10 @@
     <string name="launch_grid_cycle_label">Период сдвига сетки (OLED)</string>
     <string name="launch_grid_cycle_value">%1$d с</string>
     <string name="launch_grid_cycle_off">Выкл.</string>
+    <string name="launch_aa_mode_label">Сглаживание (только 3D)</string>
+    <string name="launch_aa_mode_off">Выкл. (точно)</string>
+    <string name="launch_aa_mode_fxaa">FXAA (по глубине)</string>
+    <string name="launch_aa_mode_smaa">SMAA (рёбра по глубине)</string>
     <string name="launch_present_mode_label">Режим синхронизации</string>
     <string name="launch_present_mode_fifo">FIFO</string>
     <string name="launch_present_mode_fifo_relaxed">FIFO relaxed</string>

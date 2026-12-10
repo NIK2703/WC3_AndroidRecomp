@@ -20,6 +20,15 @@ object LaunchContract {
     const val KEY_DRIVER_ID = "vulkan_driver_id"
     const val KEY_DXVK_VERSION = "dxvk_version"
     const val KEY_DXVK_CONFIG = "dxvk_config"
+    /* Optional depth-gated AA in the present pass.  "off" keeps the exact
+     * copy/blit path; "fxaa" and "smaa" run the 3D-only shader passes. */
+    const val KEY_AA_MODE = "aa_mode"
+    const val AA_MODE_OFF = "off"
+    const val AA_MODE_FXAA = "fxaa"
+    const val AA_MODE_SMAA = "smaa"
+    @JvmField
+    val AA_MODES = listOf(AA_MODE_OFF, AA_MODE_FXAA, AA_MODE_SMAA)
+    const val DEFAULT_AA_MODE = AA_MODE_OFF
     const val KEY_DOUBLE_TAP_GESTURES = "double_tap_gestures"
     /* The adaptive variant and the product default.  False keeps the authored
      * overlay path; true also requires the native guest sink, otherwise the

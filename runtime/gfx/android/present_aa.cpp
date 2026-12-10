@@ -1,0 +1,2260 @@
+/*
+ * present_aa.cpp - in-frame FXAA/SMAA for the 3D layer.
+ *
+ * WC3 renders the 3D scene and then the 2D UI into the same guest backbuffer.
+ * The only moment a "3D layer" exists is when the depth-writing phase ends and
+ * the first overlay draw begins.
+ *
+ * The boundary is found in the command stream itself.  DXVK records D3D9
+ * calls asynchronously on its own command-stream thread, so a flag raised on
+ * the guest thread cannot be attached to the right draw.  Instead this module
+ * tracks the depth state that is actually in effect for each recorded draw:
+ *
+ *   - DXVK 1.10.3 (classic render passes) compiles ZENABLE / ZWRITEENABLE /
+ *     ZFUNC into VkPipelineDepthStencilStateCreateInfo and never emits a
+ *     dynamic depth setter.  The state is captured from
+ *     vkCreateGraphicsPipelines and followed through vkCmdBindPipeline.
+ *   - DXVK 3.1.1 (dynamic rendering) emits vkCmdSetDepth{Test,Write}Enable
+ *     and vkCmdSetDepthCompareOp.  Those setters are captured per command
+ *     buffer and take precedence when all three were seen.
+ *
+ * The overlay rule is the D3D9 one: depth test off, or depth write off with a
+ * compare op of ALWAYS.  The first such draw after at least one non-overlay
+ * draw in the guest backbuffer is the boundary; the flush then ends DXVK's
+ * rendering scope, copies the 3D colour out, runs FXAA or SMAA on it, copies
+ * the result back into the same backbuffer and re-begins the scope with LOAD.
+ * The overlay is recorded on top of the antialiased 3D image, so no 2D object
+ * is classified or masked out and the UI stays bit-exact.
+ *
+ * The AA target is the depth-bearing pass at the guest backbuffer extent.
+ * With present_scale=half the swap chain can be smaller than the backbuffer
+ * (1200x540 against 2400x1080), so the target extent is latched from the
+ * largest depth-bearing colour target instead of the WSI extent.  Presenter
+ * passes carry no depth attachment and are never selected.
+ *
+ * AA is off by default (WC3_AA_MODE=off).  Any failure at preparation or
+ * recording makes the flush a no-op, so the ordinary exact path stays active.
+ */
+#include "present_aa.h"
+
+#include "aa_shaders.h"
+#include "wc3_debug.h"
+
+#include <vulkan/vulkan.h>
+#include <android/log.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+#if WC3_DEBUG && WC3_DEBUG_GRAPHICS
+#define AA_LOG(...) \
+    __android_log_print(ANDROID_LOG_INFO, "wc3aa", __VA_ARGS__)
+#else
+#define AA_LOG(...) ((void)0)
+#endif
+
+namespace {
+
+/* ------------------------------------------------------------------ fns -- */
+
+struct Fns {
+    PFN_vkCreateImageView createImageView = nullptr;
+    PFN_vkDestroyImageView destroyImageView = nullptr;
+    PFN_vkCreateFramebuffer createFramebuffer = nullptr;
+    PFN_vkDestroyFramebuffer destroyFramebuffer = nullptr;
+    PFN_vkCreateRenderPass createRenderPass = nullptr;
+    PFN_vkDestroyRenderPass destroyRenderPass = nullptr;
+    PFN_vkCmdBeginRenderPass cmdBeginRenderPass = nullptr;
+    PFN_vkCmdBeginRenderingKHR cmdBeginRendering = nullptr;
+    PFN_vkCmdEndRenderingKHR cmdEndRendering = nullptr;
+
+    PFN_vkCreateImage createImage = nullptr;
+    PFN_vkDestroyImage destroyImage = nullptr;
+    PFN_vkGetImageMemoryRequirements getImageMemReq = nullptr;
+    PFN_vkGetImageSubresourceLayout getImageSubresLayout = nullptr;
+    PFN_vkAllocateMemory allocateMemory = nullptr;
+    PFN_vkFreeMemory freeMemory = nullptr;
+    PFN_vkBindImageMemory bindImageMemory = nullptr;
+    PFN_vkMapMemory mapMemory = nullptr;
+    PFN_vkUnmapMemory unmapMemory = nullptr;
+
+    PFN_vkCreateBuffer createBuffer = nullptr;
+    PFN_vkDestroyBuffer destroyBuffer = nullptr;
+    PFN_vkGetBufferMemoryRequirements getBufferMemReq = nullptr;
+    PFN_vkBindBufferMemory bindBufferMemory = nullptr;
+
+    PFN_vkCreateSampler createSampler = nullptr;
+    PFN_vkDestroySampler destroySampler = nullptr;
+    PFN_vkCreateDescriptorSetLayout createDescLayout = nullptr;
+    PFN_vkDestroyDescriptorSetLayout destroyDescLayout = nullptr;
+    PFN_vkCreateDescriptorPool createDescPool = nullptr;
+    PFN_vkDestroyDescriptorPool destroyDescPool = nullptr;
+    PFN_vkAllocateDescriptorSets allocDescSets = nullptr;
+    PFN_vkUpdateDescriptorSets updateDescSets = nullptr;
+
+    PFN_vkCreateShaderModule createShaderModule = nullptr;
+    PFN_vkDestroyShaderModule destroyShaderModule = nullptr;
+    PFN_vkCreatePipelineLayout createPipelineLayout = nullptr;
+    PFN_vkDestroyPipelineLayout destroyPipelineLayout = nullptr;
+    PFN_vkCreateGraphicsPipelines createPipelines = nullptr;
+    PFN_vkDestroyPipeline destroyPipeline = nullptr;
+
+    PFN_vkCmdPipelineBarrier cmdPipelineBarrier = nullptr;
+    PFN_vkCmdCopyImage cmdCopyImage = nullptr;
+    PFN_vkCmdEndRenderPass cmdEndRp = nullptr;
+    PFN_vkCmdBindPipeline cmdBindPipeline = nullptr;
+    PFN_vkCmdBindDescriptorSets cmdBindDescSets = nullptr;
+    PFN_vkCmdDraw cmdDraw = nullptr;
+    PFN_vkCmdDrawIndexed cmdDrawIndexed = nullptr;
+    PFN_vkCmdDrawIndirect cmdDrawIndirect = nullptr;
+    PFN_vkCmdDrawIndexedIndirect cmdDrawIndexedIndirect = nullptr;
+    PFN_vkCmdDrawIndirectCount cmdDrawIndirectCount = nullptr;
+    PFN_vkCmdDrawIndexedIndirectCount cmdDrawIndexedIndirectCount = nullptr;
+    /* DXVK merges consecutive D3D9 draws and emits them through the
+     * multi-draw extension.  A draw wrapper that only covers vkCmdDraw and
+     * vkCmdDrawIndexed would miss every merged batch, and the 3D/UI boundary
+     * would never be consumed on the render thread. */
+    PFN_vkCmdDrawMultiEXT cmdDrawMulti = nullptr;
+    PFN_vkCmdDrawMultiIndexedEXT cmdDrawMultiIndexed = nullptr;
+
+    /* DXVK uses dynamic depth state for pipelines that have a depth-stencil
+     * attachment.  The setters are what makes the 3D/UI transition visible in
+     * the command stream, independently of the guest thread. */
+    PFN_vkCmdSetDepthTestEnable cmdSetDepthTestEnable = nullptr;
+    PFN_vkCmdSetDepthWriteEnable cmdSetDepthWriteEnable = nullptr;
+    PFN_vkCmdSetDepthCompareOp cmdSetDepthCompareOp = nullptr;
+
+    /* A command buffer handle is recycled.  Beginning a recording resets the
+     * Vulkan dynamic state, so the per-buffer boundary tracking starts over
+     * there as well. */
+    PFN_vkBeginCommandBuffer beginCommandBuffer = nullptr;
+};
+
+Fns g_fn;
+
+/* ---------------------------------------------------------- discovery ---- */
+
+struct ViewInfo {
+    VkImage image = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImageAspectFlags aspects = 0;
+};
+
+struct ImageInfo {
+    VkExtent3D extent = { 0, 0, 1 };
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImageUsageFlags usage = 0;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    /* Swap-chain images are not created through vkCreateImage; they are
+     * registered from the present pass.  The flag lets a re-registration drop
+     * only its own stale handles and leave a real image of the same handle
+     * alone. */
+    bool swapchain = false;
+};
+
+struct FbInfo {
+    VkImageView color = VK_NULL_HANDLE;
+    VkImageView depth = VK_NULL_HANDLE;
+};
+
+struct RpInfo {
+    VkImageLayout colorFinal = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageLayout depthFinal = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkRenderPass resume = VK_NULL_HANDLE;
+};
+
+std::mutex g_mapMutex;
+std::unordered_map<VkImageView, ViewInfo> g_views;
+std::unordered_map<VkFramebuffer, FbInfo> g_fbs;
+std::unordered_map<VkRenderPass, RpInfo> g_rpInfo;
+std::unordered_map<VkImage, ImageInfo> g_imageInfo;
+
+enum Mode { AA_OFF = 0, AA_FXAA = 1, AA_SMAA = 2 };
+/* g_mode is the state actually in use; g_modeRequested is what the launch
+ * environment asked for.  The request is known before the swap chain exists,
+ * but the pipelines can only be built once the internal backbuffer format is
+ * known. */
+Mode g_mode = AA_OFF;
+Mode g_modeRequested = AA_OFF;
+bool g_modeLoaded = false;
+/* Hot-path flag: true once a non-off mode was requested.  Read without the
+ * map lock by every wrapped draw. */
+std::atomic<bool> g_aaWanted{false};
+/* Set when a Vulkan step rejected AA, so the lazy preparation is not retried
+ * every frame. */
+bool g_aaFailed = false;
+
+uint32_t g_memoryTypes[32] = {};
+PFN_vkGetPhysicalDeviceMemoryProperties g_getMemProps = nullptr;
+VkPhysicalDevice g_physical = VK_NULL_HANDLE;
+
+/* -------------------------------------------------------------- scope ---- */
+
+enum class ScopeKind { None, RenderPass, Dynamic };
+
+struct BoundDesc {
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    uint32_t firstSet = 0;
+    uint32_t setCount = 0;
+    VkDescriptorSet sets[4] = {};
+    uint32_t dynCount = 0;
+    uint32_t offsets[8] = {};
+};
+
+struct CmdState {
+    ScopeKind kind = ScopeKind::None;
+
+    /* dynamic rendering */
+    VkRenderingFlags flags = 0;
+    VkRect2D renderArea{};
+    uint32_t layerCount = 1;
+    uint32_t viewMask = 0;
+    std::vector<VkRenderingAttachmentInfo> colors;
+    VkRenderingAttachmentInfo depth{};
+    VkRenderingAttachmentInfo stencil{};
+    bool hasDepth = false;
+    bool hasStencil = false;
+
+    /* the 3D colour attachment that the AA pass reads and writes */
+    VkImage color = VK_NULL_HANDLE;
+    VkFormat colorFormat = VK_FORMAT_UNDEFINED;
+    VkImageLayout colorLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    uint32_t colorW = 0, colorH = 0;
+    /* True when this scope renders into the guest backbuffer rather than an
+     * offscreen target of a different extent. */
+    bool mainTarget = false;
+
+    /* depth attachment, only for the visibility barrier and resume */
+    VkImage depthImage = VK_NULL_HANDLE;
+    VkImageLayout depthLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    VkImageAspectFlags depthAspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+
+    /* render-pass variant */
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    VkImageLayout colorFinal = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    /* last DXVK bindings, restored after the AA draw */
+    VkPipeline pipe = VK_NULL_HANDLE;
+    BoundDesc desc;
+};
+
+std::unordered_map<VkCommandBuffer, CmdState> g_cmdStates;
+
+/* Per-command-buffer 3D/2D boundary state.  Kept apart from CmdState because
+ * Vulkan dynamic state and the "already flushed this frame" fact must survive
+ * a mid-frame end/begin of the rendering scope. */
+struct DrawTrack {
+    bool sawDepthPhase = false;
+    bool flushed = false;
+    uint32_t draws = 0;      /* draws seen inside this scope, for diagnostics */
+    uint32_t depthSeen = 0; /* bit 0 test, bit 1 write, bit 2 compare */
+    VkBool32 dtTest = VK_FALSE;
+    VkBool32 dtWrite = VK_FALSE;
+    VkCompareOp dtCompare = VK_COMPARE_OP_ALWAYS;
+};
+std::unordered_map<VkCommandBuffer, DrawTrack> g_tracks;
+
+/* Depth state baked into a graphics pipeline.  DXVK 1.10.3 (the archive this
+ * device selects) has no dynamic depth state: it compiles the D3D9 ZENABLE /
+ * ZWRITEENABLE / ZFUNC values into VkPipelineDepthStencilStateCreateInfo and
+ * never calls the dynamic setters.  The guest 3D/2D boundary therefore only
+ * exists in the pipeline create info, captured on the pipeline cache thread.
+ * VkPipeline is a dispatchable handle, so a per-command-buffer map of the
+ * last bound state is the only place the command-stream thread can read it. */
+struct PipeDepth {
+    bool known = false;
+    VkBool32 test = VK_FALSE;
+    VkBool32 write = VK_FALSE;
+    VkCompareOp cmp = VK_COMPARE_OP_ALWAYS;
+};
+std::unordered_map<VkPipeline, PipeDepth> g_pipeDepth;
+std::unordered_map<VkCommandBuffer, PipeDepth> g_boundPipe;
+
+/* Diagnostics: the boot screens are depth-bearing passes too, so a plain
+ * "first N" cap would hide the menu.  Sample the first frames densely, then
+ * one frame every few seconds. */
+unsigned g_framePasses = 0;
+unsigned g_drawLogCount = 0;
+
+/* Images of the guest swap chain, as returned by vkGetSwapchainImagesKHR.
+ * They are the render targets DXVK uses for the 3D layer, but they never pass
+ * through vkCreateImage, so the present pass registers them here. */
+std::vector<VkImage> g_scImages;
+
+/* ---------------------------------------------------------------- state --- */
+
+VkDevice g_device = VK_NULL_HANDLE;
+PFN_vkGetDeviceProcAddr g_gdpa = nullptr;
+VkFormat g_colorFormat = VK_FORMAT_UNDEFINED;
+uint32_t g_width = 0, g_height = 0;
+/* Extent of the guest swapchain.  The internal backbuffer DXVK renders into
+ * has the same extent; offscreen render targets (portraits, helper passes)
+ * do not, and must not become the AA target. */
+uint32_t g_targetW = 0, g_targetH = 0;
+
+struct Img {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+};
+
+struct Pass {
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    /* The SMAA edges shader discards non-edge fragments, so its target must
+     * be cleared first; LOAD_OP_DONT_CARE would leave undefined texels that
+     * the weights pass then reads as edges everywhere. */
+    bool clear = false;
+};
+
+struct Res {
+    bool ready = false;
+    Img color;        /* AA result, TRANSFER_SRC when idle */
+    Img srcColor;     /* copy of the 3D layer; AA never samples the live target */
+    Img edges;        /* SMAA edge texture */
+    Img blend;        /* SMAA blending weights */
+    Img area, search; /* SMAA reference textures, LINEAR/GENERAL */
+    VkSampler linear = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl[4] = {};
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkBuffer ubo = VK_NULL_HANDLE;
+    VkDeviceMemory uboMem = VK_NULL_HANDLE;
+    VkShaderModule vs = VK_NULL_HANDLE;
+    VkShaderModule fs[4] = {};
+    Pass fxaa, edgesPass, weightsPass, blendPass;
+} g_res;
+
+/* Shader uniform structs are:
+ *   FXAA    : { vec2 invRes; }                                 16 bytes
+ *   edges   : { vec2 invRes; }                                 16 bytes
+ *   weights : { vec2 invRes; vec2 viewport; vec4 subsample; }  32 bytes
+ *   blend   : { vec2 invRes; }                                 16 bytes
+ * They share one buffer at distinct 256-byte aligned offsets. */
+constexpr uint32_t kUboStride = 256;
+constexpr uint32_t kUboSlots = 4;
+constexpr uint32_t kUboSize = kUboStride * kUboSlots;
+
+enum UboSlot { UBO_FXAA = 0, UBO_EDGES = 1, UBO_WEIGHTS = 2, UBO_BLEND = 3 };
+
+/* Images are created with VK_IMAGE_LAYOUT_UNDEFINED; these flags gate the
+ * one-time transition to the layout the sampling code expects. */
+bool g_areaInit = false;
+bool g_searchInit = false;
+
+bool is_depth_format(VkFormat f)
+{
+    return f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_X8_D24_UNORM_PACK32 ||
+           f == VK_FORMAT_D32_SFLOAT || f == VK_FORMAT_D24_UNORM_S8_UINT ||
+           f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D16_UNORM_S8_UINT ||
+           f == VK_FORMAT_S8_UINT;
+}
+
+void aa_load_mode()
+{
+    if (g_modeLoaded) return;
+    const char *mode = getenv("WC3_AA_MODE");
+    g_modeRequested = mode && std::strcmp(mode, "fxaa") == 0 ? AA_FXAA
+                   : mode && std::strcmp(mode, "smaa") == 0 ? AA_SMAA : AA_OFF;
+    g_aaWanted.store(g_modeRequested != AA_OFF, std::memory_order_relaxed);
+    g_modeLoaded = true;
+    AA_LOG("mode env=%s requested=%d", mode ? mode : "(unset)",
+           (int)g_modeRequested);
+}
+
+/* --------------------------------------------------------------- helpers - */
+
+VkImageMemoryBarrier barrier(VkImage image, VkImageLayout from,
+                             VkImageLayout to, VkAccessFlags src,
+                             VkAccessFlags dst, VkImageAspectFlags aspect)
+{
+    VkImageMemoryBarrier b{};
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.oldLayout = from;
+    b.newLayout = to;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = image;
+    b.subresourceRange.aspectMask = aspect;
+    b.subresourceRange.levelCount = 1;
+    b.subresourceRange.layerCount = 1;
+    b.srcAccessMask = src;
+    b.dstAccessMask = dst;
+    return b;
+}
+
+bool make_image(VkFormat format, uint32_t w, uint32_t h,
+                VkImageUsageFlags usage, VkImageTiling tiling,
+                VkImageLayout layout, VkMemoryPropertyFlags props, Img *out)
+{
+    VkImageCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = format;
+    info.extent = { w, h, 1 };
+    info.mipLevels = 1;
+    info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = tiling;
+    info.usage = usage;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    /* Host-written reference textures (the SMAA area/search lookup tables)
+     * must keep their mapped contents across the first layout transition.
+     * Vulkan only guarantees that when the image starts PREINITIALIZED. */
+    info.initialLayout =
+        (tiling == VK_IMAGE_TILING_LINEAR &&
+         (props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+            ? VK_IMAGE_LAYOUT_PREINITIALIZED
+            : VK_IMAGE_LAYOUT_UNDEFINED;
+    (void)layout;
+    if (g_fn.createImage(g_device, &info, nullptr, &out->image) != VK_SUCCESS)
+        return false;
+
+    VkMemoryRequirements req{};
+    g_fn.getImageMemReq(g_device, out->image, &req);
+    VkMemoryAllocateInfo alloc{};
+    alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = 0;
+    for (uint32_t i = 0; i < 32; ++i) {
+        if ((req.memoryTypeBits & (1u << i)) &&
+            (g_memoryTypes[i] & props) == props) {
+            alloc.memoryTypeIndex = i;
+            break;
+        }
+    }
+    if (g_fn.allocateMemory(g_device, &alloc, nullptr, &out->memory) != VK_SUCCESS)
+        return false;
+    if (g_fn.bindImageMemory(g_device, out->image, out->memory, 0) != VK_SUCCESS)
+        return false;
+
+    VkImageViewCreateInfo vi{};
+    vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vi.image = out->image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = format;
+    vi.subresourceRange.aspectMask = is_depth_format(format)
+        ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    vi.subresourceRange.levelCount = 1;
+    vi.subresourceRange.layerCount = 1;
+    if (g_fn.createImageView(g_device, &vi, nullptr, &out->view) != VK_SUCCESS)
+        return false;
+    return true;
+}
+
+void write_linear_image(const uint8_t *src, uint32_t w, uint32_t h, Img *img)
+{
+    VkImageSubresource sub{};
+    sub.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    VkSubresourceLayout layout{};
+    g_fn.getImageSubresLayout(g_device, img->image, &sub, &layout);
+    uint8_t *dst = nullptr;
+    if (g_fn.mapMemory(g_device, img->memory, 0, VK_WHOLE_SIZE, 0,
+                       reinterpret_cast<void **>(&dst)) != VK_SUCCESS)
+        return;
+    for (uint32_t y = 0; y < h; ++y)
+        std::memcpy(dst + layout.offset + y * layout.rowPitch,
+                    src + (size_t)y * w * 4, (size_t)w * 4);
+    g_fn.unmapMemory(g_device, img->memory);
+}
+
+bool make_sampler(VkFilter filter, VkSampler *out)
+{
+    VkSamplerCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    info.magFilter = filter;
+    info.minFilter = filter;
+    info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    info.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
+    return g_fn.createSampler(g_device, &info, nullptr, out) == VK_SUCCESS;
+}
+
+VkShaderModule module(const uint32_t *spv, size_t bytes)
+{
+    VkShaderModuleCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    info.codeSize = bytes;
+    info.pCode = spv;
+    VkShaderModule m = VK_NULL_HANDLE;
+    if (g_fn.createShaderModule(g_device, &info, nullptr, &m) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    return m;
+}
+
+bool make_layout_ex(const VkDescriptorSetLayoutBinding *bindings,
+                    uint32_t count, VkDescriptorSetLayout *out)
+{
+    VkDescriptorSetLayoutCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    info.bindingCount = count;
+    info.pBindings = bindings;
+    return g_fn.createDescLayout(g_device, &info, nullptr, out) == VK_SUCCESS;
+}
+
+bool make_layout(uint32_t sampled, uint32_t uniform, VkDescriptorSetLayout *out)
+{
+    VkDescriptorSetLayoutBinding b[2]{};
+    b[0].binding = 0;
+    b[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    b[0].descriptorCount = sampled;
+    b[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    b[1].binding = 1;
+    b[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    b[1].descriptorCount = uniform;
+    b[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    return make_layout_ex(b, 2, out);
+}
+
+/* Bindings must match the shaders exactly:
+ *   FXAA    : 0 colour, 1 UBO
+ *   edges   : 0 colour, 1 UBO
+ *   weights : 0 edges, 1 area, 2 search, 3 UBO
+ *   blend   : 0 colour, 1 blend weights, 2 UBO */
+bool make_aa_layouts()
+{
+    VkDescriptorSetLayoutBinding weights[4]{};
+    for (int i = 0; i < 3; ++i) {
+        weights[i].binding = (uint32_t)i;
+        weights[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        weights[i].descriptorCount = 1;
+        weights[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    }
+    weights[3].binding = 3;
+    weights[3].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    weights[3].descriptorCount = 1;
+    weights[3].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+    VkDescriptorSetLayoutBinding blend[3]{};
+    for (int i = 0; i < 2; ++i) {
+        blend[i].binding = (uint32_t)i;
+        blend[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        blend[i].descriptorCount = 1;
+        blend[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    }
+    blend[2].binding = 2;
+    blend[2].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    blend[2].descriptorCount = 1;
+    blend[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+    return make_layout(1, 1, &g_res.dsl[0]) &&
+           make_layout(1, 1, &g_res.dsl[1]) &&
+           make_layout_ex(weights, 4, &g_res.dsl[2]) &&
+           make_layout_ex(blend, 3, &g_res.dsl[3]);
+}
+
+bool make_pass(VkFormat format, VkImageLayout initial, VkImageLayout final,
+               VkImageView view, VkDescriptorSetLayout dsl,
+               VkShaderModule fs, bool clear, Pass *out)
+{
+    VkAttachmentDescription att{};
+    att.format = format;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                       : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = initial;
+    att.finalLayout = final;
+    out->clear = clear;
+    VkAttachmentReference ref{};
+    ref.attachment = 0;
+    ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &ref;
+    VkRenderPassCreateInfo rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpi.attachmentCount = 1;
+    rpi.pAttachments = &att;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &sub;
+    if (g_fn.createRenderPass(g_device, &rpi, nullptr, &out->rp) != VK_SUCCESS)
+        return false;
+
+    VkFramebufferCreateInfo fbi{};
+    fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fbi.renderPass = out->rp;
+    fbi.attachmentCount = 1;
+    fbi.pAttachments = &view;
+    fbi.width = g_width;
+    fbi.height = g_height;
+    fbi.layers = 1;
+    if (g_fn.createFramebuffer(g_device, &fbi, nullptr, &out->fb) != VK_SUCCESS)
+        return false;
+
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &dsl;
+    if (g_fn.createPipelineLayout(g_device, &pli, nullptr, &out->pl) != VK_SUCCESS)
+        return false;
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = g_res.vs;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs;
+    stages[1].pName = "main";
+
+    VkPipelineVertexInputStateCreateInfo vi{};
+    vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    VkPipelineInputAssemblyStateCreateInfo ia{};
+    ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkViewport vp{ 0.0f, 0.0f, (float)g_width, (float)g_height, 0.0f, 1.0f };
+    VkRect2D sc{};
+    sc.extent = { g_width, g_height };
+    VkPipelineViewportStateCreateInfo vps{};
+    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = 1;
+    vps.pViewports = &vp;
+    vps.scissorCount = 1;
+    vps.pScissors = &sc;
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState ba{};
+    ba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                        VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cb{};
+    cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cb.attachmentCount = 1;
+    cb.pAttachments = &ba;
+    VkPipelineDepthStencilStateCreateInfo ds{};
+    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+
+    VkGraphicsPipelineCreateInfo pci{};
+    pci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    pci.stageCount = 2;
+    pci.pStages = stages;
+    pci.pVertexInputState = &vi;
+    pci.pInputAssemblyState = &ia;
+    pci.pViewportState = &vps;
+    pci.pRasterizationState = &rs;
+    pci.pMultisampleState = &ms;
+    pci.pDepthStencilState = &ds;
+    pci.pColorBlendState = &cb;
+    pci.layout = out->pl;
+    pci.renderPass = out->rp;
+    return g_fn.createPipelines(g_device, VK_NULL_HANDLE, 1, &pci, nullptr,
+                                &out->pipe) == VK_SUCCESS;
+}
+
+void write_image(VkDescriptorSet set, uint32_t binding, VkSampler sampler,
+                 VkImageView view, VkImageLayout layout)
+{
+    VkDescriptorImageInfo ii{};
+    ii.sampler = sampler;
+    ii.imageView = view;
+    ii.imageLayout = layout;
+    VkWriteDescriptorSet w{};
+    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w.dstSet = set;
+    w.dstBinding = binding;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = &ii;
+    g_fn.updateDescSets(g_device, 1, &w, 0, nullptr);
+}
+
+void write_ubo(VkDescriptorSet set, uint32_t binding, UboSlot slot)
+{
+    VkDescriptorBufferInfo bi{};
+    bi.buffer = g_res.ubo;
+    bi.offset = (VkDeviceSize)slot * kUboStride;
+    bi.range = 64;
+    VkWriteDescriptorSet w{};
+    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w.dstSet = set;
+    w.dstBinding = binding;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    w.pBufferInfo = &bi;
+    g_fn.updateDescSets(g_device, 1, &w, 0, nullptr);
+}
+
+void fill_ubo()
+{
+    constexpr uint32_t kFloatsPerSlot = kUboStride / sizeof(float);
+    float data[kFloatsPerSlot * kUboSlots] = {};
+    const float invW = 1.0f / (float)g_width;
+    const float invH = 1.0f / (float)g_height;
+
+    /* FXAA: { invRes } */
+    data[UBO_FXAA * kFloatsPerSlot + 0] = invW;
+    data[UBO_FXAA * kFloatsPerSlot + 1] = invH;
+
+    /* Edges: { invRes } */
+    data[UBO_EDGES * kFloatsPerSlot + 0] = invW;
+    data[UBO_EDGES * kFloatsPerSlot + 1] = invH;
+
+    /* Weights: { invRes, viewport, subsample } - SMAA 1x has zero subsample
+     * indices, so the area texture is addressed from sub-tile 0. */
+    data[UBO_WEIGHTS * kFloatsPerSlot + 0] = invW;
+    data[UBO_WEIGHTS * kFloatsPerSlot + 1] = invH;
+    data[UBO_WEIGHTS * kFloatsPerSlot + 2] = (float)g_width;
+    data[UBO_WEIGHTS * kFloatsPerSlot + 3] = (float)g_height;
+    data[UBO_WEIGHTS * kFloatsPerSlot + 4] = 0.0f;
+    data[UBO_WEIGHTS * kFloatsPerSlot + 5] = 0.0f;
+    data[UBO_WEIGHTS * kFloatsPerSlot + 6] = 0.0f;
+    data[UBO_WEIGHTS * kFloatsPerSlot + 7] = 0.0f;
+
+    /* Blend: { invRes } */
+    data[UBO_BLEND * kFloatsPerSlot + 0] = invW;
+    data[UBO_BLEND * kFloatsPerSlot + 1] = invH;
+
+    void *p = nullptr;
+    if (g_fn.mapMemory(g_device, g_res.uboMem, 0, kUboSize, 0, &p) ==
+        VK_SUCCESS) {
+        std::memcpy(p, data, sizeof data);
+        g_fn.unmapMemory(g_device, g_res.uboMem);
+    }
+}
+
+/* ------------------------------------------------------------- resume RP - */
+
+/* Build a LOAD variant of a single-subpass render pass so DXVK's own render
+ * pass can be resumed after the AA copy.  Only the simple one-colour plus
+ * optional depth pattern is handled; anything else stays without AA. */
+VkRenderPass build_resume_rp(VkDevice device, const VkRenderPassCreateInfo *ci,
+                             VkImageLayout *colorFinal,
+                             VkImageLayout *depthFinal)
+{
+    if (!ci || ci->subpassCount != 1 || !ci->pSubpasses ||
+        !ci->pAttachments || ci->attachmentCount < 1 ||
+        ci->attachmentCount > 2)
+        return VK_NULL_HANDLE;
+    const VkSubpassDescription &sub = ci->pSubpasses[0];
+    if (sub.colorAttachmentCount != 1 || !sub.pColorAttachments ||
+        sub.inputAttachmentCount != 0 || sub.preserveAttachmentCount != 0 ||
+        sub.pResolveAttachments != nullptr)
+        return VK_NULL_HANDLE;
+    const uint32_t colorIdx = sub.pColorAttachments[0].attachment;
+    if (colorIdx >= ci->attachmentCount) return VK_NULL_HANDLE;
+
+    int depthIdx = -1;
+    for (uint32_t i = 0; i < ci->attachmentCount; ++i)
+        if (is_depth_format(ci->pAttachments[i].format))
+            depthIdx = (int)i;
+    if (depthIdx == (int)colorIdx) return VK_NULL_HANDLE;
+    if (depthIdx >= 0 &&
+        (!sub.pDepthStencilAttachment ||
+         sub.pDepthStencilAttachment->attachment != (uint32_t)depthIdx))
+        return VK_NULL_HANDLE;
+
+    std::vector<VkAttachmentDescription> atts(
+        ci->pAttachments, ci->pAttachments + ci->attachmentCount);
+    *colorFinal = atts[colorIdx].finalLayout;
+    if (*colorFinal == VK_IMAGE_LAYOUT_UNDEFINED) return VK_NULL_HANDLE;
+
+    for (uint32_t i = 0; i < ci->attachmentCount; ++i) {
+        VkAttachmentDescription &a = atts[i];
+        if ((int)i == depthIdx) {
+            *depthFinal = a.finalLayout;
+            if (a.finalLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                a.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                a.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            } else {
+                a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                a.initialLayout = a.finalLayout;
+            }
+        } else if ((int)i == (int)colorIdx) {
+            a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            a.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        } else {
+            a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            a.initialLayout = a.finalLayout;
+        }
+    }
+
+    VkRenderPassCreateInfo ri = *ci;
+    ri.pAttachments = atts.data();
+    VkRenderPass rp = VK_NULL_HANDLE;
+    if (g_fn.createRenderPass(device, &ri, nullptr, &rp) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    return rp;
+}
+
+/* ------------------------------------------------------------ AA chain --- */
+
+void aa_lut_init(VkCommandBuffer cmd)
+{
+    if (g_mode != AA_SMAA || (g_areaInit && g_searchInit)) return;
+    VkImageMemoryBarrier tb[2];
+    uint32_t n = 0;
+    if (!g_areaInit) {
+        tb[n++] = barrier(g_res.area.image, VK_IMAGE_LAYOUT_PREINITIALIZED,
+                          VK_IMAGE_LAYOUT_GENERAL, 0,
+                          VK_ACCESS_SHADER_READ_BIT,
+                          VK_IMAGE_ASPECT_COLOR_BIT);
+    }
+    if (!g_searchInit) {
+        tb[n++] = barrier(g_res.search.image, VK_IMAGE_LAYOUT_PREINITIALIZED,
+                          VK_IMAGE_LAYOUT_GENERAL, 0,
+                          VK_ACCESS_SHADER_READ_BIT,
+                          VK_IMAGE_ASPECT_COLOR_BIT);
+    }
+    g_fn.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+                            nullptr, 0, nullptr, n, tb);
+    g_areaInit = true;
+    g_searchInit = true;
+}
+
+/* Run FXAA or SMAA from srcColor into g_res.color, leaving the result in
+ * TRANSFER_SRC_OPTIMAL and visible to a transfer read. */
+void aa_run_chain(VkCommandBuffer cmd)
+{
+    VkClearValue clearValue{};
+    auto run = [&](Pass &p) {
+        VkRenderPassBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        bi.renderPass = p.rp;
+        bi.framebuffer = p.fb;
+        bi.renderArea.extent = { g_width, g_height };
+        if (p.clear) {
+            bi.clearValueCount = 1;
+            bi.pClearValues = &clearValue;
+        }
+        g_fn.cmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
+        g_fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pipe);
+        g_fn.cmdBindDescSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pl, 0,
+                             1, &p.set, 0, nullptr);
+        g_fn.cmdDraw(cmd, 3, 1, 0, 0);
+        g_fn.cmdEndRp(cmd);
+    };
+
+    auto read_after_write = [&](VkImage image) {
+        VkImageMemoryBarrier b = barrier(
+            image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT);
+        g_fn.cmdPipelineBarrier(cmd,
+                                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+                                nullptr, 0, nullptr, 1, &b);
+    };
+
+    if (g_mode == AA_FXAA) {
+        run(g_res.fxaa);
+    } else {
+        run(g_res.edgesPass);
+        read_after_write(g_res.edges.image);
+        run(g_res.weightsPass);
+        read_after_write(g_res.blend.image);
+        run(g_res.blendPass);
+    }
+
+    VkImageMemoryBarrier b = barrier(
+        g_res.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT);
+    g_fn.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                            nullptr, 1, &b);
+}
+
+/* Copy the 3D colour into srcColor, run AA, copy the result back, and leave
+ * the target in dstLayout.  Called with the target outside any rendering
+ * scope. */
+void aa_process(VkCommandBuffer cmd, VkImage colorImage,
+                VkImageLayout srcLayout, VkImageLayout dstLayout,
+                VkAccessFlags dstAccess, uint32_t w, uint32_t h)
+{
+    VkImageMemoryBarrier b = barrier(
+        colorImage, srcLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT);
+    g_fn.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                            nullptr, 1, &b);
+
+    VkImageMemoryBarrier srcPre = barrier(
+        g_res.srcColor.image, VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT);
+    g_fn.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                            nullptr, 1, &srcPre);
+
+    VkImageCopy cp{};
+    cp.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    cp.srcSubresource.layerCount = 1;
+    cp.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    cp.dstSubresource.layerCount = 1;
+    cp.extent = { w, h, 1 };
+    g_fn.cmdCopyImage(cmd, colorImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                      g_res.srcColor.image,
+                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+
+    VkImageMemoryBarrier srcPost = barrier(
+        g_res.srcColor.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    g_fn.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+                            nullptr, 0, nullptr, 1, &srcPost);
+
+    aa_lut_init(cmd);
+    aa_run_chain(cmd);
+
+    VkImageMemoryBarrier bDst = barrier(
+        colorImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    g_fn.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                            nullptr, 1, &bDst);
+
+    g_fn.cmdCopyImage(cmd, g_res.color.image,
+                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, colorImage,
+                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+
+    VkImageMemoryBarrier bOut = barrier(
+        colorImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, dstLayout,
+        VK_ACCESS_TRANSFER_WRITE_BIT, dstAccess, VK_IMAGE_ASPECT_COLOR_BIT);
+    g_fn.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                            0, nullptr, 0, nullptr, 1, &bOut);
+}
+
+void restore_state(VkCommandBuffer cmd, const CmdState &st)
+{
+    if (st.pipe)
+        g_fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st.pipe);
+    if (st.desc.setCount)
+        g_fn.cmdBindDescSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                             st.desc.layout, st.desc.firstSet,
+                             st.desc.setCount, st.desc.sets,
+                             st.desc.dynCount, st.desc.offsets);
+}
+
+void aa_flush_dynamic(VkCommandBuffer cmd, const CmdState &st)
+{
+    if (!g_fn.cmdEndRendering || !g_fn.cmdBeginRendering) {
+        static unsigned missing = 0;
+        if (missing++ < 3)
+            AA_LOG("flush: dynamic rendering entry points missing");
+        g_aaFailed = true;
+        return;
+    }
+
+    g_fn.cmdEndRendering(cmd);
+
+    if (st.hasDepth && st.depthImage) {
+        VkImageMemoryBarrier db = barrier(
+            st.depthImage, st.depthLayout, st.depthLayout,
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            st.depthAspects);
+        g_fn.cmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            0, 0, nullptr, 0, nullptr, 1, &db);
+    }
+
+    aa_process(cmd, st.color, st.colorLayout, st.colorLayout,
+               VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+               st.colorW, st.colorH);
+
+    std::vector<VkRenderingAttachmentInfo> colors = st.colors;
+    for (auto &c : colors) {
+        c.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        c.imageLayout = st.colorLayout;
+    }
+    VkRenderingAttachmentInfo depth = st.depth;
+    VkRenderingAttachmentInfo stencil = st.stencil;
+    if (st.hasDepth) depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    if (st.hasStencil) stencil.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+
+    VkRenderingInfo ri{};
+    ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    ri.flags = st.flags;
+    ri.renderArea = st.renderArea;
+    ri.layerCount = st.layerCount;
+    ri.viewMask = st.viewMask;
+    ri.colorAttachmentCount = (uint32_t)colors.size();
+    ri.pColorAttachments = colors.data();
+    if (st.hasDepth) ri.pDepthAttachment = &depth;
+    if (st.hasStencil) ri.pStencilAttachment = &stencil;
+    g_fn.cmdBeginRendering(cmd, &ri);
+
+    restore_state(cmd, st);
+}
+
+void aa_flush_pass(VkCommandBuffer cmd, const CmdState &st)
+{
+    if (!g_fn.cmdBeginRenderPass || !g_fn.cmdEndRp) {
+        static unsigned missing = 0;
+        if (missing++ < 3)
+            AA_LOG("flush: classic render pass entry points missing");
+        g_aaFailed = true;
+        return;
+    }
+    VkRenderPass resume = VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> lock(g_mapMutex);
+        auto it = g_rpInfo.find(st.rp);
+        if (it == g_rpInfo.end()) return;
+        resume = it->second.resume;
+    }
+    if (!resume) return;
+
+    g_fn.cmdEndRp(cmd);
+    aa_process(cmd, st.color, st.colorFinal,
+               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+               VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+               st.colorW, st.colorH);
+
+    VkRenderPassBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    bi.renderPass = resume;
+    bi.framebuffer = st.fb;
+    bi.renderArea = st.renderArea;
+    g_fn.cmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    restore_state(cmd, st);
+}
+
+void aa_flush(VkCommandBuffer cmd)
+{
+    if (!g_aaWanted.load(std::memory_order_relaxed) || g_aaFailed) return;
+
+    CmdState st;
+    bool haveScope = false;
+    {
+        std::lock_guard<std::mutex> lock(g_mapMutex);
+        auto it = g_cmdStates.find(cmd);
+        if (it != g_cmdStates.end() && it->second.kind != ScopeKind::None) {
+            st = it->second;
+            haveScope = true;
+        }
+    }
+    if (!haveScope) {
+        static unsigned noScope = 0;
+        if (noScope < 3u || (noScope % 600u) == 0u)
+            AA_LOG("flush: no tracked render scope on this command buffer");
+        ++noScope;
+        return;
+    }
+    if (!st.color || st.colorFormat == VK_FORMAT_UNDEFINED) {
+        static unsigned noColor = 0;
+        if (noColor < 3u || (noColor % 600u) == 0u)
+            AA_LOG("flush: no colour target (kind=%d colors=%u depthOnly=%d)",
+                   (int)st.kind, (unsigned)st.colors.size(),
+                   st.hasDepth ? 1 : 0);
+        ++noColor;
+        return;
+    }
+    if (st.kind == ScopeKind::Dynamic && st.colors.size() != 1) {
+        static unsigned manyColors = 0;
+        if (manyColors < 3u || (manyColors % 600u) == 0u)
+            AA_LOG("flush: %u colour attachments", (unsigned)st.colors.size());
+        ++manyColors;
+        return;
+    }
+    /* Only the main backbuffer becomes the AA target.  An offscreen pass that
+     * happened to end its depth phase first must not build the AA resources
+     * for its own extent or steal the boundary. */
+    if (g_targetW && (st.colorW != g_targetW || st.colorH != g_targetH)) {
+        static unsigned skipped = 0;
+        if (skipped < 3u || (skipped % 600u) == 0u)
+            AA_LOG("flush: skip %ux%u fmt=%d (target %ux%u)", st.colorW,
+                   st.colorH, (int)st.colorFormat, g_targetW, g_targetH);
+        ++skipped;
+        return;
+    }
+
+    if (!g_res.ready || st.colorFormat != g_colorFormat ||
+        st.colorW != g_width || st.colorH != g_height) {
+        if (!g_device || !g_gdpa) return;
+        if (!wc3_aa_prepare(g_device, g_gdpa, st.colorW, st.colorH,
+                            st.colorFormat)) {
+            g_aaFailed = true;
+            return;
+        }
+    }
+
+    if (st.kind == ScopeKind::Dynamic)
+        aa_flush_dynamic(cmd, st);
+    else
+        aa_flush_pass(cmd, st);
+}
+
+/* Called before every wrapped draw.  DXVK records D3D9 draws in order on its
+ * command-stream thread, so the depth-state transition observed here is the
+ * same moment the D3D9 bridge would see on the guest thread, but attached to
+ * the draw that actually owns it. */
+void maybe_flush(VkCommandBuffer cmd)
+{
+    if (!g_aaWanted.load(std::memory_order_relaxed) || g_aaFailed) return;
+
+    bool fire = false;
+    uint32_t fireW = 0, fireH = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mapMutex);
+        /* Counted before the scope lookup: a draw recorded on a command buffer
+         * that carries no tracked scope is exactly the signature of DXVK's
+         * secondary-command-buffer (tiler) path, and the count has to survive
+         * to the scope-end diagnostic. */
+        ++g_tracks[cmd].draws;
+        auto it = g_cmdStates.find(cmd);
+        if (it == g_cmdStates.end() || it->second.kind == ScopeKind::None)
+            return;
+        CmdState &st = it->second;
+        if (!st.mainTarget) return;
+
+        DrawTrack &tr = g_tracks[cmd];
+
+        /* The depth state of this draw decides: test off, or no depth write
+         * with a compare op of ALWAYS, is the overlay rule the D3D9-side
+         * tracker used.  DXVK 3.1.1 emits the three dynamic setters; DXVK
+         * 1.10.3 has none and compiles the same values into the bound
+         * pipeline.  Prefer the dynamic state when it was fully seen,
+         * otherwise read the pipeline record.  Never guess when neither is
+         * known. */
+        VkBool32 dTest = VK_FALSE, dWrite = VK_FALSE;
+        VkCompareOp dCmp = VK_COMPARE_OP_ALWAYS;
+        bool haveDepth = false;
+        if (st.hasDepth && tr.depthSeen == 7u) {
+            dTest = tr.dtTest;
+            dWrite = tr.dtWrite;
+            dCmp = tr.dtCompare;
+            haveDepth = true;
+        } else if (st.hasDepth) {
+            auto pd = g_boundPipe.find(cmd);
+            if (pd != g_boundPipe.end() && pd->second.known) {
+                dTest = pd->second.test;
+                dWrite = pd->second.write;
+                dCmp = pd->second.cmp;
+                haveDepth = true;
+            }
+        }
+        bool overlay;
+        if (!st.hasDepth) {
+            overlay = true;
+        } else if (haveDepth) {
+            overlay = dTest == VK_FALSE ||
+                      (dWrite == VK_FALSE && dCmp == VK_COMPARE_OP_ALWAYS);
+        } else {
+            return;
+        }
+
+        if (g_framePasses < 3u || (g_framePasses % 120u) == 0u) {
+            if (g_drawLogCount < 6u) {
+                ++g_drawLogCount;
+                AA_LOG("draw %ux%u depth=%d test=%d write=%d cmp=%d "
+                       "have=%d saw=%d ovl=%d",
+                       st.colorW, st.colorH, st.hasDepth ? 1 : 0, (int)dTest,
+                       (int)dWrite, (int)dCmp, haveDepth ? 1 : 0,
+                       tr.sawDepthPhase ? 1 : 0, overlay ? 1 : 0);
+            }
+        }
+
+        if (!overlay) {
+            tr.sawDepthPhase = true;
+            return;
+        }
+        if (!tr.sawDepthPhase || tr.flushed) return;
+
+        tr.sawDepthPhase = false;
+        tr.flushed = true;
+        fireW = st.colorW;
+        fireH = st.colorH;
+        fire = true;
+    }
+
+    if (fire) {
+        static unsigned marks = 0;
+        if (marks < 3u || (marks % 600u) == 0u)
+            AA_LOG("boundary: depth phase complete, AA on %ux%u", fireW,
+                   fireH);
+        ++marks;
+        aa_flush(cmd);
+    }
+}
+
+/* Called when a tracked scope closes.  A depth-bearing main scope that never
+ * fired the boundary is the failure this module is most likely to hide: the AA
+ * then simply does not appear, with nothing in the log.  Name the reason. */
+void note_scope_end(VkCommandBuffer cmd, const CmdState &st)
+{
+    if (!st.mainTarget || !st.hasDepth) return;
+    auto t = g_tracks.find(cmd);
+    uint32_t draws = t == g_tracks.end() ? 0u : t->second.draws;
+    if (t != g_tracks.end() && t->second.flushed) return;
+    static unsigned ends = 0;
+    if (!draws) {
+        if (ends < 6u || (ends % 600u) == 0u)
+            AA_LOG("scope end %ux%u: no draw on this command buffer - the "
+                   "pass is recorded in a secondary buffer (DXVK tiler mode)",
+                   st.colorW, st.colorH);
+    } else if ((ends % 600u) == 0u) {
+        /* Normal: the frame is split into several depth-bearing passes and
+         * the boundary belongs to the first UI pass.  Only a sparse sample. */
+        AA_LOG("scope end %ux%u: draws=%u still in the depth phase",
+               st.colorW, st.colorH, draws);
+    }
+    ++ends;
+}
+
+/* ------------------------------------------------------------ wrappers --- */
+
+VKAPI_ATTR VkResult VKAPI_CALL wrap_create_image_view(
+    VkDevice device, const VkImageViewCreateInfo *info,
+    const VkAllocationCallbacks *alloc, VkImageView *view)
+{
+    VkResult r = g_fn.createImageView(device, info, alloc, view);
+    if (r == VK_SUCCESS && view && *view) {
+        ViewInfo v;
+        v.image = info->image;
+        v.format = info->format;
+        v.aspects = info->subresourceRange.aspectMask;
+        std::lock_guard<std::mutex> lock(g_mapMutex);
+        g_views[*view] = v;
+    }
+    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL wrap_destroy_image_view(
+    VkDevice device, VkImageView view, const VkAllocationCallbacks *alloc)
+{
+    {
+        std::lock_guard<std::mutex> lock(g_mapMutex);
+        g_views.erase(view);
+    }
+    g_fn.destroyImageView(device, view, alloc);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL wrap_create_framebuffer(
+    VkDevice device, const VkFramebufferCreateInfo *info,
+    const VkAllocationCallbacks *alloc, VkFramebuffer *fb)
+{
+    VkResult r = g_fn.createFramebuffer(device, info, alloc, fb);
+    if (r == VK_SUCCESS && fb && *fb && info && info->pAttachments) {
+        FbInfo f;
+        std::lock_guard<std::mutex> lock(g_mapMutex);
+        for (uint32_t i = 0; i < info->attachmentCount; ++i) {
+            auto it = g_views.find(info->pAttachments[i]);
+            if (it == g_views.end()) continue;
+            if (it->second.aspects & (VK_IMAGE_ASPECT_DEPTH_BIT |
+                                      VK_IMAGE_ASPECT_STENCIL_BIT)) {
+                if (!f.depth) f.depth = info->pAttachments[i];
+            } else if (!f.color) {
+                f.color = info->pAttachments[i];
+            }
+        }
+        g_fbs[*fb] = f;
+    }
+    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL wrap_destroy_framebuffer(
+    VkDevice device, VkFramebuffer fb, const VkAllocationCallbacks *alloc)
+{
+    {
+        std::lock_guard<std::mutex> lock(g_mapMutex);
+        g_fbs.erase(fb);
+    }
+    g_fn.destroyFramebuffer(device, fb, alloc);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL wrap_create_render_pass(
+    VkDevice device, const VkRenderPassCreateInfo *info,
+    const VkAllocationCallbacks *alloc, VkRenderPass *rp)
+{
+    VkResult r = g_fn.createRenderPass(device, info, alloc, rp);
+    aa_load_mode();
+    if (r != VK_SUCCESS || !rp || !*rp || !info ||
+        g_modeRequested == AA_OFF)
+        return r;
+
+    VkImageLayout cf = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageLayout df = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkRenderPass resume = build_resume_rp(device, info, &cf, &df);
+    if (!resume) return r;
+
+    RpInfo ri;
+    ri.colorFinal = cf;
+    ri.depthFinal = df;
+    ri.resume = resume;
+    std::lock_guard<std::mutex> lock(g_mapMutex);
+    g_rpInfo[*rp] = ri;
+    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL wrap_destroy_render_pass(
+    VkDevice device, VkRenderPass rp, const VkAllocationCallbacks *alloc)
+{
+    VkRenderPass resume = VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> lock(g_mapMutex);
+        auto it = g_rpInfo.find(rp);
+        if (it != g_rpInfo.end()) {
+            resume = it->second.resume;
+            g_rpInfo.erase(it);
+        }
+    }
+    if (resume && g_fn.destroyRenderPass)
+        g_fn.destroyRenderPass(device, resume, alloc);
+    g_fn.destroyRenderPass(device, rp, alloc);
+}
+
+/* Only render targets matter; textures are ignored so the map stays small. */
+VKAPI_ATTR VkResult VKAPI_CALL wrap_create_image(
+    VkDevice device, const VkImageCreateInfo *info,
+    const VkAllocationCallbacks *alloc, VkImage *image)
+{
+    VkResult r = g_fn.createImage(device, info, alloc, image);
+    if (r == VK_SUCCESS && image && *image && info &&
+        (info->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))) {
+        ImageInfo ii;
+        ii.extent = info->extent;
+        ii.format = info->format;
+        ii.usage = info->usage;
+        ii.samples = info->samples;
+        std::lock_guard<std::mutex> lock(g_mapMutex);
+        g_imageInfo[*image] = ii;
+    }
+    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL wrap_destroy_image(
+    VkDevice device, VkImage image, const VkAllocationCallbacks *alloc)
+{
+    {
+        std::lock_guard<std::mutex> lock(g_mapMutex);
+        g_imageInfo.erase(image);
+    }
+    g_fn.destroyImage(device, image, alloc);
+}
+
+VKAPI_ATTR void VKAPI_CALL wrap_cmd_begin_render_pass(
+    VkCommandBuffer cmd, const VkRenderPassBeginInfo *info,
+    VkSubpassContents contents)
+{
+    g_fn.cmdBeginRenderPass(cmd, info, contents);
+    if (!g_aaWanted.load(std::memory_order_relaxed) || !info ||
+        !info->framebuffer)
+        return;
+
+    CmdState st;
+    st.kind = ScopeKind::RenderPass;
+    st.rp = info->renderPass;
+    st.fb = info->framebuffer;
+    st.renderArea = info->renderArea;
+
+    {
+        std::lock_guard<std::mutex> lock(g_mapMutex);
+        /* Invalidate the previous scope first: a pass whose framebuffer is not
+         * tracked must not leave an older main target looking current. */
+        g_cmdStates[cmd] = st;
+
+        auto f = g_fbs.find(info->framebuffer);
+        if (f == g_fbs.end() || !f->second.color) return;
+
+        /* DXVK 1.10.3 renders the guest frame in a classic render pass whose
+         * framebuffer has the D3DFMT_D16 depth-stencil attached.  The
+         * presenter's passes have no depth attachment, which is what keeps
+         * the AA layer on the 3D backbuffer and off the final composite. */
+        if (f->second.depth) {
+            st.hasDepth = true;
+            auto dv = g_views.find(f->second.depth);
+            if (dv != g_views.end()) {
+                st.depthImage = dv->second.image;
+                st.depthAspects = dv->second.aspects;
+            }
+        }
+
+        auto v = g_views.find(f->second.color);
+        if (v == g_views.end()) return;
+        auto ii = g_imageInfo.find(v->second.image);
+        if (ii == g_imageInfo.end()) return;
+        if (ii->second.samples != VK_SAMPLE_COUNT_1_BIT) return;
+        st.color = v->second.image;
+        st.colorFormat = ii->second.format;
+        st.colorW = ii->second.extent.width;
+        st.colorH = ii->second.extent.height;
+
+        /* The guest backbuffer can be larger than the swap chain the presenter
+         * scales into (present_scale=half: 2400x1080 against 1200x540), so the
+         * target extent is the largest depth-bearing colour target, not the
+         * WSI extent.  Latching upward keeps offscreen targets excluded while
+         * still finding the real frame pass.  A guest swapchain image is the
+         * frame target by construction and wins over the latch. */
+        const bool secondary =
+            contents == VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
+        if (ii->second.swapchain) {
+            g_targetW = st.colorW;
+            g_targetH = st.colorH;
+            st.mainTarget = st.hasDepth && !secondary;
+        } else {
+            if (st.hasDepth && st.colorW && st.colorH &&
+                uint64_t(st.colorW) * st.colorH >
+                    uint64_t(g_targetW) * g_targetH) {
+                g_targetW = st.colorW;
+                g_targetH = st.colorH;
+            }
+            st.mainTarget = st.hasDepth && !secondary && g_targetW &&
+                            st.colorW == g_targetW &&
+                            st.colorH == g_targetH;
+        }
+
+        /* A depth-bearing pass that is not the latched target is worth one
+         * line: it proves the pass exists and shows its extent. */
+        if (st.hasDepth && !st.mainTarget) {
+            static unsigned off = 0;
+            if (off < 4u)
+                AA_LOG("rp depth scope %ux%u fmt=%d not main (target %ux%u)",
+                       st.colorW, st.colorH, (int)st.colorFormat, g_targetW,
+                       g_targetH);
+            ++off;
+        }
+
+        auto p = g_rpInfo.find(info->renderPass);
+        bool resumable = p != g_rpInfo.end() && p->second.resume;
+        if (p != g_rpInfo.end()) st.colorFinal = p->second.colorFinal;
+        /* Without the LOAD variant there is nowhere to resume after the AA
+         * copy; leave the pass on the exact path instead of burning the
+         * frame's single flush on a no-op. */
+        if (st.mainTarget && !resumable) {
+            static unsigned noResume = 0;
+            if (noResume++ < 3)
+                AA_LOG("rp scope %ux%u fmt=%d has no resume variant",
+                       st.colorW, st.colorH, (int)st.colorFormat);
+        }
+        st.mainTarget = st.mainTarget && resumable;
+        bool mainTarget = st.mainTarget;
+        bool newFrame = mainTarget && info->pClearValues != nullptr;
+        g_cmdStates[cmd] = st;
+        if (mainTarget) {
+            static unsigned scopes = 0;
+            if (scopes < 8u || (scopes % 120u) == 0u)
+                AA_LOG("rp scope %ux%u fmt=%d depth=%d clear=%d new=%d",
+                       st.colorW, st.colorH, (int)st.colorFormat,
+                       st.hasDepth ? 1 : 0,
+                       info->pClearValues != nullptr ? 1 : 0,
+                       newFrame ? 1 : 0);
+            ++scopes;
+        }
+        if (newFrame) {
+            ++g_framePasses;
+            g_drawLogCount = 0;
+            DrawTrack &tr = g_tracks[cmd];
+            tr.sawDepthPhase = false;
+            tr.flushed = false;
+            tr.draws = 0;
+        }
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL wrap_cmd_end_render_pass(VkCommandBuffer cmd)
+{
+    g_fn.cmdEndRp(cmd);
+    std::lock_guard<std::mutex> lock(g_mapMutex);
+    auto it = g_cmdStates.find(cmd);
+    if (it != g_cmdStates.end()) {
+        note_scope_end(cmd, it->second);
+        it->second.kind = ScopeKind::None;
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL wrap_cmd_begin_rendering(
+    VkCommandBuffer cmd, const VkRenderingInfo *info)
+{
+    g_fn.cmdBeginRendering(cmd, info);
+    if (!g_aaWanted.load(std::memory_order_relaxed) || !info) return;
+
+    CmdState st;
+    st.kind = ScopeKind::Dynamic;
+    st.flags = info->flags;
+    st.renderArea = info->renderArea;
+    st.layerCount = info->layerCount;
+    st.viewMask = info->viewMask;
+
+    std::lock_guard<std::mutex> lock(g_mapMutex);
+
+    if (info->colorAttachmentCount && info->pColorAttachments) {
+        st.colors.assign(info->pColorAttachments,
+                         info->pColorAttachments + info->colorAttachmentCount);
+        const VkRenderingAttachmentInfo &c0 = st.colors[0];
+        if (c0.imageView && !c0.resolveImageView) {
+            auto v = g_views.find(c0.imageView);
+            if (v != g_views.end()) {
+                auto ii = g_imageInfo.find(v->second.image);
+                if (ii != g_imageInfo.end() &&
+                    ii->second.samples == VK_SAMPLE_COUNT_1_BIT) {
+                    st.color = v->second.image;
+                    st.colorFormat = ii->second.format;
+                    st.colorW = ii->second.extent.width;
+                    st.colorH = ii->second.extent.height;
+                    st.colorLayout = c0.imageLayout;
+                }
+            }
+        }
+    }
+
+    if (info->pDepthAttachment && info->pDepthAttachment->imageView) {
+        st.depth = *info->pDepthAttachment;
+        st.hasDepth = true;
+        st.depthLayout = st.depth.imageLayout;
+        auto v = g_views.find(st.depth.imageView);
+        if (v != g_views.end()) {
+            st.depthImage = v->second.image;
+            st.depthAspects = v->second.aspects;
+            auto ii = g_imageInfo.find(v->second.image);
+            if (ii != g_imageInfo.end())
+                st.depthLayout = st.depth.imageLayout;
+        }
+    }
+    if (info->pStencilAttachment && info->pStencilAttachment->imageView) {
+        st.stencil = *info->pStencilAttachment;
+        st.hasStencil = true;
+    }
+
+    /* Same target rule as the render-pass path: a depth-bearing colour
+     * target is the 3D backbuffer, and the largest one is the frame pass. */
+    const bool secondary =
+        (info->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) != 0;
+    if (secondary) {
+        /* DXVK 3.1.1/low-latency set this on tiling drivers: the real pass,
+         * with every 3D and 2D draw, is recorded into a secondary command
+         * buffer and replayed through one vkCmdExecuteCommands.  This begin
+         * therefore arrives after the draws and nothing can be inserted
+         * between the depth and the UI phase.  Refuse the scope and name the
+         * cause once, so a mis-set dxvk.tilerMode can never fail silently. */
+        static unsigned sec = 0;
+        if (sec < 3u || (sec % 600u) == 0u)
+            AA_LOG("scope %ux%u: secondary command buffer (DXVK tiler mode) - "
+                   "3D AA impossible, dxvk.tilerMode must be False",
+                   st.colorW, st.colorH);
+        ++sec;
+    }
+
+    bool onSwapchain = false;
+    {
+        auto ii = g_imageInfo.find(st.color);
+        onSwapchain = ii != g_imageInfo.end() && ii->second.swapchain;
+    }
+    if (onSwapchain) {
+        /* The presented frame target identifies itself; no extent guessing. */
+        g_targetW = st.colorW;
+        g_targetH = st.colorH;
+        st.mainTarget = st.hasDepth && !secondary;
+    } else {
+        if (st.hasDepth && st.colorW && st.colorH &&
+            uint64_t(st.colorW) * st.colorH >
+                uint64_t(g_targetW) * g_targetH) {
+            g_targetW = st.colorW;
+            g_targetH = st.colorH;
+        }
+        st.mainTarget = st.hasDepth && !secondary && g_targetW &&
+                        st.colorW == g_targetW && st.colorH == g_targetH;
+    }
+
+    bool newFrame = false;
+    if (st.mainTarget && !st.colors.empty() &&
+        st.colors[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+        newFrame = true;
+
+    if (st.mainTarget) {
+        static unsigned scopes = 0;
+        if (scopes < 8u || (scopes % 120u) == 0u)
+            AA_LOG("main scope %ux%u fmt=%d depth=%d load0=%d new=%d",
+                   st.colorW, st.colorH, (int)st.colorFormat,
+                   st.hasDepth ? 1 : 0,
+                   st.colors.empty() ? -1 : (int)st.colors[0].loadOp,
+                   newFrame ? 1 : 0);
+        ++scopes;
+    }
+
+    g_cmdStates[cmd] = std::move(st);
+    if (newFrame) {
+        ++g_framePasses;
+        g_drawLogCount = 0;
+        DrawTrack &tr = g_tracks[cmd];
+        tr.sawDepthPhase = false;
+        tr.flushed = false;
+        tr.draws = 0;
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL wrap_cmd_end_rendering(VkCommandBuffer cmd)
+{
+    g_fn.cmdEndRendering(cmd);
+    std::lock_guard<std::mutex> lock(g_mapMutex);
+    auto it = g_cmdStates.find(cmd);
+    if (it != g_cmdStates.end()) {
+        note_scope_end(cmd, it->second);
+        it->second.kind = ScopeKind::None;
+    }
+}
+
+/* DXVK 1.10.3 compiles the D3D9 depth state into every graphics pipeline.
+ * Record it here so the command-stream thread can tell the 3D phase from the
+ * overlay phase without any dynamic depth setter.  Runs for every pipeline,
+ * including the ones created before the AA request is known. */
+VKAPI_ATTR VkResult VKAPI_CALL wrap_create_graphics_pipelines(
+    VkDevice device, VkPipelineCache cache, uint32_t count,
+    const VkGraphicsPipelineCreateInfo *infos,
+    const VkAllocationCallbacks *alloc, VkPipeline *pipelines)
+{
+    VkResult r = g_fn.createPipelines(device, cache, count, infos, alloc,
+                                      pipelines);
+    if (r != VK_SUCCESS || !infos || !pipelines) return r;
+    std::lock_guard<std::mutex> lock(g_mapMutex);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!pipelines[i]) continue;
+        PipeDepth d;
+        const VkPipelineDepthStencilStateCreateInfo *ds =
+            infos[i].pDepthStencilState;
+        /* No depth-stencil state means the subpass has no depth attachment;
+         * Vulkan then behaves as if the test were disabled. */
+        d.known = true;
+        if (ds) {
+            d.test = ds->depthTestEnable;
+            d.write = ds->depthWriteEnable;
+            d.cmp = ds->depthCompareOp;
+        }
+        g_pipeDepth[pipelines[i]] = d;
+    }
+    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL wrap_destroy_pipeline(
+    VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks *alloc)
+{
+    {
+        std::lock_guard<std::mutex> lock(g_mapMutex);
+        g_pipeDepth.erase(pipeline);
+    }
+    if (g_fn.destroyPipeline)
+        g_fn.destroyPipeline(device, pipeline, alloc);
+}
+
+VKAPI_ATTR void VKAPI_CALL wrap_cmd_bind_pipeline(VkCommandBuffer cmd,
+                                                  VkPipelineBindPoint bp,
+                                                  VkPipeline pipeline)
+{
+    g_fn.cmdBindPipeline(cmd, bp, pipeline);
+    if (bp != VK_PIPELINE_BIND_POINT_GRAPHICS) return;
+    std::lock_guard<std::mutex> lock(g_mapMutex);
+    auto it = g_cmdStates.find(cmd);
+    if (it != g_cmdStates.end()) it->second.pipe = pipeline;
+    PipeDepth d;
+    auto pd = g_pipeDepth.find(pipeline);
+    if (pd != g_pipeDepth.end()) d = pd->second;
+    g_boundPipe[cmd] = d;
+}
+
+VKAPI_ATTR void VKAPI_CALL wrap_cmd_bind_descriptor_sets(
+    VkCommandBuffer cmd, VkPipelineBindPoint bp, VkPipelineLayout layout,
+    uint32_t firstSet, uint32_t setCount, const VkDescriptorSet *sets,
+    uint32_t dynCount, const uint32_t *offsets)
+{
+    g_fn.cmdBindDescSets(cmd, bp, layout, firstSet, setCount, sets, dynCount,
+                         offsets);
+    if (bp != VK_PIPELINE_BIND_POINT_GRAPHICS ||
+        !g_aaWanted.load(std::memory_order_relaxed))
+        return;
+    std::lock_guard<std::mutex> lock(g_mapMutex);
+    auto it = g_cmdStates.find(cmd);
+    if (it == g_cmdStates.end()) return;
+    BoundDesc &d = it->second.desc;
+    d.layout = layout;
+    d.firstSet = firstSet;
+    d.setCount = setCount > 4 ? 4 : setCount;
+    for (uint32_t i = 0; i < d.setCount; ++i) d.sets[i] = sets[i];
+    d.dynCount = dynCount > 8 ? 8 : dynCount;
+    for (uint32_t i = 0; i < d.dynCount; ++i) d.offsets[i] = offsets[i];
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL wrap_begin_command_buffer(
+    VkCommandBuffer cmd, const VkCommandBufferBeginInfo *info)
+{
+    if (!g_fn.beginCommandBuffer) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = g_fn.beginCommandBuffer(cmd, info);
+    if (r == VK_SUCCESS) {
+        std::lock_guard<std::mutex> lock(g_mapMutex);
+        g_cmdStates.erase(cmd);
+        g_tracks.erase(cmd);
+        g_boundPipe.erase(cmd);
+    }
+    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL wrap_cmd_set_depth_test_enable(
+    VkCommandBuffer cmd, VkBool32 enable)
+{
+    g_fn.cmdSetDepthTestEnable(cmd, enable);
+    if (!g_aaWanted.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lock(g_mapMutex);
+    DrawTrack &tr = g_tracks[cmd];
+    tr.dtTest = enable;
+    tr.depthSeen |= 1u;
+}
+
+VKAPI_ATTR void VKAPI_CALL wrap_cmd_set_depth_write_enable(
+    VkCommandBuffer cmd, VkBool32 enable)
+{
+    g_fn.cmdSetDepthWriteEnable(cmd, enable);
+    if (!g_aaWanted.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lock(g_mapMutex);
+    DrawTrack &tr = g_tracks[cmd];
+    tr.dtWrite = enable;
+    tr.depthSeen |= 2u;
+}
+
+VKAPI_ATTR void VKAPI_CALL wrap_cmd_set_depth_compare_op(
+    VkCommandBuffer cmd, VkCompareOp op)
+{
+    g_fn.cmdSetDepthCompareOp(cmd, op);
+    if (!g_aaWanted.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lock(g_mapMutex);
+    DrawTrack &tr = g_tracks[cmd];
+    tr.dtCompare = op;
+    tr.depthSeen |= 4u;
+}
+
+VKAPI_ATTR void VKAPI_CALL wrap_cmd_draw(VkCommandBuffer cmd,
+                                         uint32_t vertexCount,
+                                         uint32_t instanceCount,
+                                         uint32_t firstVertex,
+                                         uint32_t firstInstance)
+{
+    maybe_flush(cmd);
+    g_fn.cmdDraw(cmd, vertexCount, instanceCount, firstVertex, firstInstance);
+}
+
+VKAPI_ATTR void VKAPI_CALL wrap_cmd_draw_indexed(
+    VkCommandBuffer cmd, uint32_t indexCount, uint32_t instanceCount,
+    uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance)
+{
+    maybe_flush(cmd);
+    g_fn.cmdDrawIndexed(cmd, indexCount, instanceCount, firstIndex,
+                        vertexOffset, firstInstance);
+}
+
+VKAPI_ATTR void VKAPI_CALL wrap_cmd_draw_indirect(
+    VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset,
+    uint32_t drawCount, uint32_t stride)
+{
+    maybe_flush(cmd);
+    g_fn.cmdDrawIndirect(cmd, buffer, offset, drawCount, stride);
+}
+
+VKAPI_ATTR void VKAPI_CALL wrap_cmd_draw_indexed_indirect(
+    VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset,
+    uint32_t drawCount, uint32_t stride)
+{
+    maybe_flush(cmd);
+    g_fn.cmdDrawIndexedIndirect(cmd, buffer, offset, drawCount, stride);
+}
+
+VKAPI_ATTR void VKAPI_CALL wrap_cmd_draw_indirect_count(
+    VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset,
+    VkBuffer countBuffer, VkDeviceSize countOffset, uint32_t maxDrawCount,
+    uint32_t stride)
+{
+    maybe_flush(cmd);
+    g_fn.cmdDrawIndirectCount(cmd, buffer, offset, countBuffer, countOffset,
+                              maxDrawCount, stride);
+}
+
+VKAPI_ATTR void VKAPI_CALL wrap_cmd_draw_indexed_indirect_count(
+    VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset,
+    VkBuffer countBuffer, VkDeviceSize countOffset, uint32_t maxDrawCount,
+    uint32_t stride)
+{
+    maybe_flush(cmd);
+    g_fn.cmdDrawIndexedIndirectCount(cmd, buffer, offset, countBuffer,
+                                     countOffset, maxDrawCount, stride);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrap_cmd_draw_multi(VkCommandBuffer cmd, uint32_t drawCount,
+                    const VkMultiDrawInfoEXT *infos, uint32_t instanceCount,
+                    uint32_t firstInstance, uint32_t stride)
+{
+    maybe_flush(cmd);
+    g_fn.cmdDrawMulti(cmd, drawCount, infos, instanceCount, firstInstance,
+                      stride);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrap_cmd_draw_multi_indexed(VkCommandBuffer cmd, uint32_t drawCount,
+                            const VkMultiDrawIndexedInfoEXT *infos,
+                            uint32_t instanceCount, uint32_t firstInstance,
+                            uint32_t stride, const int32_t *vertexOffset)
+{
+    maybe_flush(cmd);
+    g_fn.cmdDrawMultiIndexed(cmd, drawCount, infos, instanceCount,
+                             firstInstance, stride, vertexOffset);
+}
+
+} /* namespace */
+
+/* ------------------------------------------------------------- public API - */
+
+extern "C" void wc3_aa_set_memory_properties(
+    VkPhysicalDevice physical,
+    PFN_vkGetPhysicalDeviceMemoryProperties getProperties)
+{
+    g_physical = physical;
+    g_getMemProps = getProperties;
+}
+
+extern "C" void wc3_aa_set_device(VkDevice device,
+                                  PFN_vkGetDeviceProcAddr gdpa,
+                                  uint32_t width, uint32_t height)
+{
+    g_device = device;
+    g_gdpa = gdpa;
+    g_targetW = width;
+    g_targetH = height;
+    aa_load_mode();
+}
+
+PFN_vkVoidFunction wc3_aa_wrap_device_proc(const char *name,
+                                           PFN_vkVoidFunction real)
+{
+    if (!name || !real) return real;
+    aa_load_mode();
+    struct Entry { const char *name; PFN_vkVoidFunction wrapper; void *slot; };
+    static Entry entries[] = {
+        { "vkCreateImageView", reinterpret_cast<PFN_vkVoidFunction>(wrap_create_image_view), reinterpret_cast<void **>(&g_fn.createImageView) },
+        { "vkDestroyImageView", reinterpret_cast<PFN_vkVoidFunction>(wrap_destroy_image_view), reinterpret_cast<void **>(&g_fn.destroyImageView) },
+        { "vkCreateFramebuffer", reinterpret_cast<PFN_vkVoidFunction>(wrap_create_framebuffer), reinterpret_cast<void **>(&g_fn.createFramebuffer) },
+        { "vkDestroyFramebuffer", reinterpret_cast<PFN_vkVoidFunction>(wrap_destroy_framebuffer), reinterpret_cast<void **>(&g_fn.destroyFramebuffer) },
+        { "vkCreateRenderPass", reinterpret_cast<PFN_vkVoidFunction>(wrap_create_render_pass), reinterpret_cast<void **>(&g_fn.createRenderPass) },
+        { "vkDestroyRenderPass", reinterpret_cast<PFN_vkVoidFunction>(wrap_destroy_render_pass), reinterpret_cast<void **>(&g_fn.destroyRenderPass) },
+        { "vkCreateImage", reinterpret_cast<PFN_vkVoidFunction>(wrap_create_image), reinterpret_cast<void **>(&g_fn.createImage) },
+        { "vkDestroyImage", reinterpret_cast<PFN_vkVoidFunction>(wrap_destroy_image), reinterpret_cast<void **>(&g_fn.destroyImage) },
+        { "vkCreateGraphicsPipelines", reinterpret_cast<PFN_vkVoidFunction>(wrap_create_graphics_pipelines), reinterpret_cast<void **>(&g_fn.createPipelines) },
+        { "vkDestroyPipeline", reinterpret_cast<PFN_vkVoidFunction>(wrap_destroy_pipeline), reinterpret_cast<void **>(&g_fn.destroyPipeline) },
+        { "vkCmdBeginRenderPass", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_begin_render_pass), reinterpret_cast<void **>(&g_fn.cmdBeginRenderPass) },
+        { "vkCmdEndRenderPass", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_end_render_pass), reinterpret_cast<void **>(&g_fn.cmdEndRp) },
+        { "vkCmdBeginRendering", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_begin_rendering), reinterpret_cast<void **>(&g_fn.cmdBeginRendering) },
+        { "vkCmdBeginRenderingKHR", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_begin_rendering), reinterpret_cast<void **>(&g_fn.cmdBeginRendering) },
+        { "vkCmdEndRendering", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_end_rendering), reinterpret_cast<void **>(&g_fn.cmdEndRendering) },
+        { "vkCmdEndRenderingKHR", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_end_rendering), reinterpret_cast<void **>(&g_fn.cmdEndRendering) },
+        { "vkCmdBindPipeline", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_bind_pipeline), reinterpret_cast<void **>(&g_fn.cmdBindPipeline) },
+        { "vkCmdBindDescriptorSets", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_bind_descriptor_sets), reinterpret_cast<void **>(&g_fn.cmdBindDescSets) },
+        { "vkBeginCommandBuffer", reinterpret_cast<PFN_vkVoidFunction>(wrap_begin_command_buffer), reinterpret_cast<void **>(&g_fn.beginCommandBuffer) },
+        { "vkCmdSetDepthTestEnable", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_set_depth_test_enable), reinterpret_cast<void **>(&g_fn.cmdSetDepthTestEnable) },
+        { "vkCmdSetDepthTestEnableEXT", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_set_depth_test_enable), reinterpret_cast<void **>(&g_fn.cmdSetDepthTestEnable) },
+        { "vkCmdSetDepthWriteEnable", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_set_depth_write_enable), reinterpret_cast<void **>(&g_fn.cmdSetDepthWriteEnable) },
+        { "vkCmdSetDepthWriteEnableEXT", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_set_depth_write_enable), reinterpret_cast<void **>(&g_fn.cmdSetDepthWriteEnable) },
+        { "vkCmdSetDepthCompareOp", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_set_depth_compare_op), reinterpret_cast<void **>(&g_fn.cmdSetDepthCompareOp) },
+        { "vkCmdSetDepthCompareOpEXT", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_set_depth_compare_op), reinterpret_cast<void **>(&g_fn.cmdSetDepthCompareOp) },
+        { "vkCmdDraw", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_draw), reinterpret_cast<void **>(&g_fn.cmdDraw) },
+        { "vkCmdDrawIndexed", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_draw_indexed), reinterpret_cast<void **>(&g_fn.cmdDrawIndexed) },
+        { "vkCmdDrawIndirect", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_draw_indirect), reinterpret_cast<void **>(&g_fn.cmdDrawIndirect) },
+        { "vkCmdDrawIndexedIndirect", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_draw_indexed_indirect), reinterpret_cast<void **>(&g_fn.cmdDrawIndexedIndirect) },
+        { "vkCmdDrawIndirectCount", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_draw_indirect_count), reinterpret_cast<void **>(&g_fn.cmdDrawIndirectCount) },
+        { "vkCmdDrawIndexedIndirectCount", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_draw_indexed_indirect_count), reinterpret_cast<void **>(&g_fn.cmdDrawIndexedIndirectCount) },
+        { "vkCmdDrawMultiEXT", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_draw_multi), reinterpret_cast<void **>(&g_fn.cmdDrawMulti) },
+        { "vkCmdDrawMultiIndexedEXT", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_draw_multi_indexed), reinterpret_cast<void **>(&g_fn.cmdDrawMultiIndexed) },
+    };
+    for (auto &e : entries) {
+        if (std::strcmp(name, e.name) == 0) {
+            *reinterpret_cast<PFN_vkVoidFunction *>(e.slot) = real;
+            return e.wrapper;
+        }
+    }
+    return real;
+}
+
+void wc3_aa_adjust_swapchain_usage(VkSwapchainCreateInfoKHR *info)
+{
+    /* AA reads an owned copy of the 3D layer, so the guest swap-chain image
+     * needs no extra usage flags.  Parse the mode here so it is known before
+     * the first render pass is created. */
+    (void)info;
+    aa_load_mode();
+}
+
+void wc3_aa_note_swapchain_images(const VkImage *images, uint32_t count,
+                                  VkFormat format, uint32_t width,
+                                  uint32_t height)
+{
+    if (!images || !count || !width || !height ||
+        format == VK_FORMAT_UNDEFINED)
+        return;
+    std::lock_guard<std::mutex> lock(g_mapMutex);
+    for (VkImage old : g_scImages) {
+        auto it = g_imageInfo.find(old);
+        if (it != g_imageInfo.end() && it->second.swapchain)
+            g_imageInfo.erase(it);
+    }
+    g_scImages.clear();
+    g_scImages.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!images[i]) continue;
+        ImageInfo ii;
+        ii.extent = { width, height, 1 };
+        ii.format = format;
+        ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.swapchain = true;
+        g_imageInfo[images[i]] = ii;
+        g_scImages.push_back(images[i]);
+    }
+    static bool logged = false;
+    if (!logged && !g_scImages.empty()) {
+        logged = true;
+        AA_LOG("guest swapchain images=%u fmt=%d %ux%u", count, (int)format,
+               width, height);
+    }
+}
+
+void wc3_aa_disable(void)
+{
+    g_mode = AA_OFF;
+    g_res.ready = false;
+    g_aaFailed = true;
+    AA_LOG("disabled");
+}
+
+int wc3_aa_prepare(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
+                   uint32_t width, uint32_t height, VkFormat colorFormat)
+{
+    aa_load_mode();
+    if (g_modeRequested == AA_OFF || g_aaFailed || !width || !height ||
+        colorFormat == VK_FORMAT_UNDEFINED) {
+        g_mode = AA_OFF;
+        return 0;
+    }
+
+    if (g_res.ready) {
+        if (g_colorFormat == colorFormat && g_width == width &&
+            g_height == height)
+            return 1;
+        AA_LOG("prepare: extent/format changed %ux%u fmt=%d -> %ux%u fmt=%d",
+               g_width, g_height, (int)g_colorFormat, width, height,
+               (int)colorFormat);
+        /* The guest display mode changes after the menu and the swap chain is
+         * recreated at a new extent, so a single fixed extent would switch AA
+         * off for the rest of the process.  Rebuild for the new target.
+         * Handles are abandoned rather than destroyed: command buffers
+         * recorded before the change can still be pending and would read
+         * freed objects at submit time.  The device owns them from here. */
+        static unsigned rebuilds = 0;
+        if (++rebuilds > 8u) {
+            wc3_aa_disable();
+            return 0;
+        }
+        g_res = Res{};
+        g_areaInit = false;
+        g_searchInit = false;
+    }
+
+    g_mode = g_modeRequested;
+    g_device = device;
+    g_gdpa = gdpa;
+    g_width = width;
+    g_height = height;
+    g_colorFormat = colorFormat;
+
+    struct FnEntry { const char *name; void *slot; };
+    const FnEntry need[] = {
+        { "vkCreateImageView", reinterpret_cast<void **>(&g_fn.createImageView) },
+        { "vkDestroyImageView", reinterpret_cast<void **>(&g_fn.destroyImageView) },
+        { "vkCreateFramebuffer", reinterpret_cast<void **>(&g_fn.createFramebuffer) },
+        { "vkCreateRenderPass", reinterpret_cast<void **>(&g_fn.createRenderPass) },
+        { "vkCmdBeginRenderPass", reinterpret_cast<void **>(&g_fn.cmdBeginRenderPass) },
+        { "vkCreateImage", reinterpret_cast<void **>(&g_fn.createImage) },
+        { "vkDestroyImage", reinterpret_cast<void **>(&g_fn.destroyImage) },
+        { "vkGetImageMemoryRequirements", reinterpret_cast<void **>(&g_fn.getImageMemReq) },
+        { "vkGetImageSubresourceLayout", reinterpret_cast<void **>(&g_fn.getImageSubresLayout) },
+        { "vkAllocateMemory", reinterpret_cast<void **>(&g_fn.allocateMemory) },
+        { "vkFreeMemory", reinterpret_cast<void **>(&g_fn.freeMemory) },
+        { "vkBindImageMemory", reinterpret_cast<void **>(&g_fn.bindImageMemory) },
+        { "vkMapMemory", reinterpret_cast<void **>(&g_fn.mapMemory) },
+        { "vkUnmapMemory", reinterpret_cast<void **>(&g_fn.unmapMemory) },
+        { "vkCreateBuffer", reinterpret_cast<void **>(&g_fn.createBuffer) },
+        { "vkDestroyBuffer", reinterpret_cast<void **>(&g_fn.destroyBuffer) },
+        { "vkGetBufferMemoryRequirements", reinterpret_cast<void **>(&g_fn.getBufferMemReq) },
+        { "vkBindBufferMemory", reinterpret_cast<void **>(&g_fn.bindBufferMemory) },
+        { "vkCreateSampler", reinterpret_cast<void **>(&g_fn.createSampler) },
+        { "vkDestroySampler", reinterpret_cast<void **>(&g_fn.destroySampler) },
+        { "vkCreateDescriptorSetLayout", reinterpret_cast<void **>(&g_fn.createDescLayout) },
+        { "vkDestroyDescriptorSetLayout", reinterpret_cast<void **>(&g_fn.destroyDescLayout) },
+        { "vkCreateDescriptorPool", reinterpret_cast<void **>(&g_fn.createDescPool) },
+        { "vkDestroyDescriptorPool", reinterpret_cast<void **>(&g_fn.destroyDescPool) },
+        { "vkAllocateDescriptorSets", reinterpret_cast<void **>(&g_fn.allocDescSets) },
+        { "vkUpdateDescriptorSets", reinterpret_cast<void **>(&g_fn.updateDescSets) },
+        { "vkCreateShaderModule", reinterpret_cast<void **>(&g_fn.createShaderModule) },
+        { "vkDestroyShaderModule", reinterpret_cast<void **>(&g_fn.destroyShaderModule) },
+        { "vkCreatePipelineLayout", reinterpret_cast<void **>(&g_fn.createPipelineLayout) },
+        { "vkDestroyPipelineLayout", reinterpret_cast<void **>(&g_fn.destroyPipelineLayout) },
+        { "vkCreateGraphicsPipelines", reinterpret_cast<void **>(&g_fn.createPipelines) },
+        { "vkDestroyPipeline", reinterpret_cast<void **>(&g_fn.destroyPipeline) },
+        { "vkCmdPipelineBarrier", reinterpret_cast<void **>(&g_fn.cmdPipelineBarrier) },
+        { "vkCmdCopyImage", reinterpret_cast<void **>(&g_fn.cmdCopyImage) },
+        { "vkCmdEndRenderPass", reinterpret_cast<void **>(&g_fn.cmdEndRp) },
+        { "vkCmdBindPipeline", reinterpret_cast<void **>(&g_fn.cmdBindPipeline) },
+        { "vkCmdBindDescriptorSets", reinterpret_cast<void **>(&g_fn.cmdBindDescSets) },
+        { "vkCmdDraw", reinterpret_cast<void **>(&g_fn.cmdDraw) },
+        { "vkCmdDrawIndexed", reinterpret_cast<void **>(&g_fn.cmdDrawIndexed) },
+        { "vkCmdBeginRendering", reinterpret_cast<void **>(&g_fn.cmdBeginRendering) },
+        { "vkCmdBeginRenderingKHR", reinterpret_cast<void **>(&g_fn.cmdBeginRendering) },
+        { "vkCmdEndRendering", reinterpret_cast<void **>(&g_fn.cmdEndRendering) },
+        { "vkCmdEndRenderingKHR", reinterpret_cast<void **>(&g_fn.cmdEndRendering) },
+    };
+    for (const auto &e : need) {
+        /* Never replace a pointer the device-proc wrapper already installed
+         * with a null from an alias query: DXVK resolves one of the
+         * core/KHR spellings and the loader answers null for the other.
+         * A null here used to reach aa_flush_dynamic and call address 0. */
+        auto slot = reinterpret_cast<PFN_vkVoidFunction *>(e.slot);
+        PFN_vkVoidFunction p = gdpa(device, e.name);
+        if (p)
+            *slot = p;
+        else if (!*slot)
+            AA_LOG("prepare: device entry %s missing", e.name);
+    }
+    if (!g_fn.createImage || !g_fn.createPipelines || !g_fn.cmdCopyImage ||
+        !g_fn.createDescPool || !g_fn.cmdBindDescSets ||
+        !g_fn.updateDescSets || !g_fn.cmdDraw || !g_fn.cmdBindPipeline ||
+        !g_fn.cmdPipelineBarrier) {
+        AA_LOG("prepare: missing device entry points");
+        return 0;
+    }
+
+    if (!g_getMemProps) {
+        AA_LOG("prepare: memory properties not installed");
+        return 0;
+    }
+    {
+        VkPhysicalDeviceMemoryProperties props{};
+        g_getMemProps(g_physical, &props);
+        for (uint32_t i = 0; i < props.memoryTypeCount && i < 32; ++i)
+            g_memoryTypes[i] = props.memoryTypes[i].propertyFlags;
+    }
+
+    g_res.vs = module(aa_fullscreen_vert_spv, AA_FULLSCREEN_VERT_SPV_SIZE);
+    if (!g_res.vs) return 0;
+    if (!make_sampler(VK_FILTER_LINEAR, &g_res.linear))
+        return 0;
+
+    if (!make_image(colorFormat, width, height,
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                    VK_IMAGE_TILING_OPTIMAL,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &g_res.color))
+        return 0;
+
+    if (!make_image(colorFormat, width, height,
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                        VK_IMAGE_USAGE_SAMPLED_BIT,
+                    VK_IMAGE_TILING_OPTIMAL,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &g_res.srcColor))
+        return 0;
+
+    if (g_mode == AA_SMAA) {
+        if (!make_image(VK_FORMAT_R8G8B8A8_UNORM, width, height,
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                            VK_IMAGE_USAGE_SAMPLED_BIT,
+                        VK_IMAGE_TILING_OPTIMAL,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &g_res.edges) ||
+            !make_image(VK_FORMAT_R8G8B8A8_UNORM, width, height,
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                            VK_IMAGE_USAGE_SAMPLED_BIT,
+                        VK_IMAGE_TILING_OPTIMAL,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &g_res.blend))
+            return 0;
+        if (!make_image(VK_FORMAT_R8G8B8A8_UNORM, 160, 560,
+                        VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_TILING_LINEAR,
+                        VK_IMAGE_LAYOUT_GENERAL,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &g_res.area) ||
+            !make_image(VK_FORMAT_R8G8B8A8_UNORM, 64, 16,
+                        VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_TILING_LINEAR,
+                        VK_IMAGE_LAYOUT_GENERAL,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &g_res.search))
+            return 0;
+        write_linear_image(aa_smaa_area_rgba, 160, 560, &g_res.area);
+        write_linear_image(aa_smaa_search_rgba, 64, 16, &g_res.search);
+    }
+
+    /* UBO.  Four 256-byte slots: FXAA, edges, weights, blend. */
+    {
+        VkBufferCreateInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = kUboSize;
+        bi.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+        if (g_fn.createBuffer(g_device, &bi, nullptr, &g_res.ubo) != VK_SUCCESS)
+            return 0;
+        VkMemoryRequirements req{};
+        g_fn.getBufferMemReq(g_device, g_res.ubo, &req);
+        VkMemoryAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = req.size;
+        for (uint32_t i = 0; i < 32; ++i)
+            if ((req.memoryTypeBits & (1u << i)) &&
+                (g_memoryTypes[i] & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+                    (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+                ai.memoryTypeIndex = i;
+                break;
+            }
+        if (g_fn.allocateMemory(g_device, &ai, nullptr, &g_res.uboMem) != VK_SUCCESS ||
+            g_fn.bindBufferMemory(g_device, g_res.ubo, g_res.uboMem, 0) != VK_SUCCESS)
+            return 0;
+    }
+    fill_ubo();
+
+    /* Descriptor pool: 8 sampled images + 4 uniform buffers across four sets. */
+    {
+        VkDescriptorPoolSize size[2]{};
+        size[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        size[0].descriptorCount = 8;
+        size[1].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        size[1].descriptorCount = 4;
+        VkDescriptorPoolCreateInfo pi{};
+        pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        pi.maxSets = 4;
+        pi.poolSizeCount = 2;
+        pi.pPoolSizes = size;
+        if (g_fn.createDescPool(g_device, &pi, nullptr, &g_res.pool) != VK_SUCCESS)
+            return 0;
+        VkDescriptorSetLayout layouts[4] = {};
+        if (!make_aa_layouts()) return 0;
+        for (int i = 0; i < 4; ++i) layouts[i] = g_res.dsl[i];
+        VkDescriptorSetAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = g_res.pool;
+        ai.descriptorSetCount = 4;
+        ai.pSetLayouts = layouts;
+        VkDescriptorSet sets[4] = {};
+        if (g_fn.allocDescSets(g_device, &ai, sets) != VK_SUCCESS) return 0;
+        g_res.fxaa.set = sets[0];
+        g_res.edgesPass.set = sets[1];
+        g_res.weightsPass.set = sets[2];
+        g_res.blendPass.set = sets[3];
+    }
+
+    g_res.fs[0] = module(aa_fxaa_depth_frag_spv, AA_FXAA_DEPTH_FRAG_SPV_SIZE);
+    if (!g_res.fs[0]) return 0;
+    if (!make_pass(g_colorFormat, VK_IMAGE_LAYOUT_UNDEFINED,
+                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_res.color.view,
+                   g_res.dsl[0], g_res.fs[0], false, &g_res.fxaa))
+        return 0;
+    write_image(g_res.fxaa.set, 0, g_res.linear, g_res.srcColor.view,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    write_ubo(g_res.fxaa.set, 1, UBO_FXAA);
+
+    if (g_mode == AA_SMAA) {
+        g_res.fs[1] = module(aa_smaa_edges_frag_spv, AA_SMAA_EDGES_FRAG_SPV_SIZE);
+        g_res.fs[2] = module(aa_smaa_weights_frag_spv, AA_SMAA_WEIGHTS_FRAG_SPV_SIZE);
+        g_res.fs[3] = module(aa_smaa_blend_frag_spv, AA_SMAA_BLEND_FRAG_SPV_SIZE);
+        if (!g_res.fs[1] || !g_res.fs[2] || !g_res.fs[3]) return 0;
+        if (!make_pass(VK_FORMAT_R8G8B8A8_UNORM,
+                       VK_IMAGE_LAYOUT_UNDEFINED,
+                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       g_res.edges.view, g_res.dsl[1], g_res.fs[1], true,
+                       &g_res.edgesPass) ||
+            !make_pass(VK_FORMAT_R8G8B8A8_UNORM,
+                       VK_IMAGE_LAYOUT_UNDEFINED,
+                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       g_res.blend.view, g_res.dsl[2], g_res.fs[2], true,
+                       &g_res.weightsPass) ||
+            !make_pass(g_colorFormat, VK_IMAGE_LAYOUT_UNDEFINED,
+                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_res.color.view,
+                       g_res.dsl[3], g_res.fs[3], true, &g_res.blendPass))
+            return 0;
+        write_ubo(g_res.edgesPass.set, 1, UBO_EDGES);
+        write_image(g_res.edgesPass.set, 0, g_res.linear, g_res.srcColor.view,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        write_image(g_res.weightsPass.set, 0, g_res.linear, g_res.edges.view,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        write_image(g_res.weightsPass.set, 1, g_res.linear, g_res.area.view,
+                    VK_IMAGE_LAYOUT_GENERAL);
+        write_image(g_res.weightsPass.set, 2, g_res.linear, g_res.search.view,
+                    VK_IMAGE_LAYOUT_GENERAL);
+        write_ubo(g_res.weightsPass.set, 3, UBO_WEIGHTS);
+        write_image(g_res.blendPass.set, 0, g_res.linear, g_res.srcColor.view,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        write_image(g_res.blendPass.set, 1, g_res.linear, g_res.blend.view,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        write_ubo(g_res.blendPass.set, 2, UBO_BLEND);
+    }
+
+    g_res.ready = true;
+    AA_LOG("prepare mode=%d %ux%u fmt=%d ready", (int)g_mode, width, height,
+           (int)colorFormat);
+    return 1;
+}
+
+void wc3_aa_shutdown(VkDevice device)
+{
+    (void)device;
+    g_res = Res{};
+    g_areaInit = false;
+    g_searchInit = false;
+    g_device = VK_NULL_HANDLE;
+    g_gdpa = nullptr;
+    g_colorFormat = VK_FORMAT_UNDEFINED;
+    g_width = g_height = 0;
+    g_targetW = g_targetH = 0;
+    g_mode = AA_OFF;
+    g_modeRequested = AA_OFF;
+    g_modeLoaded = false;
+    g_aaWanted.store(false, std::memory_order_relaxed);
+    g_aaFailed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_mapMutex);
+        g_scImages.clear();
+        g_views.clear();
+        g_fbs.clear();
+        g_rpInfo.clear();
+        g_imageInfo.clear();
+        g_cmdStates.clear();
+        g_tracks.clear();
+        g_boundPipe.clear();
+        g_pipeDepth.clear();
+    }
+    /* The device owns every object; destroying it releases them. */
+}
