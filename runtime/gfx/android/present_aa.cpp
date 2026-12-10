@@ -56,6 +56,7 @@
 #include <mutex>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if WC3_DEBUG && WC3_DEBUG_GRAPHICS
@@ -369,6 +370,52 @@ uint32_t g_width = 0, g_height = 0;
  * chain is created.  It is only used before the mode layer has reported the
  * guest mode; see frame_extent(). */
 uint32_t g_targetW = 0, g_targetH = 0;
+
+/* Frame targets learned from the presentation itself.
+ *
+ * Extent equality was the original test for "is this the guest back buffer",
+ * and it is not a property of the frame.  The image DXVK presents is sized by
+ * the guest's D3D9 presentation parameters, a third source of truth next to
+ * the guest mode our HLE reports and the swap-chain extent the WSI reports.
+ * On the grid these happen to agree; on every other presentation shape they
+ * can disagree, and then no scope was ever the frame target, so AA was
+ * silently off however many times the extent witnesses were widened.
+ *
+ * The one exact fact available at draw time is the presentation itself: DXVK
+ * ends a guest frame by drawing the back buffer into a swap-chain image in a
+ * scope with no depth attachment (shader blit in 3.1.1, meta blit in 1.10.3).
+ * When that scope is recorded, the image that received the frame's depth
+ * phase is the frame target - no extent involved, no D3D9 state, identical on
+ * every present path.  It is learned once and stays valid across frames; the
+ * extent test remains as the bootstrap for a target that has not been
+ * presented yet, so a configuration that works today cannot regress. */
+std::unordered_set<VkImage> g_frameTargets;
+/* Depth draws seen per image since the last presentation, used to choose the
+ * frame target when a frame is closed.  The world is hundreds of depth draws
+ * and an offscreen effect is a handful, so the winner is not a threshold but
+ * the largest phase of the frame. */
+std::unordered_map<VkImage, uint32_t> g_frameCandidates;
+
+/* Everything that can refuse a flush, in one place: a configuration where AA
+ * is off must be diagnosable from one captured line instead of from sampled
+ * per-site messages that stop after three occurrences. */
+struct AaStatus {
+    uint32_t frames = 0;
+    uint32_t mainScopes = 0;
+    uint32_t boundaries = 0;
+    uint32_t flushes = 0;
+    uint32_t notMain = 0;
+    uint32_t noSet = 0;
+    uint32_t noStore = 0;
+    uint32_t noUsage = 0;
+    uint32_t shortBatch = 0;
+};
+AaStatus g_status;
+#if WC3_DEBUG && WC3_DEBUG_GRAPHICS
+#define AA_COUNT(field) (++g_status.field)
+#else
+#define AA_COUNT(field) ((void)0)
+#endif
 
 /* Extent the game itself renders at.  The mode layer publishes it in every
  * presentation shape; DXVK's swap-chain extent only equals it on the grid
@@ -1413,6 +1460,7 @@ void aa_flush(VkCommandBuffer cmd)
                    binds.desc.valid ? 1 : 0, binds.desc.exact ? 1 : 0,
                    binds.pipe ? 1 : 0);
         ++noSet;
+        AA_COUNT(noSet);
         return;
     }
     /* Only the scope selected at begin time becomes the AA target.  An
@@ -1430,6 +1478,7 @@ void aa_flush(VkCommandBuffer cmd)
                    st.colorH, (int)st.colorFormat, fw, fh);
         }
         ++skipped;
+        AA_COUNT(notMain);
         return;
     }
     /* Ending a scope early keeps its attachments only if the recorded store op
@@ -1454,6 +1503,7 @@ void aa_flush(VkCommandBuffer cmd)
                        st.hasDepth ? (int)st.depth.storeOp : -1,
                        st.hasStencil ? (int)st.stencil.storeOp : -1);
             ++noStore;
+            AA_COUNT(noStore);
             return;
         }
     }
@@ -1470,6 +1520,7 @@ void aa_flush(VkCommandBuffer cmd)
                 AA_LOG("flush: skip %ux%u, target usage 0x%x has no transfer",
                        st.colorW, st.colorH, (unsigned)st.colorUsage);
             ++noUsage;
+            AA_COUNT(noUsage);
             return;
         }
     }
@@ -1503,6 +1554,7 @@ void aa_flush(VkCommandBuffer cmd)
             return;
         }
         aa_flush_dynamic(cmd, st, binds);
+        AA_COUNT(flushes);
     } else {
         if (!g_fn.cmdBeginRenderPass || !g_fn.cmdEndRp) {
             static unsigned missing = 0;
@@ -1512,6 +1564,7 @@ void aa_flush(VkCommandBuffer cmd)
             return;
         }
         aa_flush_pass(cmd, st, binds);
+        AA_COUNT(flushes);
     }
 }
 
@@ -1538,6 +1591,9 @@ bool note_draw(VkCommandBuffer cmd)
         return false;
     CmdState &st = it->second;
     DrawTrack &tr = g_tracks[cmd];
+
+    /* Rank this frame's 3D images; the present scope picks the winner. */
+    if (st.hasDepth && st.color) ++g_frameCandidates[st.color];
 
     /* A scope without a depth attachment is 2D by definition.  If it draws
      * into the image the frame uses, those pixels are UI and a later flush
@@ -1643,6 +1699,7 @@ bool note_draw(VkCommandBuffer cmd)
             AA_LOG("boundary: skip %ux%u, 2D under a short batch (batch=%u)",
                    st.colorW, st.colorH, tr.depthSinceFlush);
         }
+        AA_COUNT(shortBatch);
         tr.flushed = true;
         return false;
     }
@@ -1657,6 +1714,7 @@ bool note_draw(VkCommandBuffer cmd)
     tr.flushed = true;
     tr.depthSinceFlush = 0;
     ++tr.flushes;
+    AA_COUNT(boundaries);
 
 #if WC3_DEBUG && WC3_DEBUG_GRAPHICS
     static unsigned marks = 0;
@@ -1862,6 +1920,8 @@ VKAPI_ATTR void VKAPI_CALL wrap_destroy_image(
     {
         std::lock_guard<std::mutex> lock(g_mapMutex);
         g_imageInfo.erase(image);
+        g_frameTargets.erase(image);
+        g_frameCandidates.erase(image);
     }
     g_fn.destroyImage(device, image, alloc);
 }
@@ -2088,14 +2148,55 @@ VKAPI_ATTR void VKAPI_CALL wrap_cmd_begin_rendering(
         auto ii = g_imageInfo.find(st.color);
         onSwapchain = ii != g_imageInfo.end() && ii->second.swapchain;
     }
+    if (onSwapchain && !st.hasDepth) {
+        /* A depth-less scope on a swap-chain image is DXVK presenting the
+         * finished guest frame.  This closes the frame: whoever received its
+         * depth phase is the image AA has to filter, independent of the
+         * extent, the grid, the present path and the swap-chain size. */
+        VkImage best = VK_NULL_HANDLE;
+        uint32_t bestDraws = 0;
+        for (const auto &c : g_frameCandidates) {
+            if (c.second < bestDraws) continue;
+            auto ii = g_imageInfo.find(c.first);
+            if (ii == g_imageInfo.end() || ii->second.swapchain) continue;
+            best = c.first;
+            bestDraws = c.second;
+        }
+        g_frameCandidates.clear();
+        AA_COUNT(frames);
+        if (best && bestDraws >= kMinDepthDraws &&
+            g_frameTargets.insert(best).second) {
+#if WC3_DEBUG && WC3_DEBUG_GRAPHICS
+            auto bi = g_imageInfo.find(best);
+            AA_LOG("frame target %ux%u fmt=%d img=%p learned from %u depth "
+                   "draws",
+                   bi != g_imageInfo.end() ? bi->second.extent.width : 0u,
+                   bi != g_imageInfo.end() ? bi->second.extent.height : 0u,
+                   bi != g_imageInfo.end() ? (int)bi->second.format : -1,
+                   (void *)best, bestDraws);
+#endif
+        }
+        if ((g_status.frames % 240u) == 0u) {
+            AA_LOG("status frames=%u mainScopes=%u boundaries=%u flushes=%u "
+                   "notMain=%u noSet=%u noStore=%u noUsage=%u short=%u "
+                   "targets=%u", g_status.frames, g_status.mainScopes,
+                   g_status.boundaries, g_status.flushes, g_status.notMain,
+                   g_status.noSet, g_status.noStore, g_status.noUsage,
+                   g_status.shortBatch, (unsigned)g_frameTargets.size());
+        }
+    }
     if (onSwapchain) {
         /* The presented frame target identifies itself; no extent guessing.
          * Its extent is not adopted as the reference: the guest back buffer
          * keeps the guest mode size. */
         st.mainTarget = st.hasDepth && !secondary;
     } else {
-        st.mainTarget =
-            st.hasDepth && !secondary && is_frame_extent(st.colorW, st.colorH);
+        /* A learned target is exact; the extent witnesses stay as the
+         * bootstrap for an image that has not been presented yet (first frame
+         * after a swap-chain or device change). */
+        st.mainTarget = st.hasDepth && !secondary &&
+                        (g_frameTargets.count(st.color) != 0 ||
+                         is_frame_extent(st.colorW, st.colorH));
     }
 
     /* Record what this scope resets.  Both signals are used by the boundary
@@ -2119,6 +2220,7 @@ VKAPI_ATTR void VKAPI_CALL wrap_cmd_begin_rendering(
     const bool mainTarget = st.mainTarget;
 
     if (st.mainTarget) {
+        AA_COUNT(mainScopes);
         static unsigned scopes = 0;
         if (scopes < 8u || (scopes % 120u) == 0u)
             AA_LOG("main scope %ux%u fmt=%d depth=%d load0=%d new=%d",
@@ -2471,6 +2573,8 @@ extern "C" void wc3_aa_set_device(VkDevice device,
         g_scratchBuilds = 0;
         g_prepareFailures = 0;
         g_aaFailed = false;
+        g_frameTargets.clear();
+        g_frameCandidates.clear();
     }
     g_device = device;
     g_gdpa = gdpa;
@@ -2920,6 +3024,8 @@ void wc3_aa_shutdown(VkDevice device)
         g_boundPipe.clear();
         g_pipeDepth.clear();
         g_binds.clear();
+        g_frameTargets.clear();
+        g_frameCandidates.clear();
         for (auto &e : g_rpInfo)
             if (e.second.resume && g_fn.destroyRenderPass)
                 g_fn.destroyRenderPass(device, e.second.resume, nullptr);
