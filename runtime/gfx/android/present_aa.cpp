@@ -79,6 +79,7 @@ struct Fns {
     PFN_vkCmdBeginRenderPass cmdBeginRenderPass = nullptr;
     PFN_vkCmdBeginRenderingKHR cmdBeginRendering = nullptr;
     PFN_vkCmdEndRenderingKHR cmdEndRendering = nullptr;
+    PFN_vkCmdClearAttachments cmdClearAttachments = nullptr;
 
     PFN_vkCreateImage createImage = nullptr;
     PFN_vkDestroyImage destroyImage = nullptr;
@@ -305,6 +306,18 @@ struct DrawTrack {
      * like AA switching itself off whenever the game changes screen. */
     uint32_t depthSinceFlush = 0;
     uint32_t flushes = 0;
+    /* Colour image this command buffer fully cleared.  A cleared canvas is
+     * the only proof that the image holds nothing but what this frame drew:
+     * a scope opened with LOAD inherits the previous frame's pixels, and WC3
+     * keeps the menu background that way, so smoothing such a scope also
+     * smooths the UI that was already in the image. */
+    VkImage clearedImage = VK_NULL_HANDLE;
+    bool depthCleared = false;
+    /* Colour image that already received 2D draws in this command buffer
+     * before the boundary.  Those pixels are part of the image the flush
+     * would filter, so a boundary behind them is too late. */
+    VkImage uiImage = VK_NULL_HANDLE;
+    bool gateLogged = false;
     uint32_t depthSeen = 0; /* bit 0 test, bit 1 write, bit 2 compare */
     VkBool32 dtTest = VK_FALSE;
     VkBool32 dtWrite = VK_FALSE;
@@ -403,6 +416,17 @@ bool is_frame_extent(uint32_t w, uint32_t h)
     return false;
 }
 
+/* True when the scope rewrites the whole colour target.  A scoped or scissored
+ * clear leaves the rest of the image untouched, so it cannot stand in for a
+ * fresh canvas. */
+bool covers_target(const CmdState &st)
+{
+    return st.colorW && st.colorH && st.renderArea.offset.x == 0 &&
+           st.renderArea.offset.y == 0 &&
+           st.renderArea.extent.width >= st.colorW &&
+           st.renderArea.extent.height >= st.colorH;
+}
+
 struct Img {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -483,11 +507,14 @@ unsigned g_prepareFailures = 0;
 /* The boundary is the first overlay draw behind a depth phase that is large
  * enough to be the 3D layer.  Four draws rules out a fade quad, a full-screen
  * effect or a lone depth-prepass, while any real scene clears it by a wide
- * margin.  A screen change can interleave 3D and overlay content, so the same
- * command buffer may smooth more than one 3D batch; the cap keeps that from
- * turning into an unbounded number of pass ends. */
+ * margin. */
 constexpr uint32_t kMinDepthDraws = 4;
-constexpr uint32_t kMaxFlushes = 4;
+/* Without a colour reset the image may still carry 2D from an earlier scope
+ * or from the retained previous frame, so the depth phase has to look like a
+ * whole scene before the boundary may own it.  WC3 draws its world in
+ * hundreds of depth draws; a menu refresh that reuses the retained
+ * background draws a handful. */
+constexpr uint32_t kSceneDepthDraws = 64;
 
 /* Shader uniform structs are:
  *   FXAA    : { vec2 invRes; }                                 16 bytes
@@ -1510,9 +1537,16 @@ bool note_draw(VkCommandBuffer cmd)
     if (it == g_cmdStates.end() || it->second.kind == ScopeKind::None)
         return false;
     CmdState &st = it->second;
-    if (!st.mainTarget) return false;
-
     DrawTrack &tr = g_tracks[cmd];
+
+    /* A scope without a depth attachment is 2D by definition.  If it draws
+     * into the image the frame uses, those pixels are UI and a later flush
+     * would filter them along with the 3D layer. */
+    if (!st.hasDepth) {
+        if (st.color && !tr.flushed) tr.uiImage = st.color;
+        return false;
+    }
+    if (!st.mainTarget) return false;
 
     /* The depth state of this draw decides: test off, or no depth write
      * with a compare op of ALWAYS, is the overlay rule the D3D9-side
@@ -1571,6 +1605,11 @@ bool note_draw(VkCommandBuffer cmd)
         }
     }
 
+    /* An overlay draw inside the frame target before the boundary has seen
+     * the depth phase leaves UI below the boundary as well. */
+    if (overlay && !tr.flushed && !tr.sawDepthPhase && st.color)
+        tr.uiImage = st.color;
+
     if (tr.flushed && !overlay) ++tr.postFlush;
 
     if (!overlay) {
@@ -1581,17 +1620,50 @@ bool note_draw(VkCommandBuffer cmd)
         return false;
     }
     if (!tr.sawDepthPhase) return false;
+
+    /* Exactly one flush per command buffer.  A second boundary can only lie
+     * behind UI that the first flush left sharp, so filtering there would
+     * blur the interface - the flicker this gate exists to prevent. */
+    if (tr.flushed) return false;
+
+    /* The image must not already contain 2D.  This is the check that keeps the
+     * UI pixel-exact: it refuses frames where the UI was recorded first or
+     * where the game composited 2D into the same image before the 3D phase. */
+    if (tr.uiImage == st.color) {
+        if (!tr.gateLogged) {
+            tr.gateLogged = true;
+            AA_LOG("boundary: skip %ux%u, 2D already in the image",
+                   st.colorW, st.colorH);
+        }
+        tr.flushed = true;
+        return false;
+    }
+
     /* A flush costs a full pass end/AA/resume, and smoothing a 3D image that
-     * the frame is still building is worse than not smoothing it.  Wait for a
-     * depth batch that is big enough to be the scene, and let a screen change
-     * that alternates 3D and overlay content smooth each of its 3D batches
-     * instead of switching AA off until the next clear. */
-    if (tr.depthSinceFlush < kMinDepthDraws) return false;
-    if (tr.flushes >= kMaxFlushes) return false;
+     * the frame is still building is worse than not smoothing it.  A cleared
+     * canvas needs only a real depth batch; an image that was opened with LOAD
+     * must prove it holds a whole scene, otherwise the retained pixels under
+     * the batch (a menu that repaints its background over last frame's UI)
+     * would be smoothed too. */
+    const bool cleared = tr.clearedImage == st.color;
+    const uint32_t need = cleared ? kMinDepthDraws : kSceneDepthDraws;
+    if (tr.depthSinceFlush < need) return false;
+    if (!cleared && !tr.depthCleared) {
+        if (!tr.gateLogged) {
+            tr.gateLogged = true;
+            AA_LOG("boundary: skip %ux%u, canvas not reset by this frame "
+                   "(batch=%u)", st.colorW, st.colorH, tr.depthSinceFlush);
+        }
+        tr.flushed = true;
+        return false;
+    }
 
     /* This draw is the boundary and the scope is still open, so the flush ends
      * it, smooths the finished 3D image and re-opens it with LOAD; the overlay
      * is recorded on top of the result. */
+#if WC3_DEBUG && WC3_DEBUG_GRAPHICS
+    const uint32_t batch = tr.depthSinceFlush;
+#endif
     tr.sawDepthPhase = false;
     tr.flushed = true;
     tr.depthSinceFlush = 0;
@@ -1600,8 +1672,10 @@ bool note_draw(VkCommandBuffer cmd)
 #if WC3_DEBUG && WC3_DEBUG_GRAPHICS
     static unsigned marks = 0;
     if (marks < 3u || (marks % 600u) == 0u)
-        AA_LOG("boundary: depth phase complete, AA on %ux%u img=%p", st.colorW,
-               st.colorH, (void *)st.color);
+        AA_LOG("boundary: depth phase complete, AA on %ux%u img=%p "
+               "cleared=%d depthClear=%d batch=%u",
+               st.colorW, st.colorH, (void *)st.color, cleared ? 1 : 0,
+               tr.depthCleared ? 1 : 0, batch);
     ++marks;
 #endif
     return true;
@@ -1883,6 +1957,16 @@ VKAPI_ATTR void VKAPI_CALL wrap_cmd_begin_render_pass(
             ++off;
         }
 
+        /* A pass that clears its colour attachment hands us a fresh canvas:
+         * whatever the previous frame left in the image is gone.  This path
+         * has one colour attachment, so a non-empty clear value list is its
+         * clear. */
+        if (info->clearValueCount && info->pClearValues && st.color &&
+            covers_target(st) && is_frame_extent(st.colorW, st.colorH))
+            g_tracks[cmd].clearedImage = st.color;
+        if (st.hasDepth && info->clearValueCount && info->pClearValues)
+            g_tracks[cmd].depthCleared = true;
+
         auto p = g_rpInfo.find(info->renderPass);
         bool resumable = p != g_rpInfo.end() && p->second.resume;
         if (p != g_rpInfo.end()) st.colorFinal = p->second.colorFinal;
@@ -2023,6 +2107,19 @@ VKAPI_ATTR void VKAPI_CALL wrap_cmd_begin_rendering(
     } else {
         st.mainTarget =
             st.hasDepth && !secondary && is_frame_extent(st.colorW, st.colorH);
+    }
+
+    /* Record what this scope resets.  Both signals are used by the boundary
+     * gate: a colour clear means the canvas is fresh, a depth clear means the
+     * depth phase starts a new scene. */
+    if (st.color && is_frame_extent(st.colorW, st.colorH)) {
+        if (!st.colors.empty() &&
+            st.colors[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+            covers_target(st))
+            g_tracks[cmd].clearedImage = st.color;
+        if (st.hasDepth && st.depth.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+            covers_target(st))
+            g_tracks[cmd].depthCleared = true;
     }
 
     bool newFrame = false;
@@ -2240,6 +2337,45 @@ VKAPI_ATTR void VKAPI_CALL wrap_cmd_set_depth_compare_op(
     tr.depthSeen |= 4u;
 }
 
+VKAPI_ATTR void VKAPI_CALL wrap_cmd_clear_attachments(
+    VkCommandBuffer cmd, uint32_t count, const VkClearAttachment *attachments,
+    uint32_t rectCount, const VkClearRect *rects)
+{
+    if (!g_fn.cmdClearAttachments) return;
+    g_fn.cmdClearAttachments(cmd, count, attachments, rectCount, rects);
+    if (!g_aaWanted.load(std::memory_order_relaxed) || !count || !attachments)
+        return;
+
+    std::lock_guard<std::mutex> lock(g_mapMutex);
+    auto it = g_cmdStates.find(cmd);
+    if (it == g_cmdStates.end() || it->second.kind == ScopeKind::None) return;
+    const CmdState &st = it->second;
+    if (!st.color || !is_frame_extent(st.colorW, st.colorH)) return;
+
+    /* DXVK issues a clear here when the render target is already bound in the
+     * open pass, which is how a mid-frame clear reaches the image.  Only a
+     * rect that covers the whole target restores it to a fresh canvas; a
+     * scissored clear leaves the rest of the previous content in place. */
+    bool full = rectCount && rects && st.colorW && st.colorH;
+    for (uint32_t r = 0; full && r < rectCount; ++r) {
+        const VkRect2D &rc = rects[r].rect;
+        if (rc.offset.x != 0 || rc.offset.y != 0 ||
+            rc.extent.width < st.colorW || rc.extent.height < st.colorH)
+            full = false;
+    }
+
+    DrawTrack &tr = g_tracks[cmd];
+    for (uint32_t i = 0; i < count; ++i) {
+        const VkImageAspectFlags aspects = attachments[i].aspectMask;
+        if (aspects & VK_IMAGE_ASPECT_COLOR_BIT) {
+            if (full) tr.clearedImage = st.color;
+        } else if (aspects & (VK_IMAGE_ASPECT_DEPTH_BIT |
+                              VK_IMAGE_ASPECT_STENCIL_BIT)) {
+            if (full) tr.depthCleared = true;
+        }
+    }
+}
+
 VKAPI_ATTR void VKAPI_CALL wrap_cmd_draw(VkCommandBuffer cmd,
                                          uint32_t vertexCount,
                                          uint32_t instanceCount,
@@ -2375,6 +2511,7 @@ PFN_vkVoidFunction wc3_aa_wrap_device_proc(const char *name,
         { "vkCmdBeginRenderingKHR", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_begin_rendering), reinterpret_cast<void **>(&g_fn.cmdBeginRendering) },
         { "vkCmdEndRendering", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_end_rendering), reinterpret_cast<void **>(&g_fn.cmdEndRendering) },
         { "vkCmdEndRenderingKHR", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_end_rendering), reinterpret_cast<void **>(&g_fn.cmdEndRendering) },
+        { "vkCmdClearAttachments", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_clear_attachments), reinterpret_cast<void **>(&g_fn.cmdClearAttachments) },
         { "vkCreateRenderPass", reinterpret_cast<PFN_vkVoidFunction>(wrap_create_render_pass), reinterpret_cast<void **>(&g_fn.createRenderPass) },
         { "vkDestroyRenderPass", reinterpret_cast<PFN_vkVoidFunction>(wrap_destroy_render_pass), reinterpret_cast<void **>(&g_fn.destroyRenderPass) },
         { "vkCmdBindPipeline", reinterpret_cast<PFN_vkVoidFunction>(wrap_cmd_bind_pipeline), reinterpret_cast<void **>(&g_fn.cmdBindPipeline) },
@@ -2561,6 +2698,7 @@ int wc3_aa_prepare(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
         { "vkCmdBeginRenderingKHR", reinterpret_cast<void **>(&g_fn.cmdBeginRendering) },
         { "vkCmdEndRendering", reinterpret_cast<void **>(&g_fn.cmdEndRendering) },
         { "vkCmdEndRenderingKHR", reinterpret_cast<void **>(&g_fn.cmdEndRendering) },
+        { "vkCmdClearAttachments", reinterpret_cast<void **>(&g_fn.cmdClearAttachments) },
     };
     for (const auto &e : need) {
         /* Never replace a pointer the device-proc wrapper already installed
