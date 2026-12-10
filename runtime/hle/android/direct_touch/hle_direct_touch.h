@@ -189,6 +189,14 @@ int wc3_hle_direct_touch_inventory_rect(float *left, float *top,
 int wc3_hle_direct_touch_hero_rect(float *left, float *top,
                                    float *right, float *bottom);
 
+/* Lock-free snapshot of the CPeonBar idle-worker icon in surface-normalised
+ * coordinates.  Its upper edge overlaps the field rectangle, so the controls
+ * layer forces a press inside it to the raw NATIVE route; otherwise a tap
+ * with a selected unit would become a world order.  An empty rect means the
+ * icon is not on screen. */
+int wc3_hle_direct_touch_peon_rect(float *left, float *top,
+                                   float *right, float *bottom);
+
 #ifdef __cplusplus
 }
 #endif

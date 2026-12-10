@@ -150,6 +150,8 @@ static Wc3DirectTouchInventoryRectGate g_direct_touch_inventory_gate;
 static void *g_direct_touch_inventory_gate_user;
 static Wc3DirectTouchHeroRectGate g_direct_touch_hero_gate;
 static void *g_direct_touch_hero_gate_user;
+static Wc3DirectTouchPeonRectGate g_direct_touch_peon_gate;
+static void *g_direct_touch_peon_gate_user;
 static Wc3DirectTouchHapticSink g_direct_touch_haptic_sink;
 static void *g_direct_touch_haptic_user;
 /* Legacy profile default; direct_touch_configure() replaces it with the
@@ -1175,6 +1177,11 @@ static int direct_touch_hero_contains(float x, float y) {
         g_direct_touch_hero_gate, g_direct_touch_hero_gate_user, x, y);
 }
 
+static int direct_touch_peon_contains(float x, float y) {
+    return direct_touch_gate_contains_inclusive(
+        g_direct_touch_peon_gate, g_direct_touch_peon_gate_user, x, y);
+}
+
 /* Snapshot the guest route once per input event.  A NULL gate is the
  * unit-test/host-only mode and keeps the phase-1 semantic field behavior. */
 static Wc3DirectTouchRoute direct_touch_gate_route(void) {
@@ -1237,6 +1244,8 @@ static Wc3DirectTouchRoute direct_touch_route_for(
                                 g_direct_touch_inventory_gate_user);
         direct_touch_trace_gate("hero", g_direct_touch_hero_gate,
                                 g_direct_touch_hero_gate_user);
+        direct_touch_trace_gate("peon", g_direct_touch_peon_gate,
+                                g_direct_touch_peon_gate_user);
     }
 #endif
     if (route == WC3_DIRECT_TOUCH_ROUTE_MENU) {
@@ -1270,6 +1279,15 @@ static Wc3DirectTouchRoute direct_touch_route_for(
     }
     if (direct_touch_portrait_contains(x, y)) {
         DT_ROUTE_RETURN(WC3_DIRECT_TOUCH_ROUTE_PORTRAIT, "portrait");
+    }
+    /* The idle-worker icon sits in the lower-left, above the console/minimap,
+     * and reaches into the battlefield rectangle.  With a selected unit the
+     * guest route is FIELD; claim the icon's frame for NATIVE so the first tap
+     * reaches the native CPeonBar button instead of a semantic world order.
+     * It is checked before the minimap panel: the panel's input rectangle
+     * includes the button row above the map image and can touch the icon. */
+    if (direct_touch_peon_contains(x, y)) {
+        DT_ROUTE_RETURN(WC3_DIRECT_TOUCH_ROUTE_NATIVE, "peon");
     }
     if (direct_touch_minimap_contains(x, y)) {
         DT_ROUTE_RETURN(WC3_DIRECT_TOUCH_ROUTE_MINIMAP, "minimap");
@@ -1562,6 +1580,12 @@ void controls_set_direct_touch_hero_gate(
     Wc3DirectTouchHeroRectGate gate, void *user) {
     g_direct_touch_hero_gate = gate;
     g_direct_touch_hero_gate_user = user;
+}
+
+void controls_set_direct_touch_peon_gate(
+    Wc3DirectTouchPeonRectGate gate, void *user) {
+    g_direct_touch_peon_gate = gate;
+    g_direct_touch_peon_gate_user = user;
 }
 
 /*

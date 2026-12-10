@@ -232,6 +232,20 @@ static int inventory_rect(float *left, float *top, float *right,
     return 1;
 }
 
+/* The idle-worker icon reaches into the field rectangle.  The peon gate must
+ * force the first press to NATIVE: with a selected unit the guest publishes
+ * FIELD, so without the gate the tap becomes a world order. */
+static int peon_rect(float *left, float *top, float *right,
+                     float *bottom, void *user)
+{
+    (void)user;
+    *left = 0.02f;
+    *top = 0.65f;
+    *right = 0.06f;
+    *bottom = 0.72f;
+    return 1;
+}
+
 static int has_pointer_move(int x, int y)
 {
     for (int i = 0; i < g_action_count; i++) {
@@ -548,6 +562,7 @@ int main(int argc, char **argv)
     controls_set_direct_touch_command_gate(command_rect, NULL);
     controls_set_direct_touch_grid_gate(grid_rect, NULL);
     controls_set_direct_touch_inventory_gate(inventory_rect, NULL);
+    controls_set_direct_touch_peon_gate(peon_rect, NULL);
     controls_set_direct_touch_enabled(true);
     controls_set_key_signal_vk_map(test_key_vk, NULL);
 
@@ -942,6 +957,21 @@ int main(int argc, char **argv)
     assert(direct_has_route(WC3_DIRECT_TOUCH_POINTER_UP,
                             WC3_DIRECT_TOUCH_ROUTE_NATIVE));
 
+    /* Idle-worker icon: it overlaps the field rectangle too.  A press there
+     * must be raw NATIVE from the first tap, not a semantic world tap that
+     * deselects the unit and leaves the button for a second tap. */
+    actions_clear();
+    direct_clear();
+    assert(controls_touch(WC3_TOUCH_DOWN, 0, 40.0f, 690.0f, 7507) == 0);
+    assert(controls_touch(WC3_TOUCH_UP, 0, 40.0f, 690.0f, 7508) == 0);
+    controls_tick(7509);
+    assert(g_action_count == 0);
+    assert(!direct_has(WC3_DIRECT_TOUCH_TAP));
+    assert(direct_has_route(WC3_DIRECT_TOUCH_POINTER_DOWN,
+                            WC3_DIRECT_TOUCH_ROUTE_NATIVE));
+    assert(direct_has_route(WC3_DIRECT_TOUCH_POINTER_UP,
+                            WC3_DIRECT_TOUCH_ROUTE_NATIVE));
+
     /* Swipe on a digit folds its authored KEY_N + MOD_SHIFT chord into one
      * direct group action: group 1, route 2 (add to the control group). */
     actions_clear();
@@ -1234,6 +1264,7 @@ int main(int argc, char **argv)
     controls_set_direct_touch_command_gate(NULL, NULL);
     controls_set_direct_touch_grid_gate(NULL, NULL);
     controls_set_direct_touch_inventory_gate(NULL, NULL);
+    controls_set_direct_touch_peon_gate(NULL, NULL);
     controls_set_action_sink(NULL, NULL);
     controls_cancel_all();
     free(json);

@@ -183,6 +183,20 @@ enum {
  * is in the game's fixed 0.8x0.6 DDC space, so the slot rects use
  * dt_console_rect_read like the portrait, minimap, beacon and command card. */
 #define DT_UI_HERO_BAR       0x000003DCu
+/* CGameUI+0x3E0 is CPeonBar (native 0x6F36846B allocates 0x154 bytes and
+ * 0x6F3A0B80 writes its vtable).  Its child text frame at +0x134 carries the
+ * "IdlePeon" count inside the parent square; 0x6F3AFC00 toggles that child's
+ * visibility.  The +0x44 rect of either frame is console space. */
+#define DT_UI_PEON_BAR       0x000003E0u
+#define DT_PEON_FRAME        0x00000134u
+/* Cached shown state.  0x6F3AFC00 compares it and calls 0x6F10F240 on the
+ * child frame.  The child is a CTextFrame: its own shown flag is +0x138
+ * (0x6F10F5C0), not the base-class +0x54 field, which stays zero for this
+ * class.  +0x150 mirrors the last value passed to the child and is the
+ * authoritative "idle-worker icon is part of the visible HUD" flag. */
+#define DT_PEON_SHOWN        0x00000150u
+#define DT_PEON_FRAME_SHOWN  0x00000138u
+
 #define DT_HERO_ROWS         7u
 #define DT_HERO_ROW_ARRAY    0x00000154u
 #define DT_HERO_ROW_STRIDE   0x00000010u

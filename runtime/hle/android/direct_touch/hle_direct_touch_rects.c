@@ -57,6 +57,11 @@ static DtRectSnapshot g_inventory_snapshot;
  * recognizer.  The guest hero handler then applies a target order when a
  * target mode is live. */
 static DtRectSnapshot g_hero_snapshot;
+/* CPeonBar's idle-worker icon.  Its top edge overlaps the field rectangle,
+ * so the controls layer needs the frame rect to claim the press for NATIVE
+ * before the field recognizer turns it into a world selection.  Published in
+ * surface coordinates, like the command card and the hero-bar union. */
+static DtRectSnapshot g_peon_snapshot;
 
 static void dt_rect_publish(DtRectSnapshot *snap, float left, float top,
                             float right, float bottom)
@@ -154,6 +159,12 @@ static void dt_hero_publish(float left, float top, float right,
     dt_rect_publish(&g_hero_snapshot, left, top, right, bottom);
 }
 
+static void dt_peon_publish(float left, float top, float right,
+                            float bottom)
+{
+    dt_rect_publish(&g_peon_snapshot, left, top, right, bottom);
+}
+
 int wc3_hle_direct_touch_portrait_rect(float *left, float *top,
                                        float *right, float *bottom)
 {
@@ -243,6 +254,12 @@ int wc3_hle_direct_touch_hero_rect(float *left, float *top,
                                    float *right, float *bottom)
 {
     return dt_rect_read(&g_hero_snapshot, left, top, right, bottom);
+}
+
+int wc3_hle_direct_touch_peon_rect(float *left, float *top,
+                                   float *right, float *bottom)
+{
+    return dt_rect_read(&g_peon_snapshot, left, top, right, bottom);
 }
 
 /*
@@ -759,7 +776,84 @@ static void dt_hero_snapshot(uint32_t ui, uint32_t width, uint32_t height)
                     union_rect.bottom);
 }
 
-/* Clear every published rect.  Start/reset call this so the eight snapshots
+/*
+ * Publish the idle-worker icon's rect.  CPeonBar is the clickable CFrame in
+ * the lower-left, above the console/minimap; its child at +0x134 is a
+ * CTextFrame that displays the IdlePeon count and is inside the parent square.
+ * While the icon is hidden there is no area to claim: an empty rect leaves the
+ * touch on its normal FIELD/NATIVE route.
+ * Both frames store +0x44 in console space, so the union of the parent's
+ * 0.038 square and the child's text rect covers the icon without trusting the
+ * child's class-specific visibility field.
+ */
+static void dt_peon_snapshot(uint32_t ui, uint32_t width, uint32_t height)
+{
+    dt_peon_publish(0.0f, 0.0f, 0.0f, 0.0f);
+    if (!ui || !dt_guest_readable(ui + DT_UI_PEON_BAR, 4u)) {
+        return;
+    }
+    const uint32_t peon = wc3_rd32g(ui + DT_UI_PEON_BAR);
+    if (!peon ||
+        !dt_guest_readable(peon, DT_PEON_SHOWN + 4u)) {
+        return;
+    }
+    if (wc3_rd32g(peon + DT_PEON_SHOWN) == 0) {
+        return;
+    }
+
+    const uint32_t button = wc3_rd32g(peon + DT_PEON_FRAME);
+#if WC3_DEBUG && WC3_DEBUG_INPUT
+    {
+        static uint32_t last_peon = 0;
+        static uint32_t last_shown = 0;
+        static uint32_t last_button = 0;
+        static uint32_t last_button_shown = 0;
+        static uint32_t last_button_visible = 0;
+        const uint32_t button_shown =
+            button && dt_guest_readable(button, DT_PEON_FRAME_SHOWN + 4u)
+                ? wc3_rd32g(button + DT_PEON_FRAME_SHOWN) : 0u;
+        const uint32_t button_visible =
+            button && dt_guest_readable(button, DT_FRAME_VISIBLE + 4u)
+                ? wc3_rd32g(button + DT_FRAME_VISIBLE) : 0u;
+        if (peon != last_peon ||
+            wc3_rd32g(peon + DT_PEON_SHOWN) != last_shown ||
+            button != last_button ||
+            button_shown != last_button_shown ||
+            button_visible != last_button_visible) {
+            last_peon = peon;
+            last_shown = wc3_rd32g(peon + DT_PEON_SHOWN);
+            last_button = button;
+            last_button_shown = button_shown;
+            last_button_visible = button_visible;
+            dt_log("peon-frame peon=%08X shown=%u button=%08X "
+                   "button_shown=%u button_visible=%u",
+                   peon, last_shown, button, button_shown, button_visible);
+        }
+    }
+#endif
+
+    Wc3DtRect union_rect = {0.0f, 0.0f, 0.0f, 0.0f};
+    float l = 0.0f;
+    float t = 0.0f;
+    float r = 0.0f;
+    float b = 0.0f;
+    if (dt_console_rect_read(peon, width, height, &l, &t, &r, &b)) {
+        Wc3DtRect cell = {l, t, r, b};
+        wc3_dt_rect_union(&union_rect, &cell);
+    }
+    if (button &&
+        dt_console_rect_read(button, width, height, &l, &t, &r, &b)) {
+        Wc3DtRect cell = {l, t, r, b};
+        wc3_dt_rect_union(&union_rect, &cell);
+    }
+    if (union_rect.right > union_rect.left &&
+        union_rect.bottom > union_rect.top) {
+        dt_peon_publish(union_rect.left, union_rect.top,
+                        union_rect.right, union_rect.bottom);
+    }
+}
+
+/* Clear every published rect.  Start/reset call this so the nine snapshots
  * cannot drift apart at the lifecycle boundaries. */
 void dt_snapshot_clear_all(void)
 {
@@ -771,6 +865,7 @@ void dt_snapshot_clear_all(void)
     dt_grid_publish(0.0f, 0.0f, 0.0f, 0.0f);
     dt_inventory_publish(0.0f, 0.0f, 0.0f, 0.0f);
     dt_hero_publish(0.0f, 0.0f, 0.0f, 0.0f);
+    dt_peon_publish(0.0f, 0.0f, 0.0f, 0.0f);
 }
 
 /* Publish every surface snapshot the controls layer consumes.  The guest
@@ -786,6 +881,7 @@ void dt_snapshot_all(uint32_t ui, uint32_t width, uint32_t height)
     dt_grid_snapshot(ui, width, height);
     dt_inventory_snapshot(ui, width, height);
     dt_hero_snapshot(ui, width, height);
+    dt_peon_snapshot(ui, width, height);
 }
 
 #if WC3_DEBUG && WC3_DEBUG_INPUT
@@ -827,6 +923,7 @@ void dt_trace_snapshots(const char *where)
     static float command[4];
     static float grid[4];
     static float inventory[4];
+    static float peon[4];
     static int portrait_present = -1;
     static int minimap_present = -1;
     static int minimap_input_present = -1;
@@ -834,6 +931,7 @@ void dt_trace_snapshots(const char *where)
     static int command_present = -1;
     static int grid_present = -1;
     static int inventory_present = -1;
+    static int peon_present = -1;
 
     dt_trace_one_rect(where, "portrait", &g_portrait_snapshot,
                       portrait, &portrait_present);
@@ -871,5 +969,7 @@ void dt_trace_snapshots(const char *where)
                       grid, &grid_present);
     dt_trace_one_rect(where, "inventory", &g_inventory_snapshot,
                       inventory, &inventory_present);
+    dt_trace_one_rect(where, "peon", &g_peon_snapshot,
+                      peon, &peon_present);
 }
 #endif

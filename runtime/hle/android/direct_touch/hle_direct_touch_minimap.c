@@ -328,26 +328,40 @@ void dt_minimap_native_pointer(CPU *c,
         float mt = 0.0f;
         float mr = 0.0f;
         float mb = 0.0f;
+        float pl = 0.0f;
+        float pt = 0.0f;
+        float pr = 0.0f;
+        float pb = 0.0f;
         const int input_present =
             wc3_hle_direct_touch_minimap_input_rect(&il, &it, &ir, &ib);
         const int native_present =
             wc3_hle_direct_touch_minimap_rect(&ml, &mt, &mr, &mb);
+        /* The minimap input rect is the whole panel, including the button
+         * row above the map image.  The idle-worker icon sits just above that
+         * row and can overlap the panel's top edge.  An explicitly NATIVE
+         * press that the peon snapshot places inside the icon is a HUD button,
+         * not a camera follow: leave it for the native gateway. */
+        const int on_peon =
+            !routed && wc3_hle_direct_touch_peon_rect(&pl, &pt, &pr, &pb) &&
+            wc3_dt_rect_contains_inclusive(ev->x, ev->y, pl, pt, pr, pb);
         /* A routed contact is owned unconditionally.  A stale NATIVE press
          * is claimed only when no other native gesture or field selection
          * already owns the world; the camera follow must not steal a drag. */
         const int inside =
-            routed ||
-            (!dt_native_is_down() && !dt_field_select_active() &&
-             !hle_android_mouse_is_down(0) &&
-             input_present && native_present &&
-             wc3_dt_minimap_input_contains(ev->x, ev->y, il, it, ir, ib));
-        dt_log("minimap-down ptr=%u n=%.4f,%.4f routed=%d inside=%d "
+            !on_peon &&
+            (routed ||
+             (!dt_native_is_down() && !dt_field_select_active() &&
+              !hle_android_mouse_is_down(0) &&
+              input_present && native_present &&
+              wc3_dt_minimap_input_contains(ev->x, ev->y, il, it, ir, ib)));
+        dt_log("minimap-down ptr=%u n=%.4f,%.4f routed=%d peon=%d inside=%d "
                "native_down=%d field_select=%d hw_down=%d "
-               "rect=%.4f,%.4f..%.4f,%.4f input=%.4f,%.4f..%.4f,%.4f",
-               ev->pointer_id, ev->x, ev->y, routed, inside,
+               "rect=%.4f,%.4f..%.4f,%.4f input=%.4f,%.4f..%.4f,%.4f "
+               "peon_rect=%.4f,%.4f..%.4f,%.4f",
+               ev->pointer_id, ev->x, ev->y, routed, on_peon, inside,
                dt_native_is_down(), dt_field_select_active(),
                hle_android_mouse_is_down(0),
-               ml, mt, mr, mb, il, it, ir, ib);
+               ml, mt, mr, mb, il, it, ir, ib, pl, pt, pr, pb);
         if (!inside) {
             dt_native_pointer(c, ev);
             return;

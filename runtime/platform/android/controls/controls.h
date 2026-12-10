@@ -184,6 +184,18 @@ typedef Wc3DirectTouchRectGate Wc3DirectTouchHeroRectGate;
 void controls_set_direct_touch_hero_gate(
     Wc3DirectTouchHeroRectGate gate, void *user);
 
+/*
+ * Lock-free CPeonBar idle-worker icon rectangle supplied by the host, same
+ * contract as the command gate.  The icon sits in the lower-left, above the
+ * console/minimap, and overlaps the battlefield rectangle, so a touch that
+ * starts inside it is forced to the raw NATIVE route.  With a selected unit the guest
+ * publishes FIELD; without this gate the first press would be consumed as a
+ * world tap and only the second reach the native idle-worker button.
+ */
+typedef Wc3DirectTouchRectGate Wc3DirectTouchPeonRectGate;
+void controls_set_direct_touch_peon_gate(
+    Wc3DirectTouchPeonRectGate gate, void *user);
+
 /* Profile JSON must stay valid only for the duration of this call. */
 int controls_init(const char *profile_json, int width, int height);
 

@@ -115,6 +115,25 @@ int wc3_hle_direct_touch_minimap_rect(float *left, float *top, float *right,
     return 1;
 }
 
+/* The peon icon is adjacent to the panel's top edge.  The unit can place its
+ * published rect over the panel to pin the native-backstop exemption. */
+static int g_peon_present;
+static float g_peon_l = 0.02f;
+static float g_peon_t = 0.76f;
+static float g_peon_r = 0.06f;
+static float g_peon_b = 0.80f;
+
+int wc3_hle_direct_touch_peon_rect(float *left, float *top, float *right,
+                                   float *bottom)
+{
+    if (!g_peon_present) return 0;
+    if (left) *left = g_peon_l;
+    if (top) *top = g_peon_t;
+    if (right) *right = g_peon_r;
+    if (bottom) *bottom = g_peon_b;
+    return 1;
+}
+
 /* Native CMinimap inverse matrix coefficients, chosen so every expected world
  * point is easy to recompute without duplicating the implementation. */
 static uint32_t g_minimap = DT_VA_IMG;
@@ -276,6 +295,7 @@ static void fresh(void)
     g_camera_this = 0;
     g_camera_x = 0.0f;
     g_camera_y = 0.0f;
+    g_peon_present = 0;
     memset(&g_last_post, 0, sizeof g_last_post);
     g_last_move_x = 0.0f;
     g_last_move_y = 0.0f;
@@ -495,6 +515,28 @@ static void test_rectangle_backstop(void)
     assert(near_float(g_last_post.x, 0.50f));
 }
 
+/* The idle-worker icon can sit inside the panel's top strip.  A NATIVE press
+ * that the peon snapshot places inside the icon is a HUD button, not a camera
+ * follow; a MINIMAP-routed contact stays authoritative. */
+static void test_peon_overlap_stays_native(void)
+{
+    fresh();
+    g_peon_present = 1;
+    send(WC3_DIRECT_TOUCH_POINTER_DOWN, WC3_DIRECT_TOUCH_ROUTE_NATIVE, 8,
+         0.04f, 0.79f);
+    assert(dt_minimap_active() == 0);
+    assert(g_posts == 1);
+    assert(near_float(g_last_post.x, 0.04f));
+
+    /* An explicit minimap route is still owned by the minimap. */
+    fresh();
+    g_peon_present = 1;
+    send(WC3_DIRECT_TOUCH_POINTER_DOWN, WC3_DIRECT_TOUCH_ROUTE_MINIMAP, 9,
+         0.04f, 0.79f);
+    assert(dt_minimap_active() == 1);
+    assert(g_posts == 0);
+}
+
 /* A zeroed/recycled minimap object must not send the camera to (0,0). */
 static void test_degenerate_matrix_drops_update(void)
 {
@@ -533,6 +575,7 @@ int main(void)
     test_routed_down_does_not_post_button();
     test_pause_ends_follow();
     test_rectangle_backstop();
+    test_peon_overlap_stays_native();
     test_degenerate_matrix_drops_update();
     puts("direct_touch_minimap: ok");
     return 0;
