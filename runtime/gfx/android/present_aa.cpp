@@ -509,11 +509,11 @@ unsigned g_prepareFailures = 0;
  * effect or a lone depth-prepass, while any real scene clears it by a wide
  * margin. */
 constexpr uint32_t kMinDepthDraws = 4;
-/* Without a colour reset the image may still carry 2D from an earlier scope
- * or from the retained previous frame, so the depth phase has to look like a
- * whole scene before the boundary may own it.  WC3 draws its world in
- * hundreds of depth draws; a menu refresh that reuses the retained
- * background draws a handful. */
+/* A depth phase this large is a scene that repaints its target, so 2D that
+ * was recorded earlier in the command buffer is under the new pixels by the
+ * time the boundary is reached.  WC3 draws its world in hundreds of depth
+ * draws; a menu refresh that reuses the retained background draws a handful,
+ * and a short batch under recorded 2D is refused below. */
 constexpr uint32_t kSceneDepthDraws = 64;
 
 /* Shader uniform structs are:
@@ -1626,43 +1626,32 @@ bool note_draw(VkCommandBuffer cmd)
      * blur the interface - the flicker this gate exists to prevent. */
     if (tr.flushed) return false;
 
-    /* The image must not already contain 2D.  This is the check that keeps the
-     * UI pixel-exact: it refuses frames where the UI was recorded first or
-     * where the game composited 2D into the same image before the 3D phase. */
-    if (tr.uiImage == st.color) {
-        if (!tr.gateLogged) {
-            tr.gateLogged = true;
-            AA_LOG("boundary: skip %ux%u, 2D already in the image",
-                   st.colorW, st.colorH);
-        }
-        tr.flushed = true;
-        return false;
-    }
-
     /* A flush costs a full pass end/AA/resume, and smoothing a 3D image that
-     * the frame is still building is worse than not smoothing it.  A cleared
-     * canvas needs only a real depth batch; an image that was opened with LOAD
-     * must prove it holds a whole scene, otherwise the retained pixels under
-     * the batch (a menu that repaints its background over last frame's UI)
-     * would be smoothed too. */
-    const bool cleared = tr.clearedImage == st.color;
-    const uint32_t need = cleared ? kMinDepthDraws : kSceneDepthDraws;
-    if (tr.depthSinceFlush < need) return false;
-    if (!cleared && !tr.depthCleared) {
+     * the frame is still building is worse than not smoothing it.  A depth
+     * phase of four draws rules out a fade quad or a lone depth-prepass. */
+    if (tr.depthSinceFlush < kMinDepthDraws) return false;
+
+    /* The image must not still hold 2D under the boundary.  A full scene
+     * repaints the target, so a large depth phase is taken as owning it; a
+     * short batch that leaves 2D recorded earlier in this command buffer in
+     * place would be smoothed together with that 2D, and is refused.  WC3
+     * draws its world with two hundred depth draws and a menu refresh with a
+     * handful, so the size of the batch is the discriminator. */
+    if (tr.uiImage == st.color && tr.depthSinceFlush < kSceneDepthDraws) {
         if (!tr.gateLogged) {
             tr.gateLogged = true;
-            AA_LOG("boundary: skip %ux%u, canvas not reset by this frame "
-                   "(batch=%u)", st.colorW, st.colorH, tr.depthSinceFlush);
+            AA_LOG("boundary: skip %ux%u, 2D under a short batch (batch=%u)",
+                   st.colorW, st.colorH, tr.depthSinceFlush);
         }
         tr.flushed = true;
         return false;
     }
-
     /* This draw is the boundary and the scope is still open, so the flush ends
      * it, smooths the finished 3D image and re-opens it with LOAD; the overlay
      * is recorded on top of the result. */
 #if WC3_DEBUG && WC3_DEBUG_GRAPHICS
     const uint32_t batch = tr.depthSinceFlush;
+    const bool cleared = tr.clearedImage == st.color;
 #endif
     tr.sawDepthPhase = false;
     tr.flushed = true;
