@@ -101,6 +101,14 @@ int wc3_present_target_direct(void);
  * target is not active. */
 int wc3_present_target_extent(uint32_t *width, uint32_t *height);
 
+/* Guest display mode last passed to ensure(): the extent the game itself
+ * renders at, in every presentation shape (grid reader, direct real window,
+ * native).  This, not DXVK's swap-chain extent, is the extent of the guest
+ * back buffer the game draws into; a WSI that ignores the buffer geometry can
+ * report the SurfaceView size as the swap-chain extent instead.  Returns 0
+ * before the first ensure(). */
+int wc3_present_target_mode_extent(uint32_t *width, uint32_t *height);
+
 /* Surface extent last passed to ensure(): the size the mode layer derived the
  * guest mode from.  Stable across screen-swap-chain creation, unlike a live
  * ANativeWindow query.  Returns 0 before the first ensure(). */

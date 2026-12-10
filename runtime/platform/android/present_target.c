@@ -61,6 +61,12 @@ static _Atomic uint32_t g_height;
  * chain changes the real window's buffer geometry. */
 static _Atomic uint32_t g_surface_width;
 static _Atomic uint32_t g_surface_height;
+/* Guest display mode, i.e. the extent the game itself renders at.  Every
+ * presentation shape knows it (reader, direct real window, native), while the
+ * swap chain extent is only guaranteed to equal it on the reader path: a WSI
+ * that ignores the buffer geometry reports the SurfaceView size instead. */
+static _Atomic uint32_t g_mode_width;
+static _Atomic uint32_t g_mode_height;
 static _Atomic int g_active;
 static _Atomic int g_half_grid;
 /* Grid off below native: DXVK owns the real window and the compositor scales
@@ -311,6 +317,8 @@ int wc3_present_target_ensure(uint32_t guest_w, uint32_t guest_h,
      * half and would silently take the compositor path. */
     atomic_store_explicit(&g_surface_width, surface_w, memory_order_relaxed);
     atomic_store_explicit(&g_surface_height, surface_h, memory_order_relaxed);
+    atomic_store_explicit(&g_mode_width, guest_w, memory_order_relaxed);
+    atomic_store_explicit(&g_mode_height, guest_h, memory_order_relaxed);
 
     int needed =
         wc3_present_pass_needed(guest_w, guest_h, surface_w, surface_h);
@@ -429,6 +437,30 @@ int wc3_present_target_extent(uint32_t *width, uint32_t *height)
 
     uint32_t w = atomic_load_explicit(&g_width, memory_order_relaxed);
     uint32_t h = atomic_load_explicit(&g_height, memory_order_relaxed);
+    if (!w || !h) return 0;
+
+    if (width) *width = w;
+    if (height) *height = h;
+    return 1;
+}
+
+int wc3_present_target_mode_extent(uint32_t *width, uint32_t *height)
+{
+    /* Follow the live shape first: a runtime mode change updates the reader or
+     * the direct extent through start()/set_extent(), not ensure().  The mode
+     * ensure() latched is the boot value and the native fallback. */
+    uint32_t w = 0, h = 0;
+    if (atomic_load_explicit(&g_active, memory_order_acquire)) {
+        w = atomic_load_explicit(&g_width, memory_order_relaxed);
+        h = atomic_load_explicit(&g_height, memory_order_relaxed);
+    } else if (atomic_load_explicit(&g_direct, memory_order_acquire)) {
+        w = atomic_load_explicit(&g_direct_width, memory_order_relaxed);
+        h = atomic_load_explicit(&g_direct_height, memory_order_relaxed);
+    }
+    if (!w || !h) {
+        w = atomic_load_explicit(&g_mode_width, memory_order_relaxed);
+        h = atomic_load_explicit(&g_mode_height, memory_order_relaxed);
+    }
     if (!w || !h) return 0;
 
     if (width) *width = w;
