@@ -43,7 +43,7 @@ void wc3_aa_adjust_swapchain_usage(VkSwapchainCreateInfoKHR *info);
  * and every flush would be a silent no-op. */
 void wc3_aa_note_swapchain_images(const VkImage *images, uint32_t count,
                                   VkFormat format, uint32_t width,
-                                  uint32_t height);
+                                  uint32_t height, VkImageUsageFlags usage);
 
 /* Store the device, its entry-point resolver and the guest target extent so
  * the first flush can build the AA objects for the real internal backbuffer.

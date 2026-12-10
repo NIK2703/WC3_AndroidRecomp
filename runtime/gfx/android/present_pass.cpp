@@ -1439,6 +1439,45 @@ PFN_vkCreateSwapchainKHR real_create_swapchain()
     return g_dev.createSwapchain;
 }
 
+/* Record the swap chain DXVK renders the guest frame into and hand its images
+ * to the AA tracker.  These images are created by DXVK, not by vkCreateImage,
+ * so this is the only place that can map a rendered view back to an image;
+ * without it the 3D target is unknown and every flush is a silent no-op.  The
+ * active (reader) path did this and the dormant path did not, which is why AA
+ * only ever worked on the half-grid presentation. */
+static void note_guest_swapchain(VkDevice device, VkSwapchainKHR swapchain,
+                                 VkFormat format, uint32_t width,
+                                 uint32_t height, VkImageUsageFlags usage)
+{
+    if (!swapchain || !width || !height || format == VK_FORMAT_UNDEFINED)
+        return;
+
+    g_guestSwapchain = swapchain;
+    g_guestExtent.width = width;
+    g_guestExtent.height = height;
+    g_guestFormat = format;
+
+    if (device == g_device && g_realGdpa)
+        wc3_aa_set_device(g_device, g_realGdpa, width, height);
+
+    if (!g_dev.getSwapchainImages) load_device_fns();
+    uint32_t count = 0;
+    g_guestImages.clear();
+    if (g_dev.getSwapchainImages) {
+        g_dev.getSwapchainImages(device, swapchain, &count, nullptr);
+        g_guestImages.resize(count);
+        if (count) {
+            g_dev.getSwapchainImages(device, swapchain, &count,
+                                     g_guestImages.data());
+            g_guestImages.resize(count);
+        }
+    }
+    if (!g_guestImages.empty())
+        wc3_aa_note_swapchain_images(g_guestImages.data(),
+                                     (uint32_t)g_guestImages.size(), format,
+                                     width, height, usage);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 pp_vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
                         const VkAllocationCallbacks *alloc,
@@ -1467,11 +1506,27 @@ pp_vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
          * product present mode and buffering here rather than forcing a 1:1
          * pass.  Unsupported modes become FIFO; a driver rejection of a
          * queried mode gets one FIFO retry. */
+        /* The dormant path can be reached before any device function was
+         * loaded; the helper below resolves what it needs. */
+        load_device_fns();
         if (load_surface_fns()) {
             VkSwapchainCreateInfoKHR direct;
             if (apply_direct_screen_settings(info, &direct)) {
-                VkResult directResult =
-                    real(device, &direct, alloc, swapchain);
+                /* AA smooths this chain too: it is the image the guest draws
+                 * the 3D layer into.  The copy-out and copy-back need both
+                 * transfer directions, and a driver that rejects them gets
+                 * the plain create so the game still runs, with AA off. */
+                VkSwapchainCreateInfoKHR aa = direct;
+                wc3_aa_adjust_swapchain_usage(&aa);
+                const bool aaUsage = aa.imageUsage != direct.imageUsage;
+                bool kept = aaUsage;
+                VkResult directResult = real(device, &aa, alloc, swapchain);
+                if (directResult != VK_SUCCESS && kept) {
+                    PP_LOG("direct: swapchain rejected AA usage (%d), "
+                           "retrying without", (int)directResult);
+                    directResult = real(device, &direct, alloc, swapchain);
+                    kept = false;
+                }
                 if (directResult != VK_SUCCESS &&
                     direct.presentMode != VK_PRESENT_MODE_FIFO_KHR) {
                     PP_LOG("direct: swapchain create failed %d in mode %s, "
@@ -1479,12 +1534,37 @@ pp_vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
                            (int)directResult, present_mode_name(
                                                   direct.presentMode));
                     direct.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-                    directResult = real(device, &direct, alloc, swapchain);
+                    if (kept) aa.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+                    directResult = real(device, kept ? &aa : &direct, alloc,
+                                        swapchain);
+                }
+                if (directResult == VK_SUCCESS) {
+                    note_guest_swapchain(device, *swapchain, direct.imageFormat,
+                                         direct.imageExtent.width,
+                                         direct.imageExtent.height,
+                                         aaUsage ? aa.imageUsage
+                                                 : direct.imageUsage);
                 }
                 return directResult;
             }
         }
-        return real(device, info, alloc, swapchain);
+        {
+            VkSwapchainCreateInfoKHR aa = *info;
+            wc3_aa_adjust_swapchain_usage(&aa);
+            const bool aaUsage = aa.imageUsage != info->imageUsage;
+            VkResult r = real(device, &aa, alloc, swapchain);
+            if (r != VK_SUCCESS && aaUsage) {
+                PP_LOG("dormant: swapchain rejected AA usage (%d), retrying "
+                       "without", (int)r);
+                r = real(device, info, alloc, swapchain);
+            }
+            if (r == VK_SUCCESS)
+                note_guest_swapchain(device, *swapchain, info->imageFormat,
+                                     info->imageExtent.width,
+                                     info->imageExtent.height,
+                                     aaUsage ? aa.imageUsage : info->imageUsage);
+            return r;
+        }
     }
 
     if (!g_ready.load(std::memory_order_acquire) && !activate_pass(false)) {
@@ -1527,34 +1607,9 @@ pp_vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
     }
     if (result != VK_SUCCESS) return result;
 
-    g_guestSwapchain = *swapchain;
-    g_guestExtent = create.imageExtent;
-    g_guestFormat = create.imageFormat;
-    /* AA builds its own pipelines lazily for the real internal backbuffer,
-     * whose format can differ from the WSI format, so only the device is
-     * stored here. */
-    if (device == g_device && g_realGdpa)
-        wc3_aa_set_device(g_device, g_realGdpa, g_guestExtent.width,
-                          g_guestExtent.height);
-
-    uint32_t count = 0;
-    g_guestImages.clear();
-    if (g_dev.getSwapchainImages) {
-        g_dev.getSwapchainImages(device, g_guestSwapchain, &count, nullptr);
-        g_guestImages.resize(count);
-        if (count) {
-            g_dev.getSwapchainImages(device, g_guestSwapchain, &count,
-                                     g_guestImages.data());
-            g_guestImages.resize(count);
-        }
-    }
-    /* DXVK draws the 3D layer straight into these images.  They never pass
-     * through vkCreateImage, so the in-frame AA tracker has to learn them
-     * here; otherwise every flush is a silent no-op. */
-    if (!g_guestImages.empty())
-        wc3_aa_note_swapchain_images(g_guestImages.data(), count,
-                                     g_guestFormat, g_guestExtent.width,
-                                     g_guestExtent.height);
+    note_guest_swapchain(device, *swapchain, create.imageFormat,
+                         create.imageExtent.width, create.imageExtent.height,
+                         create.imageUsage);
 
     /* The old guest images are gone.  Their semaphores may still be waited on
      * by a present that was queued before this swap-chain recreation, so park
@@ -1590,6 +1645,9 @@ pp_vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain,
         g_guestSwapchain = VK_NULL_HANDLE;
         g_guestImages.clear();
         retire_semaphores(g_guestImageDone);
+        /* Forget the AA view of these images: the handles can be recycled by
+         * the next chain and must not keep resolving to a stale target. */
+        wc3_aa_note_swapchain_images(nullptr, 0, VK_FORMAT_UNDEFINED, 0, 0, 0);
     }
     if (real) real(device, swapchain, alloc);
 

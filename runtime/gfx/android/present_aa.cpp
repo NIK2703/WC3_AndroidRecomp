@@ -2553,10 +2553,21 @@ void wc3_aa_adjust_swapchain_usage(VkSwapchainCreateInfoKHR *info)
 
 void wc3_aa_note_swapchain_images(const VkImage *images, uint32_t count,
                                   VkFormat format, uint32_t width,
-                                  uint32_t height)
+                                  uint32_t height, VkImageUsageFlags usage)
 {
-    if (!images || !count || !width || !height ||
-        format == VK_FORMAT_UNDEFINED)
+    if (!count) {
+        /* Swap chain gone.  Drop its images, or a recycled handle would be
+         * mistaken for the frame target of the next chain. */
+        std::lock_guard<std::mutex> lock(g_mapMutex);
+        for (VkImage old : g_scImages) {
+            auto it = g_imageInfo.find(old);
+            if (it != g_imageInfo.end() && it->second.swapchain)
+                g_imageInfo.erase(it);
+        }
+        g_scImages.clear();
+        return;
+    }
+    if (!images || !width || !height || format == VK_FORMAT_UNDEFINED)
         return;
     std::lock_guard<std::mutex> lock(g_mapMutex);
     for (VkImage old : g_scImages) {
@@ -2571,7 +2582,7 @@ void wc3_aa_note_swapchain_images(const VkImage *images, uint32_t count,
         ImageInfo ii;
         ii.extent = { width, height, 1 };
         ii.format = format;
-        ii.usage = g_scUsage;
+        ii.usage = usage;
         ii.samples = VK_SAMPLE_COUNT_1_BIT;
         ii.swapchain = true;
         g_imageInfo[images[i]] = ii;
