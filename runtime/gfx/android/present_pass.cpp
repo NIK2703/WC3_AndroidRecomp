@@ -1457,8 +1457,21 @@ static void note_guest_swapchain(VkDevice device, VkSwapchainKHR swapchain,
     g_guestExtent.height = height;
     g_guestFormat = format;
 
-    if (device == g_device && g_realGdpa)
-        wc3_aa_set_device(g_device, g_realGdpa, width, height);
+    if (device == g_device && g_realGdpa) {
+        /* AA needs the physical device's memory types on every path.  This
+         * swap chain is created on the direct and native paths too, while the
+         * presenter's own activation only runs for the reader, so attach here
+         * rather than from activate_pass(). */
+        PFN_vkGetPhysicalDeviceMemoryProperties memProps = nullptr;
+        if (g_realGipa && g_instance) {
+            memProps =
+                reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+                    g_realGipa(g_instance,
+                               "vkGetPhysicalDeviceMemoryProperties"));
+        }
+        wc3_aa_set_device(g_device, g_realGdpa, g_phys, memProps, width,
+                          height);
+    }
 
     if (!g_dev.getSwapchainImages) load_device_fns();
     uint32_t count = 0;

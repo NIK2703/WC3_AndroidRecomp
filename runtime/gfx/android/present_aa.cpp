@@ -2557,8 +2557,23 @@ extern "C" void wc3_aa_set_memory_properties(
 
 extern "C" void wc3_aa_set_device(VkDevice device,
                                   PFN_vkGetDeviceProcAddr gdpa,
+                                  VkPhysicalDevice physical,
+                                  PFN_vkGetPhysicalDeviceMemoryProperties
+                                      memoryProperties,
                                   uint32_t width, uint32_t height)
 {
+    /* Attaching to the device installs everything the first flush needs.  The
+     * direct and native presentation paths never run the presenter's
+     * activation, so a prerequisite installed only there (the memory types)
+     * left wc3_aa_prepare returning "not installed" on every frame of every
+     * configuration that does not use the reader. */
+    if (physical && memoryProperties) {
+        wc3_aa_set_memory_properties(physical, memoryProperties);
+    } else {
+        AA_LOG("attach: memory properties missing phys=%p get=%p",
+               (const void *)physical, (const void *)memoryProperties);
+    }
+
     /* width/height are DXVK's swap-chain extent.  They are only a fallback:
      * frame_extent() prefers the guest mode the mode layer publishes, because
      * off the grid the swap chain can be larger than the guest back buffer. */

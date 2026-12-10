@@ -45,10 +45,15 @@ void wc3_aa_note_swapchain_images(const VkImage *images, uint32_t count,
                                   VkFormat format, uint32_t width,
                                   uint32_t height, VkImageUsageFlags usage);
 
-/* Store the device, its entry-point resolver and the guest target extent so
- * the first flush can build the AA objects for the real internal backbuffer.
- * Called from the present pass once the guest swapchain exists. */
+/* Attach AA to a device: the device, its entry-point resolver, the physical
+ * device with its memory-property query, and the guest target extent.  This is
+ * the single attach point for every presentation path, because the objects AA
+ * builds need the memory types and only the presenter owns the instance.  A
+ * prerequisite installed by a path-specific activation instead leaves AA
+ * unable to prepare wherever that activation does not run. */
 void wc3_aa_set_device(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
+                       VkPhysicalDevice physical,
+                       PFN_vkGetPhysicalDeviceMemoryProperties memoryProperties,
                        uint32_t width, uint32_t height);
 
 /* Create shader modules, samplers, images and pipelines on `device`.
