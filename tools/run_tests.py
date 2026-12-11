@@ -1617,11 +1617,16 @@ def test_corpus_flag_policy() -> int:
     block_start = source.find("target_compile_options(wc3_corpus_relifted")
     block_end = source.find(")", block_start)
     block = source[block_start:block_end] if block_start >= 0 else ""
-    if "-O2" not in block or "-g0" not in block:
+    # The corpus level is passed through WC3_CORPUS_COMPILE_OPTIONS (O2 by
+    # default, O3 only in the optimized release profile); the literal -O2 no
+    # longer appears in this block.  Keep -g0 mandatory and let the build.ninja
+    # check below verify the effective optimization order.
+    if (("-O2" not in block and "WC3_CORPUS_COMPILE_OPTIONS" not in block)
+            or "-g0" not in block):
         print("corpus_flag_policy: -O2/-g0 missing from corpus flags",
               file=sys.stderr)
         return 1
-    if block.find("-O2") > block.find("-g0"):
+    if "-O2" in block and block.find("-O2") > block.find("-g0"):
         print("corpus_flag_policy: -g0 is not after -O2 in the block",
               file=sys.stderr)
         return 1
@@ -1703,6 +1708,10 @@ def test_pass6_build_guards() -> int:
             problems.append(f"build_app.ps1 missing {needle}")
     if "WC3_FNO_PLT" in build_app or "fnoPltValue" in build_app:
         problems.append("build_app.ps1 still passes -fno-plt")
+    if not re.search(r"\}\s*else\s*\{\s*'armv8-a'\s*\}", build_app):
+        problems.append("build_app.ps1 default Arch is not plain armv8-a")
+    if "'armv8-a+simd'" in build_app:
+        problems.append("build_app.ps1 still defaults to armv8-a+simd")
     for needle in ("$nativeParams['Icf']", "$nativeParams['FnoPlt']"):
         if needle in build_apk:
             problems.append(f"build_apk.ps1 still requires {needle}")

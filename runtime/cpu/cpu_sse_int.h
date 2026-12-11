@@ -85,6 +85,11 @@ static inline void sse_pmullw(XMM *d, const XMM *s) {
     int32x4_t hi = vmull_high_s16(a, b);
     sse_neon_store_s16(d, vcombine_s16(vmovn_s32(lo), vmovn_s32(hi)));
 }
+/* SSE4.1 PMULLD: the low 32 bits of each 32-bit lane product.  Signed and
+ * unsigned give the same low half, so one vector multiply is enough. */
+static inline void sse_pmulld(XMM *d, const XMM *s) {
+    sse_neon_store_s32(d, vmulq_s32(sse_neon_s32(d), sse_neon_s32(s)));
+}
 static inline void sse_pmulhw(XMM *d, const XMM *s) {
     int16x8_t a = sse_neon_s16(d), b = sse_neon_s16(s);
     int32x4_t lo = vmull_s16(vget_low_s16(a), vget_low_s16(b));
@@ -225,49 +230,82 @@ static inline void sse_pshufd(XMM *d, const XMM *s, unsigned imm) {
     t.u32[3] = s->u32[(imm >> 6) & 3];
     *d = t;
 }
+/* PSHUFLW/PSHUFHW permute four 16-bit words in one 64-bit half and copy the
+ * other half.  The scalar form compiled to one 64-bit load/store plus four
+ * 16-bit load/store pairs; one TBL with a byte index replaces that.  PSHUFD
+ * stays scalar because clang already turns its 4-word pattern into
+ * ld1r/ext/ldp-stp for the immediate values the corpus uses, and a TBL would
+ * add a literal load on top. */
 static inline void sse_pshuflw(XMM *d, const XMM *s, unsigned imm) {
-    d->u64[1] = s->u64[1];
-    d->u16[0] = s->u16[(imm >> 0) & 3];
-    d->u16[1] = s->u16[(imm >> 2) & 3];
-    d->u16[2] = s->u16[(imm >> 4) & 3];
-    d->u16[3] = s->u16[(imm >> 6) & 3];
+    uint8_t idx[16];
+    for (unsigned j = 0; j < 4; ++j) {
+        unsigned src = (imm >> (2u * j)) & 3u;
+        idx[2u * j + 0] = (uint8_t)(2u * src + 0u);
+        idx[2u * j + 1] = (uint8_t)(2u * src + 1u);
+    }
+    for (unsigned j = 8; j < 16; ++j) idx[j] = (uint8_t)j;
+    vst1q_u8(d->u8, vqtbl1q_u8(vld1q_u8(s->u8), vld1q_u8(idx)));
 }
 static inline void sse_pshufhw(XMM *d, const XMM *s, unsigned imm) {
-    d->u64[0] = s->u64[0];
-    d->u16[4] = s->u16[4 + ((imm >> 0) & 3)];
-    d->u16[5] = s->u16[4 + ((imm >> 2) & 3)];
-    d->u16[6] = s->u16[4 + ((imm >> 4) & 3)];
-    d->u16[7] = s->u16[4 + ((imm >> 6) & 3)];
+    uint8_t idx[16];
+    for (unsigned j = 0; j < 8; ++j) idx[j] = (uint8_t)j;
+    for (unsigned j = 0; j < 4; ++j) {
+        unsigned src = 4u + ((imm >> (2u * j)) & 3u);
+        idx[8u + 2u * j + 0] = (uint8_t)(2u * src + 0u);
+        idx[8u + 2u * j + 1] = (uint8_t)(2u * src + 1u);
+    }
+    vst1q_u8(d->u8, vqtbl1q_u8(vld1q_u8(s->u8), vld1q_u8(idx)));
 }
 static inline uint32_t sse_pmovmskb(const XMM *s) {
-    uint32_t r = 0;
-    for (int i = 0; i < 16; i++) r |= (uint32_t)((s->u8[i] >> 7) & 1u) << i;
-    return r;
+    /* Two shifts leave the sign bit of each byte in bit 0: the #7 shift
+     * covers the low byte of every 16-bit lane, the #15 shift the high
+     * byte; vmovn narrows each result to 8 bits.  The zip puts the sixteen
+     * 0/1 lanes back in guest order, and the multiply packs eight bytes
+     * into one bit mask (the constant's bytes are 1,2,4,...,128 in
+     * little-endian order). */
+    uint16x8_t w = vreinterpretq_u16_u8(vld1q_u8(s->u8));
+    uint8x8_t lo = vand_u8(vmovn_u16(vshrq_n_u16(w, 7)), vdup_n_u8(1));
+    uint8x8_t hi = vmovn_u16(vshrq_n_u16(w, 15));
+    uint8x16_t z = vzip1q_u8(vcombine_u8(lo, lo), vcombine_u8(hi, hi));
+    uint64_t a = vgetq_lane_u64(vreinterpretq_u64_u8(z), 0);
+    uint64_t b = vgetq_lane_u64(vreinterpretq_u64_u8(z), 1);
+    return (uint32_t)((a * 0x0102040810204080ULL) >> 56) |
+           ((uint32_t)((b * 0x0102040810204080ULL) >> 56) << 8);
 }
 static inline uint32_t sse_movmskps(const XMM *s) {
-    return ((s->u32[0] >> 31) & 1u) | (((s->u32[1] >> 31) & 1u) << 1) |
-           (((s->u32[2] >> 31) & 1u) << 2) | (((s->u32[3] >> 31) & 1u) << 3);
+    /* vmovn takes lanes 0/2, vshrn #32 takes lanes 1/3; the #31 shift
+     * leaves each sign bit as 0/1, zip1 restores guest order, and the
+     * weighted sum packs the four bits. */
+    uint64x2_t v = vreinterpretq_u64_u32(vld1q_u32(s->u32));
+    uint32x2_t slo = vshr_n_u32(vmovn_u64(v), 31);
+    uint32x2_t shi = vshr_n_u32(vshrn_n_u64(v, 32), 31);
+    uint32x4_t z = vzip1q_u32(vcombine_u32(slo, slo), vcombine_u32(shi, shi));
+    return vaddvq_u32(vshlq_u32(z, (uint32x4_t){0, 1, 2, 3}));
 }
 static inline uint32_t sse_movmskpd(const XMM *s) {
-    return (uint32_t)((s->u64[0] >> 63) & 1u) |
-           (uint32_t)(((s->u64[1] >> 63) & 1u) << 1);
+    uint32x2_t m = vmovn_u64(vshrq_n_u64(vld1q_u64(s->u64), 63));
+    return (vget_lane_u32(m, 0) & 1u) | ((vget_lane_u32(m, 1) & 1u) << 1);
 }
 static inline void sse_unpcklps(XMM *d, const XMM *s) {
-    XMM t; t.u32[0] = d->u32[0]; t.u32[1] = s->u32[0];
-    t.u32[2] = d->u32[1]; t.u32[3] = s->u32[1]; *d = t;
+    vst1q_f32(d->f32, vzip1q_f32(vld1q_f32(d->f32), vld1q_f32(s->f32)));
 }
 static inline void sse_unpckhps(XMM *d, const XMM *s) {
-    XMM t; t.u32[0] = d->u32[2]; t.u32[1] = s->u32[2];
-    t.u32[2] = d->u32[3]; t.u32[3] = s->u32[3]; *d = t;
+    vst1q_f32(d->f32, vzip2q_f32(vld1q_f32(d->f32), vld1q_f32(s->f32)));
 }
 static inline void sse_unpcklpd(XMM *d, const XMM *s) {
-    XMM t; t.u64[0] = d->u64[0]; t.u64[1] = s->u64[0]; *d = t;
+    vst1q_f64(d->f64, vzip1q_f64(vld1q_f64(d->f64), vld1q_f64(s->f64)));
 }
 static inline void sse_unpckhpd(XMM *d, const XMM *s) {
-    XMM t; t.u64[0] = d->u64[1]; t.u64[1] = s->u64[1]; *d = t;
+    vst1q_f64(d->f64, vzip2q_f64(vld1q_f64(d->f64), vld1q_f64(s->f64)));
 }
-static inline void sse_movlhps(XMM *d, const XMM *s) { d->u64[1] = s->u64[0]; }
-static inline void sse_movhlps(XMM *d, const XMM *s) { d->u64[0] = s->u64[1]; }
+static inline void sse_movlhps(XMM *d, const XMM *s) {
+    vst1q_f64(d->f64, vcombine_f64(vget_low_f64(vld1q_f64(d->f64)),
+                                   vget_low_f64(vld1q_f64(s->f64))));
+}
+static inline void sse_movhlps(XMM *d, const XMM *s) {
+    vst1q_f64(d->f64, vcombine_f64(vget_high_f64(vld1q_f64(s->f64)),
+                                   vget_high_f64(vld1q_f64(d->f64))));
+}
 
 #else /* !__aarch64__: portable scalar implementation */
 
@@ -321,6 +359,11 @@ static inline void sse_psubusw(XMM *d, const XMM *s) {
 }
 static inline void sse_pmullw(XMM *d, const XMM *s) {
     for (int i = 0; i < 8; i++) d->u16[i] = (uint16_t)((int32_t)d->i16[i] * s->i16[i]);
+}
+/* SSE4.1 PMULLD: the low 32 bits of each 32-bit lane product. */
+static inline void sse_pmulld(XMM *d, const XMM *s) {
+    for (int i = 0; i < 4; i++)
+        d->u32[i] = (uint32_t)((uint64_t)d->u32[i] * (uint64_t)s->u32[i]);
 }
 static inline void sse_pmulhw(XMM *d, const XMM *s) {
     for (int i = 0; i < 8; i++)
@@ -465,14 +508,18 @@ static inline void sse_pshufd(XMM *d, const XMM *s, unsigned imm) {
     *d = t;
 }
 static inline void sse_pshuflw(XMM *d, const XMM *s, unsigned imm) {
-    d->u64[1] = s->u64[1];
-    d->u16[0] = s->u16[(imm >> 0) & 3]; d->u16[1] = s->u16[(imm >> 2) & 3];
-    d->u16[2] = s->u16[(imm >> 4) & 3]; d->u16[3] = s->u16[(imm >> 6) & 3];
+    XMM t;
+    t.u64[1] = s->u64[1];
+    t.u16[0] = s->u16[(imm >> 0) & 3]; t.u16[1] = s->u16[(imm >> 2) & 3];
+    t.u16[2] = s->u16[(imm >> 4) & 3]; t.u16[3] = s->u16[(imm >> 6) & 3];
+    *d = t;
 }
 static inline void sse_pshufhw(XMM *d, const XMM *s, unsigned imm) {
-    d->u64[0] = s->u64[0];
-    d->u16[4] = s->u16[4 + ((imm >> 0) & 3)]; d->u16[5] = s->u16[4 + ((imm >> 2) & 3)];
-    d->u16[6] = s->u16[4 + ((imm >> 4) & 3)]; d->u16[7] = s->u16[4 + ((imm >> 6) & 3)];
+    XMM t;
+    t.u64[0] = s->u64[0];
+    t.u16[4] = s->u16[4 + ((imm >> 0) & 3)]; t.u16[5] = s->u16[4 + ((imm >> 2) & 3)];
+    t.u16[6] = s->u16[4 + ((imm >> 4) & 3)]; t.u16[7] = s->u16[4 + ((imm >> 6) & 3)];
+    *d = t;
 }
 static inline uint32_t sse_pmovmskb(const XMM *s) {
     uint32_t r = 0;

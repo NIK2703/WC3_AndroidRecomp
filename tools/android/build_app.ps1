@@ -53,6 +53,13 @@ param(
     [string]$OptLevel = 'O2',
     [ValidateSet('', 'O2', 'O3')]
     [string]$CorpusOptLevel = '',
+    # Explicit AArch64 ISA baseline.  arm64-v8a only guarantees ARMv8.0+NEON,
+    # so the default build keeps that baseline.  armv8.2-a+dotprod+fp16 is the
+    # opt-in modern profile for devices that advertise the features; it must
+    # not become the default without an ADR and a device-park decision.  An
+    # explicit -Arch is accepted for debug too, because testing that profile
+    # is the reason the switch exists.
+    [string]$Arch = '',
     [string]$Mtune = '',
     [switch]$OmitFramePointer,
     [switch]$SplitMachineFunctions,
@@ -124,6 +131,9 @@ $isFinalRelease = $isRelease -and -not $isProfileBuild
 # artifact suffix so it can never overwrite the final release product.
 $artifactVariant = if ($isProfileBuild) { 'release-pgo' } else { $Variant }
 
+# Arch is an explicit ISA override, not a release code-generation profile:
+# both variants must be able to build and run the same opt-in target for an
+# A/B or a device check.  Everything else in this list stays release-only.
 $experimentalParams = @(
     'PgoKind', 'OptLevel', 'CorpusOptLevel', 'Mtune', 'OmitFramePointer',
     'SplitMachineFunctions', 'CallGraphSort', 'LtoOptLevel',
@@ -138,6 +148,9 @@ if ($isDebug) {
                   'its conservative code generation'
         }
     }
+}
+if ($Arch -and $Arch -notmatch '^[A-Za-z0-9+_.-]+$') {
+    throw "-Arch contains unsupported characters: '$Arch'"
 }
 if ($Mtune -and $Mtune -notmatch '^[A-Za-z0-9+_.-]+$') {
     throw "-Mtune contains unsupported characters: '$Mtune'"
@@ -168,6 +181,25 @@ $effectiveCorpusOptLevel = if ($PSBoundParameters.ContainsKey('CorpusOptLevel'))
 }
 if (-not $effectiveCorpusOptLevel) {
     $effectiveCorpusOptLevel = $effectiveOptLevel
+}
+# The default target is plain armv8-a.  NEON is mandatory in the arm64-v8a
+# ABI, so the old +simd spelling added nothing to the generated code.  The
+# opt-in modern profile (-Arch armv8.2-a+dotprod+fp16) stays a deliberate
+# choice; the default is the same ISA baseline for both variants, and an
+# explicit -Arch overrides it for either one.
+$effectiveArch = if ($PSBoundParameters.ContainsKey('Arch')) {
+    $Arch
+} else {
+    'armv8-a'
+}
+# -mtune changes scheduling only, never the ISA baseline.  The test device is
+# Cortex-X2/A710/A510; A710 is the closest widely accepted NDK tune target.
+$effectiveMtune = if ($PSBoundParameters.ContainsKey('Mtune')) {
+    $Mtune
+} elseif ($isRelease) {
+    'cortex-a710'
+} else {
+    ''
 }
 $effectiveOmitFramePointer = if ($PSBoundParameters.ContainsKey('OmitFramePointer')) {
     [bool]$OmitFramePointer
@@ -795,7 +827,8 @@ $configure += "-DWC3_PGO_KIND=$effectivePgoKind"
 # cache from a previous optimized configure from leaking into a canonical build.
 $configure += "-DWC3_OPT_LEVEL=$effectiveOptLevel"
 $configure += "-DWC3_CORPUS_OPT_LEVEL=$effectiveCorpusOptLevel"
-$configure += "-DWC3_MTUNE=$Mtune"
+$configure += "-DWC3_ARCH=$effectiveArch"
+$configure += "-DWC3_MTUNE=$effectiveMtune"
 $configure += "-DWC3_OMIT_FRAME_POINTER=$(ConvertTo-CMakeBool $effectiveOmitFramePointer)"
 $configure += "-DWC3_SPLIT_MACHINE_FUNCTIONS=$(ConvertTo-CMakeBool $effectiveSplitMachineFunctions)"
 $configure += "-DWC3_CALL_GRAPH_SORT=$effectiveCallGraphSort"
@@ -854,7 +887,7 @@ Write-Host "[app] patch   registry pipeline (default ON; -CMakeArgs can override
 Write-Host "[app] host_hardening $($hostHardeningValue -eq 'ON')"
 Write-Host "[app] lto   $ltoValue"
 Write-Host "[app] pgo   $Pgo kind $effectivePgoKind"
-Write-Host "[app] opt   $effectiveOptLevel corpus $effectiveCorpusOptLevel mtune '$Mtune'"
+Write-Host "[app] opt   $effectiveOptLevel corpus $effectiveCorpusOptLevel arch '$effectiveArch' mtune '$effectiveMtune'"
 Write-Host "[app] frame_pointer $(-not $effectiveOmitFramePointer) split_mf $effectiveSplitMachineFunctions"
 Write-Host "[app] layout cg_sort $effectiveCallGraphSort lto_opt $effectiveLtoOptLevel wpv $effectiveLtoWholeProgramVisibility thinlto_cache $effectiveThinLtoCache"
 Write-Host "[app] codegen hidden_visibility $effectiveHiddenVisibility no_semantic_interposition $effectiveNoSemanticInterposition polly $effectivePolly machine_outliner $effectiveMachineOutliner emit_relocs $effectiveEmitRelocs"

@@ -35,6 +35,7 @@ param(
     [string]$OptLevel = 'O2',
     [ValidateSet('', 'O2', 'O3')]
     [string]$CorpusOptLevel = '',
+    [string]$Arch = '',
     [string]$Mtune = '',
     [switch]$OmitFramePointer,
     [switch]$SplitMachineFunctions,
@@ -105,6 +106,9 @@ if ($isRelease -and -not $PSBoundParameters.ContainsKey('Pgo')) {
 # WC3_VARIANT, but writes a separate native directory and APK artifact.
 $isProfileBuild = $Pgo -eq 'generate'
 $artifactVariant = if ($isProfileBuild) { 'release-pgo' } else { $variant }
+# Arch is an explicit ISA override, not a release code-generation profile:
+# both variants must be able to build and run the same opt-in target for an
+# A/B or a device check.  Everything else in this list stays release-only.
 $experimentalParams = @(
     'PgoKind', 'OptLevel', 'CorpusOptLevel', 'Mtune', 'OmitFramePointer',
     'SplitMachineFunctions', 'CallGraphSort', 'LtoOptLevel',
@@ -306,6 +310,10 @@ if ($NoHostHardening) { $nativeParams['NoHostHardening'] = $true }
 # against CorpusRoot and passes ON/OFF explicitly to CMake.
 $nativeParams['W3LCompat'] = $W3LCompat
 $nativeParams['W3LLatency'] = $W3LLatency
+# Arch is valid for both variants; the remaining knobs are release-only.
+if ($PSBoundParameters.ContainsKey('Arch')) {
+    $nativeParams['Arch'] = $Arch
+}
 if ($isRelease) {
     $nativeParams['Pgo'] = $Pgo
     $nativeParams['PgoProfile'] = $PgoProfile

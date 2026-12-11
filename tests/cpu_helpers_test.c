@@ -21,6 +21,15 @@ static void eq(const char *what, uint32_t got, uint32_t want)
     }
 }
 
+static void eq_mem(const char *what, const void *got, const void *want,
+                   size_t n)
+{
+    if (memcmp(got, want, n) != 0) {
+        printf("FAIL %-28s byte mismatch\n", what);
+        fails++;
+    }
+}
+
 static void eqf_bits(const char *what, float got, float want)
 {
     uint32_t g, w;
@@ -148,6 +157,30 @@ int main(void)
         }
     }
 
+    /* The CPUID profile is part of the frozen ABI.  The corpus uses exactly
+     * one post-SSE2 instruction (PMULLD), and game.dll gates its packed
+     * integer paths on the SSE4.2 bit, so that bit and the SSE4.1 bit it
+     * implies must be set; everything the lifter cannot lower stays clear. */
+    {
+        CPU cp;
+        memset(&cp, 0, sizeof cp);
+        cp.eax = 0; do_cpuid(&cp);
+        eq("cpuid max basic leaf", cp.eax, 1u);
+        eq("cpuid vendor ebx", cp.ebx, PCRECOMP_CPUID_VENDOR_EBX);
+        eq("cpuid vendor edx", cp.edx, PCRECOMP_CPUID_VENDOR_EDX);
+        eq("cpuid vendor ecx", cp.ecx, PCRECOMP_CPUID_VENDOR_ECX);
+
+        cp.eax = 1; do_cpuid(&cp);
+        eq("cpuid family/model/stepping", cp.eax, 0x00000F27u);
+        eq("cpuid leaf1 edx", cp.edx, 0x078BB9FFu);
+        eq("cpuid sse4.1", (cp.ecx >> 19) & 1u, 1u);
+        eq("cpuid sse4.2", (cp.ecx >> 20) & 1u, 1u);
+        eq("cpuid no sse3", cp.ecx & 1u, 0u);
+        eq("cpuid no ssse3", (cp.ecx >> 9) & 1u, 0u);
+        eq("cpuid no popcnt", (cp.ecx >> 23) & 1u, 0u);
+        eq("cpuid no avx", (cp.ecx >> 28) & 1u, 0u);
+    }
+
     /* C.4.2: the packed integer helpers are the same code path the generated
      * corpus now calls.  On this host they exercise the scalar fallback; the
      * NEON implementations are covered by the Android self-test/device run. */
@@ -171,6 +204,16 @@ int main(void)
         sse_pmaddwd(&a, &b);
         eq("pmaddwd lane 0", (uint32_t)a.i32[0], 8u);
         eq("pmaddwd lane 3", (uint32_t)a.i32[3], 128u);
+
+        a.u32[0] = 0x00010000u; a.u32[1] = 0xFFFFFFFFu;
+        a.u32[2] = 2u; a.u32[3] = 3u;
+        b.u32[0] = 0x00010000u; b.u32[1] = 2u;
+        b.u32[2] = 3u; b.u32[3] = 4u;
+        sse_pmulld(&a, &b);
+        eq("pmulld overflow", a.u32[0], 0u);
+        eq("pmulld negative", a.u32[1], 0xFFFFFFFEu);
+        eq("pmulld lane 2", a.u32[2], 6u);
+        eq("pmulld lane 3", a.u32[3], 12u);
 
         for (int i = 0; i < 8; i++) { a.i16[i] = (int16_t)(0x7FFF - i * 0x1111); b.i16[i] = (int16_t)(-0x8000 + i); }
         sse_packsswb(&a, &b);
@@ -196,10 +239,105 @@ int main(void)
 
         for (int i = 0; i < 16; i++) a.u8[i] = (uint8_t)(i & 1 ? 0x80 : 0);
         eq("pmovmskb", sse_pmovmskb(&a), 0xAAAAu);
+        for (int i = 0; i < 16; i++) a.u8[i] = (uint8_t)(i & 2 ? 0x80 : 0x7F);
+        eq("pmovmskb mixed", sse_pmovmskb(&a), 0xCCCCu);
+        for (int bit = 0; bit < 16; bit++) {
+            memset(&a, 0, sizeof a);
+            a.u8[bit] = 0x80;
+            eq("pmovmskb isolated", sse_pmovmskb(&a), 1u << bit);
+        }
+
+        a.u32[0] = 0x80000000u; a.u32[1] = 0x7FFFFFFFu;
+        a.u32[2] = 0x00000000u; a.u32[3] = 0xFFFFFFFFu;
+        eq("movmskps", sse_movmskps(&a), 9u);
+        for (int mask = 0; mask < 16; mask++) {
+            for (int lane = 0; lane < 4; lane++)
+                a.u32[lane] = (uint32_t)(mask & (1 << lane))
+                                  ? 0x80000000u : 0x7FFFFFFFu;
+            eq("movmskps all", sse_movmskps(&a), (uint32_t)mask);
+        }
+        a.u64[0] = 0x8000000000000000ull; a.u64[1] = 0;
+        eq("movmskpd low", sse_movmskpd(&a), 1u);
+        a.u64[0] = 0; a.u64[1] = 0x8000000000000000ull;
+        eq("movmskpd high", sse_movmskpd(&a), 2u);
+        for (int mask = 0; mask < 4; mask++) {
+            a.u64[0] = (mask & 1) ? 0x8000000000000000ull
+                                  : 0x7FFFFFFFFFFFFFFFull;
+            a.u64[1] = (mask & 2) ? 0x8000000000000000ull
+                                  : 0x7FFFFFFFFFFFFFFFull;
+            eq("movmskpd all", sse_movmskpd(&a), (uint32_t)mask);
+        }
+
+        a.u32[0] = 10; a.u32[1] = 11; a.u32[2] = 12; a.u32[3] = 13;
+        b.u32[0] = 20; b.u32[1] = 21; b.u32[2] = 22; b.u32[3] = 23;
+        sse_unpcklps(&a, &b);
+        eq("unpcklps lane 0", a.u32[0], 10u);
+        eq("unpcklps lane 1", a.u32[1], 20u);
+        eq("unpcklps lane 2", a.u32[2], 11u);
+        eq("unpcklps lane 3", a.u32[3], 21u);
+        a.u32[0] = 10; a.u32[1] = 11; a.u32[2] = 12; a.u32[3] = 13;
+        sse_unpckhps(&a, &b);
+        eq("unpckhps lane 0", a.u32[0], 12u);
+        eq("unpckhps lane 1", a.u32[1], 22u);
+        eq("unpckhps lane 2", a.u32[2], 13u);
+        eq("unpckhps lane 3", a.u32[3], 23u);
+
+        a.u64[0] = 0x1111u; a.u64[1] = 0x2222u;
+        b.u64[0] = 0x3333u; b.u64[1] = 0x4444u;
+        sse_unpcklpd(&a, &b);
+        eq("unpcklpd low", (uint32_t)a.u64[0], 0x1111u);
+        eq("unpcklpd high", (uint32_t)a.u64[1], 0x3333u);
+        a.u64[0] = 0x1111u; a.u64[1] = 0x2222u;
+        sse_unpckhpd(&a, &b);
+        eq("unpckhpd low", (uint32_t)a.u64[0], 0x2222u);
+        eq("unpckhpd high", (uint32_t)a.u64[1], 0x4444u);
+
+        a.u64[0] = 0x1111u; a.u64[1] = 0x2222u;
+        sse_movlhps(&a, &b);
+        eq("movlhps low", (uint32_t)a.u64[0], 0x1111u);
+        eq("movlhps high", (uint32_t)a.u64[1], 0x3333u);
+        a.u64[0] = 0x1111u; a.u64[1] = 0x2222u;
+        sse_movhlps(&a, &b);
+        eq("movhlps low", (uint32_t)a.u64[0], 0x4444u);
+        eq("movhlps high", (uint32_t)a.u64[1], 0x2222u);
 
         a.u16[0] = 1; a.u16[1] = 2; a.u16[2] = 3; a.u16[3] = 4;
         sse_pshuflw(&a, &a, 0x1B);
         eq("pshuflw", (uint32_t)a.u16[0], 4u);
+    }
+
+    /* PSHUFLW/PSHUFHW: all 256 immediates, including the untouched half and
+     * the d == s alias used by the generated corpus. */
+    {
+        for (unsigned imm = 0; imm < 256; imm++) {
+            XMM src, want, got;
+            for (int i = 0; i < 16; i++)
+                src.u8[i] = (uint8_t)(0x31 + i * 7);
+
+            want = src;
+            want.u16[0] = src.u16[(imm >> 0) & 3];
+            want.u16[1] = src.u16[(imm >> 2) & 3];
+            want.u16[2] = src.u16[(imm >> 4) & 3];
+            want.u16[3] = src.u16[(imm >> 6) & 3];
+            got = src;
+            sse_pshuflw(&got, &src, imm);
+            eq_mem("pshuflw all imm", got.u8, want.u8, sizeof got.u8);
+            got = src;
+            sse_pshuflw(&got, &got, imm);
+            eq_mem("pshuflw alias", got.u8, want.u8, sizeof got.u8);
+
+            want = src;
+            want.u16[4] = src.u16[4 + ((imm >> 0) & 3)];
+            want.u16[5] = src.u16[4 + ((imm >> 2) & 3)];
+            want.u16[6] = src.u16[4 + ((imm >> 4) & 3)];
+            want.u16[7] = src.u16[4 + ((imm >> 6) & 3)];
+            got = src;
+            sse_pshufhw(&got, &src, imm);
+            eq_mem("pshufhw all imm", got.u8, want.u8, sizeof got.u8);
+            got = src;
+            sse_pshufhw(&got, &got, imm);
+            eq_mem("pshufhw alias", got.u8, want.u8, sizeof got.u8);
+        }
     }
 
     /* A.28: value-only shifts/rotates must match the flag helpers exactly,

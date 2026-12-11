@@ -179,7 +179,7 @@ SSE_MNEMONICS = (
                  "psllw", "pslld", "psllq", "pslldq",
                  "psrlw", "psrld", "psrlq", "psrldq",
                  "psraw", "psrad",
-                 "pmullw", "pmaddwd", "pmovmskb", "movmskps", "movmskpd",
+                 "pmullw", "pmaddwd", "pmulld", "pmovmskb", "movmskps", "movmskpd",
                  "pshuflw", "pshufhw", "cvtdq2pd",
                  "movlps", "movlpd", "movhps", "movhpd",
                  "movlhps", "movhlps"})
@@ -1380,6 +1380,14 @@ class Lifter:
                 "c->xmm[%d].i32[%d] = (int32_t)_d.i16[%d] * (int32_t)_s.i16[%d]"
                 " + (int32_t)_d.i16[%d] * (int32_t)_s.i16[%d];"
                 % (xd, i, 2 * i, 2 * i, 2 * i + 1, 2 * i + 1) for i in range(4))
+            return [f"{{ XMM _s = {self._xm(insn, s)};"
+                    f" XMM _d = c->xmm[{xd}]; {sets} }}"]
+
+        if m == "pmulld":                      # SSE4.1: low half of each product
+            xd = self._xi(d)
+            sets = " ".join(
+                "c->xmm[%d].u32[%d] = (uint32_t)((uint64_t)_d.u32[%d] * (uint64_t)_s.u32[%d]);"
+                % (xd, i, i, i) for i in range(4))
             return [f"{{ XMM _s = {self._xm(insn, s)};"
                     f" XMM _d = c->xmm[{xd}]; {sets} }}"]
 

@@ -532,7 +532,7 @@ static const char *SSE_MISC[] = {
     "cvtss2si","cvtsd2si","cvtss2sd","cvtsd2ss",
     "cvtdq2ps","cvtps2dq","cvttps2dq","cvtps2pd","cvtpd2ps",
     "pextrw","pinsrw","pslldq","psrldq",
-    "pmullw","pmulhw","pmaddwd","pmovmskb","movmskps","movmskpd","cvtdq2pd",
+    "pmullw","pmulhw","pmaddwd","pmulld","pmovmskb","movmskps","movmskpd","cvtdq2pd",
     "movlps","movlpd","movhps","movhpd","movlhps","movhlps",
     "addps","subps","mulps","divps","addpd","subpd","mulpd","divpd",
     "addss","subss","mulss","divss","addsd","subsd","mulsd","divsd"
@@ -777,7 +777,8 @@ Emit lf_sse(Lifter *L, cs_insn *insn)
             return e;
         }
     }
-    if (!strcmp(m, "pmullw") || !strcmp(m, "pmulhw") || !strcmp(m, "pmaddwd")) {
+    if (!strcmp(m, "pmullw") || !strcmp(m, "pmulhw") || !strcmp(m, "pmaddwd") ||
+        !strcmp(m, "pmulld")) {
         int xd = lf_xmm_index(L, d);
         lf_push(&e, lf_afmt("{ XMM _s = %s; sse_%s(&c->xmm[%d], &_s); }",
                             lf_xm(L, insn, s), m, xd));

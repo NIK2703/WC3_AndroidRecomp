@@ -191,18 +191,35 @@ void wc3_game_state_hook(unsigned kind, uint32_t value);
 /* ---- CPUID / RDTSC -------------------------------------------------------
  *
  * A fixed, documented CPU profile is part of the ABI: changing it can select
- * different code paths in the original binary. This is a Pentium 4 Willamette
- * class part: family 15, model 2, MMX/SSE/SSE2, no SSE3/AVX. The vendor and
- * brand strings are synthetic ("GenuineIntel" is the string the original
- * compiler expects; the brand is only informational).
+ * different code paths in the original binary.
  *
- * Keep this in sync with tools/lift/lift32_cpu.py and difftest. */
+ * The 1.27.1.7085 corpus contains exactly one instruction outside SSE2:
+ * SSE4.1 PMULLD, in the packed-integer paths of game.dll.  Those paths are
+ * guarded by the game's own feature level, which it raises only when CPUID
+ * leaf 1 ECX advertises SSE4.2.  This profile therefore advertises SSE4.1 and
+ * SSE4.2, so the original PMULLD code is used instead of the scalar fallback.
+ * SSE3, SSSE3, POPCNT, AVX and AVX2 stay clear: the corpus contains no such
+ * instructions, the A64 lifter has no lowering for them, and advertising them
+ * would select code that cannot run.
+ *
+ * The family/model/stepping and brand stay Pentium 4 class.  The game's only
+ * model-specific check sets a global that nothing else reads, so this is
+ * informational and kept stable for the frozen profile.
+ *
+ * The vendor and brand strings are synthetic ("GenuineIntel" is the string the
+ * original compiler expects; the brand is only informational). */
 #define PCRECOMP_CPUID_VENDOR_EBX 0x756E6547u  /* "Genu" */
 #define PCRECOMP_CPUID_VENDOR_EDX 0x49656E69u  /* "ineI" */
 #define PCRECOMP_CPUID_VENDOR_ECX 0x6C65746Eu  /* "ntel" */
 #define PCRECOMP_CPUID_FAMILY     15u
 #define PCRECOMP_CPUID_MODEL      2u
 #define PCRECOMP_CPUID_STEPPING   7u
+/* Leaf 1 ECX: SSE4.1 (bit 19) and SSE4.2 (bit 20).  SSE4.2 is the gate the
+ * game uses for its PMULLD path; SSE4.1 is what the instruction actually
+ * requires, so a consistent profile sets both. */
+#define PCRECOMP_CPUID_ECX_SSE41  (1u << 19)
+#define PCRECOMP_CPUID_ECX_SSE42  (1u << 20)
+#define PCRECOMP_CPUID_ECX        (PCRECOMP_CPUID_ECX_SSE41 | PCRECOMP_CPUID_ECX_SSE42)
 
 static inline void do_cpuid(CPU *c) {
     uint32_t leaf = c->eax, sub = c->ecx;
@@ -217,9 +234,10 @@ static inline void do_cpuid(CPU *c) {
         a = (PCRECOMP_CPUID_FAMILY << 8) | (PCRECOMP_CPUID_MODEL << 4) |
             PCRECOMP_CPUID_STEPPING;
         /* FPU VME DE PSE TSC MSR PAE MCE CX8 SEP MTRR PGE CMOV PAT PSE36
-         * CLFSH MMX FXSR SSE SSE2. No SSE3, no AVX, no hypervisor. */
+         * CLFSH MMX FXSR SSE SSE2.  ECX carries only SSE4.1/SSE4.2; no SSE3,
+         * no SSSE3, no POPCNT, no AVX, no hypervisor. */
         d = 0x078BB9FFu;
-        cx = 0;
+        cx = PCRECOMP_CPUID_ECX;
     } else if (leaf == 0x80000000u) {
         a = 0x80000004u;
     } else if (leaf == 0x80000001u) {
@@ -1598,9 +1616,10 @@ static inline void do_sahf(CPU *c, uint8_t ah) {
 
 /* ---- SSE ----
  *
- * Enough of SSE/SSE2 for a Pentium 4-era game: scalar float and double, the
- * packed moves and bitwise ops, and the compares. Packed arithmetic beyond
- * that is not here yet - it lifts to a TODO rather than silently wrong code.
+ * SSE/SSE2 plus the one SSE4.1 instruction the 1.27.1.7085 corpus uses:
+ * scalar float and double, the packed moves, bitwise ops and compares, the
+ * packed integer arithmetic, and PMULLD. Anything else still lifts to a TODO
+ * rather than silently wrong code.
  */
 
 /* Memory operands. Separate from the x87 rdf32/rdf64 above because those

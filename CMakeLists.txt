@@ -275,6 +275,8 @@ set(WC3_OPT_LEVEL "O2" CACHE STRING
 set_property(CACHE WC3_OPT_LEVEL PROPERTY STRINGS O2 O3)
 set(WC3_CORPUS_OPT_LEVEL "" CACHE STRING
     "Optimization level for generated corpus: O2 or O3 (empty follows WC3_OPT_LEVEL)")
+set(WC3_ARCH "" CACHE STRING
+    "Optional AArch64 -march value (for example armv8-a or armv8.2-a+dotprod+fp16); empty keeps the NDK baseline")
 set(WC3_MTUNE "" CACHE STRING
     "Optional AArch64 -mtune value (for example cortex-a76); empty keeps generic")
 option(WC3_OMIT_FRAME_POINTER
@@ -352,6 +354,17 @@ if(WC3_MTUNE AND NOT WC3_MTUNE MATCHES "^[A-Za-z0-9+_.-]+$")
     message(FATAL_ERROR
         "WC3_MTUNE contains unsupported characters: '${WC3_MTUNE}'")
 endif()
+if(WC3_ARCH AND NOT WC3_ARCH MATCHES "^[A-Za-z0-9+_.-]+$")
+    message(FATAL_ERROR
+        "WC3_ARCH contains unsupported characters: '${WC3_ARCH}'")
+endif()
+if(WC3_ARCH AND NOT (ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a") AND
+   NOT CMAKE_C_COMPILER_TARGET MATCHES "aarch64" AND
+   NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
+    message(FATAL_ERROR
+        "WC3_ARCH is an AArch64-only option; got '${WC3_ARCH}' for a "
+        "non-AArch64 target")
+endif()
 if(NOT WC3_PGO_INTERVAL_SEC MATCHES "^[0-9]+$")
     message(FATAL_ERROR
         "WC3_PGO_INTERVAL_SEC must be an integer >= 5, got "
@@ -407,6 +420,9 @@ endif()
 set(WC3_PRODUCT_COMPILE_OPTIONS)
 if(NOT _wc3_opt_upper STREQUAL "O2")
     list(APPEND WC3_PRODUCT_COMPILE_OPTIONS "-${_wc3_opt_upper}")
+endif()
+if(WC3_ARCH)
+    list(APPEND WC3_PRODUCT_COMPILE_OPTIONS "-march=${WC3_ARCH}")
 endif()
 if(WC3_MTUNE)
     list(APPEND WC3_PRODUCT_COMPILE_OPTIONS "-mtune=${WC3_MTUNE}")
@@ -488,6 +504,9 @@ if(WC3_NOINLINE_FULL_FLAGS)
 else()
     list(APPEND WC3_CORPUS_COMPILE_OPTIONS -DWC3_NOINLINE_FULL_FLAGS=0)
 endif()
+if(WC3_ARCH)
+    list(APPEND WC3_CORPUS_COMPILE_OPTIONS "-march=${WC3_ARCH}")
+endif()
 if(WC3_MTUNE)
     list(APPEND WC3_CORPUS_COMPILE_OPTIONS "-mtune=${WC3_MTUNE}")
 endif()
@@ -524,7 +543,7 @@ if(WC3_CORPUS_MACHINE_OUTLINER)
     list(APPEND WC3_CORPUS_COMPILE_OPTIONS -mllvm=-enable-machine-outliner)
 endif()
 if(NOT _wc3_corpus_opt_upper STREQUAL "O2" OR
-   WC3_MTUNE OR WC3_OMIT_FRAME_POINTER OR
+   WC3_ARCH OR WC3_MTUNE OR WC3_OMIT_FRAME_POINTER OR
    WC3_NO_SEMANTIC_INTERPOSITION OR WC3_HIDDEN_VISIBILITY OR
    WC3_SPLIT_MACHINE_FUNCTIONS OR WC3_SYMBOL_ORDER_FILE OR WC3_POLLY OR
    WC3_CORPUS_MACHINE_OUTLINER)
