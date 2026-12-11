@@ -86,12 +86,11 @@ flags differ, so a consumer can tell from the manifest which one it has.
 
 | Profile | Flags | What changes |
 |---|---|---|
-| `stack` (default) | `--elide-unused-frame` | every SSA value owns a host frame slot and is reloaded at each use; this is the profile the shipped corpus was emitted with |
-| `peephole` | `+ --dce --coalesce --fold-immediates --fold-addresses --layout-blocks` | local rewrites only; a value still lives in a slot |
-| `optimized` | `+ --regalloc-linear --elide-flags --fuse-logic-flags` | block-local linear register allocation replaces most slot traffic, and provably dead flags are not materialised |
+| `optimized` (only) | none | the emitter has no optimisation switches: linear register allocation replaces most slot traffic, provably dead flags are not materialised, and every other size pass runs |
 
-`--emit-arg` still appends one-off flags on top of the profile. The default is
-`stack` so an existing command line keeps producing the same bytes.
+The three legacy names (`stack`, `peephole`, `optimized`) are still accepted and recorded in the manifest, but they all resolve to the same command line.
+
+`--emit-arg` still appends one-off flags. Only structural and semantic switches remain (for example `--preserve-af`), never a size lever.
 
 The `optimized` set is the canonical profile measured in the x86 tree
 (`docs/IMPLEMENTATION_STATUS.md`, S1.41 and the density slices): the four
@@ -171,7 +170,7 @@ build/tmp/a64_emit_cache.exe emit --cache-dir build/a64-cache `
   --extra build/a64-full/asm/<module>.entry.txt `
   --input <image> --input <seeds> --input <ref> ... -- `
   x86aot_s1emit --image <image> --va <base> --size <n> --program `
-  --runtime-dispatch --elide-unused-frame --entry-file <seeds> `
+  --runtime-dispatch --entry-file <seeds> `
   --refs-image <ref> ... --threads 0 --entries-out <entry> --out <module>.s
 ```
 
@@ -244,7 +243,7 @@ python tools/x86aot_s1/slice_table.py `
 `--emit-arg` forwards one extra emitter flag (repeatable) and records it in
 the manifest; the generator keeps ownership of `--image`, `--va`, `--size`,
 `--program`, `--entry`, `--out` and `--machine`. For example,
-`--emit-arg=--elide-unused-frame` runs the opt-in frame pass. On the getbyte
+`--emit-arg=--preserve-af` runs the AF-preserving variant. On the getbyte
 slice it is neutral (193 instructions, zero changed lines); on the
 `0x4146D0 -> 0x4146B0` pair it removes the unused 48-byte host frame
 (55 -> 53 instructions), and both T1 entry paths stay green on MARBLE.
@@ -286,7 +285,7 @@ runs the helper, copies the host emitter to a space-free path (because
 definitions through the existing `-CMakeArgs`. It does not modify
 `build_app.ps1`; `-GenerateOnly` stops after the objects and `-DryRun` prints
 the commands. `-EmitArg` forwards one emitter flag, for example
-`--elide-unused-frame`, through the helper and into the manifest.
+`--preserve-af`, through the helper and into the manifest.
 The product corpus already defines every guest VA as a strong C function, so
 the wrapper passes `--symbol-prefix wc3_a64_` by default: the helper renames
 every `L_XXXXXXXX` in both generated objects, and the table dispatches those

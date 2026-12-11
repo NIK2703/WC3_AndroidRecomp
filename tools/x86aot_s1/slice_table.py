@@ -20,7 +20,7 @@ import needs an explicit slot map and the text `uxtw` fix, neither of which
 this tool guesses.  x87/MMX/SSE slices belong to M2/ADR-042 and are rejected.
 
 `--emit-arg` forwards one extra emitter flag (repeatable), for example
-`--emit-arg=--elide-unused-frame`.  Structural flags (`--image`, `--va`,
+`--emit-arg=--preserve-af`.  Structural flags (`--image`, `--va`,
 `--size`, `--program`, `--entry`, `--out`, `--machine`) stay owned by this
 tool, and the accepted list is written to the manifest as `emit_args` so an
 A/B slice names the exact emitter inputs.
@@ -342,7 +342,7 @@ L_004146D0:
     expect(NAME_RE.fullmatch("../war3") is None, "name rejects a path")
     expect(NAME_RE.fullmatch("a b") is None, "name rejects a space")
 
-    validate_emit_args(["--elide-unused-frame"])
+    validate_emit_args(["--preserve-af"])
     checks += 1
     for bad in (["--machine"], ["--out=x.s"], ["--entry=0x1:2"], ["nope"]):
         try:
@@ -385,7 +385,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="append",
         default=[],
         metavar="ARG",
-        help="extra emitter flag, for example --emit-arg=--elide-unused-frame",
+        help="extra emitter flag, for example --emit-arg=--preserve-af",
     )
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)

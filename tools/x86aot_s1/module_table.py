@@ -46,42 +46,17 @@ SCHEMA = 1
 KIND = "x86aot-a64-module-table"
 INSTALL_FN = "wc3_a64_modules_install"
 
-# Emitter flag sets that decide how much of each function survives as host
-# frame traffic.  The profile is recorded in the manifest, because two tables
-# with the same schema are not interchangeable when the flags differ.
-#
-#   stack     every SSA value owns a fixed frame slot and is reloaded at each
-#             use; this is the profile the first full corpus was emitted with,
-#   peephole  local rewrites only (dead stores, copy coalescing, immediate and
-#             address folding, block layout); a value still lives in a slot,
-#   optimized the canonical profile measured in the recompiler's
-#             docs/IMPLEMENTATION_STATUS.md: block-local linear register
-#             allocation plus flag elision and fusion.
-#
-# `--elide-unused-frame` stays in every profile: it only drops a prologue and
-# epilogue whose frame no reachable instruction touches, which is orthogonal to
-# how values are kept.
+# Emitter profiles.  The emitter has no optimisation switches any more: every
+# body is emitted with the full size profile (linear register allocation, dead
+# store elimination, copy coalescing, immediate and address folding, flag
+# elision and fusion, block layout, the scaled slot reach and the 16-bit
+# allocator).  The three names are kept because a manifest records which one
+# was asked for and two tables are only interchangeable when the recorded
+# profile matches; today they all resolve to the same command line.
 EMIT_PROFILES: dict[str, tuple[str, ...]] = {
-    "stack": ("--elide-unused-frame",),
-    "peephole": (
-        "--elide-unused-frame",
-        "--dce",
-        "--coalesce",
-        "--fold-immediates",
-        "--fold-addresses",
-        "--layout-blocks",
-    ),
-    "optimized": (
-        "--elide-unused-frame",
-        "--dce",
-        "--regalloc-linear",
-        "--coalesce",
-        "--fold-immediates",
-        "--fold-addresses",
-        "--elide-flags",
-        "--fuse-logic-flags",
-        "--layout-blocks",
-    ),
+    "stack": (),
+    "peephole": (),
+    "optimized": (),
 }
 GLOBAL_RE = re.compile(r"^\s*\.global\s+(L_([0-9A-Fa-f]{8}))\s*$")
 LOCAL_GLOBAL_RE = re.compile(r"^\s*\.globl\s+(L_([0-9A-Fa-f]{8}))\s*$")
@@ -693,19 +668,10 @@ def self_test() -> int:
     expect(derive_range(functions).base == 0x401000, "derive base")
     expect(derive_range(functions).limit == 0x403000, "derive limit")
 
-    expect(EMIT_PROFILES["stack"] == ("--elide-unused-frame",),
-           "stack profile keeps the legacy flag set")
-    for profile, flags in EMIT_PROFILES.items():
-        expect(bool(flags), f"profile {profile} is not empty")
-        expect(all(flag.startswith("--") for flag in flags),
-               f"profile {profile} holds only emitter flags")
-        expect(len(set(flags)) == len(flags), f"profile {profile} has no duplicates")
-    expect(set(EMIT_PROFILES["stack"]) < set(EMIT_PROFILES["peephole"]),
-           "peephole profile is a superset of stack")
-    expect(set(EMIT_PROFILES["peephole"]) < set(EMIT_PROFILES["optimized"]),
-           "optimized profile is a superset of peephole")
-    expect("--regalloc-linear" in EMIT_PROFILES["optimized"],
-           "optimized profile allocates registers")
+    expect(all(not flags for flags in EMIT_PROFILES.values()),
+           "the emitter has no optimisation flags")
+    expect(set(EMIT_PROFILES) == {"stack", "peephole", "optimized"},
+           "the legacy profile names stay for the manifest")
 
     match = UNDECODABLE_RE.search(
         "lift program 0x35001000: declared entry 0x350376D1 does not decode"
