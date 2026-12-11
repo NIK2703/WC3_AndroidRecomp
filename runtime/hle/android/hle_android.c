@@ -12501,6 +12501,12 @@ void hle_install_crash_handler(void)
     sigaction(SIGBUS, &sa, NULL);
     sigaction(SIGILL, &sa, NULL);
     sigaction(SIGFPE, &sa, NULL);
+    /* The lifted code ends fail-closed paths with BRK, so an unmodelled
+     * operation or an integer #DE reaches the process as SIGTRAP/TRAP_BRKPT.
+     * Without this registration such a run leaves a raw tombstone: no guest
+     * function, no dispatch ring, no EBP chain.  The report below costs one
+     * signal and names the exact lifted function that trapped. */
+    sigaction(SIGTRAP, &sa, NULL);
     /* The generated dispatcher calls abort() on an unknown guest target; the
      * report has to survive that or the run says nothing about what led to
      * it.  SIGABRT is not a memory fault, so it needs its own registration. */
