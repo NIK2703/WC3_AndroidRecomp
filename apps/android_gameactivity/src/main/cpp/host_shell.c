@@ -101,6 +101,49 @@ static int host_direct_touch_minimap_gate(float *left, float *top,
                                                    bottom);
 }
 
+/*
+ * The MinimapSignal/Terrain/Colors/Creeps buttons share the minimap panel
+ * with the map image.  Return the part of the panel outside the visible map
+ * frame so a press there routes to the native button instead of a camera
+ * follow.  The runtime layout puts the buttons in a right column; the top
+ * strip is the fallback for a layout that places the row above the image.
+ */
+static int host_direct_touch_minimap_button_gate(float *left, float *top,
+                                                 float *right, float *bottom,
+                                                 void *user)
+{
+    (void)user;
+    float panel_l = 0.0f;
+    float panel_t = 0.0f;
+    float panel_r = 0.0f;
+    float panel_b = 0.0f;
+    float map_l = 0.0f;
+    float map_t = 0.0f;
+    float map_r = 0.0f;
+    float map_b = 0.0f;
+    if (!wc3_hle_direct_touch_minimap_input_rect(&panel_l, &panel_t,
+                                                 &panel_r, &panel_b) ||
+        !wc3_hle_direct_touch_minimap_rect(&map_l, &map_t, &map_r, &map_b)) {
+        return 0;
+    }
+
+    if (panel_r > map_r) {
+        *left = map_r > panel_l ? map_r : panel_l;
+        *top = panel_t;
+        *right = panel_r;
+        *bottom = panel_b;
+        return *right > *left && *bottom > *top;
+    }
+    if (map_t > panel_t) {
+        *left = panel_l;
+        *top = panel_t;
+        *right = panel_r;
+        *bottom = map_t;
+        return *right > *left && *bottom > *top;
+    }
+    return 0;
+}
+
 static int host_direct_touch_beacon_gate(float *left, float *top,
                                          float *right, float *bottom,
                                          void *user)
@@ -1607,11 +1650,13 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
     /* Direct-touch one-finger pan speed, in percent of the native 1:1 drag.
      * Zero keeps a diagnostic launch's own value; the camera unit clamps
      * 100..400 and latches the value on the first camera gesture. */
-    /* In-frame antialiasing of the 3D layer.  Values are the indices of
-     * LaunchContract.AA_MODES: 0 off, 1 fxaa, 2 smaa. */
+    /* Values are the indices of LaunchContract.AA_MODES:
+     * 0 off, 1 fxaa, 2 smaa, 3 msaa2, 4 msaa4. */
     {
         const char *mode = aa_mode == 1 ? "fxaa"
-                         : aa_mode == 2 ? "smaa" : "off";
+                         : aa_mode == 2 ? "smaa"
+                         : aa_mode == 3 ? "msaa2"
+                         : aa_mode == 4 ? "msaa4" : "off";
         setenv("WC3_AA_MODE", mode, 1);
     }
     if (g_pan_speed_percent > 0) {
@@ -2558,6 +2603,8 @@ static int overlay_input_start(int width, int height)
                                             NULL);
     controls_set_direct_touch_minimap_gate(host_direct_touch_minimap_gate,
                                            NULL);
+    controls_set_direct_touch_minimap_button_gate(
+        host_direct_touch_minimap_button_gate, NULL);
     controls_set_direct_touch_beacon_gate(host_direct_touch_beacon_gate,
                                           NULL);
     controls_set_direct_touch_command_gate(host_direct_touch_command_gate,
@@ -2576,6 +2623,7 @@ static int overlay_input_start(int width, int height)
     controls_set_direct_touch_route_gate(NULL, NULL);
     controls_set_direct_touch_portrait_gate(NULL, NULL);
     controls_set_direct_touch_minimap_gate(NULL, NULL);
+    controls_set_direct_touch_minimap_button_gate(NULL, NULL);
     controls_set_direct_touch_beacon_gate(NULL, NULL);
     controls_set_direct_touch_command_gate(NULL, NULL);
     controls_set_direct_touch_grid_gate(NULL, NULL);

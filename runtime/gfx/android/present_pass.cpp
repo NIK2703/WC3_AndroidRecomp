@@ -124,7 +124,20 @@ bool g_reapPending;
 VkSwapchainKHR g_guestSwapchain;
 VkExtent2D g_guestExtent;
 VkFormat g_guestFormat;
+VkImageUsageFlags g_guestUsage;
 std::vector<VkImage> g_guestImages;
+
+/* Direct-present AA helper.  The native path presents DXVK's WSI image
+ * directly, so there is no screen swap chain to hold the filtered result.  A
+ * small queue submission waits on DXVK's present semaphores, filters the
+ * finished image in place, and signals a per-image semaphore for the real
+ * present.  Per-image semaphores are safe to recycle because a swap-chain image
+ * is not acquired again until its previous present has completed. */
+VkCommandPool g_directPool;
+VkCommandBuffer g_directCmd;
+VkFence g_directFence;
+bool g_directFencePending;
+std::vector<VkSemaphore> g_directImageDone;
 
 /* Our swap chain on the real window.  Its extent follows the plan: the surface
  * size for the grid path, the guest size for the compositor path. */
@@ -941,6 +954,214 @@ PFN_vkQueuePresentKHR real_present()
     return g_dev.queuePresent;
 }
 
+void destroy_direct_aa_objects()
+{
+    if (g_device && g_dev.deviceWaitIdle) g_dev.deviceWaitIdle(g_device);
+    if (g_device && g_dev.destroyFence && g_directFence) {
+        g_dev.destroyFence(g_device, g_directFence, nullptr);
+    }
+    g_directFence = VK_NULL_HANDLE;
+    g_directFencePending = false;
+
+    if (g_device && g_dev.destroyCommandPool && g_directPool) {
+        g_dev.destroyCommandPool(g_device, g_directPool, nullptr);
+    }
+    g_directPool = VK_NULL_HANDLE;
+    g_directCmd = VK_NULL_HANDLE;
+
+    if (g_device && g_dev.destroySemaphore) {
+        for (VkSemaphore semaphore : g_directImageDone) {
+            if (semaphore)
+                g_dev.destroySemaphore(g_device, semaphore, nullptr);
+        }
+    }
+    g_directImageDone.clear();
+}
+
+bool ensure_direct_aa_objects(uint32_t imageCount)
+{
+    if (!imageCount) return false;
+    if (!g_dev.createCommandPool || !g_dev.createSemaphore ||
+        !g_dev.queueSubmit || !g_dev.createFence || !g_dev.resetFences) {
+        if (!load_device_fns()) return false;
+    }
+
+    if (!g_directPool) {
+        VkCommandPoolCreateInfo poolInfo;
+        std::memset(&poolInfo, 0, sizeof poolInfo);
+        poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT |
+                         VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        poolInfo.queueFamilyIndex = g_queueFamily;
+        if (g_dev.createCommandPool(g_device, &poolInfo, nullptr,
+                                    &g_directPool) != VK_SUCCESS)
+            return false;
+    }
+
+    if (!g_directCmd) {
+        VkCommandBufferAllocateInfo allocInfo;
+        std::memset(&allocInfo, 0, sizeof allocInfo);
+        allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        allocInfo.commandPool = g_directPool;
+        allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocInfo.commandBufferCount = 1;
+        if (g_dev.allocateCommandBuffers(g_device, &allocInfo, &g_directCmd) !=
+            VK_SUCCESS)
+            return false;
+    }
+
+    if (!g_directFence) {
+        VkFenceCreateInfo fenceInfo;
+        std::memset(&fenceInfo, 0, sizeof fenceInfo);
+        fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        if (g_dev.createFence(g_device, &fenceInfo, nullptr, &g_directFence) !=
+            VK_SUCCESS)
+            return false;
+        g_directFencePending = false;
+    }
+
+    if (g_directImageDone.size() != imageCount) {
+        /* The old chain may still have waits in flight.  This happens only on
+         * a swap-chain rebuild, where one idle wait is cheaper than reasoning
+         * about which old image index is still owned by the presentation
+         * engine. */
+        if (g_directFencePending) {
+            if (g_dev.waitForFences(g_device, 1, &g_directFence, VK_TRUE,
+                                    UINT64_MAX) != VK_SUCCESS)
+                return false;
+            g_directFencePending = false;
+        }
+        if (g_dev.deviceWaitIdle) g_dev.deviceWaitIdle(g_device);
+        for (VkSemaphore semaphore : g_directImageDone) {
+            if (semaphore)
+                g_dev.destroySemaphore(g_device, semaphore, nullptr);
+        }
+        g_directImageDone.assign(imageCount, VK_NULL_HANDLE);
+    }
+
+    VkSemaphoreCreateInfo semInfo;
+    std::memset(&semInfo, 0, sizeof semInfo);
+    semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    for (VkSemaphore &semaphore : g_directImageDone) {
+        if (!semaphore &&
+            g_dev.createSemaphore(g_device, &semInfo, nullptr, &semaphore) !=
+                VK_SUCCESS)
+            return false;
+    }
+    return true;
+}
+
+VkResult direct_present_with_aa(VkQueue queue, const VkPresentInfoKHR *info,
+                                PFN_vkQueuePresentKHR real)
+{
+    if (!wc3_aa_present_wanted() || !real || !info ||
+        info->swapchainCount != 1 || !info->pSwapchains ||
+        !info->pImageIndices || info->pSwapchains[0] != g_guestSwapchain ||
+        info->waitSemaphoreCount > kMaxWaitSemaphores)
+        return real(queue, info);
+
+    const uint32_t imageIndex = info->pImageIndices[0];
+    const VkImageUsageFlags transfer =
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (imageIndex >= g_guestImages.size() || !g_guestImages[imageIndex] ||
+        !g_guestExtent.width || !g_guestExtent.height ||
+        g_guestFormat == VK_FORMAT_UNDEFINED ||
+        (g_guestUsage & transfer) != transfer) {
+#if WC3_DEBUG && WC3_DEBUG_GRAPHICS
+        static bool loggedUsage = false;
+        if (!loggedUsage) {
+            loggedUsage = true;
+            PP_LOG("direct AA: skip usage=0x%x image=%u/%u extent=%ux%u fmt=%d",
+                   (unsigned)g_guestUsage, imageIndex,
+                   (unsigned)g_guestImages.size(), g_guestExtent.width,
+                   g_guestExtent.height, (int)g_guestFormat);
+        }
+#endif
+        return real(queue, info);
+    }
+
+    if (!ensure_direct_aa_objects((uint32_t)g_guestImages.size()))
+        return real(queue, info);
+
+    if (g_directFencePending) {
+        if (g_dev.waitForFences(g_device, 1, &g_directFence, VK_TRUE,
+                                UINT64_MAX) != VK_SUCCESS)
+            return real(queue, info);
+        g_directFencePending = false;
+    }
+    if (g_dev.resetFences(g_device, 1, &g_directFence) != VK_SUCCESS)
+        return real(queue, info);
+    if (g_dev.resetCommandBuffer(g_directCmd, 0) != VK_SUCCESS)
+        return real(queue, info);
+
+    VkCommandBufferBeginInfo begin;
+    std::memset(&begin, 0, sizeof begin);
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (g_dev.beginCommandBuffer(g_directCmd, &begin) != VK_SUCCESS)
+        return real(queue, info);
+
+    /* The direct path has one fenced command buffer, so one key is enough and
+     * it must not collide with the frame slots used by the screen path. */
+    const int applied = wc3_aa_apply_present_inplace(
+        g_directCmd, g_guestImages[imageIndex],
+        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+        g_guestExtent.width, g_guestExtent.height, g_guestFormat,
+        (uint64_t)kFrames + 1);
+    if (!applied) {
+        g_dev.endCommandBuffer(g_directCmd);
+        return real(queue, info);
+    }
+    if (g_dev.endCommandBuffer(g_directCmd) != VK_SUCCESS)
+        return real(queue, info);
+
+#if WC3_DEBUG && WC3_DEBUG_GRAPHICS
+    static bool loggedApplied = false;
+    if (!loggedApplied) {
+        loggedApplied = true;
+        PP_LOG("direct AA: applied first image=%u %ux%u fmt=%d usage=0x%x",
+               imageIndex, g_guestExtent.width, g_guestExtent.height,
+               (int)g_guestFormat, (unsigned)g_guestUsage);
+    }
+#endif
+
+    VkPipelineStageFlags waitStages[kMaxWaitSemaphores];
+    for (uint32_t i = 0; i < info->waitSemaphoreCount; ++i)
+        waitStages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+
+    VkSubmitInfo submit;
+    std::memset(&submit, 0, sizeof submit);
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.waitSemaphoreCount = info->waitSemaphoreCount;
+    submit.pWaitSemaphores = info->pWaitSemaphores;
+    submit.pWaitDstStageMask = waitStages;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &g_directCmd;
+    submit.signalSemaphoreCount = 1;
+    submit.pSignalSemaphores = &g_directImageDone[imageIndex];
+
+    if (g_dev.queueSubmit(queue, 1, &submit, g_directFence) != VK_SUCCESS)
+        return real(queue, info);
+    g_directFencePending = true;
+
+    VkPresentInfoKHR present = *info;
+    present.waitSemaphoreCount = 1;
+    present.pWaitSemaphores = &g_directImageDone[imageIndex];
+    const VkResult result = real(queue, &present);
+    if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
+        /* The wait may not have been consumed.  Do not signal the same binary
+         * semaphore again on a later frame. */
+        if (g_dev.deviceWaitIdle) g_dev.deviceWaitIdle(g_device);
+        if (g_dev.destroySemaphore && g_directImageDone[imageIndex]) {
+            g_dev.destroySemaphore(g_device, g_directImageDone[imageIndex],
+                                   nullptr);
+            g_directImageDone[imageIndex] = VK_NULL_HANDLE;
+        }
+    }
+    return result;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL pp_vkQueuePresentKHR(VkQueue queue,
                                                    const VkPresentInfoKHR *info)
 {
@@ -983,7 +1204,11 @@ VKAPI_ATTR VkResult VKAPI_CALL pp_vkQueuePresentKHR(VkQueue queue,
                    info ? info->waitSemaphoreCount : 0u);
         }
 #endif
-        return real(queue, info);
+        /* The native path bypasses the scaling presenter, but it still hands
+         * the finished WSI image to vkQueuePresentKHR.  Filter that image here
+         * via a small pre-present submission; without this, FXAA/SMAA silently
+         * disappears whenever guest extent == surface extent. */
+        return direct_present_with_aa(queue, info, real);
     }
 
     uint32_t guestW = 0;
@@ -1191,11 +1416,11 @@ VKAPI_ATTR VkResult VKAPI_CALL pp_vkQueuePresentKHR(VkQueue queue,
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     g_dev.beginCommandBuffer(cmd, &begin);
 
-    /* The 3D antialiasing runs in-frame, inside DXVK's own rendering scope,
-     * before the game draws its 2D UI.  By the time Present is called the
-     * guest image already holds the finished frame, so this pass only copies
-     * it to the screen. */
-    const VkImage srcImage = guestImage;
+    /* Fullscreen antialiasing runs once, here, on the finished guest image.
+     * By the time Present is called the image already contains the 3D scene
+     * and the 2D UI; filtering it before the screen blit needs no in-frame
+     * scope tracking and cannot run more than once per presented frame. */
+    VkImage srcImage = guestImage;
 
     /* DXVK leaves its swap chain image in the layout of its own blit render
      * pass; PRESENT_SRC_KHR is the layout an acquired WSI image is defined to
@@ -1234,6 +1459,16 @@ VKAPI_ATTR VkResult VKAPI_CALL pp_vkQueuePresentKHR(VkQueue queue,
     g_dev.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
                              nullptr, 1, &toDst);
+
+    /* One filtered image per present.  The guest image is only read; the
+     * result is an internal TRANSFER_SRC image owned by the AA module.  The
+     * AA set is keyed by this command-buffer slot: its fence was waited on
+     * above, so the previous set for this slot is no longer in flight. */
+    VkImage aaImage = wc3_aa_apply_present(
+        cmd, guestImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        g_guestExtent.width, g_guestExtent.height, g_guestFormat,
+        (uint64_t)frame + 1);
+    if (aaImage != VK_NULL_HANDLE) srcImage = aaImage;
 
     if (plan.filter == PRESENT_SCALE_FILTER_NEAREST) {
         VkImageBlit region;
@@ -1452,10 +1687,17 @@ static void note_guest_swapchain(VkDevice device, VkSwapchainKHR swapchain,
     if (!swapchain || !width || !height || format == VK_FORMAT_UNDEFINED)
         return;
 
+    /* A new chain invalidates the image-index-to-semaphore mapping used by the
+     * direct AA path.  DXVK rebuilds its presenter with the device idle, so
+     * waiting here is safe and keeps an old chain's wait from being recycled
+     * for a different image. */
+    if (g_directPool) destroy_direct_aa_objects();
+
     g_guestSwapchain = swapchain;
     g_guestExtent.width = width;
     g_guestExtent.height = height;
     g_guestFormat = format;
+    g_guestUsage = usage;
 
     if (device == g_device && g_realGdpa) {
         /* AA needs the physical device's memory types on every path.  This
@@ -1525,20 +1767,21 @@ pp_vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
         if (load_surface_fns()) {
             VkSwapchainCreateInfoKHR direct;
             if (apply_direct_screen_settings(info, &direct)) {
-                /* AA smooths this chain too: it is the image the guest draws
-                 * the 3D layer into.  The copy-out and copy-back need both
-                 * transfer directions, and a driver that rejects them gets
-                 * the plain create so the game still runs, with AA off. */
-                VkSwapchainCreateInfoKHR aa = direct;
-                wc3_aa_adjust_swapchain_usage(&aa);
-                const bool aaUsage = aa.imageUsage != direct.imageUsage;
-                bool kept = aaUsage;
-                VkResult directResult = real(device, &aa, alloc, swapchain);
-                if (directResult != VK_SUCCESS && kept) {
-                    PP_LOG("direct: swapchain rejected AA usage (%d), "
-                           "retrying without", (int)directResult);
+                /* Present-time AA reads the finished WSI image and copies the
+                 * filtered result back into it.  DXVK asks for COLOR_ATTACHMENT
+                 * | TRANSFER_DST only; TRANSFER_SRC is ours.  A surface that
+                 * rejects it falls back to the untouched DXVK chain rather
+                 * than failing the device. */
+                const VkImageUsageFlags originalUsage = direct.imageUsage;
+                const bool addAaUsage = wc3_aa_present_wanted() != 0;
+                if (addAaUsage)
+                    direct.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                VkResult directResult = real(device, &direct, alloc, swapchain);
+                if (directResult != VK_SUCCESS && addAaUsage) {
+                    PP_LOG("direct: swapchain rejected TRANSFER_SRC (%d), "
+                           "retrying without AA", (int)directResult);
+                    direct.imageUsage = originalUsage;
                     directResult = real(device, &direct, alloc, swapchain);
-                    kept = false;
                 }
                 if (directResult != VK_SUCCESS &&
                     direct.presentMode != VK_PRESENT_MODE_FIFO_KHR) {
@@ -1547,35 +1790,34 @@ pp_vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
                            (int)directResult, present_mode_name(
                                                   direct.presentMode));
                     direct.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-                    if (kept) aa.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-                    directResult = real(device, kept ? &aa : &direct, alloc,
-                                        swapchain);
+                    directResult = real(device, &direct, alloc, swapchain);
                 }
                 if (directResult == VK_SUCCESS) {
                     note_guest_swapchain(device, *swapchain, direct.imageFormat,
                                          direct.imageExtent.width,
                                          direct.imageExtent.height,
-                                         aaUsage ? aa.imageUsage
-                                                 : direct.imageUsage);
+                                         direct.imageUsage);
                 }
                 return directResult;
             }
         }
         {
-            VkSwapchainCreateInfoKHR aa = *info;
-            wc3_aa_adjust_swapchain_usage(&aa);
-            const bool aaUsage = aa.imageUsage != info->imageUsage;
-            VkResult r = real(device, &aa, alloc, swapchain);
-            if (r != VK_SUCCESS && aaUsage) {
-                PP_LOG("dormant: swapchain rejected AA usage (%d), retrying "
-                       "without", (int)r);
-                r = real(device, info, alloc, swapchain);
+            VkSwapchainCreateInfoKHR create = *info;
+            const bool addAaUsage = wc3_aa_present_wanted() != 0;
+            if (addAaUsage)
+                create.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            VkResult r = real(device, &create, alloc, swapchain);
+            if (r != VK_SUCCESS && addAaUsage) {
+                PP_LOG("direct: untuned swapchain rejected TRANSFER_SRC (%d), "
+                       "retrying without AA", (int)r);
+                create.imageUsage = info->imageUsage;
+                r = real(device, &create, alloc, swapchain);
             }
             if (r == VK_SUCCESS)
-                note_guest_swapchain(device, *swapchain, info->imageFormat,
-                                     info->imageExtent.width,
-                                     info->imageExtent.height,
-                                     aaUsage ? aa.imageUsage : info->imageUsage);
+                note_guest_swapchain(device, *swapchain, create.imageFormat,
+                                     create.imageExtent.width,
+                                     create.imageExtent.height,
+                                     create.imageUsage);
             return r;
         }
     }
@@ -1603,7 +1845,6 @@ pp_vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
         (info->imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0;
     VkSwapchainCreateInfoKHR create = *info;
     create.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    wc3_aa_adjust_swapchain_usage(&create);
 
     VkResult result = real(device, &create, alloc, swapchain);
     if (result != VK_SUCCESS && addedTransferSrc) {
@@ -1657,6 +1898,7 @@ pp_vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain,
     if (swapchain && swapchain == g_guestSwapchain) {
         g_guestSwapchain = VK_NULL_HANDLE;
         g_guestImages.clear();
+        g_guestUsage = 0;
         retire_semaphores(g_guestImageDone);
         /* Forget the AA view of these images: the handles can be recycled by
          * the next chain and must not keep resolving to a stale target. */
@@ -1688,6 +1930,7 @@ pp_vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *alloc)
         if (g_dev.deviceWaitIdle) g_dev.deviceWaitIdle(device);
 
         destroy_screen();
+        destroy_direct_aa_objects();
         wc3_aa_shutdown(device);
 
         if (g_pool && g_dev.destroyCommandPool)

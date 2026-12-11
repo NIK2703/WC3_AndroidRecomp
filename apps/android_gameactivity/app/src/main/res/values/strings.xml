@@ -57,10 +57,12 @@
     <string name="launch_grid_cycle_label">Grid cycle interval (OLED)</string>
     <string name="launch_grid_cycle_value">%1$d s</string>
     <string name="launch_grid_cycle_off">Off</string>
-    <string name="launch_aa_mode_label">Antialiasing (3D only)</string>
-    <string name="launch_aa_mode_off">Off (exact)</string>
-    <string name="launch_aa_mode_fxaa">FXAA (depth-gated)</string>
-    <string name="launch_aa_mode_smaa">SMAA (depth edges)</string>
+    <string name="launch_aa_mode_label">Antialiasing</string>
+    <string name="launch_aa_mode_off">Off</string>
+    <string name="launch_aa_mode_fxaa">FXAA</string>
+    <string name="launch_aa_mode_smaa">SMAA</string>
+    <string name="launch_aa_mode_msaa2">MSAA 2x</string>
+    <string name="launch_aa_mode_msaa4">MSAA 4x</string>
     <string name="launch_present_mode_label">Present mode</string>
     <string name="launch_present_mode_fifo">FIFO</string>
     <string name="launch_present_mode_fifo_relaxed">FIFO relaxed</string>
@@ -72,7 +74,7 @@
     <string name="launch_present_buffers_plus_two">2</string>
     <string name="launch_direct_upload_label">Direct texture upload</string>
     <string name="launch_driver_label">Vulkan driver</string>
-    <string name="launch_driver_system">System Vulkan driver (recommended)</string>
+    <string name="launch_driver_system">System Vulkan driver</string>
     <string name="launch_driver_import">Install ZIP</string>
     <string name="launch_driver_remove">Delete</string>
     <string name="launch_driver_installing">Installing driver package…</string>

@@ -20,7 +20,7 @@
 #define WC3_CRASH_DETAIL_MAX 4096u
 #define WC3_CRASH_REPORT_MAX 8192u
 
-static char g_log_path[WC3_CRASH_PATH_MAX];
+static char g_crash_path[WC3_CRASH_PATH_MAX];
 static char g_message[WC3_CRASH_MESSAGE_MAX];
 static char g_caption[WC3_CRASH_CAPTION_MAX];
 static char g_assert_expression[WC3_CRASH_ASSERT_MAX];
@@ -162,15 +162,15 @@ static void append_extra_diagnostics(int out)
     size_t dir_len;
     int in;
 
-    if (!g_log_path[0])
+    if (!g_crash_path[0])
         return;
-    slash = strrchr(g_log_path, '/');
+    slash = strrchr(g_crash_path, '/');
     if (!slash)
         return;
-    dir_len = (size_t)(slash - g_log_path);
+    dir_len = (size_t)(slash - g_crash_path);
     if (dir_len + 1u + sizeof("wc3_diag_extra.txt") > sizeof path)
         return;
-    memcpy(path, g_log_path, dir_len);
+    memcpy(path, g_crash_path, dir_len);
     path[dir_len] = '/';
     memcpy(path + dir_len + 1u, "wc3_diag_extra.txt",
            sizeof("wc3_diag_extra.txt"));
@@ -190,8 +190,8 @@ static void append_extra_diagnostics(int out)
 static void persist_report(const char *report, size_t length)
 {
     const int same_file =
-        g_log_path[0] &&
-        !strcmp(g_log_path, WC3_CRASH_DOWNLOAD_LOG);
+        g_crash_path[0] &&
+        !strcmp(g_crash_path, WC3_CRASH_DOWNLOAD_LOG);
     int out;
 
     if (same_file) {
@@ -208,7 +208,7 @@ static void persist_report(const char *report, size_t length)
 
     out = open_download(0);
     if (out >= 0) {
-        (void)copy_log_to(out, g_log_path);
+        (void)copy_log_to(out, g_crash_path);
         (void)write_full(out, report, length);
         append_extra_diagnostics(out);
         close(out);
@@ -219,10 +219,10 @@ static void persist_report(const char *report, size_t length)
 void wc3_crash_set_log_path(const char *path)
 {
     if (!path || !*path) {
-        g_log_path[0] = '\0';
+        g_crash_path[0] = '\0';
         return;
     }
-    copy_text(g_log_path, sizeof g_log_path, path);
+    copy_text(g_crash_path, sizeof g_crash_path, path);
 }
 
 void wc3_crash_export_log(void)
@@ -233,8 +233,8 @@ void wc3_crash_export_log(void)
     int in;
     int out;
 
-    if (!g_log_path[0] || g_emitting ||
-        !strcmp(g_log_path, WC3_CRASH_DOWNLOAD_LOG))
+    if (!g_crash_path[0] || g_emitting ||
+        !strcmp(g_crash_path, WC3_CRASH_DOWNLOAD_LOG))
         return;
     if (!atomic_compare_exchange_strong(&g_exporting, &expected, 1))
         return;
@@ -244,7 +244,7 @@ void wc3_crash_export_log(void)
     fflush(NULL);
     /* Probe the source first: a missing app-private log must not truncate an
      * older Download copy. */
-    in = open(g_log_path, O_RDONLY);
+    in = open(g_crash_path, O_RDONLY);
     if (in < 0) {
         atomic_store(&g_exporting, 0);
         return;
@@ -256,7 +256,7 @@ void wc3_crash_export_log(void)
         atomic_store(&g_exporting, 0);
         return;
     }
-    ok = copy_log_to(out, g_log_path) == 0;
+    ok = copy_log_to(out, g_crash_path) == 0;
     if (ok)
         append_extra_diagnostics(out);
     (void)fsync(out);
@@ -331,7 +331,7 @@ void wc3_crash_emit(const char *reason, unsigned code, const char *detail,
                                detail[strlen(detail) - 1u] == '\n' ? "" : "\n");
     offset = report_append(report, sizeof report, offset,
                            "boot log: %s\n",
-                           g_log_path[0] ? g_log_path : "(not redirected)");
+                           g_crash_path[0] ? g_crash_path : "(not redirected)");
     offset = report_append(report, sizeof report, offset,
                            "===== end crash report =====\n");
 

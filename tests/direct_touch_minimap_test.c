@@ -513,6 +513,18 @@ static void test_rectangle_backstop(void)
     assert(dt_minimap_active() == 0);
     assert(g_posts == 1);
     assert(near_float(g_last_post.x, 0.50f));
+
+    /* The MinimapSignal/Terrain/Colors/Creeps column is inside the panel but
+     * outside the map image.  It is a native button, not a camera surface: a
+     * stale NATIVE press there must reach the native gateway instead of being
+     * clamped to the map's right edge. */
+    fresh();
+    send(WC3_DIRECT_TOUCH_POINTER_DOWN, WC3_DIRECT_TOUCH_ROUTE_NATIVE, 7,
+         0.148f, 0.90f);
+    assert(dt_minimap_active() == 0);
+    assert(g_posts == 1);
+    assert(near_float(g_last_post.x, 0.148f));
+    assert(near_float(g_last_post.y, 0.90f));
 }
 
 /* The idle-worker icon can sit inside the panel's top strip.  A NATIVE press

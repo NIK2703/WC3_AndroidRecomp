@@ -13,8 +13,10 @@ build or test flow:
 
 Reusable caches are never candidates: ccache objects, lift tools, the generated
 corpus, PGO/profiling data, Gradle caches, and the current CMake build tree are
-left untouched.  The patch pipeline itself also retires its work tree after a
-successful run, so this tool is a safety net rather than the only cleanup path.
+left untouched.  The patch pipeline deletes a regenerable overlay before a
+forced rebuild (unless ``WC3_KEEP_STALE_OVERLAY=1`` is set) and removes its work
+tree after a successful run, so this tool is a safety net rather than the only
+cleanup path.
 
 Usage:
     python3 tools/clean_workspace.py

@@ -332,8 +332,7 @@ void dt_minimap_native_pointer(CPU *c,
         float pt = 0.0f;
         float pr = 0.0f;
         float pb = 0.0f;
-        const int input_present =
-            wc3_hle_direct_touch_minimap_input_rect(&il, &it, &ir, &ib);
+        (void)wc3_hle_direct_touch_minimap_input_rect(&il, &it, &ir, &ib);
         const int native_present =
             wc3_hle_direct_touch_minimap_rect(&ml, &mt, &mr, &mb);
         /* The minimap input rect is the whole panel, including the button
@@ -345,15 +344,18 @@ void dt_minimap_native_pointer(CPU *c,
             !routed && wc3_hle_direct_touch_peon_rect(&pl, &pt, &pr, &pb) &&
             wc3_dt_rect_contains_inclusive(ev->x, ev->y, pl, pt, pr, pb);
         /* A routed contact is owned unconditionally.  A stale NATIVE press
-         * is claimed only when no other native gesture or field selection
-         * already owns the world; the camera follow must not steal a drag. */
+         * is claimed only when it lands on the visible map frame and no other
+         * native gesture or field selection already owns the world.  The
+         * panel's button column is not a map: claiming it here would clamp
+         * the press to the map's right edge and swallow the native button
+         * click the controls layer just routed. */
         const int inside =
             !on_peon &&
             (routed ||
              (!dt_native_is_down() && !dt_field_select_active() &&
               !hle_android_mouse_is_down(0) &&
-              input_present && native_present &&
-              wc3_dt_minimap_input_contains(ev->x, ev->y, il, it, ir, ib)));
+              native_present &&
+              wc3_dt_minimap_input_contains(ev->x, ev->y, ml, mt, mr, mb)));
         dt_log("minimap-down ptr=%u n=%.4f,%.4f routed=%d peon=%d inside=%d "
                "native_down=%d field_select=%d hw_down=%d "
                "rect=%.4f,%.4f..%.4f,%.4f input=%.4f,%.4f..%.4f,%.4f "

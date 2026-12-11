@@ -140,6 +140,8 @@ static Wc3DirectTouchPortraitRectGate g_direct_touch_portrait_gate;
 static void *g_direct_touch_portrait_gate_user;
 static Wc3DirectTouchMinimapRectGate g_direct_touch_minimap_gate;
 static void *g_direct_touch_minimap_gate_user;
+static Wc3DirectTouchMinimapButtonRectGate g_direct_touch_minimap_button_gate;
+static void *g_direct_touch_minimap_button_gate_user;
 static Wc3DirectTouchBeaconRectGate g_direct_touch_beacon_gate;
 static void *g_direct_touch_beacon_gate_user;
 static Wc3DirectTouchCommandRectGate g_direct_touch_command_gate;
@@ -1054,15 +1056,23 @@ static void direct_owner_remove(int pointer_id) {
 
 /* A native HUD gesture and any extra pointers swallowed while it was active
  * form one unit: a new gesture must not start until every one of them is up.
- * A minimap drag is an exclusive HUD gesture too; its second FIELD pointer
- * is still allowed by the battlefield exception below. */
+ * A camera drag (field pan or minimap follow) is not a HUD gesture: it holds
+ * no native mouse button and leaves the second finger to normal routing. */
 static int direct_owner_native_gesture(void) {
     for (int i = 0; i < DIRECT_OWNER_SLOTS; i++) {
         if (g_direct_owners[i].owner == DIRECT_OWNER_NATIVE ||
-            g_direct_owners[i].owner == DIRECT_OWNER_MINIMAP ||
             g_direct_owners[i].owner == DIRECT_OWNER_IGNORED) {
             return 1;
         }
+    }
+    return 0;
+}
+
+/* The field camera pan accepts several pointers, but the minimap follow has
+ * one cursor-free contact: a second finger on the panel must not steal it. */
+static int direct_owner_minimap_active(void) {
+    for (int i = 0; i < DIRECT_OWNER_SLOTS; i++) {
+        if (g_direct_owners[i].owner == DIRECT_OWNER_MINIMAP) return 1;
     }
     return 0;
 }
@@ -1146,6 +1156,12 @@ static int direct_touch_minimap_contains(float x, float y) {
     return direct_touch_gate_contains_inclusive(
         g_direct_touch_minimap_gate, g_direct_touch_minimap_gate_user,
         x, y);
+}
+
+static int direct_touch_minimap_button_contains(float x, float y) {
+    return direct_touch_gate_contains_inclusive(
+        g_direct_touch_minimap_button_gate,
+        g_direct_touch_minimap_button_gate_user, x, y);
 }
 
 static int direct_touch_beacon_contains(float x, float y) {
@@ -1236,6 +1252,9 @@ static Wc3DirectTouchRoute direct_touch_route_for(
                                 g_direct_touch_portrait_gate_user);
         direct_touch_trace_gate("minimap", g_direct_touch_minimap_gate,
                                 g_direct_touch_minimap_gate_user);
+        direct_touch_trace_gate("minimap-button",
+                                g_direct_touch_minimap_button_gate,
+                                g_direct_touch_minimap_button_gate_user);
         direct_touch_trace_gate("command", g_direct_touch_command_gate,
                                 g_direct_touch_command_gate_user);
         direct_touch_trace_gate("grid", g_direct_touch_grid_gate,
@@ -1288,6 +1307,14 @@ static Wc3DirectTouchRoute direct_touch_route_for(
      * includes the button row above the map image and can touch the icon. */
     if (direct_touch_peon_contains(x, y)) {
         DT_ROUTE_RETURN(WC3_DIRECT_TOUCH_ROUTE_NATIVE, "peon");
+    }
+    /* The MinimapSignal/Terrain/Colors/Creeps buttons sit in the panel's
+     * right column, outside the visible map image.  Claim that column for
+     * NATIVE before the minimap panel gate: otherwise the press becomes a
+     * camera follow clamped to the map's right edge and the button never
+     * sees a click. */
+    if (direct_touch_minimap_button_contains(x, y)) {
+        DT_ROUTE_RETURN(WC3_DIRECT_TOUCH_ROUTE_NATIVE, "minimap-button");
     }
     if (direct_touch_minimap_contains(x, y)) {
         DT_ROUTE_RETURN(WC3_DIRECT_TOUCH_ROUTE_MINIMAP, "minimap");
@@ -1517,6 +1544,8 @@ void controls_set_direct_touch_sink(Wc3DirectTouchSink sink, void *user) {
         g_direct_touch_portrait_gate_user = NULL;
         g_direct_touch_minimap_gate = NULL;
         g_direct_touch_minimap_gate_user = NULL;
+        g_direct_touch_minimap_button_gate = NULL;
+        g_direct_touch_minimap_button_gate_user = NULL;
         g_direct_touch_beacon_gate = NULL;
         g_direct_touch_beacon_gate_user = NULL;
         g_direct_touch_command_gate = NULL;
@@ -1550,6 +1579,12 @@ void controls_set_direct_touch_minimap_gate(
     Wc3DirectTouchMinimapRectGate gate, void *user) {
     g_direct_touch_minimap_gate = gate;
     g_direct_touch_minimap_gate_user = user;
+}
+
+void controls_set_direct_touch_minimap_button_gate(
+    Wc3DirectTouchMinimapButtonRectGate gate, void *user) {
+    g_direct_touch_minimap_button_gate = gate;
+    g_direct_touch_minimap_button_gate_user = user;
 }
 
 void controls_set_direct_touch_beacon_gate(
@@ -1627,7 +1662,7 @@ static int direct_touch_begin(int pointer_id, float x, float y,
 #endif
 
     if (direct_owner_native_gesture()) {
-        /* Native HUD gestures are single-pointer.  Swallow an extra pointer
+        /* A native HUD gesture is single-pointer.  Swallow an extra pointer
          * over another HUD control instead of handing it to the vendor engine:
          * a second finger on the minimap or command card must not turn the
          * first click into a camera gesture.  A finger in the battlefield is
@@ -1640,6 +1675,12 @@ static int direct_touch_begin(int pointer_id, float x, float y,
             return 1;
         }
     }
+    if (route == WC3_DIRECT_TOUCH_ROUTE_MINIMAP &&
+        direct_owner_minimap_active()) {
+        /* One contact owns the cursor-free minimap follow. */
+        (void)direct_owner_add(pointer_id, DIRECT_OWNER_IGNORED, x, y);
+        return 1;
+    }
     if (direct_owner_portrait_active()) {
         /* The follow belongs to the finger that landed on the portrait.  A
          * second finger must not reset it.  Overlay controls still work, so
@@ -1649,11 +1690,12 @@ static int direct_touch_begin(int pointer_id, float x, float y,
         (void)direct_owner_add(pointer_id, DIRECT_OWNER_IGNORED, x, y);
         return 1;
     }
-    /* An active camera drag holds no mouse button; a second finger is routed
-     * normally and may become the action cursor or join the camera pan with
-     * its own quick swipe.  A selection drag still owns the left button, but
-     * the recognizer handles its owner by role, so no pointer is swallowed
-     * here. */
+    /* A camera drag -- field pan or minimap follow -- holds no shared HUD
+     * contact.  A second finger is routed normally and may press the command
+     * card, use an item or join the field pan with its own quick swipe.  The
+     * minimap keeps its single contact through the check above.  A selection
+     * drag owns the left button, but the recognizer handles that owner by
+     * role, so no pointer is swallowed here either. */
 
     if (route == WC3_DIRECT_TOUCH_ROUTE_LEGACY) return 0;
     if (route == WC3_DIRECT_TOUCH_ROUTE_MINIMAP) {
@@ -1984,6 +2026,9 @@ int controls_switch_safe(void) {
     if (!g_initialized) return 0;
     if (wc3_direct_touch_active_count(&g_direct_touch) != 0) return 0;
     if (direct_owner_native_gesture()) return 0;
+    /* The minimap follow emits raw phases and owns no recognizer pointer, so
+     * active_count() does not see it.  It still must not survive a switch. */
+    if (direct_owner_minimap_active()) return 0;
 
     TP_STATE_LOCK();
     int safe = g_state.active_finger_count == 0 &&

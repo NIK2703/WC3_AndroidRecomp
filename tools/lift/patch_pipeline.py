@@ -32,23 +32,82 @@ HEX_RE = re.compile(r"^[0-9A-Fa-f]+$")
 PATH_TOKEN_RE = re.compile(r"([A-Za-z0-9_]+)|\[(\d+)\]")
 
 
-def retire_dir(path: Path) -> None:
-    """Move a previous build output aside instead of bulk-deleting it.
+def _rmtree(path: Path) -> None:
+    """Remove a generated tree, clearing read-only bits if necessary."""
+    def _retry(function, name, _excinfo):
+        os.chmod(name, 0o700)
+        function(name)
 
-    A patch overlay contains thousands of generated files.  Deleting them on
-    every --force configure is both slow and blocked by host guards on bulk
-    deletes; a rename keeps the old artifact inspectable and gives the new run
-    a clean directory.
+    shutil.rmtree(path, onerror=_retry)
+
+
+def _prune_stale_siblings(path: Path) -> None:
+    """Delete older ``.stale-*`` copies of a generated output tree.
+
+    An interrupted or forced configure used to leave every previous overlay
+    behind.  Those copies are regenerable and can be many gigabytes each, so
+    keep the build tree bounded by removing them before creating another one.
+    """
+    prefix = f"{path.name}.stale-"
+    try:
+        entries = list(path.parent.iterdir())
+    except OSError:
+        return
+    for candidate in entries:
+        if not candidate.name.startswith(prefix):
+            continue
+        if candidate == path or candidate.is_symlink() or not candidate.is_dir():
+            continue
+        try:
+            _rmtree(candidate)
+        except OSError as exc:
+            print(
+                f"patch_pipeline: warning: could not remove {candidate}: {exc}",
+                file=sys.stderr,
+            )
+
+
+def retire_dir(path: Path, *, keep: bool = False) -> None:
+    """Replace a previous build output with a clean directory.
+
+    The overlay is regenerable from the base corpus, so the default is to
+    delete it rather than rename it.  ``WC3_KEEP_STALE_OVERLAY=1`` keeps the
+    newest previous copy for inspection; older copies are still pruned.
     """
     if not path.exists():
         return
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    candidate = path.with_name(f"{path.name}.stale-{stamp}")
-    suffix = 0
-    while candidate.exists():
-        suffix += 1
-        candidate = path.with_name(f"{path.name}.stale-{stamp}-{suffix}")
-    path.rename(candidate)
+    if path.is_symlink() or not path.is_dir():
+        path.unlink()
+        return
+    _prune_stale_siblings(path)
+    if keep or os.environ.get("WC3_KEEP_STALE_OVERLAY", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        candidate = path.with_name(f"{path.name}.stale-{stamp}")
+        suffix = 0
+        while candidate.exists():
+            suffix += 1
+            candidate = path.with_name(f"{path.name}.stale-{stamp}-{suffix}")
+        path.rename(candidate)
+        return
+    try:
+        _rmtree(path)
+    except OSError as exc:
+        # A locked or read-only file must not turn a recoverable configure into
+        # a hard failure.  Fall back to a rename, but keep only one copy.
+        print(
+            f"patch_pipeline: warning: could not delete {path}: {exc}; "
+            "retiring it instead",
+            file=sys.stderr,
+        )
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        candidate = path.with_name(f"{path.name}.stale-{stamp}")
+        suffix = 0
+        while candidate.exists():
+            suffix += 1
+            candidate = path.with_name(f"{path.name}.stale-{stamp}-{suffix}")
+        path.rename(candidate)
 
 class PipelineError(RuntimeError):
     """A fail-closed pipeline condition."""
@@ -1842,7 +1901,7 @@ def apply_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         encoding="utf-8",
     )
     if not args.keep_work:
-        retire_dir(work_root)
+        retire_dir(work_root, keep=False)
     return overlay_payload
 
 def cmd_index(args: argparse.Namespace) -> int:

@@ -255,26 +255,26 @@ int pe_load(const char *path, uint32_t preferred_base, pe_image *out, int allow_
     if (!file) return 1;
     pe_dos_header *dos = (pe_dos_header *)file;
     if (flen < sizeof *dos || dos->e_magic != 0x5A4D) {
-        fprintf(stderr, "[pe] %s: not MZ\n", path); free(file); return 1;
+        PE_LOG("[pe] %s: not MZ\n", path); free(file); return 1;
     }
     if ((size_t)dos->e_lfanew + sizeof(pe_nt_headers32) > flen) {
-        fprintf(stderr, "[pe] %s: bad e_lfanew\n", path); free(file); return 1;
+        PE_LOG("[pe] %s: bad e_lfanew\n", path); free(file); return 1;
     }
     pe_nt_headers32 *nt = (pe_nt_headers32 *)(file + dos->e_lfanew);
     if (nt->Signature != 0x00004550 || nt->OptionalHeader.Magic != 0x10B) {
-        fprintf(stderr, "[pe] %s: not PE32\n", path); free(file); return 1;
+        PE_LOG("[pe] %s: not PE32\n", path); free(file); return 1;
     }
     pe_opt_header32 *opt = &nt->OptionalHeader;
     uint32_t image_base = opt->ImageBase;
     uint32_t span = round_up(opt->SizeOfImage, 0x1000);
     uint32_t base = preferred_base ? preferred_base : image_base;
     if (base != image_base && !allow_relocate) {
-        fprintf(stderr, "[pe] %s: requested base %08X != ImageBase %08X\n",
-                path, base, image_base);
+        PE_LOG("[pe] %s: requested base %08X != ImageBase %08X\n",
+               path, base, image_base);
         free(file); return 1;
     }
     if (!guest_map(base, span)) {
-        fprintf(stderr, "[pe] %s: cannot map at %08X (%X bytes)\n", path, base, span);
+        PE_LOG("[pe] %s: cannot map at %08X (%X bytes)\n", path, base, span);
         free(file); return 1;
     }
     uint32_t hdr = opt->SizeOfHeaders;
@@ -551,7 +551,7 @@ uint32_t pe_export(const pe_image *img, const char *name)
             uint32_t rva = funcs[ords[i]];
             if (!rva) return 0;
             if (rva >= img->export_rva && rva < img->export_rva + img->export_size) {
-                fprintf(stderr, "[pe] %s: forwarder export %s ignored\n", img->path, name);
+                PE_LOG("[pe] %s: forwarder export %s ignored\n", img->path, name);
                 return 0;
             }
             return img->base + rva;
@@ -571,7 +571,7 @@ uint32_t pe_export_ordinal(const pe_image *img, uint16_t ordinal)
     uint32_t rva = funcs[index];
     if (!rva) return 0;
     if (rva >= img->export_rva && rva < img->export_rva + img->export_size) {
-        fprintf(stderr, "[pe] %s: forwarder ordinal %u ignored\n", img->path, ordinal);
+        PE_LOG("[pe] %s: forwarder ordinal %u ignored\n", img->path, ordinal);
         return 0;
     }
     return img->base + rva;
@@ -768,13 +768,13 @@ int pe_bind_imports(const pe_image *img,
             uint32_t va = 0;
             if (*ilt & PE_ORDINAL_FLAG) {
                 va = resolve(dll, NULL, (uint16_t)(*ilt & 0xFFFF), user);
-                if (!va) { fprintf(stderr, "[pe] %s: unresolved %s#%u\n",
-                                   img->path, dll, *ilt & 0xFFFF); missing++; }
+                if (!va) { PE_LOG("[pe] %s: unresolved %s#%u\n",
+                                  img->path, dll, *ilt & 0xFFFF); missing++; }
             } else {
                 const char *nm = (const char *)(uintptr_t)guest_host_ptr(img->base + *ilt + 2);
                 va = resolve(dll, nm, 0, user);
-                if (!va) { fprintf(stderr, "[pe] %s: unresolved %s!%s\n",
-                                   img->path, dll, nm); missing++; }
+                if (!va) { PE_LOG("[pe] %s: unresolved %s!%s\n",
+                                  img->path, dll, nm); missing++; }
             }
             if (va) bound++;
             *iat = va;

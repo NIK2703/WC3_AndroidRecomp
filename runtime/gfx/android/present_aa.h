@@ -8,23 +8,17 @@ extern "C" {
 #endif
 
 /*
- * In-frame FXAA/SMAA for the 3D layer.
+ * Fullscreen FXAA/SMAA post-process.
  *
- * WC3 renders its 3D scene into DXVK's internal backbuffer and then draws the
- * 2D UI on top of the same image with depth writes disabled.  It never keeps
- * the two as separate layers, so the only place where a "3D layer" exists is
- * the moment the depth-writing phase ends and the first overlay draw begins.
- *
- * This module finds that moment in the Vulkan command stream: it tracks the
- * dynamic depth state DXVK emits for each draw and treats the first
- * non-depth-writing draw after a depth-writing phase as the boundary.  It
- * copies the 3D colour out, runs FXAA or SMAA on it, copies the result back
- * into the same backbuffer, and re-begins DXVK's render pass.  The UI then
- * draws on top of the already antialiased 3D image.  No 2D object is
- * classified or masked out and the UI stays bit-exact.
+ * WC3 renders the 3D scene and the 2D UI into DXVK's internal backbuffer, then
+ * DXVK blits that image to the guest swap chain.  The present pass calls
+ * wc3_aa_apply_present() once per presented frame, immediately before scaling
+ * that image to the screen.  The input is the finished frame, so the
+ * filter is fullscreen, includes the 2D UI, and needs no 3D/2D boundary
+ * detection or in-frame render-scope tracking.
  *
  * AA is off by default (WC3_AA_MODE=off).  Any failure at preparation or
- * recording makes the flush a no-op, so the ordinary exact path stays active.
+ * recording leaves the ordinary exact path active.
  */
 
 /* Called from vkGetDeviceProcAddr for every device function DXVK resolves.
@@ -32,15 +26,9 @@ extern "C" {
 PFN_vkVoidFunction wc3_aa_wrap_device_proc(const char *name,
                                            PFN_vkVoidFunction real);
 
-/* Kept for the swap-chain hook: parses the launch mode once.  The guest
- * swap-chain images are only read by the presenter, so no extra usage is
- * needed on them. */
-void wc3_aa_adjust_swapchain_usage(VkSwapchainCreateInfoKHR *info);
-
-/* Register the images of the guest swap chain.  DXVK draws the 3D layer into
- * them (they are created by DXVK itself, not by vkCreateImage), so without
- * this the render-scope tracker cannot map the rendered view back to an image
- * and every flush would be a silent no-op. */
+/* Register/clear the guest swap chain.  Scratch sets are keyed by
+ * command-buffer slot and own no guest image, so a chain change does not
+ * invalidate them; each set rechecks its extent and format on first use. */
 void wc3_aa_note_swapchain_images(const VkImage *images, uint32_t count,
                                   VkFormat format, uint32_t width,
                                   uint32_t height, VkImageUsageFlags usage);
@@ -60,6 +48,34 @@ void wc3_aa_set_device(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
  * Returns 1 on success, 0 when AA must stay off. */
 int wc3_aa_prepare(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
                    uint32_t width, uint32_t height, VkFormat colorFormat);
+
+/* Run the filter once on a finished guest image and return the filtered image,
+ * or VK_NULL_HANDLE when AA is off or preparation failed.  The returned image
+ * is in VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL.  `srcImage` is only read.
+ *
+ * `slotKey` identifies the command buffer that is recording this frame.  The
+ * module keeps one AA resource set per key and does not touch a set until the
+ * caller reuses its key, so the caller must wait on that command buffer's
+ * fence before recording into it again.  Key 0 is reserved as "no slot". */
+VkImage wc3_aa_apply_present(VkCommandBuffer cmd, VkImage srcImage,
+                             VkImageLayout srcLayout, uint32_t width,
+                             uint32_t height, VkFormat format,
+                             uint64_t slotKey);
+
+/* 1 when fullscreen FXAA/SMAA is requested and has not failed.  MSAA modes
+ * report 0 here: multisampling is forced through the D3D9 present parameters,
+ * not through this post-process. */
+int wc3_aa_present_wanted(void);
+
+/* Variant for the direct WSI present path, where there is no second swap chain
+ * to receive the filtered image.  Runs the same filter and copies the result
+ * back into `srcImage`, leaving it in `dstLayout` for vkQueuePresentKHR.
+ * `slotKey` has the same fence-before-reuse contract as above. */
+int wc3_aa_apply_present_inplace(VkCommandBuffer cmd, VkImage srcImage,
+                                 VkImageLayout srcLayout,
+                                 VkImageLayout dstLayout, uint32_t width,
+                                 uint32_t height, VkFormat format,
+                                 uint64_t slotKey);
 
 /* Release all objects created by wc3_aa_prepare.  Called with the device
  * idle before vkDestroyDevice. */

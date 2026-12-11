@@ -20,14 +20,23 @@ object LaunchContract {
     const val KEY_DRIVER_ID = "vulkan_driver_id"
     const val KEY_DXVK_VERSION = "dxvk_version"
     const val KEY_DXVK_CONFIG = "dxvk_config"
-    /* Optional depth-gated AA in the present pass.  "off" keeps the exact
-     * copy/blit path; "fxaa" and "smaa" run the 3D-only shader passes. */
+    /* Optional antialiasing.  "off" keeps the exact copy/blit path; "fxaa" and
+     * "smaa" run the post-process on the finished frame.  "msaa2"/"msaa4" are
+     * native D3D9 multisample modes and do not run the post-process. */
     const val KEY_AA_MODE = "aa_mode"
     const val AA_MODE_OFF = "off"
     const val AA_MODE_FXAA = "fxaa"
     const val AA_MODE_SMAA = "smaa"
+    const val AA_MODE_MSAA2 = "msaa2"
+    const val AA_MODE_MSAA4 = "msaa4"
     @JvmField
-    val AA_MODES = listOf(AA_MODE_OFF, AA_MODE_FXAA, AA_MODE_SMAA)
+    val AA_MODES = listOf(
+        AA_MODE_OFF,
+        AA_MODE_FXAA,
+        AA_MODE_SMAA,
+        AA_MODE_MSAA2,
+        AA_MODE_MSAA4
+    )
     const val DEFAULT_AA_MODE = AA_MODE_OFF
     const val KEY_DOUBLE_TAP_GESTURES = "double_tap_gestures"
     /* The adaptive variant and the product default.  False keeps the authored

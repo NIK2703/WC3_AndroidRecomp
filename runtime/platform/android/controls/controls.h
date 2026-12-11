@@ -127,6 +127,19 @@ void controls_set_direct_touch_minimap_gate(
     Wc3DirectTouchMinimapRectGate gate, void *user);
 
 /*
+ * Lock-free minimap button-column rectangle supplied by the host.  The map
+ * image and the MinimapSignal/Terrain/Colors/Creeps buttons share the same
+ * panel; the button column is the part of the panel outside the visible map
+ * frame.  A touch there is a native HUD press, not a camera follow, so the
+ * controls layer checks this gate before the minimap gate and forces the raw
+ * NATIVE route.  The minimap gate still covers the whole panel so a drag that
+ * starts on the map can reach its right edge.
+ */
+typedef Wc3DirectTouchRectGate Wc3DirectTouchMinimapButtonRectGate;
+void controls_set_direct_touch_minimap_button_gate(
+    Wc3DirectTouchMinimapButtonRectGate gate, void *user);
+
+/*
  * Lock-free beacon button (MinimapSignal) rectangle supplied by the host,
  * same contract as the minimap gate.  A touch that starts inside this
  * rectangle is forced to the raw NATIVE route even if the button overlaps the

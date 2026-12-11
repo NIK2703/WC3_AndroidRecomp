@@ -47,10 +47,12 @@
     <string name="launch_grid_cycle_label">Период сдвига сетки (OLED)</string>
     <string name="launch_grid_cycle_value">%1$d с</string>
     <string name="launch_grid_cycle_off">Выкл.</string>
-    <string name="launch_aa_mode_label">Сглаживание (только 3D)</string>
-    <string name="launch_aa_mode_off">Выкл. (точно)</string>
-    <string name="launch_aa_mode_fxaa">FXAA (по глубине)</string>
-    <string name="launch_aa_mode_smaa">SMAA (рёбра по глубине)</string>
+    <string name="launch_aa_mode_label">Сглаживание</string>
+    <string name="launch_aa_mode_off">Выключено</string>
+    <string name="launch_aa_mode_fxaa">FXAA</string>
+    <string name="launch_aa_mode_smaa">SMAA</string>
+    <string name="launch_aa_mode_msaa2">MSAA 2x</string>
+    <string name="launch_aa_mode_msaa4">MSAA 4x</string>
     <string name="launch_present_mode_label">Режим синхронизации</string>
     <string name="launch_present_mode_fifo">FIFO</string>
     <string name="launch_present_mode_fifo_relaxed">FIFO relaxed</string>
@@ -62,7 +64,7 @@
     <string name="launch_present_buffers_plus_two">2</string>
     <string name="launch_direct_upload_label">Прямая загрузка текстур</string>
     <string name="launch_driver_label">Драйвер Vulkan</string>
-    <string name="launch_driver_system">Системный драйвер Vulkan (рекомендуется)</string>
+    <string name="launch_driver_system">Системный драйвер Vulkan</string>
     <string name="launch_driver_import">Установить ZIP</string>
     <string name="launch_driver_remove">Удалить</string>
     <string name="launch_driver_installing">Установка пакета драйвера…</string>

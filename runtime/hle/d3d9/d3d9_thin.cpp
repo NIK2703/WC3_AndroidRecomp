@@ -982,6 +982,58 @@ static void thin_build_pp(D3DPRESENT_PARAMETERS *pp, int w, int h, int windowed,
                                      : D3DPRESENT_INTERVAL_IMMEDIATE;
 }
 
+/* MSAA is a D3D9 presentation mode, not a post-process: forcing it on the
+ * back buffer and auto-depth-stencil lets DXVK render and resolve the real
+ * multisampled target.  The launcher exposes msaa2/msaa4 through WC3_AA_MODE;
+ * FXAA/SMAA modes leave this at none. */
+static D3DMULTISAMPLE_TYPE thin_forced_msaa_type(void)
+{
+    const char *mode = getenv("WC3_AA_MODE");
+    if (mode && strcmp(mode, "msaa2") == 0) return D3DMULTISAMPLE_2_SAMPLES;
+    if (mode && strcmp(mode, "msaa4") == 0) return D3DMULTISAMPLE_4_SAMPLES;
+    return D3DMULTISAMPLE_NONE;
+}
+
+static bool thin_msaa_supported(D3DFORMAT format,
+                                D3DMULTISAMPLE_TYPE type, BOOL windowed)
+{
+    if (!g_d3d || format == D3DFMT_UNKNOWN ||
+        type == D3DMULTISAMPLE_NONE)
+        return false;
+    DWORD levels = 0;
+    const HRESULT hr = g_d3d->CheckDeviceMultiSampleType(
+        0, D3DDEVTYPE_HAL, format, windowed, type, &levels);
+    return SUCCEEDED(hr) && levels > 0;
+}
+
+static void thin_apply_forced_msaa(D3DPRESENT_PARAMETERS *pp)
+{
+    if (!pp) return;
+    const D3DMULTISAMPLE_TYPE wanted = thin_forced_msaa_type();
+    if (wanted == D3DMULTISAMPLE_NONE) return;
+
+    bool supported = thin_msaa_supported(pp->BackBufferFormat, wanted,
+                                         pp->Windowed);
+    if (supported && pp->EnableAutoDepthStencil &&
+        pp->AutoDepthStencilFormat != D3DFMT_UNKNOWN) {
+        supported = thin_msaa_supported(pp->AutoDepthStencilFormat, wanted,
+                                        pp->Windowed);
+    }
+    if (!supported) {
+        THIN_LOG("MSAA %d unsupported for fmt=%u depth=%u, falling back",
+                 (int)wanted, (unsigned)pp->BackBufferFormat,
+                 (unsigned)pp->AutoDepthStencilFormat);
+        pp->MultiSampleType = D3DMULTISAMPLE_NONE;
+        pp->MultiSampleQuality = 0;
+        return;
+    }
+    pp->MultiSampleType = wanted;
+    pp->MultiSampleQuality = 0;
+    THIN_LOG("MSAA forced type=%d fmt=%u depth=%u", (int)wanted,
+             (unsigned)pp->BackBufferFormat,
+             (unsigned)pp->AutoDepthStencilFormat);
+}
+
 /* ------------------------------------------------------------------ */
 /* DXVK creation and device lifetime                                  */
 /* ------------------------------------------------------------------ */
@@ -1383,10 +1435,18 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (g_dev) {
             D3DPRESENT_PARAMETERS pp;
             thin_build_pp(&pp, w, h, windowed, vsync, bb_fmt, depth_fmt);
+            thin_apply_forced_msaa(&pp);
             thin_detach_all();
             HRESULT hr;
             try {
                 hr = g_dev->Reset(&pp);
+                if (FAILED(hr) && pp.MultiSampleType != D3DMULTISAMPLE_NONE) {
+                    THIN_LOG("Reset rejected MSAA %d hr=%08lX; retrying none",
+                             (int)pp.MultiSampleType, (unsigned long)hr);
+                    pp.MultiSampleType = D3DMULTISAMPLE_NONE;
+                    pp.MultiSampleQuality = 0;
+                    hr = g_dev->Reset(&pp);
+                }
             } catch (...) {
                 hr = E_FAIL;
             }
@@ -1418,6 +1478,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
         }
         D3DPRESENT_PARAMETERS pp;
         thin_build_pp(&pp, w, h, windowed, vsync, bb_fmt, depth_fmt);
+        thin_apply_forced_msaa(&pp);
         THIN_LOG("CreateDevice: window=%p hwnd=%p", wc3_android_window(),
                  (void *)pp.hDeviceWindow);
         IDirect3DDevice9 *dev = NULL;
@@ -1428,6 +1489,18 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
                                      D3DCREATE_HARDWARE_VERTEXPROCESSING |
                                          D3DCREATE_FPU_PRESERVE,
                                      &pp, &dev);
+            if (FAILED(hr) && pp.MultiSampleType != D3DMULTISAMPLE_NONE) {
+                THIN_LOG("CreateDevice rejected MSAA %d hr=%08lX; retrying none",
+                         (int)pp.MultiSampleType, (unsigned long)hr);
+                pp.MultiSampleType = D3DMULTISAMPLE_NONE;
+                pp.MultiSampleQuality = 0;
+                dev = NULL;
+                hr = g_d3d->CreateDevice(0, D3DDEVTYPE_HAL,
+                                         (HWND)hle_host_hwnd(),
+                                         D3DCREATE_HARDWARE_VERTEXPROCESSING |
+                                             D3DCREATE_FPU_PRESERVE,
+                                         &pp, &dev);
+            }
         } catch (...) {
             hr = E_FAIL;
             THIN_LOG("CreateDevice threw");
@@ -1500,11 +1573,22 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
         }
         D3DPRESENT_PARAMETERS pp;
         thin_pp_from_guest(ppg, &pp);
+        thin_apply_forced_msaa(&pp);
         IDirect3DSwapChain9 *sc = NULL;
         HRESULT hr;
         try {
             hr = g_dev ? g_dev->CreateAdditionalSwapChain(&pp, &sc)
                        : D3DERR_INVALIDCALL;
+            if (FAILED(hr) && pp.MultiSampleType != D3DMULTISAMPLE_NONE) {
+                THIN_LOG("CreateAdditionalSwapChain rejected MSAA %d "
+                         "hr=%08lX; retrying none",
+                         (int)pp.MultiSampleType, (unsigned long)hr);
+                pp.MultiSampleType = D3DMULTISAMPLE_NONE;
+                pp.MultiSampleQuality = 0;
+                sc = NULL;
+                hr = g_dev ? g_dev->CreateAdditionalSwapChain(&pp, &sc)
+                           : D3DERR_INVALIDCALL;
+            }
         } catch (...) {
             hr = E_FAIL;
         }
@@ -1538,11 +1622,19 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
         hle_android_request_display_mode((uint32_t)w, (uint32_t)h);
         D3DPRESENT_PARAMETERS pp;
         thin_build_pp(&pp, w, h, windowed, vsync, bfmt, dfmt);
+        thin_apply_forced_msaa(&pp);
         thin_detach_all();
         thin_count(THIN_STAT_RESET);
         HRESULT hr;
         try {
             hr = g_dev ? g_dev->Reset(&pp) : D3DERR_INVALIDCALL;
+            if (FAILED(hr) && pp.MultiSampleType != D3DMULTISAMPLE_NONE) {
+                THIN_LOG("Reset rejected MSAA %d hr=%08lX; retrying none",
+                         (int)pp.MultiSampleType, (unsigned long)hr);
+                pp.MultiSampleType = D3DMULTISAMPLE_NONE;
+                pp.MultiSampleQuality = 0;
+                hr = g_dev ? g_dev->Reset(&pp) : D3DERR_INVALIDCALL;
+            }
         } catch (...) {
             hr = E_FAIL;
         }

@@ -42,16 +42,18 @@
  *   build/tmp/scan_wc3debug.exe -j 8 --exclude headless runtime apps
  *
  * runtime/platform/headless is the verification target, not the APK product;
- * exclude it when enforcing release hygiene for the shipped library.  The
- * standalone probe/boot programs are diagnostic tools too.
+ * the default scan skips it.  Pass --all to include it when the headless DUT
+ * itself needs a hygiene pass.  The standalone probe/boot programs are
+ * diagnostic tools too.
  *
  * Limits: this is a source heuristic, not a C compiler.  It evaluates simple
- * #ifdef/#if defined(WC3_DEBUG) nesting and collects file-scope static symbols,
- * macros and top-level functions.  Function-local declarations are skipped to
- * avoid name collisions.  A symbol is reported as associated-only only when
- * every in-file use is inside the guard; an outside assignment or branch is
- * shown, not hidden.  Calls to a logging macro with a release no-op branch are
- * not reported as output sites.
+ * #ifdef/#if defined(WC3_DEBUG) nesting, recognises derived switches such as
+ * WC3_PAR_LAYOUT_DEBUG, and collects file-scope static symbols, macros and
+ * top-level functions.  Function-local declarations are skipped to avoid name
+ * collisions.  A symbol is reported as associated-only only when every in-file
+ * use is inside the guard; an outside assignment or branch is shown, not
+ * hidden.  Calls to a macro with a release no-op branch (local or one of the
+ * well-known header guard macros) are not reported as output or use sites.
  *
  * Exit status: 0 = no high-confidence finding (review sites may still be
  * printed), 1 = high-confidence finding, 2 = usage/IO error.
@@ -258,6 +260,12 @@ static int is_header_path(const char *path)
     return equals_ci(dot, ".h") || equals_ci(dot, ".hpp") ||
            equals_ci(dot, ".hh") || equals_ci(dot, ".hxx");
 }
+static int is_training_only_path(const char *path)
+{
+    /* pgo_profile.c is compiled only for WC3_PGO_MODE=generate training
+     * builds; it is never part of the release or profile-use product. */
+    return contains_ci(path, "pgo_profile.c");
+}
 /* ------------------------------------------------------------------ */
 /* file collection                                                    */
 /* ------------------------------------------------------------------ */
@@ -308,7 +316,10 @@ static int skip_dir_name(const char *name, const Options *opt)
     static const char *skip[] = {
         ".git", ".svn", ".hg", "node_modules", "__pycache__",
         "build", "build27", "build32", "third_party", "refs",
-        ".workbuddy-ai"
+        ".workbuddy-ai",
+        /* Verification target, not part of the APK product.  --all includes
+         * it when the headless DUT itself needs a hygiene pass. */
+        "headless"
     };
     for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); i++) {
         if (equals_ci(name, skip[i]))
@@ -555,11 +566,54 @@ static int expr_negates_token(const char *expr, const char *token)
 }
 static int expr_negates_debug(const char *expr)
 {
-    return expr_negates_token(expr, "WC3_DEBUG");
+    if (expr_negates_token(expr, "WC3_DEBUG"))
+        return 1;
+    /* Composite debug switches such as WC3_PAR_LAYOUT_DEBUG do not contain
+     * the literal WC3_DEBUG token.  Check every WC3_*DEBUG* token so
+     * "#if !WC3_PAR_LAYOUT_DEBUG" is still understood as a release branch. */
+    for (const char *p = expr; *p; ) {
+        if (!is_ident_start((unsigned char)*p)) {
+            p++;
+            continue;
+        }
+        const char *start = p;
+        while (is_ident_char((unsigned char)*p))
+            p++;
+        size_t n = (size_t)(p - start);
+        if (n < 128) {
+            char token[128];
+            memcpy(token, start, n);
+            token[n] = '\0';
+            if (!strncmp(token, "WC3_", 4) && strstr(token, "DEBUG") &&
+                expr_negates_token(expr, token))
+                return 1;
+        }
+    }
+    return 0;
 }
 static int expr_has_debug(const char *expr)
 {
-    return strstr(expr, "WC3_DEBUG") != NULL;
+    /* WC3_DEBUG_* tags and derived switches such as WC3_PAR_LAYOUT_DEBUG are
+     * part of the same debug family.  Matching only the literal WC3_DEBUG
+     * token made the scanner treat derived guards as ordinary conditionals. */
+    for (const char *p = expr; *p; ) {
+        if (!is_ident_start((unsigned char)*p)) {
+            p++;
+            continue;
+        }
+        const char *start = p;
+        while (is_ident_char((unsigned char)*p))
+            p++;
+        size_t n = (size_t)(p - start);
+        if (n >= 4 && n < 128) {
+            char token[128];
+            memcpy(token, start, n);
+            token[n] = '\0';
+            if (!strncmp(token, "WC3_", 4) && strstr(token, "DEBUG"))
+                return 1;
+        }
+    }
+    return 0;
 }
 static void guard_push(Guard *stack, int *depth, int kind, int branch)
 {
@@ -804,25 +858,58 @@ static int type_prefix(const char *s)
         return 1;
     return 0;
 }
+static const char *skip_balanced_parens(const char *p)
+{
+    if (!p || *p != '(')
+        return p;
+    int depth = 0;
+    for (; *p; p++) {
+        if (*p == '(')
+            depth++;
+        else if (*p == ')') {
+            depth--;
+            if (depth == 0)
+                return p + 1;
+        }
+    }
+    return p;
+}
 static int function_name_before_paren(const char *s, char *out, size_t cap)
 {
-    const char *paren = strchr(s, '(');
-    if (!paren)
-        return 0;
-    const char *p = paren;
-    while (p > s && isspace((unsigned char)p[-1]))
-        p--;
-    while (p > s && p[-1] == '*')
-        p--;
-    const char *end = p;
-    while (p > s && is_ident_char((unsigned char)p[-1]))
-        p--;
-    size_t n = (size_t)(end - p);
-    if (n == 0 || n >= cap)
-        return 0;
-    memcpy(out, p, n);
-    out[n] = '\0';
-    return 1;
+    const char *search = s;
+    for (;;) {
+        const char *paren = strchr(search, '(');
+        if (!paren)
+            return 0;
+        const char *p = paren;
+        while (p > search && isspace((unsigned char)p[-1]))
+            p--;
+        while (p > search && p[-1] == '*')
+            p--;
+        const char *end = p;
+        while (p > search && is_ident_char((unsigned char)p[-1]))
+            p--;
+        size_t n = (size_t)(end - p);
+        char name[64];
+        if (n > 0 && n < sizeof(name)) {
+            memcpy(name, p, n);
+            name[n] = '\0';
+            /* A leading function attribute is not the declarator.  Skip the
+             * balanced attribute argument list and retry with the next
+             * parenthesis.  Without this, "static __attribute__((noinline))
+             * void f(...)" is recorded as a function named __attribute__. */
+            if (!strcmp(name, "__attribute__") || !strcmp(name, "__declspec") ||
+                !strcmp(name, "__asm__")) {
+                search = skip_balanced_parens(paren);
+                continue;
+            }
+        }
+        if (n == 0 || n >= cap)
+            return 0;
+        memcpy(out, p, n);
+        out[n] = '\0';
+        return 1;
+    }
 }
 static void collect_declaration(const char *clean, const char *tokens,
                                 int line, int debug, SymTab *tab)
@@ -1193,26 +1280,110 @@ static int recent_error_output(const char *const *lines, int start,
     }
     return 0;
 }
-static int macro_defined_under_debug(LineInfo *li, int nlines, int *debug_line,
-                                     const char *name)
+static int known_release_noop_macro(const char *name)
 {
-    for (int i = 0; i < nlines; i++) {
-        const char *t = skip_ws(li[i].clean.s ? li[i].clean.s : "");
-        char word[64];
-        const char *rest;
-        if (*t != '#' || !debug_line[i] ||
-            !parse_directive(t, word, sizeof(word), &rest) ||
-            strcmp(word, "define"))
-            continue;
-        const char *p = skip_ws(rest);
-        size_t n = strlen(name);
-        if (!strncmp(p, name, n) && !is_ident_char((unsigned char)p[n]))
+    /* A few guard macros live in headers, so the per-file definition search
+     * below cannot see them.  Keep this list limited to macros that the tree
+     * defines with a release no-op branch and that are used as call-like
+     * statements in .c/.cpp files. */
+    static const char *names[] = {
+        "dt_log", "dt_trace", "dt_trace_selection",
+        "THIN_MARK", "THIN_LOG",
+        "WC3_TRACE_SCOPE", "WC3_TRACE_BEGIN", "WC3_TRACE_END",
+        "WC3_TRACE_THREAD_NAME"
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (!strcmp(name, names[i]))
             return 1;
     }
     return 0;
 }
+static int macro_is_release_guard(LineInfo *li, int nlines, int *debug_line,
+                                  const char *name)
+{
+    if (known_release_noop_macro(name))
+        return 1;
+    int under_debug = 0;
+    int release = 0;
+    size_t n = strlen(name);
+    for (int i = 0; i < nlines; i++) {
+        const char *t = skip_ws(li[i].clean.s ? li[i].clean.s : "");
+        char word[64];
+        const char *rest;
+        if (*t != '#' ||
+            !parse_directive(t, word, sizeof(word), &rest) ||
+            strcmp(word, "define"))
+            continue;
+        const char *p = skip_ws(rest);
+        if (strncmp(p, name, n) || is_ident_char((unsigned char)p[n]))
+            continue;
+        if (debug_line[i])
+            under_debug = 1;
+        else
+            release = 1;
+    }
+    return under_debug && release;
+}
+static int line_has_guarded_macro_call(LineInfo *li, int nlines,
+                                       int *debug_line, int i)
+{
+    const char *p = li[i].tokens.s ? li[i].tokens.s : "";
+    while (*p) {
+        if (!is_ident_start((unsigned char)*p)) {
+            p++;
+            continue;
+        }
+        const char *start = p;
+        while (is_ident_char((unsigned char)*p))
+            p++;
+        size_t n = (size_t)(p - start);
+        const char *after = skip_ws(p);
+        if (*after == '(' && n < 128) {
+            char name[128];
+            memcpy(name, start, n);
+            name[n] = '\0';
+            if (macro_is_release_guard(li, nlines, debug_line, name))
+                return 1;
+        }
+    }
+    return 0;
+}
+static int line_paren_balance(const char *s)
+{
+    int depth = 0;
+    for (; s && *s; s++) {
+        if (*s == '(')
+            depth++;
+        else if (*s == ')')
+            depth--;
+    }
+    return depth;
+}
+static void mark_guarded_macro_lines(LineInfo *li, int nlines, int *debug_line,
+                                     unsigned char *guarded)
+{
+    int depth = 0;
+    for (int i = 0; i < nlines; i++) {
+        const char *trim = skip_ws(li[i].clean.s ? li[i].clean.s : "");
+        if (*trim == '#')
+            continue;
+        int balance = line_paren_balance(li[i].tokens.s);
+        if (depth > 0) {
+            guarded[i] = 1;
+            depth += balance;
+            if (depth < 0)
+                depth = 0;
+            continue;
+        }
+        if (line_has_guarded_macro_call(li, nlines, debug_line, i)) {
+            guarded[i] = 1;
+            depth = balance > 0 ? balance : 0;
+        }
+    }
+}
 static void scan_outputs(FileState *fs, LineInfo *li, int *debug_line,
-                         const char *const *lines)
+                         const char *const *lines,
+                         const unsigned char *guarded)
 {
     Buf msg;
     buf_init(&msg);
@@ -1221,13 +1392,14 @@ static void scan_outputs(FileState *fs, LineInfo *li, int *debug_line,
         const char *trim = skip_ws(li[i].clean.s ? li[i].clean.s : "");
         if (*trim == '#')
             continue;
+        if (guarded && guarded[i])
+            continue;
         if (!li[i].tokens.s || !find_output_call(li[i].tokens.s, call,
                                                   sizeof(call)))
             continue;
         if (!call_is_stdio_output(li[i].tokens.s, call))
             continue;
-        if (is_logging_macro_name(call) &&
-            macro_defined_under_debug(li, fs->nlines, debug_line, call))
+        if (macro_is_release_guard(li, fs->nlines, debug_line, call))
             continue;
         /* Ignore the implementation line of OutputDebugStringA/W itself. */
         if (type_prefix(trim) &&
@@ -1311,6 +1483,13 @@ static int is_functional_env(const char *name)
         "WC3_ARGS", "WC3_DATA_DIR", "WC3_GAME_DATA_DIR",
         "WC3_DXVK_VERSION", "WC3_DXVK_WIDTH", "WC3_DXVK_HEIGHT",
         "WC3_THIN_TEX_ALPHA", "WC3_THIN_WO_SKIP",
+        "WC3_AA_MODE", "WC3_PRESENT_MODE", "WC3_PRESENT_BUFFERS",
+        "WC3_PRESENT_SCALE", "WC3_MAIN_CPU", "WC3_HIDDEN",
+        "WC3_HIDE_CURSOR", "WC3_GUEST_WINDOW", "WC3_THIN_DIRECT",
+        "WC3_CAMERA_SCROLL_DIRECT", "WC3_SELECTION_CAP",
+        "WC3_PAN_SPEED_PERCENT", "WC3_SOUND",
+        "WC3_PARALLEL_GAMEPLAY", "WC3_PARALLEL_RAYCAST_THRESHOLD",
+        "WC3_PARALLEL_WORKER_CPUS",
         "DXVK_STATE_CACHE", "DXVK_HUD", "DXVK_FILTER_DEVICE_NAME"
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -1341,11 +1520,13 @@ static int is_crash_report_env(const char *name)
     return !strcmp(name, "WC3_COOKIE") || !strcmp(name, "WC3_OBJ_DUMP");
 }
 static void scan_envs(FileState *fs, LineInfo *li, int *debug_line,
-                      const char *const *lines)
+                      const char *const *lines,
+                      const unsigned char *guarded)
 {
     for (int i = 0; i < fs->nlines; i++) {
         const char *trim = skip_ws(li[i].clean.s ? li[i].clean.s : "");
-        if (debug_line[i] || *trim == '#' || !li[i].clean.s)
+        if (debug_line[i] || (guarded && guarded[i]) ||
+            *trim == '#' || !li[i].clean.s)
             continue;
         const char *g = strstr(li[i].clean.s, "getenv");
         if (!g)
@@ -1429,11 +1610,13 @@ static int literal_has_debug_marker(const char *lit)
     return 0;
 }
 static void scan_markers(FileState *fs, LineInfo *li, int *debug_line,
-                         const char *const *lines)
+                         const char *const *lines,
+                         const unsigned char *guarded)
 {
     for (int i = 0; i < fs->nlines; i++) {
         const char *trim = skip_ws(li[i].clean.s ? li[i].clean.s : "");
-        if (debug_line[i] || *trim == '#' || !li[i].literals.s)
+        if (debug_line[i] || (guarded && guarded[i]) ||
+            *trim == '#' || !li[i].literals.s)
             continue;
         if (fs->line_flags && (fs->line_flags[i] & 3))
             continue; /* already reported as an output call or env switch */
@@ -1496,7 +1679,8 @@ static int is_generated_dispatch_abi(const char *name)
     return 0;
 }
 static void scan_debug_refs(FileState *fs, LineInfo *li, int *debug_line,
-                            const char *const *lines)
+                            const char *const *lines,
+                            const unsigned char *guarded)
 {
     static const char *hooks[] = {
         "wc3_trace_dispatch", "wc3_dispatch_watch",
@@ -1510,7 +1694,8 @@ static void scan_debug_refs(FileState *fs, LineInfo *li, int *debug_line,
         return;
     for (int i = 0; i < fs->nlines; i++) {
         const char *trim = skip_ws(li[i].clean.s ? li[i].clean.s : "");
-        if (debug_line[i] || *trim == '#' || !li[i].tokens.s)
+        if (debug_line[i] || (guarded && guarded[i]) ||
+            *trim == '#' || !li[i].tokens.s)
             continue;
         char name[128];
         const char *category = NULL;
@@ -1563,13 +1748,35 @@ static void record_use(Symbol *s, int line, int debug)
     }
 }
 static void scan_uses(SymTab *tab, LineInfo *li, int *debug_line,
-                      int nlines)
+                      int nlines, const unsigned char *guarded)
 {
     for (int i = 0; i < nlines; i++) {
-        const char *p = skip_ws(li[i].tokens.s ? li[i].tokens.s : "");
-        if (*p == '#')
+        const char *p = li[i].tokens.s ? li[i].tokens.s : "";
+        p = skip_ws(p);
+        if (guarded && guarded[i])
             continue;
-        p = li[i].tokens.s ? li[i].tokens.s : "";
+        if (*p == '#') {
+            /* A macro replacement is a use too.  Counting it keeps a helper
+             * selected by a release macro (for example RUN_JOB_CHUNK ->
+             * run_job_chunk) out of the associated-only report.  The macro
+             * name and its parameter list are not uses of the symbol. */
+            p++;
+            p = skip_ws(p);
+            if (strncmp(p, "define", 6) != 0 ||
+                is_ident_char((unsigned char)p[6]))
+                continue;
+            p = skip_ws(p + 6);
+            if (!is_ident_start((unsigned char)*p))
+                continue;
+            while (is_ident_char((unsigned char)*p))
+                p++;
+            /* A function-like macro has '(' immediately after the name.  An
+             * object-like macro may have a parenthesised replacement after
+             * whitespace; that replacement is code and must be scanned. */
+            if (*p == '(')
+                p = skip_balanced_parens(p);
+            p = skip_ws(p);
+        }
         while (*p) {
             if (!is_ident_start((unsigned char)*p)) {
                 p++;
@@ -1781,6 +1988,10 @@ typedef struct {
 static void scan_file(const char *path, const Options *opt, ScanResult *res)
 {
     buf_init(&res->out);
+    if (is_training_only_path(path)) {
+        res->done = 1;
+        return;
+    }
     size_t len = 0;
     char *data = read_file(path, &len, opt->max_size_mb);
     if (!data)
@@ -1794,12 +2005,14 @@ static void scan_file(const char *path, const Options *opt, ScanResult *res)
     LineInfo *li = (LineInfo *)calloc((size_t)nlines, sizeof(LineInfo));
     int *debug_line = (int *)calloc((size_t)nlines, sizeof(int));
     int *line_flags = (int *)calloc((size_t)nlines, sizeof(int));
-    if (!li || !debug_line || !line_flags) {
+    unsigned char *guarded = (unsigned char *)calloc((size_t)nlines, 1);
+    if (!li || !debug_line || !line_flags || !guarded) {
         free(data);
         free(lines);
         free(li);
         free(debug_line);
         free(line_flags);
+        free(guarded);
         return;
     }
     for (int i = 0; i < nlines; i++) {
@@ -1858,6 +2071,7 @@ static void scan_file(const char *path, const Options *opt, ScanResult *res)
         }
         debug_line[i] = current_debug(guards, depth);
     }
+    mark_guarded_macro_lines(li, nlines, debug_line, guarded);
     FileState fs;
     memset(&fs, 0, sizeof(fs));
     fs.path = path;
@@ -1865,10 +2079,10 @@ static void scan_file(const char *path, const Options *opt, ScanResult *res)
     fs.line_flags = line_flags;
     fs.nlines = nlines;
     fs.verbose = opt->verbose;
-    scan_outputs(&fs, li, debug_line, (const char *const *)lines);
-    scan_envs(&fs, li, debug_line, (const char *const *)lines);
-    scan_markers(&fs, li, debug_line, (const char *const *)lines);
-    scan_debug_refs(&fs, li, debug_line, (const char *const *)lines);
+    scan_outputs(&fs, li, debug_line, (const char *const *)lines, guarded);
+    scan_envs(&fs, li, debug_line, (const char *const *)lines, guarded);
+    scan_markers(&fs, li, debug_line, (const char *const *)lines, guarded);
+    scan_debug_refs(&fs, li, debug_line, (const char *const *)lines, guarded);
     if (opt->symbols && !is_header_path(path)) {
         SymTab tab;
         symtab_init(&tab);
@@ -1897,7 +2111,7 @@ static void scan_file(const char *path, const Options *opt, ScanResult *res)
                                 i + 1, debug_line[i], &tab);
         }
         symtab_build_hash(&tab);
-        scan_uses(&tab, li, debug_line, nlines);
+        scan_uses(&tab, li, debug_line, nlines, guarded);
         report_symbols(&fs, &tab, (const char *const *)lines);
         symtab_free(&tab);
     }
@@ -1916,6 +2130,7 @@ static void scan_file(const char *path, const Options *opt, ScanResult *res)
     free(li);
     free(debug_line);
     free(line_flags);
+    free(guarded);
     free(lines);
     free(data);
 }

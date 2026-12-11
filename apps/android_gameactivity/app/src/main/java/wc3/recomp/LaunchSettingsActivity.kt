@@ -225,6 +225,14 @@ class LaunchSettingsActivity : AppCompatActivity() {
             ValueOption(
                 LaunchContract.AA_MODE_SMAA,
                 getString(R.string.launch_aa_mode_smaa)
+            ),
+            ValueOption(
+                LaunchContract.AA_MODE_MSAA2,
+                getString(R.string.launch_aa_mode_msaa2)
+            ),
+            ValueOption(
+                LaunchContract.AA_MODE_MSAA4,
+                getString(R.string.launch_aa_mode_msaa4)
             )
         )
         presentBufferOptions = listOf(

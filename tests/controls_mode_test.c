@@ -77,6 +77,18 @@ static int direct_has_route(Wc3DirectTouchKind kind, Wc3DirectTouchRoute route)
     return 0;
 }
 
+static int direct_has_route_ptr(Wc3DirectTouchKind kind,
+                                Wc3DirectTouchRoute route,
+                                uint32_t pointer_id)
+{
+    for (int i = 0; i < g_direct_count; i++) {
+        if (g_direct_kinds[i] == kind && g_direct_routes[i] == route &&
+            g_direct_pointer_ids[i] == pointer_id)
+            return 1;
+    }
+    return 0;
+}
+
 static int direct_has_owner(Wc3DirectTouchKind kind, uint32_t role)
 {
     for (int i = 0; i < g_direct_count; i++) {
@@ -174,6 +186,20 @@ static int minimap_rect(float *left, float *top, float *right,
     *left = 0.80f;
     *top = 0.75f;
     *right = 0.95f;
+    *bottom = 0.95f;
+    return 1;
+}
+
+/* The MinimapSignal/Terrain/Colors/Creeps column sits in the panel to the
+ * right of the map image.  It overlaps the FIELD rectangle on purpose: the
+ * button gate must claim the press for NATIVE before the field recognizer. */
+static int minimap_button_rect(float *left, float *top, float *right,
+                               float *bottom, void *user)
+{
+    (void)user;
+    *left = 0.95f;
+    *top = 0.75f;
+    *right = 0.99f;
     *bottom = 0.95f;
     return 1;
 }
@@ -558,6 +584,7 @@ int main(int argc, char **argv)
     controls_set_direct_touch_route_gate(route_field, NULL);
     controls_set_direct_touch_portrait_gate(portrait_rect, NULL);
     controls_set_direct_touch_minimap_gate(minimap_rect, NULL);
+    controls_set_direct_touch_minimap_button_gate(minimap_button_rect, NULL);
     controls_set_direct_touch_beacon_gate(beacon_rect, NULL);
     controls_set_direct_touch_command_gate(command_rect, NULL);
     controls_set_direct_touch_grid_gate(grid_rect, NULL);
@@ -881,6 +908,86 @@ int main(int argc, char **argv)
     controls_tick(6900);
     assert(direct_has(WC3_DIRECT_TOUCH_TAP));
     assert(!direct_has(WC3_DIRECT_TOUCH_POINTER_DOWN));
+
+    /* The MinimapSignal/Terrain/Colors/Creeps column is native HUD, not a
+     * camera surface.  Its press overlaps the field rectangle, so without the
+     * button gate it would become a semantic field tap; without the HLE
+     * backstop exclusion the strip would still clamp the camera to the map's
+     * right edge.  It must be one raw NATIVE click. */
+    actions_clear();
+    direct_clear();
+    assert(controls_touch(WC3_TOUCH_DOWN, 0, 960.0f, 800.0f, 6920) == 0);
+    assert(controls_touch(WC3_TOUCH_UP, 0, 960.0f, 800.0f, 6930) == 0);
+    controls_tick(6940);
+    assert(g_action_count == 0);
+    assert(!direct_has(WC3_DIRECT_TOUCH_TAP));
+    assert(direct_has_route_ptr(WC3_DIRECT_TOUCH_POINTER_DOWN,
+                                WC3_DIRECT_TOUCH_ROUTE_NATIVE, 0));
+    assert(direct_has_route_ptr(WC3_DIRECT_TOUCH_POINTER_UP,
+                                WC3_DIRECT_TOUCH_ROUTE_NATIVE, 0));
+    assert(!direct_has_route(WC3_DIRECT_TOUCH_POINTER_DOWN,
+                             WC3_DIRECT_TOUCH_ROUTE_MINIMAP));
+
+    /* Multitouch: a minimap follow owns no mouse button, so a second finger
+     * may press the command card while the first finger keeps dragging the
+     * camera.  A second minimap finger is still rejected because the follow
+     * tracks one pointer. */
+    actions_clear();
+    direct_clear();
+    assert(controls_touch(WC3_TOUCH_DOWN, 0, 850.0f, 800.0f, 6960) == 0);
+    assert(controls_switch_safe() == 0);
+    assert(controls_touch(WC3_TOUCH_DOWN, 2, 860.0f, 810.0f, 6965) == 0);
+    assert(!direct_has_route_ptr(WC3_DIRECT_TOUCH_POINTER_DOWN,
+                                 WC3_DIRECT_TOUCH_ROUTE_MINIMAP, 2));
+    assert(controls_touch(WC3_TOUCH_UP, 2, 860.0f, 810.0f, 6970) == 0);
+    /* The button column is a normal native HUD press even while the first
+     * finger keeps the minimap follow: it is outside the map and must not be
+     * swallowed or clamped to the map's right edge. */
+    assert(controls_touch(WC3_TOUCH_DOWN, 6, 960.0f, 800.0f, 6971) == 0);
+    assert(controls_touch(WC3_TOUCH_UP, 6, 960.0f, 800.0f, 6972) == 0);
+    assert(direct_has_route_ptr(WC3_DIRECT_TOUCH_POINTER_DOWN,
+                                WC3_DIRECT_TOUCH_ROUTE_NATIVE, 6));
+    assert(direct_has_route_ptr(WC3_DIRECT_TOUCH_POINTER_UP,
+                                WC3_DIRECT_TOUCH_ROUTE_NATIVE, 6));
+    assert(controls_touch(WC3_TOUCH_DOWN, 1, 650.0f, 810.0f, 6975) == 0);
+    assert(controls_touch(WC3_TOUCH_UP, 1, 650.0f, 810.0f, 6980) == 0);
+    /* Items use the same second-finger contact: the inventory bar is a HUD
+     * press, not a camera follow. */
+    assert(controls_touch(WC3_TOUCH_DOWN, 3, 530.0f, 830.0f, 6982) == 0);
+    assert(controls_touch(WC3_TOUCH_MOVE, 3, 540.0f, 830.0f, 6983) == 0);
+    assert(controls_touch(WC3_TOUCH_UP, 3, 540.0f, 830.0f, 6984) == 0);
+    /* The portrait follow is a camera control like the field pan, so it may
+     * start under the second finger too. */
+    assert(controls_touch(WC3_TOUCH_DOWN, 4, 70.0f, 850.0f, 6985) == 0);
+    assert(controls_touch(WC3_TOUCH_UP, 4, 70.0f, 850.0f, 6986) == 0);
+    /* A field tap under the second finger is still a semantic tap: the
+     * minimap follow holds no mouse button and does not absorb it. */
+    assert(controls_touch(WC3_TOUCH_DOWN, 5, 500.0f, 500.0f, 6987) == 0);
+    assert(controls_touch(WC3_TOUCH_UP, 5, 500.0f, 500.0f, 6988) == 0);
+    assert(controls_touch(WC3_TOUCH_MOVE, 0, 860.0f, 810.0f, 6990) == 0);
+    assert(controls_touch(WC3_TOUCH_UP, 0, 860.0f, 810.0f, 6992) == 0);
+    controls_tick(6995);
+    assert(g_action_count == 0);
+    assert(controls_switch_safe() == 1);
+    assert(direct_has_route_ptr(WC3_DIRECT_TOUCH_POINTER_DOWN,
+                                WC3_DIRECT_TOUCH_ROUTE_NATIVE, 1));
+    assert(direct_has_route_ptr(WC3_DIRECT_TOUCH_POINTER_UP,
+                                WC3_DIRECT_TOUCH_ROUTE_NATIVE, 1));
+    assert(direct_has_route_ptr(WC3_DIRECT_TOUCH_POINTER_DOWN,
+                                WC3_DIRECT_TOUCH_ROUTE_NATIVE, 3));
+    assert(direct_has_route_ptr(WC3_DIRECT_TOUCH_POINTER_UP,
+                                WC3_DIRECT_TOUCH_ROUTE_NATIVE, 3));
+    assert(direct_has_route_ptr(WC3_DIRECT_TOUCH_FOLLOW_START,
+                                WC3_DIRECT_TOUCH_ROUTE_PORTRAIT, 4));
+    assert(direct_has_route_ptr(WC3_DIRECT_TOUCH_HOLD_RELEASE,
+                                WC3_DIRECT_TOUCH_ROUTE_PORTRAIT, 4));
+    assert(direct_has(WC3_DIRECT_TOUCH_TAP));
+    assert(direct_has_route_ptr(WC3_DIRECT_TOUCH_POINTER_DOWN,
+                                WC3_DIRECT_TOUCH_ROUTE_MINIMAP, 0));
+    assert(direct_has_route_ptr(WC3_DIRECT_TOUCH_POINTER_MOVE,
+                                WC3_DIRECT_TOUCH_ROUTE_MINIMAP, 0));
+    assert(direct_has_route_ptr(WC3_DIRECT_TOUCH_POINTER_UP,
+                                WC3_DIRECT_TOUCH_ROUTE_MINIMAP, 0));
 
     /* Beacon button: its rectangle is inside the FIELD route on purpose.
      * The beacon gate must force the press to NATIVE, so it is not a
@@ -1260,6 +1367,7 @@ int main(int argc, char **argv)
     controls_set_direct_touch_route_gate(NULL, NULL);
     controls_set_direct_touch_portrait_gate(NULL, NULL);
     controls_set_direct_touch_minimap_gate(NULL, NULL);
+    controls_set_direct_touch_minimap_button_gate(NULL, NULL);
     controls_set_direct_touch_beacon_gate(NULL, NULL);
     controls_set_direct_touch_command_gate(NULL, NULL);
     controls_set_direct_touch_grid_gate(NULL, NULL);
