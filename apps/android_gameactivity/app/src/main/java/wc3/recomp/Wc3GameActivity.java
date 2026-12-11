@@ -7,6 +7,9 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.InputType;
 import android.view.KeyEvent;
@@ -58,6 +61,11 @@ public class Wc3GameActivity extends GameActivity {
 
     private SurfaceView overlayView;
     private SurfaceView gridView;
+    /* The grid mask can live in the present pass instead of this layer (K-7).
+     * The decision needs one presented frame, so the layer is installed from a
+     * short UI-thread watch rather than in onCreate. */
+    private boolean gridInstalled;
+    private final Handler gridHandler = new Handler(Looper.getMainLooper());
     private boolean gridRuntimeDisabled;
     private boolean keyboardMouseMode;
     private MoviePlayer moviePlayer;
@@ -110,6 +118,10 @@ public class Wc3GameActivity extends GameActivity {
                                              int height);
     private native void nativeClearGridSurface(Surface surface);
     private native void nativeSetGridActive(boolean active);
+    /* Present-path probe (K-7): whether the last presented frame carried the
+     * mask in the pass, and how many frames the pass has presented. */
+    private native boolean nativeGridInPassActive();
+    private native int nativePresentFrames();
 
     /*
      * Copy the app-private boot log to Download from the activity teardown.
@@ -260,7 +272,7 @@ public class Wc3GameActivity extends GameActivity {
                         | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                         | EditorInfo.IME_FLAG_NO_FULLSCREEN);
 
-        installGridSurface(launch);
+        scheduleGridInstall(launch);
         /* The hardware-only scheme has no touch overlay at all: no extra
          * SurfaceView, no native controls engine and no touch routing. */
         if (!keyboardMouseMode) installOverlaySurface();
@@ -434,7 +446,7 @@ public class Wc3GameActivity extends GameActivity {
                 .getAbsolutePath();
         final String hookDir = driverId == null || driverId.isEmpty()
                 ? "" : wc3.recomp.launch.VulkanDriverStore.ensureHookDir(this);
-        final String dxvkConfigPath = writeDxvkConfig(dxvkConfig, aaMode > 0);
+        final String dxvkConfigPath = writeDxvkConfig(dxvkConfig);
         final boolean gridEnabled = settings.getBoolean(
                 LaunchContract.KEY_GRID_ENABLED,
                 LaunchContract.DEFAULT_GRID_ENABLED);
@@ -526,27 +538,22 @@ public class Wc3GameActivity extends GameActivity {
      * working directory.  The temporary file and rename keep a failed write
      * from leaving half a config for the loader.</p>
      *
-     * <p>With in-frame 3D antialiasing the text gets one extra line,
-     * {@code dxvk.tilerMode = False}.  DXVK 3.1.1 and the low-latency build
-     * pick tiler mode from the physical device and, on tiling drivers, record
-     * every render pass into a secondary command buffer: the primary command
-     * stream then sees a single {@code vkCmdBeginRendering} after all 3D and
-     * 2D draws, so the depth-bearing 3D phase cannot be split from the UI
-     * phase.  Forcing the inline path restores the per-draw boundary the AA
-     * layer needs.  DXVK 1.10.3 has no tiler path and ignores the key; a user
-     * line with the same name is overridden only while AA is on, because the
-     * option is appended last and DXVK keeps the last assignment.</p>
+     * <p>No antialiasing option adds a line here any more.  The filter used to
+     * run inside the 3D phase, and on tiling drivers DXVK 3.1.1 records each
+     * render pass into a secondary command buffer, which hid the per-draw
+     * boundary that layer relied on; {@code dxvk.tilerMode = False} restored
+     * it.  The filter now runs once, on the finished frame, at Present: it
+     * reads the swap-chain image and never hooks DXVK's command stream, so the
+     * tiler path is harmless.  The line also used to be written for
+     * {@code msaa2}/{@code msaa4}, which are D3D9 multisample modes and never
+     * involved that layer at all.  AA off already ran with tiler mode on, so
+     * removing the override gives antialiased runs the same DXVK behaviour as
+     * the default run instead of a mode nobody else exercises.</p>
      */
-    private String writeDxvkConfig(final String config, final boolean antialiasing) {
+    private String writeDxvkConfig(final String config) {
         final File target = new File(getFilesDir(), "dxvk.conf");
         final File temporary = new File(getFilesDir(), "dxvk.conf.tmp");
         final StringBuilder text = new StringBuilder(config == null ? "" : config);
-        if (antialiasing) {
-            if (text.length() > 0 && text.charAt(text.length() - 1) != '\n') {
-                text.append('\n');
-            }
-            text.append("dxvk.tilerMode = False\n");
-        }
 
         try (FileOutputStream out = new FileOutputStream(temporary)) {
             out.write(text.toString().getBytes(StandardCharsets.UTF_8));
@@ -576,6 +583,7 @@ public class Wc3GameActivity extends GameActivity {
          * lost when GameActivity terminates the native thread. */
         if (finishing) nativeExportLog();
         if (moviePlayer != null) moviePlayer.stop();
+        gridHandler.removeCallbacksAndMessages(null);
         /* The source cancels the grid cycle callback in onDestroy.  The native
          * side owns the cycle worker, so stop it here as well; the later
          * surfaceDestroyed callback then only clears the surface and never
@@ -675,11 +683,57 @@ public class Wc3GameActivity extends GameActivity {
     }
 
     /**
+     * The grid mask has two possible owners (K-7).  The present pass draws it
+     * when it already fills the screen at exactly twice the guest size, which
+     * removes one full-screen compositor layer; otherwise the SurfaceView
+     * layer draws it as before.  Only one may own it, so the layer is not
+     * created until a presented frame proves the pass is not drawing the mask.
+     *
+     * The wait is bounded and runs entirely on the UI thread.  If the pass
+     * runs but carries no mask (AA is on, a different scale, or the mask is
+     * off), the layer is installed immediately; if no frame reached the pass
+     * within the timeout, the layer is installed anyway.  Once the pass owns
+     * the mask, a slow watch restores the layer if the pass stops drawing it.
+     */
+    private void scheduleGridInstall(final Bundle launch) {
+        if (launch == null) return;
+        if (!launch.getBoolean(LaunchContract.KEY_GRID_ENABLED,
+                LaunchContract.DEFAULT_GRID_ENABLED)) return;
+        if (launch.getInt(LaunchContract.KEY_GRID_DARKEN_PERCENT,
+                LaunchContract.DEFAULT_GRID_DARKEN_PERCENT) <= 0) return;
+
+        final long start = SystemClock.uptimeMillis();
+        gridHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (isFinishing() || isDestroyed() || gridInstalled) return;
+                if (gridRuntimeDisabled) return;
+                if (nativeGridInPassActive()) {
+                    /* The pass owns the mask; keep watching for a pass that
+                     * retires later (mode change, device loss). */
+                    gridHandler.postDelayed(this, 3000);
+                    return;
+                }
+                /* A few frames, not one: the first presents can still see a
+                 * surface extent that is not final, and installing the layer
+                 * then would give up the in-pass mask for the session. */
+                final boolean presented = nativePresentFrames() >= 4;
+                if (presented || SystemClock.uptimeMillis() - start >= 3000) {
+                    installGridSurface(launch);
+                    gridInstalled = true;
+                    return;
+                }
+                gridHandler.postDelayed(this, 100);
+            }
+        }, 100);
+    }
+
+    /**
      * Adds the half-resolution grid below the touch overlay.  The layer has no
      * Java draw path: the native grid module rasterises the 2x2 pattern into
      * this SurfaceView buffer once per phase, and only the OLED cycle posts a
-     * new buffer.  With the switch off the view is never created, so the
-     * compositor has one layer less.
+     * new buffer.  Called only when the present pass does not already draw the
+     * mask (see {@link #scheduleGridInstall(Bundle)}).
      */
     private void installGridSurface(final Bundle launch) {
         if (launch == null) return;

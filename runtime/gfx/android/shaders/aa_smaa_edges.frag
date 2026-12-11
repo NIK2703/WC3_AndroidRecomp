@@ -1,11 +1,10 @@
 #version 450 core
-/* SMAA edge detection on the colour of the 3D layer.
+/* SMAA edge detection on the colour of the finished frame.
  *
- * The AA pass runs at the end of the 3D depth-writing phase, before the game
- * draws any 2D UI on top, so the source we read already contains only 3D
- * output.  There is no depth, stencil or per-object mask here: the separation
- * between 3D and UI is the merge point reported by the D3D9 bridge, not
- * per-pixel classification. */
+ * The present pass runs this once per presented frame, on the swap-chain image
+ * after the 3D scene and the 2D UI are both drawn.  There is no depth, stencil
+ * or per-object mask: the filter sees exactly the pixels that would otherwise
+ * be presented, which is what makes it a post-process and not a 3D-only pass. */
 #define SMAA_EDGES_COLOR 1
 
 layout(set = 0, binding = 0) uniform sampler2D uColorTexture;

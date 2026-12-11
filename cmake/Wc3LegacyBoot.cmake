@@ -482,6 +482,7 @@ add_library(wc3_dxvk_entry STATIC
     "${WC3_ROOT}/runtime/gfx/android/dxvk_entry.cpp"
     "${WC3_ROOT}/runtime/gfx/android/dxvk_trace.cpp"
     "${WC3_ROOT}/runtime/gfx/android/present_aa.cpp"
+    "${WC3_ROOT}/runtime/gfx/android/present_grid.cpp"
     "${WC3_ROOT}/runtime/gfx/android/present_pass.cpp")
 target_include_directories(wc3_dxvk_entry PRIVATE
     "${WC3_ROOT}/runtime/platform"

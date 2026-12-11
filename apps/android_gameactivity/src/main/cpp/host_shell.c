@@ -1531,6 +1531,31 @@ Java_wc3_recomp_Wc3GameActivity_nativeSetGridActive(
 }
 
 /*
+ * Present-path probe (K-7).  The mask normally lives on its own SurfaceView
+ * layer; when the present pass already fills the screen at exactly twice the
+ * guest size it draws the mask itself.  The activity asks these two questions
+ * once after the game starts: if the pass is drawing the mask, no layer is
+ * created at all, otherwise the ordinary layer is installed.  Both values are
+ * lock-free snapshots published by the present thread.
+ */
+JNIEXPORT jboolean JNICALL
+Java_wc3_recomp_Wc3GameActivity_nativeGridInPassActive(JNIEnv *env,
+                                                       jobject thiz)
+{
+    (void)env;
+    (void)thiz;
+    return grid_android_present_grid_active() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_wc3_recomp_Wc3GameActivity_nativePresentFrames(JNIEnv *env, jobject thiz)
+{
+    (void)env;
+    (void)thiz;
+    return (jint)grid_android_present_frames();
+}
+
+/*
  * Activity teardown bridge.  GameActivity does not join android_main before
  * the process can be killed after a recents swipe, so the activity asks for a
  * synchronous export while the log file and its path are still valid.

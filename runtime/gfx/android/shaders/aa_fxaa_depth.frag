@@ -2,12 +2,23 @@
 
 /* FXAA 3.11. Algorithm: three.js FXAAShader.js (Dave Hoskins GLSL port of
  * NVIDIA FXAA 3.11).  Local changes: Vulkan bindings and the fragment
- * coordinate; the FXAA body below is upstream.  The input is the 3D layer
- * before any overlay is drawn, so no depth or UI mask is involved. */
+ * coordinate; the FXAA body below is upstream.
+ *
+ * The input is the finished frame, not the 3D layer: the present pass copies
+ * DXVK's swap-chain image after the 3D scene and the 2D UI are both drawn and
+ * runs this filter once per presented frame.  The file name still says "depth"
+ * from the retired in-frame variant; no depth buffer is read. */
 layout(set = 0, binding = 0) uniform sampler2D tDiffuse;
 layout(set = 0, binding = 1) uniform Params {
     vec2 invRes;
 } u;
+/* Destination texels per source texel.  (1,1) on the ordinary path; the fused
+ * present path renders at the screen target extent and passes the integer
+ * ratio, so the whole filter runs once at output resolution instead of
+ * filtering at guest resolution and scaling afterwards. */
+layout(push_constant) uniform Scale {
+    vec2 dstScale;
+} pc;
 layout(location = 0) out vec4 outColor;
 
 
@@ -258,7 +269,11 @@ layout(location = 0) out vec4 outColor;
 		}
 
 		void main() {
-    vec2 uv = gl_FragCoord.xy * u.invRes;
+    /* Map the fragment centre to the source texel it represents.  With
+     * dstScale == (1,1) this is the old gl_FragCoord.xy * u.invRes exactly
+     * (gl_FragCoord is at the pixel centre, i.e. i + 0.5). */
+    vec2 srcPixel = floor(gl_FragCoord.xy / pc.dstScale);
+    vec2 uv = (srcPixel + 0.5) * u.invRes;
     outColor = ApplyFXAA(tDiffuse, u.invRes, uv);
 }
 

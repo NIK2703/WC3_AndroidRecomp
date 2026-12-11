@@ -5,6 +5,8 @@
 
 #include <stdint.h>
 
+#include "display_plan.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -19,13 +21,15 @@ extern "C" {
  * extent.  The real SurfaceView window stays the monitor and the consumer of
  * the final, upscaled image.
  *
- * The target exists only when presentation needs it.  A half-resolution grid
- * run needs the reader and screen pass for its exact 2x nearest image.  A
- * lower guest mode outside the grid uses the real window with guest-sized
- * buffer geometry and lets the compositor scale.  Native retires both paths.
- * Screen present mode and buffering apply to DXVK's real-window swap chain,
- * not to a forced 1:1 pass.  Retirement unpublishes immediately but keeps the
- * reader until DXVK destroys the swap chain that references it.
+ * The target exists only when presentation needs it.  A half-resolution run
+ * needs the reader and screen pass for its exact 2x nearest image; that is the
+ * `WC3_PRESENT_SCALE=half` setting and is independent of whether the grid
+ * overlay layer is shown.  A lower guest mode at another ratio uses the real
+ * window with guest-sized buffer geometry and lets the compositor scale.
+ * Native retires both paths.  Screen present mode and buffering apply to
+ * DXVK's real-window swap chain, not to a forced 1:1 pass.  Retirement
+ * unpublishes immediately but keeps the reader until DXVK destroys the swap
+ * chain that references it.
  *
  * What this module guarantees, and what it does not.
  *
@@ -113,6 +117,23 @@ int wc3_present_target_mode_extent(uint32_t *width, uint32_t *height);
  * guest mode from.  Stable across screen-swap-chain creation, unlike a live
  * ANativeWindow query.  Returns 0 before the first ensure(). */
 int wc3_present_target_surface_extent(uint32_t *width, uint32_t *height);
+
+/* Snapshot of the published display plan (K-1).  Returns 1 and fills `out`
+ * when the mode layer has published a plan, 0 otherwise; `out` is untouched on
+ * 0.  Every consumer (ensure, shim feed, present pass) reads the same plan
+ * instead of recomputing it from two extent atomics and the half flag. */
+int wc3_present_target_plan(Wc3DisplayPlan *out);
+
+/* Resize the reader to `images` images and recreate it at the current extent.
+ * The pass calls this once the producer surface reports its real minImageCount
+ * (K-2): DXVK keeps minImageCount + 1 images, so minImageCount + 2 leaves one
+ * for the drain.  A no-op after the guest swap chain exists, because the
+ * reader cannot be destroyed while that chain references its buffers. */
+int wc3_present_target_resize_reader(uint32_t images);
+
+/* Tell the target whether a guest swap chain currently references the reader.
+ * Set by the pass on creation/destruction; it only gates resize_reader(). */
+void wc3_present_target_note_guest_swapchain(int live);
 
 /* Replace the producer at a new guest extent.  Returns 0 when the extent was
  * applied or was already current, -errno on failure.  A no-op for an inactive

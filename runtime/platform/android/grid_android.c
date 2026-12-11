@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <time.h>
@@ -31,6 +32,29 @@ static int g_active = 1;
 static int g_worker_started;
 static int g_worker_stop;
 static pthread_t g_worker;
+
+/*
+ * Present-path mirror of the state above (K-7).  The render thread reads the
+ * mask parameters while the UI thread may be reconfiguring them, so they are
+ * published as atomics instead of under g_lock: the present path must never
+ * block on a settings change, and a one-frame-stale alpha or phase is
+ * invisible at a 4-phase cycle.  The clock anchor lets the phase advance while
+ * no layer exists and the cycle worker is stopped.
+ */
+static atomic_int g_pubConfigured;
+static atomic_int g_pubAlpha;
+static atomic_int g_pubCycle;
+static atomic_llong g_pubEpochMs;
+static atomic_int g_pubLayer;
+static atomic_uint g_pubFrames;
+static atomic_int g_pubPresentGrid;
+
+static int64_t mono_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 static void grid_cond_init(void)
 {
@@ -179,6 +203,13 @@ void grid_android_configure(int enabled, int darken_percent, int cycle_seconds)
     g_darken_percent = darken_percent;
     g_cycle_seconds = cycle_seconds;
     if (changed) g_phase = 0;
+    /* Publish for the present path.  A settings change restarts the cycle at
+     * phase 0, exactly like the worker, so the fused mask and the layer show
+     * the same pattern position when ownership moves. */
+    atomic_store(&g_pubConfigured, enabled && darken_percent > 0);
+    atomic_store(&g_pubAlpha, grid_pattern_alpha(darken_percent));
+    atomic_store(&g_pubCycle, cycle_seconds);
+    if (changed) atomic_store(&g_pubEpochMs, mono_ms());
     active = g_active;
     if (changed && active && g_window) {
         window = g_window;
@@ -272,6 +303,9 @@ int grid_android_set_surface(ANativeWindow *window, int width, int height)
     pthread_mutex_lock(&g_lock);
     previous = g_window;
     g_window = window;
+    /* Ownership of the mask moves to the layer for as long as this surface is
+     * attached; the present pass stops drawing it. */
+    atomic_store(&g_pubLayer, 1);
     active = g_active;
     enabled = g_enabled;
     darken = g_darken_percent;
@@ -296,6 +330,51 @@ void grid_android_clear_surface(void)
     pthread_mutex_lock(&g_lock);
     previous = g_window;
     g_window = NULL;
+    atomic_store(&g_pubLayer, 0);
     pthread_mutex_unlock(&g_lock);
     if (previous) ANativeWindow_release(previous);
+}
+
+int grid_android_mask_configured(int *alpha)
+{
+    const int configured = atomic_load(&g_pubConfigured);
+    if (alpha) *alpha = atomic_load(&g_pubAlpha);
+    return configured;
+}
+
+int grid_android_present_phase(void)
+{
+    const int cycle = atomic_load(&g_pubCycle);
+    if (cycle <= 0) return 0;
+    const int64_t base = atomic_load(&g_pubEpochMs);
+    const int64_t now = mono_ms();
+    if (base <= 0 || now <= base) return 0;
+    const int64_t steps = (now - base) / ((int64_t)cycle * 1000);
+    return (int)(steps % GRID_PATTERN_PHASES);
+}
+
+int grid_android_layer_installed(void)
+{
+    return atomic_load(&g_pubLayer);
+}
+
+void grid_android_note_present(int grid_drawn)
+{
+    atomic_store(&g_pubPresentGrid, grid_drawn != 0);
+    atomic_fetch_add(&g_pubFrames, 1u);
+}
+
+unsigned grid_android_present_frames(void)
+{
+    return atomic_load(&g_pubFrames);
+}
+
+int grid_android_present_grid_active(void)
+{
+    return atomic_load(&g_pubPresentGrid);
+}
+
+void grid_android_note_pass_retired(void)
+{
+    atomic_store(&g_pubPresentGrid, 0);
 }

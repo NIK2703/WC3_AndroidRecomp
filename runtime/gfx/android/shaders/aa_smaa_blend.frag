@@ -5,6 +5,11 @@ layout(set = 0, binding = 1) uniform sampler2D uBlendTexture;
 layout(set = 0, binding = 2) uniform Params {
     vec2 invRes;
 } u;
+/* Destination texels per source texel, (1,1) unless the fused present path
+ * renders this pass at the scaled screen extent. */
+layout(push_constant) uniform Scale {
+    vec2 dstScale;
+} pc;
 #define uTexelSize u.invRes
 layout(location = 0) out vec4 outColor;
 
@@ -50,7 +55,8 @@ void SMAAMovc(bvec4 cond, inout vec4 variable, vec4 value) {
 }
 
 void main() {
-  vec2 vTexCoord0 = gl_FragCoord.xy * u.invRes;
+  vec2 srcPixel = floor(gl_FragCoord.xy / pc.dstScale);
+  vec2 vTexCoord0 = (srcPixel + 0.5) * u.invRes;
   vec4 vOffset = vTexCoord0.xyxy + u.invRes.xyxy * vec4(1.0, 0.0, 0.0, 1.0);
   vec4 color;
 

@@ -19,10 +19,21 @@
  * extent the plan is a pure 1:1 copy, so the pass is not started at all and
  * DXVK presents straight into the real window.  The decision and the plan are
  * checked together so they cannot drift apart.
+ *
+ * The same holds one level down: when the pass is needed but its plan would
+ * not filter, the direct window (DXVK presenting into the real window at the
+ * guest extent, compositor scaling) does the identical work without a reader,
+ * a second swap chain or a full-frame copy.  wc3_present_target_direct() is the
+ * predicate for that choice and is cross-checked against the plan here.
+ *
+ * The last group mirrors the fused AA rule: the filter writes the screen image
+ * itself only for whole-number ratios (1:1 and the 2:1 canvas), which is the
+ * same arithmetic present_aa.cpp uses before recording anything.
  */
 #include <stdint.h>
 #include <stdio.h>
 
+#include "aa_scale.h"
 #include "present_scale.h"
 #include "present_target_policy.h"
 
@@ -49,6 +60,16 @@ static void check_plan(uint32_t src_w, uint32_t src_h,
     CHECK(plan.target_h == target_h);
     CHECK(plan.filter == filter);
     CHECK(plan.system_scale == system_scale);
+
+    /* The plan carries the inputs it was computed from, and a generation of 0
+     * until the mode layer publishes it (compute never publishes). */
+    CHECK(plan.guest_w == src_w && plan.guest_h == src_h);
+    CHECK(plan.surface_w == surface_w && plan.surface_h == surface_h);
+    CHECK(plan.half_grid == (half_grid ? 1 : 0));
+    CHECK(plan.generation == 0);
+    CHECK(plan.direct == wc3_display_plan_direct(&plan, 0));
+    if (plan.target_w && plan.target_h)
+        CHECK(wc3_display_plan_direct(&plan, 1) == 0);
 
     if (!src_w || !src_h || !surface_w || !surface_h) {
         /* Degenerate input: an empty plan, never a division by zero. */
@@ -102,6 +123,42 @@ static void check_policy(uint32_t guest_w, uint32_t guest_h,
         /* A needed pass must do one of its two jobs. */
         CHECK(plan.filter == PRESENT_SCALE_FILTER_NEAREST ||
               plan.system_scale == 1);
+    }
+}
+
+static void check_direct(uint32_t guest_w, uint32_t guest_h,
+                         uint32_t surface_w, uint32_t surface_h, int half_grid,
+                         int force_pass)
+{
+    const int needed =
+        wc3_present_pass_needed(guest_w, guest_h, surface_w, surface_h);
+    const PresentScalePlan plan =
+        present_scale_plan(guest_w, guest_h, surface_w, surface_h, half_grid);
+    const int direct = wc3_present_target_use_direct(
+        guest_w, guest_h, surface_w, surface_h, half_grid, force_pass);
+
+    /* The direct window is the answer exactly when the pass is needed and its
+     * plan does not filter: a 1:1 copy the compositor can do for free.  The
+     * half flag alone is not the decision - an odd surface or a mode below
+     * half keeps the flag but lands on the copy branch. */
+    CHECK(direct ==
+          (needed && !force_pass &&
+           plan.filter != PRESENT_SCALE_FILTER_NEAREST));
+}
+
+static void check_aa_ratio(uint32_t src_w, uint32_t src_h, uint32_t dst_w,
+                           uint32_t dst_h, int want, uint32_t want_x,
+                           uint32_t want_y)
+{
+    uint32_t x = 0, y = 0;
+    const int got = wc3_aa_scale_ratio(src_w, src_h, dst_w, dst_h, &x, &y);
+
+    CHECK(got == want);
+    if (got && want) {
+        CHECK(x == want_x && y == want_y);
+    } else if (!got) {
+        /* A refusal must not leave partial results behind for the caller. */
+        CHECK(x == 0 && y == 0);
     }
 }
 
@@ -181,6 +238,49 @@ int main(void)
     check_policy(1200, 540, 0, 1080, 1, 0);
     check_policy(0, 0, 0, 0, 0, 0);
 
+    /* Direct-present decision: the pass runs only for the exact-half grid.
+     * Everything else that needs work is handed to the compositor as a
+     * guest-sized window, which is the same 1:1 copy without the reader, the
+     * second swap chain and the extra present. */
+    check_direct(2400, 1080, 2400, 1080, 0, 0);   /* bypass, not direct */
+    check_direct(2400, 1080, 2400, 1080, 1, 0);
+    check_direct(1200, 540, 2400, 1080, 1, 0);    /* exact half: pass */
+    check_direct(1200, 540, 2400, 1080, 0, 0);    /* direct */
+    check_direct(1200, 540, 2401, 1081, 1, 0);    /* odd surface: direct */
+    check_direct(1200, 540, 2400, 1081, 1, 0);
+    check_direct(800, 360, 2400, 1080, 1, 0);     /* below half: direct */
+    check_direct(1600, 720, 2400, 1080, 1, 0);
+    check_direct(2560, 1440, 2400, 1080, 1, 0);
+    check_direct(540, 1200, 1080, 2400, 1, 0);
+    check_direct(540, 1200, 1080, 2400, 0, 0);
+    /* The debug force keeps the 1:1 copy path reachable for A/B.  It must win
+     * over an exact half as well, otherwise the A/B lever cannot reproduce the
+     * old behaviour in the one case that actually uses the pass. */
+    check_direct(1200, 540, 2400, 1080, 1, 1);
+    check_direct(1200, 540, 2400, 1080, 0, 1);
+    check_direct(2400, 1080, 2400, 1080, 0, 1);
+    check_direct(0, 540, 2400, 1080, 0, 0);
+    check_direct(0, 0, 0, 0, 0, 0);
+
+    /* Fused AA ratio (K-5).  The filter may write the screen image directly
+     * only when the target is a whole-number multiple of the guest frame: the
+     * fragment-to-texel mapping has to be exact, because at 1:1 it must
+     * reproduce the plain copy and at 2:1 the nearest blit.  A fractional or
+     * out-of-range relation keeps the two-step path. */
+    check_aa_ratio(1200, 540, 2400, 1080, 1, 2, 2);   /* exact half canvas */
+    check_aa_ratio(1600, 720, 1600, 720, 1, 1, 1);    /* plain 1:1 copy */
+    check_aa_ratio(2400, 1080, 2400, 1080, 1, 1, 1);
+    check_aa_ratio(800, 360, 2400, 1080, 1, 3, 3);    /* integer, unused today */
+    check_aa_ratio(1600, 720, 2400, 1080, 0, 0, 0);   /* 1.5x: fractional */
+    check_aa_ratio(2000, 900, 2400, 1080, 0, 0, 0);   /* 1.2x: fractional */
+    check_aa_ratio(1200, 541, 2400, 1080, 0, 0, 0);   /* mixed ratios */
+    check_aa_ratio(100, 100, 900, 900, 0, 0, 0);      /* ratio above bound */
+    check_aa_ratio(0, 540, 2400, 1080, 0, 0, 0);
+    check_aa_ratio(1200, 0, 2400, 1080, 0, 0, 0);
+    check_aa_ratio(1200, 540, 0, 1080, 0, 0, 0);
+    check_aa_ratio(1200, 540, 2400, 0, 0, 0, 0);
+    check_aa_ratio(0, 0, 0, 0, 0, 0, 0);
+
     /* Degenerate inputs. */
     check_plan(0, 540, 2400, 1080, 1, 0, 0, PRESENT_SCALE_FILTER_NONE, 0);
     check_plan(1200, 0, 2400, 1080, 1, 0, 0, PRESENT_SCALE_FILTER_NONE, 0);
@@ -203,6 +303,10 @@ int main(void)
             CHECK(wc3_present_pass_needed(width, height, 2400, 1080) ==
                   !is_native);
 
+            CHECK(wc3_present_target_use_direct(width, height, 2400, 1080,
+                                                half, 0) ==
+                  (!is_native && !(half && is_half_of_surface)));
+
             if (half && is_half_of_surface) {
                 CHECK(plan.filter == PRESENT_SCALE_FILTER_NEAREST);
                 CHECK(plan.target_w == 2400 && plan.target_h == 1080);
@@ -213,6 +317,14 @@ int main(void)
                 CHECK(plan.system_scale ==
                       ((width != 2400u || height != 1080u) ? 1 : 0));
             }
+
+            /* Whatever the plan chose, the fused AA predicate must agree with
+             * its target/canvas and never refuse a shape the plan produces. */
+            uint32_t rx = 0, ry = 0;
+            CHECK(wc3_aa_scale_ratio(width, height, plan.target_w,
+                                     plan.target_h, &rx, &ry) == 1);
+            CHECK(rx == ((half && is_half_of_surface) ? 2u : 1u));
+            CHECK(ry == ((half && is_half_of_surface) ? 2u : 1u));
         }
     }
 

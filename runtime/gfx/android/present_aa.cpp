@@ -13,6 +13,7 @@
  */
 #include "present_aa.h"
 
+#include "aa_scale.h"
 #include "aa_shaders.h"
 #include "present_target.h"
 #include "wc3_debug.h"
@@ -24,7 +25,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -86,46 +86,21 @@ struct Fns {
     PFN_vkCmdEndRenderPass cmdEndRp = nullptr;
     PFN_vkCmdBindPipeline cmdBindPipeline = nullptr;
     PFN_vkCmdBindDescriptorSets cmdBindDescSets = nullptr;
-    PFN_vkCmdBindDescriptorSets2KHR cmdBindDescSets2 = nullptr;
+    PFN_vkCmdPushConstants cmdPushConstants = nullptr;
+    PFN_vkCmdSetViewport cmdSetViewport = nullptr;
+    PFN_vkCmdSetScissor cmdSetScissor = nullptr;
     PFN_vkCmdDraw cmdDraw = nullptr;
 
-    PFN_vkBeginCommandBuffer beginCommandBuffer = nullptr;
     PFN_vkDeviceWaitIdle deviceWaitIdle = nullptr;
 };
 
 Fns g_fn;
 
-/* ---------------------------------------------------------- discovery ---- */
+uint32_t g_memoryTypes[32] = {};
+PFN_vkGetPhysicalDeviceMemoryProperties g_getMemProps = nullptr;
+VkPhysicalDevice g_physical = VK_NULL_HANDLE;
 
-struct ViewInfo {
-    VkImage image = VK_NULL_HANDLE;
-    VkFormat format = VK_FORMAT_UNDEFINED;
-    VkImageAspectFlags aspects = 0;
-};
-
-struct ImageInfo {
-    VkExtent3D extent = { 0, 0, 1 };
-    VkFormat format = VK_FORMAT_UNDEFINED;
-    VkImageUsageFlags usage = 0;
-    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
-    bool swapchain = false;
-};
-
-struct FbInfo {
-    VkImageView color = VK_NULL_HANDLE;
-    VkImageView depth = VK_NULL_HANDLE;
-};
-
-struct RpInfo {
-    VkImageLayout colorFinal = VK_IMAGE_LAYOUT_UNDEFINED;
-};
-
-std::mutex g_mapMutex;
-std::unordered_map<VkImageView, ViewInfo> g_views;
-std::unordered_map<VkFramebuffer, FbInfo> g_fbs;
-std::unordered_map<VkRenderPass, RpInfo> g_rpInfo;
-std::unordered_map<VkImage, ImageInfo> g_imageInfo;
-
+/* AA is a present-time filter only.  One mode, one switch. */
 enum Mode { AA_OFF = 0, AA_FXAA = 1, AA_SMAA = 2 };
 Mode g_mode = AA_OFF;
 Mode g_modeRequested = AA_OFF;
@@ -133,86 +108,35 @@ bool g_modeLoaded = false;
 std::atomic<bool> g_aaWanted{false};
 bool g_aaFailed = false;
 
-/* In-frame AA is retired.  The present pass owns the one frame boundary and
- * calls wc3_aa_apply_present(); tracking render scopes and descriptor binds
- * here would only add per-call overhead for work that is no longer done. */
-constexpr bool kTrackScopes = false;
-
-uint32_t g_memoryTypes[32] = {};
-PFN_vkGetPhysicalDeviceMemoryProperties g_getMemProps = nullptr;
-VkPhysicalDevice g_physical = VK_NULL_HANDLE;
-
-/* -------------------------------------------------------------- scope ---- */
-
-enum class ScopeKind { None, RenderPass, Dynamic };
-
-/* Last binding DXVK recorded for descriptor set 0, and how to hand it back.
- * The AA chain binds its own descriptor set at index 0, so index 0 has to be
- * returned to DXVK exactly as it was.  DXVK caches the binding per index and
- * does not re-emit one it believes is unchanged, so an unrestored index 0 is
- * not cosmetic: the next draws would sample the AA chain's images instead of
- * their own textures.
- *
- * Only index 0 is restored.  A multi-set bind call is not replayed as a whole:
- * DXVK may bind set 1 later, and replaying the old call would undo that newer
- * binding.  Instead the dynamic-offset count belonging to set 0 is taken from
- * its descriptor set layout, so set 0 can be rebound alone with exactly the
- * offsets it had. */
-struct BoundDesc {
-    bool valid = false;
-    VkPipelineLayout layout = VK_NULL_HANDLE;
-    VkDescriptorSet set = VK_NULL_HANDLE;
-    uint32_t dynCount = 0;
-    uint32_t offsets[16] = {};
-
-    bool restorable() const { return valid && set != VK_NULL_HANDLE; }
+/* Per-image view and framebuffer for writing the AA result straight into the
+ * presented image.  Owned by this module, keyed by the swap-chain image
+ * handle; flushed when the chain is destroyed, because the next chain can
+ * recycle those handles.  g_inplaceAllowed says whether the current chain was
+ * created with COLOR_ATTACHMENT at all. */
+struct InplaceTarget {
+    /* Format the cached view was created with.  A swap-chain image handle can
+     * be recycled by a chain with another format; the view must not outlive
+     * that. */
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImageView view = VK_NULL_HANDLE;
+    /* One framebuffer per render pass that ever used this image.  The screen
+     * path rotates over several command-buffer slots and every slot owns its
+     * own scratch set, so the render pass of a given image changes; replacing
+     * the entry instead of adding one would destroy a framebuffer that an
+     * earlier slot may still be executing.  Bounded by images x slots. */
+    std::unordered_map<VkRenderPass, VkFramebuffer> fbs;
 };
-
-struct CmdState {
-    ScopeKind kind = ScopeKind::None;
-
-    /* The finished image AA reads and writes. */
-    VkImage color = VK_NULL_HANDLE;
-    VkFormat colorFormat = VK_FORMAT_UNDEFINED;
-    VkImageUsageFlags colorUsage = 0;
-    VkImageLayout colorLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    VkImageLayout colorFinal = VK_IMAGE_LAYOUT_UNDEFINED;
-    uint32_t colorW = 0, colorH = 0;
-    uint32_t colorCount = 0;
-
-    bool hasDepth = false;
-    bool mainTarget = false;
-
-    VkRenderPass rp = VK_NULL_HANDLE;
-    VkFramebuffer fb = VK_NULL_HANDLE;
-};
-
-std::unordered_map<VkCommandBuffer, CmdState> g_cmdStates;
-
-/* Live DXVK bindings of a command buffer, restored after the AA draws. */
-struct CmdBinds {
-    VkPipeline pipe = VK_NULL_HANDLE;
-    BoundDesc desc;
-};
-std::unordered_map<VkCommandBuffer, CmdBinds> g_binds;
-
-/* Descriptor-set layout -> number of dynamic descriptors it declares.  Needed
- * to split the dynamic-offset array of a multi-set bind and recover the
- * offsets of set 0 alone. */
-std::unordered_map<VkDescriptorSetLayout, uint32_t> g_descDyn;
-
-/* Pipeline layout -> its set layouts, so set 0's descriptor set layout can be
- * found from the layout DXVK passes to vkCmdBindDescriptorSets. */
-struct PlInfo {
-    uint32_t count = 0;
-    VkDescriptorSetLayout sets[8] = {};
-};
-std::unordered_map<VkPipelineLayout, PlInfo> g_plInfo;
-
-/* Images of the guest swap chain, as returned by vkGetSwapchainImagesKHR.
- * They are registered by the present pass; a depth-bearing swap-chain scope is
- * not filtered because the internal back buffer is the frame target. */
-std::vector<VkImage> g_scImages;
+std::unordered_map<VkImage, InplaceTarget> g_inplace;
+bool g_inplaceAllowed = false;
+/* Screen swap-chain images that receive the fused filter output (K-5).  Same
+ * shape as g_inplace but a separate cache: it is flushed when the pass
+ * destroys its own screen chain, not when the guest chain changes, and the
+ * extent of these images is the surface target, not the guest mode. */
+std::unordered_map<VkImage, InplaceTarget> g_scaledDst;
+/* Whether the current chain was created with SAMPLED as well.  Then the
+ * filter can read the finished frame where it lies and the full-frame copy
+ * into g_res.srcColor disappears for as long as the chain lives. */
+bool g_sampleable = false;
 
 /* ---------------------------------------------------------------- state --- */
 
@@ -220,60 +144,9 @@ VkDevice g_device = VK_NULL_HANDLE;
 PFN_vkGetDeviceProcAddr g_gdpa = nullptr;
 VkFormat g_colorFormat = VK_FORMAT_UNDEFINED;
 uint32_t g_width = 0, g_height = 0;
-/* Fallback reference extent: DXVK's swap-chain extent, learned when the swap
- * chain is created.  frame_extent() prefers the guest mode. */
+/* Reference extent DXVK's swap chain was created at.  It is a fallback only;
+ * the filter always runs at the size it is handed (the guest image's). */
 uint32_t g_targetW = 0, g_targetH = 0;
-
-#if WC3_DEBUG && WC3_DEBUG_GRAPHICS
-struct AaStatus {
-    uint32_t frames = 0;
-    uint32_t mainScopes = 0;
-    uint32_t passes = 0;
-    uint32_t notMain = 0;
-    uint32_t noUsage = 0;
-    uint32_t noSet = 0;
-};
-AaStatus g_status;
-#define AA_COUNT(field) (++g_status.field)
-#else
-#define AA_COUNT(field) ((void)0)
-#endif
-
-bool frame_extent(uint32_t *w, uint32_t *h)
-{
-    uint32_t mw = 0, mh = 0;
-    if (wc3_present_target_mode_extent(&mw, &mh) && mw && mh) {
-        *w = mw;
-        *h = mh;
-        return true;
-    }
-    if (g_targetW && g_targetH) {
-        *w = g_targetW;
-        *h = g_targetH;
-        return true;
-    }
-    return false;
-}
-
-/* The frame's own colour target: an extent the frame itself is known to use.
- * Offscreen passes (portraits, shadows, tooltips) are created at their own
- * sizes and are not the image the fullscreen pass should filter.
- *
- * Two witnesses, because either one of them can lag:
- *  - the guest mode the mode layer publishes.  Off the grid DXVK's swap chain
- *    is the window size while the guest back buffer stays at the guest mode.
- *  - DXVK's own swap-chain extent.  A guest mode change inside the game
- *    re-creates the swap chain at the new size immediately, while the mode
- *    layer can keep the previous mode until its presentation shape restarts.
- * The main target is a depth-bearing image at either extent, outside the swap
- * chain.  This selects the finished frame, not a 3D/2D boundary. */
-bool is_frame_extent(uint32_t w, uint32_t h)
-{
-    uint32_t fw = 0, fh = 0;
-    if (frame_extent(&fw, &fh) && w == fw && h == fh) return true;
-    if (g_targetW && g_targetH && w == g_targetW && h == g_targetH) return true;
-    return false;
-}
 
 struct Img {
     VkImage image = VK_NULL_HANDLE;
@@ -291,6 +164,14 @@ struct Pass {
      * be cleared first; LOAD_OP_DONT_CARE would leave undefined texels that
      * the weights pass then reads as edges everywhere. */
     bool clear = false;
+    /* False when the pipeline layout is shared with another pass.  The
+     * in-place variant mirrors an existing pass and reuses its layout and
+     * descriptor set, so destroying it must not take those with it. */
+    bool ownsPl = true;
+    /* True for the scaled mirrors: they render at the screen target extent,
+     * which is not known when the pipeline is built, so viewport and scissor
+     * are dynamic there and set per draw. */
+    bool dynamicViewport = false;
 };
 
 struct Res {
@@ -313,6 +194,22 @@ struct Res {
     VkShaderModule vs = VK_NULL_HANDLE;
     VkShaderModule fs[4] = {};
     Pass fxaa, edgesPass, weightsPass, blendPass;
+    /* Which view descriptor set 0 of this set currently samples.  The sampled
+     * path points it at a guest swap-chain image, the copy path at srcColor; a
+     * chain that loses SAMPLED, or is destroyed, must not leave the set bound to
+     * a view that no longer exists. */
+    VkImageView srcBoundView = VK_NULL_HANDLE;
+    /* Same shader, descriptor set and pipeline layout as fxaa/blendPass, but a
+     * render pass whose initial layout is COLOR_ATTACHMENT_OPTIMAL.  The result
+     * of the last pass is then written straight into the image that is about to
+     * be presented, and the full-frame copy back disappears.  The per-image
+     * framebuffers live in g_inplace because they are not ours to keep. */
+    Pass fxaaInPlace, blendInPlace;
+    /* Mirrors of the last pass that render into the screen image at the
+     * scaled target extent instead of g_res.color at the guest extent.  The
+     * filter output and the scale blit are then one pass (K-5).  Framebuffers
+     * are per screen image and live in g_scaledDst. */
+    Pass fxaaScaled, blendScaled;
 } g_res;
 
 /* One AA resource set per in-flight command buffer, keyed by the caller.
@@ -335,8 +232,14 @@ struct Res {
  * The direct WSI path has one fenced command buffer and uses its own key.  A
  * key is non-zero and stable for the lifetime of a command buffer.  A set that
  * cannot find a slot is not silently evicted: AA is skipped for that frame
- * instead of leaking a whole set. */
-constexpr unsigned kScratchMax = 8;
+ * instead of leaking a whole set.
+ *
+ * Four keys can exist: the three screen slots (1..3) and the direct slot
+ * (kFrames + 1).  The bound is that count, not a guess: every extra slot would
+ * be an image pair (and, for SMAA, an edge and a blend image) that can never be
+ * built.  Raising kFrames in the present pass therefore has to raise this
+ * constant with it. */
+constexpr unsigned kScratchMax = 4;
 
 struct Scratch {
     uint64_t key = 0;
@@ -400,7 +303,7 @@ void destroy_pass(Pass &p)
 {
     if (p.pipe != VK_NULL_HANDLE && g_fn.destroyPipeline)
         g_fn.destroyPipeline(g_device, p.pipe, nullptr);
-    if (p.pl != VK_NULL_HANDLE && g_fn.destroyPipelineLayout)
+    if (p.pl != VK_NULL_HANDLE && p.ownsPl && g_fn.destroyPipelineLayout)
         g_fn.destroyPipelineLayout(g_device, p.pl, nullptr);
     if (p.fb != VK_NULL_HANDLE && g_fn.destroyFramebuffer)
         g_fn.destroyFramebuffer(g_device, p.fb, nullptr);
@@ -416,6 +319,10 @@ void res_destroy(Res &r)
         destroy_pass(r.edgesPass);
         destroy_pass(r.weightsPass);
         destroy_pass(r.blendPass);
+        destroy_pass(r.fxaaInPlace);
+        destroy_pass(r.blendInPlace);
+        destroy_pass(r.fxaaScaled);
+        destroy_pass(r.blendScaled);
 
         /* The pool owns all four descriptor sets, including Pass::set. */
         if (r.pool != VK_NULL_HANDLE && g_fn.destroyDescPool)
@@ -453,12 +360,22 @@ void retire_res(Res &r)
     r = Res{};
 }
 
+void aa_release_inplace();
+void aa_release_scaled();
+
 void flush_retired()
 {
     if (!g_device || !g_fn.deviceWaitIdle) return;
     g_fn.deviceWaitIdle(g_device);
+    /* Cached in-place framebuffers name a render pass of the set they were
+     * built from; dropping them here keeps a retired render pass from being
+     * destroyed while a framebuffer still refers to it. */
+    aa_release_inplace();
     for (Res &r : g_retired) res_destroy(r);
     g_retired.clear();
+    /* Same for the fused-output cache: its framebuffers are keyed by the
+     * render passes just destroyed. */
+    aa_release_scaled();
 }
 
 
@@ -483,12 +400,6 @@ bool is_depth_format(VkFormat f)
            f == VK_FORMAT_D32_SFLOAT || f == VK_FORMAT_D24_UNORM_S8_UINT ||
            f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D16_UNORM_S8_UINT ||
            f == VK_FORMAT_S8_UINT;
-}
-
-bool is_dynamic_desc(VkDescriptorType t)
-{
-    return t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
-           t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
 }
 
 void aa_load_mode()
@@ -688,54 +599,34 @@ bool make_aa_layouts()
            make_layout_ex(blend, 3, &g_res.dsl[3]);
 }
 
-bool make_pass(VkFormat format, VkImageLayout initial, VkImageLayout final,
-               VkImageView view, VkDescriptorSetLayout dsl,
-               VkShaderModule fs, bool clear, Pass *out)
+/* Pipeline of one fullscreen AA pass.  out->rp must already exist; out->pl is
+ * created from dsl unless the caller supplied a shared layout, in which case it
+ * is reused and this pass does not own it. */
+bool make_pipeline(Pass *out, VkDescriptorSetLayout dsl, VkShaderModule fs)
 {
-    VkAttachmentDescription att{};
-    att.format = format;
-    att.samples = VK_SAMPLE_COUNT_1_BIT;
-    att.loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR
-                       : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    att.initialLayout = initial;
-    att.finalLayout = final;
-    out->clear = clear;
-    VkAttachmentReference ref{};
-    ref.attachment = 0;
-    ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    VkSubpassDescription sub{};
-    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    sub.colorAttachmentCount = 1;
-    sub.pColorAttachments = &ref;
-    VkRenderPassCreateInfo rpi{};
-    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-    rpi.attachmentCount = 1;
-    rpi.pAttachments = &att;
-    rpi.subpassCount = 1;
-    rpi.pSubpasses = &sub;
-    if (g_fn.createRenderPass(g_device, &rpi, nullptr, &out->rp) != VK_SUCCESS)
-        return false;
-
-    VkFramebufferCreateInfo fbi{};
-    fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-    fbi.renderPass = out->rp;
-    fbi.attachmentCount = 1;
-    fbi.pAttachments = &view;
-    fbi.width = g_width;
-    fbi.height = g_height;
-    fbi.layers = 1;
-    if (g_fn.createFramebuffer(g_device, &fbi, nullptr, &out->fb) != VK_SUCCESS)
-        return false;
-
-    VkPipelineLayoutCreateInfo pli{};
-    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    pli.setLayoutCount = 1;
-    pli.pSetLayouts = &dsl;
-    if (g_fn.createPipelineLayout(g_device, &pli, nullptr, &out->pl) != VK_SUCCESS)
-        return false;
+    if (out->pl == VK_NULL_HANDLE) {
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        pli.setLayoutCount = 1;
+        pli.pSetLayouts = &dsl;
+        /* Vertex -> fragment scale, in destination texels per source texel.
+         * The last pass of a fused chain (K-5) writes at the screen target
+         * extent while sampling the guest image at 1:1 texel size; pushing
+         * (1,1) on the ordinary path reproduces the old uv exactly.  The
+         * edges and weights passes share this layout but do not read it. */
+        VkPushConstantRange pcr{};
+        pcr.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        pcr.offset = 0;
+        pcr.size = sizeof(float) * 2;
+        pli.pushConstantRangeCount = 1;
+        pli.pPushConstantRanges = &pcr;
+        if (g_fn.createPipelineLayout(g_device, &pli, nullptr, &out->pl) !=
+            VK_SUCCESS)
+            return false;
+        out->ownsPl = true;
+    } else {
+        out->ownsPl = false;
+    }
 
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -780,6 +671,13 @@ bool make_pass(VkFormat format, VkImageLayout initial, VkImageLayout final,
     VkPipelineDepthStencilStateCreateInfo ds{};
     ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
 
+    VkDynamicState dynState[2] = {VK_DYNAMIC_STATE_VIEWPORT,
+                                  VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dyn{};
+    dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dyn.dynamicStateCount = 2;
+    dyn.pDynamicStates = dynState;
+
     VkGraphicsPipelineCreateInfo pci{};
     pci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     pci.stageCount = 2;
@@ -791,10 +689,165 @@ bool make_pass(VkFormat format, VkImageLayout initial, VkImageLayout final,
     pci.pMultisampleState = &ms;
     pci.pDepthStencilState = &ds;
     pci.pColorBlendState = &cb;
+    pci.pDynamicState = out->dynamicViewport ? &dyn : nullptr;
     pci.layout = out->pl;
     pci.renderPass = out->rp;
     return g_fn.createPipelines(g_device, VK_NULL_HANDLE, 1, &pci, nullptr,
                                 &out->pipe) == VK_SUCCESS;
+}
+
+bool make_pass(VkFormat format, VkImageLayout initial, VkImageLayout final,
+               VkImageView view, VkDescriptorSetLayout dsl,
+               VkShaderModule fs, bool clear, Pass *out)
+{
+    VkAttachmentDescription att{};
+    att.format = format;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                       : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = initial;
+    att.finalLayout = final;
+    out->clear = clear;
+    VkAttachmentReference ref{};
+    ref.attachment = 0;
+    ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &ref;
+    VkRenderPassCreateInfo rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpi.attachmentCount = 1;
+    rpi.pAttachments = &att;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &sub;
+    if (g_fn.createRenderPass(g_device, &rpi, nullptr, &out->rp) != VK_SUCCESS)
+        return false;
+
+    VkFramebufferCreateInfo fbi{};
+    fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fbi.renderPass = out->rp;
+    fbi.attachmentCount = 1;
+    fbi.pAttachments = &view;
+    fbi.width = g_width;
+    fbi.height = g_height;
+    fbi.layers = 1;
+    if (g_fn.createFramebuffer(g_device, &fbi, nullptr, &out->fb) != VK_SUCCESS)
+        return false;
+
+    return make_pipeline(out, dsl, fs);
+}
+
+/* Mirror of `src` that renders into the image about to be presented.  Only the
+ * initial layout differs: the caller has transitioned that image to
+ * COLOR_ATTACHMENT_OPTIMAL, and the pass leaves it in TRANSFER_SRC_OPTIMAL,
+ * which is the layout the present code expects after AA.  Render pass, shader,
+ * descriptor set and pipeline layout are the ones of the pass it mirrors, so no
+ * descriptor is rewritten per frame. */
+bool make_inplace_pass(const Pass &src, VkShaderModule fs, Pass *out)
+{
+    VkAttachmentDescription att{};
+    att.format = g_colorFormat;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+
+    VkAttachmentReference ref{};
+    ref.attachment = 0;
+    ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &ref;
+    VkRenderPassCreateInfo rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpi.attachmentCount = 1;
+    rpi.pAttachments = &att;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &sub;
+    if (g_fn.createRenderPass(g_device, &rpi, nullptr, &out->rp) != VK_SUCCESS)
+        return false;
+
+    out->set = src.set;
+    out->pl = src.pl;
+    out->clear = false;
+    out->fb = VK_NULL_HANDLE; /* created per guest image */
+    if (!make_pipeline(out, VK_NULL_HANDLE, fs)) {
+        /* The render pass is ours; the layout, set and shader are not. */
+        if (g_fn.destroyRenderPass)
+            g_fn.destroyRenderPass(g_device, out->rp, nullptr);
+        out->rp = VK_NULL_HANDLE;
+        out->pl = VK_NULL_HANDLE;
+        out->set = VK_NULL_HANDLE;
+        return false;
+    }
+    return true;
+}
+
+/* Mirror of `src` that renders the filter straight into the *screen* image at
+ * the scaled target extent (K-5).  The image about to be presented is already
+ * created with COLOR_ATTACHMENT, so no usage negotiation is needed; the pass
+ * leaves it in PRESENT_SRC_KHR, the layout vkQueuePresentKHR requires.
+ *
+ * The pipeline is the one of the pass it mirrors (same shader, layout and
+ * descriptor set), but with a dynamic viewport: the target extent is a
+ * property of the frame, not of the prepared guest extent.  Its framebuffer is
+ * per screen image and lives in g_scaledDst. */
+bool make_scaled_pass(const Pass &src, VkShaderModule fs, Pass *out)
+{
+    /* The fused pass needs a dynamic viewport and the scale push constant;
+     * without them it cannot render at the target extent or map source
+     * texels.  Refusing keeps the caller on the two-step path. */
+    if (!g_fn.cmdPushConstants || !g_fn.cmdSetViewport || !g_fn.cmdSetScissor)
+        return false;
+
+    VkAttachmentDescription att{};
+    att.format = g_colorFormat;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    /* The whole image is written by this pass; the acquired buffer may hold a
+     * previous frame that nothing needs. */
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    att.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+
+    VkAttachmentReference ref{};
+    ref.attachment = 0;
+    ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &ref;
+    VkRenderPassCreateInfo rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpi.attachmentCount = 1;
+    rpi.pAttachments = &att;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &sub;
+    if (g_fn.createRenderPass(g_device, &rpi, nullptr, &out->rp) != VK_SUCCESS)
+        return false;
+
+    out->set = src.set;
+    out->pl = src.pl;
+    out->clear = false;
+    out->fb = VK_NULL_HANDLE;
+    out->dynamicViewport = true;
+    if (!make_pipeline(out, VK_NULL_HANDLE, fs)) {
+        if (g_fn.destroyRenderPass)
+            g_fn.destroyRenderPass(g_device, out->rp, nullptr);
+        *out = Pass{};
+        return false;
+    }
+    return true;
 }
 
 void write_image(VkDescriptorSet set, uint32_t binding, VkSampler sampler,
@@ -894,23 +947,214 @@ void aa_lut_init(VkCommandBuffer cmd)
     g_res.searchInit = true;
 }
 
-/* Run FXAA or SMAA from srcColor into g_res.color, leaving the result in
- * TRANSFER_SRC_OPTIMAL and visible to a transfer read. */
-void aa_run_chain(VkCommandBuffer cmd)
+/* Drop the per-image views and framebuffers of the in-place path.  Called when
+ * the swap chain goes away (its images may be recycled by the next chain) and
+ * when the scratch sets are rebuilt, because their render passes die with
+ * them. */
+void aa_release_inplace()
+{
+    /* Frames and views before the images they refer to, and before the render
+     * passes that own the framebuffers.  The swap-chain destroy calls this
+     * from exactly the point where DXVK destroys its own swap-chain views, so
+     * the ordering matches the presenter's teardown. */
+    if (g_device != VK_NULL_HANDLE) {
+        for (auto &e : g_inplace) {
+            for (auto &fb : e.second.fbs) {
+                if (fb.second != VK_NULL_HANDLE && g_fn.destroyFramebuffer)
+                    g_fn.destroyFramebuffer(g_device, fb.second, nullptr);
+            }
+            if (e.second.view != VK_NULL_HANDLE && g_fn.destroyImageView)
+                g_fn.destroyImageView(g_device, e.second.view, nullptr);
+        }
+    }
+    g_inplace.clear();
+    /* Every sampled binding now names a dropped view.  Forget it so the next
+     * frame rewrites set 0 before anything is drawn. */
+    g_res.srcBoundView = VK_NULL_HANDLE;
+    for (Scratch &s : g_scratch) s.res.srcBoundView = VK_NULL_HANDLE;
+}
+
+/* Drop the fused-output cache.  Called when the screen swap chain (whose
+ * images it names) or the device is going away, and after a retired AA set
+ * has been destroyed: its render passes are the keys of the per-image
+ * framebuffers, so a recycled VkRenderPass handle must not find an old entry.
+ * All callers hold the device idle. */
+void aa_release_scaled()
+{
+    if (g_device != VK_NULL_HANDLE) {
+        for (auto &e : g_scaledDst) {
+            for (auto &fb : e.second.fbs) {
+                if (fb.second != VK_NULL_HANDLE && g_fn.destroyFramebuffer)
+                    g_fn.destroyFramebuffer(g_device, fb.second, nullptr);
+            }
+            if (e.second.view != VK_NULL_HANDLE && g_fn.destroyImageView)
+                g_fn.destroyImageView(g_device, e.second.view, nullptr);
+        }
+    }
+    g_scaledDst.clear();
+}
+
+/* A colour view of a guest swap-chain image, created once per image handle and
+ * released with the chain.  The in-place path uses it as a framebuffer
+ * attachment, the sampled path binds it as a texture; both need the same view,
+ * so it is cached in g_inplace regardless of which path is active. */
+VkImageView aa_view_for(VkImage image, VkFormat format)
+{
+    if (!image || format == VK_FORMAT_UNDEFINED || !g_fn.createImageView)
+        return VK_NULL_HANDLE;
+    auto it = g_inplace.find(image);
+    if (it != g_inplace.end()) {
+        if (it->second.format == format) return it->second.view;
+        /* The handle was recycled by a chain with another format. */
+        if (it->second.view != VK_NULL_HANDLE && g_fn.destroyImageView)
+            g_fn.destroyImageView(g_device, it->second.view, nullptr);
+        g_inplace.erase(it);
+    }
+    InplaceTarget t;
+    VkImageViewCreateInfo vi{};
+    vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vi.image = image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = format;
+    vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    vi.subresourceRange.levelCount = 1;
+    vi.subresourceRange.layerCount = 1;
+    if (g_fn.createImageView(g_device, &vi, nullptr, &t.view) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    t.format = format;
+    g_inplace.emplace(image, t);
+    return t.view;
+}
+
+/* Framebuffer that lets the last AA pass write straight into `image`, or
+ * VK_NULL_HANDLE when that image cannot take it: the swap chain was not created
+ * with COLOR_ATTACHMENT, the extent/format differs from what the chain was
+ * prepared for, or the matching in-place render pass is missing. */
+VkFramebuffer aa_inplace_target(VkImage image, uint32_t w, uint32_t h,
+                                VkFormat format)
+{
+    if (!g_inplaceAllowed || !image || w != g_width || h != g_height ||
+        format != g_colorFormat)
+        return VK_NULL_HANDLE;
+
+    const bool fxaa = g_mode == AA_FXAA;
+    const Pass *mirror = fxaa ? &g_res.fxaaInPlace : &g_res.blendInPlace;
+    if (mirror->rp == VK_NULL_HANDLE || mirror->pipe == VK_NULL_HANDLE)
+        return VK_NULL_HANDLE;
+
+    if (aa_view_for(image, g_colorFormat) == VK_NULL_HANDLE)
+        return VK_NULL_HANDLE;
+    auto it = g_inplace.find(image);
+
+    VkFramebuffer &fb = it->second.fbs[mirror->rp];
+    if (fb == VK_NULL_HANDLE) {
+        VkFramebufferCreateInfo fbi{};
+        fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fbi.renderPass = mirror->rp;
+        fbi.attachmentCount = 1;
+        fbi.pAttachments = &it->second.view;
+        fbi.width = w;
+        fbi.height = h;
+        fbi.layers = 1;
+        if (g_fn.createFramebuffer(g_device, &fbi, nullptr, &fb) != VK_SUCCESS) {
+            it->second.fbs.erase(mirror->rp);
+            return VK_NULL_HANDLE;
+        }
+    }
+    return fb;
+}
+
+/* Framebuffer that lets the scaled last pass write into a screen image at
+ * (w, h).  Unlike aa_inplace_target() this is not gated on the guest chain's
+ * usage: the screen images are always created with COLOR_ATTACHMENT (the
+ * compositor needs it), and their extent is the surface target, not the guest
+ * mode.  Cached per image and render pass, flushed with the screen chain. */
+VkFramebuffer aa_scaled_target(VkImage image, uint32_t w, uint32_t h,
+                               VkFormat format, const Pass &p)
+{
+    if (!image || !w || !h || format != g_colorFormat ||
+        p.rp == VK_NULL_HANDLE || p.pipe == VK_NULL_HANDLE)
+        return VK_NULL_HANDLE;
+
+    auto it = g_scaledDst.find(image);
+    if (it == g_scaledDst.end()) {
+        InplaceTarget t;
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = format;
+        vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        vi.subresourceRange.levelCount = 1;
+        vi.subresourceRange.layerCount = 1;
+        if (g_fn.createImageView(g_device, &vi, nullptr, &t.view) != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+        t.format = format;
+        it = g_scaledDst.emplace(image, t).first;
+    } else if (it->second.format != format) {
+        /* The handle was recycled by a chain with another format. */
+        if (it->second.view != VK_NULL_HANDLE && g_fn.destroyImageView)
+            g_fn.destroyImageView(g_device, it->second.view, nullptr);
+        g_scaledDst.erase(it);
+        return aa_scaled_target(image, w, h, format, p);
+    }
+
+    VkFramebuffer &fb = it->second.fbs[p.rp];
+    if (fb == VK_NULL_HANDLE) {
+        VkFramebufferCreateInfo fbi{};
+        fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fbi.renderPass = p.rp;
+        fbi.attachmentCount = 1;
+        fbi.pAttachments = &it->second.view;
+        fbi.width = w;
+        fbi.height = h;
+        fbi.layers = 1;
+        if (g_fn.createFramebuffer(g_device, &fbi, nullptr, &fb) != VK_SUCCESS) {
+            it->second.fbs.erase(p.rp);
+            return VK_NULL_HANDLE;
+        }
+    }
+    return fb;
+}
+
+/* Run the chain.  `lastFb` is non-null when the final pass must render into the
+ * presented image instead of g_res.color; the image is then expected in
+ * COLOR_ATTACHMENT_OPTIMAL on entry.  With `lastScaled` the final pass is the
+ * fused mirror: it renders at (lastW, lastH) — the screen target extent — with
+ * a dynamic viewport and samples the guest image through `scaleX/scaleY`, and
+ * leaves the image in PRESENT_SRC_KHR (K-5).  Otherwise the final pass runs at
+ * the guest extent, leaves TRANSFER_SRC_OPTIMAL, and the caller copies or
+ * blits it to the screen. */
+void aa_run_chain(VkCommandBuffer cmd, VkFramebuffer lastFb,
+                  const Pass *lastScaled, uint32_t lastW, uint32_t lastH,
+                  float scaleX, float scaleY)
 {
     VkClearValue clearValue{};
-    auto run = [&](Pass &p) {
+    auto run = [&](const Pass &p, VkFramebuffer fb, uint32_t w, uint32_t h,
+                   float sx, float sy) {
         VkRenderPassBeginInfo bi{};
         bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         bi.renderPass = p.rp;
-        bi.framebuffer = p.fb;
-        bi.renderArea.extent = { g_width, g_height };
+        bi.framebuffer = fb;
+        bi.renderArea.extent = { w, h };
         if (p.clear) {
             bi.clearValueCount = 1;
             bi.pClearValues = &clearValue;
         }
         g_fn.cmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
         g_fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pipe);
+        if (p.dynamicViewport && g_fn.cmdSetViewport && g_fn.cmdSetScissor) {
+            VkViewport vp{0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f};
+            VkRect2D sc{};
+            sc.extent = { w, h };
+            g_fn.cmdSetViewport(cmd, 0, 1, &vp);
+            g_fn.cmdSetScissor(cmd, 0, 1, &sc);
+        }
+        if (g_fn.cmdPushConstants) {
+            const float pc[2] = { sx, sy };
+            g_fn.cmdPushConstants(cmd, p.pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                                  sizeof pc, pc);
+        }
         g_fn.cmdBindDescSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pl, 0,
                              1, &p.set, 0, nullptr);
         g_fn.cmdDraw(cmd, 3, 1, 0, 0);
@@ -929,33 +1173,109 @@ void aa_run_chain(VkCommandBuffer cmd)
                                 nullptr, 0, nullptr, 1, &b);
     };
 
+    const bool fused = lastScaled != nullptr && lastScaled->pipe != VK_NULL_HANDLE &&
+                       lastFb != VK_NULL_HANDLE;
+
     if (g_mode == AA_FXAA) {
-        run(g_res.fxaa);
+        if (fused)
+            run(*lastScaled, lastFb, lastW, lastH, scaleX, scaleY);
+        else if (lastFb != VK_NULL_HANDLE &&
+                 g_res.fxaaInPlace.pipe != VK_NULL_HANDLE)
+            run(g_res.fxaaInPlace, lastFb, g_width, g_height, 1.0f, 1.0f);
+        else
+            run(g_res.fxaa, g_res.fxaa.fb, g_width, g_height, 1.0f, 1.0f);
     } else {
-        run(g_res.edgesPass);
+        run(g_res.edgesPass, g_res.edgesPass.fb, g_width, g_height, 1.0f, 1.0f);
         read_after_write(g_res.edges.image);
-        run(g_res.weightsPass);
+        run(g_res.weightsPass, g_res.weightsPass.fb, g_width, g_height, 1.0f,
+            1.0f);
         read_after_write(g_res.blend.image);
-        run(g_res.blendPass);
+        if (fused)
+            run(*lastScaled, lastFb, lastW, lastH, scaleX, scaleY);
+        else if (lastFb != VK_NULL_HANDLE &&
+                 g_res.blendInPlace.pipe != VK_NULL_HANDLE)
+            run(g_res.blendInPlace, lastFb, g_width, g_height, 1.0f, 1.0f);
+        else
+            run(g_res.blendPass, g_res.blendPass.fb, g_width, g_height, 1.0f,
+                1.0f);
     }
 
-    VkImageMemoryBarrier b = barrier(
-        g_res.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-        VK_IMAGE_ASPECT_COLOR_BIT);
-    g_fn.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
-                            nullptr, 1, &b);
+    if (lastFb == VK_NULL_HANDLE) {
+        VkImageMemoryBarrier b = barrier(
+            g_res.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT);
+        g_fn.cmdPipelineBarrier(
+            cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    }
 }
 
-/* Copy the finished colour into srcColor, run the chain, and leave
- * g_res.color in TRANSFER_SRC_OPTIMAL for the caller's blit/copy.  The source
- * image is only read.  This is the present-pass entry point: it never writes
- * back to the guest swap-chain image. */
-void aa_run_from_source(VkCommandBuffer cmd, VkImage colorImage,
-                        VkImageLayout srcLayout, uint32_t w, uint32_t h)
+/* Point set 0 of every pass that samples the frame at `view`.  Called only when
+ * the binding really changes: the sampled and copy paths use different images,
+ * and after a chain rebuild the old sampled view is gone. */
+void bind_src_view(VkImageView view)
 {
+    if (g_res.srcBoundView == view) return;
+    write_image(g_res.fxaa.set, 0, g_res.linear, view,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (g_mode == AA_SMAA) {
+        write_image(g_res.edgesPass.set, 0, g_res.linear, view,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        write_image(g_res.blendPass.set, 0, g_res.linear, view,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    g_res.srcBoundView = view;
+}
+
+/* Copy the finished colour into srcColor and run the chain.  When the presented
+ * image can take the result - it was created with COLOR_ATTACHMENT and has the
+ * extent and format the chain was prepared for - the last pass renders into it
+ * and the full-frame copy back disappears.  Otherwise the result stays in
+ * g_res.color.  In both cases the destination image is left in
+ * TRANSFER_SRC_OPTIMAL.  Returns true when the result is already inside
+ * `colorImage`.
+ *
+ * With `sampleSource` the chain reads `colorImage` through a view instead of
+ * copying it into srcColor: one full-frame copy less, and the result always
+ * goes to g_res.color because the source cannot also be the render target of a
+ * chain that samples it.  `srcEnd` reports the layout `colorImage` is left in,
+ * which differs between the two paths. */
+bool aa_run_chain_from(VkCommandBuffer cmd, VkImage colorImage,
+                       VkImageLayout srcLayout, uint32_t w, uint32_t h,
+                       VkFormat format, bool sampleSource,
+                       VkImageLayout *srcEnd)
+{
+    if (sampleSource) {
+        VkImageView view = aa_view_for(colorImage, format);
+        if (view != VK_NULL_HANDLE) {
+            VkImageMemoryBarrier toRead = barrier(
+                colorImage, srcLayout,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+            g_fn.cmdPipelineBarrier(
+                cmd,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
+                nullptr, 1, &toRead);
+            /* The guest image takes the place of srcColor in this set.  The
+             * set belongs to a command-buffer slot whose fence the caller
+             * waited on, so rewriting the binding cannot disturb a submission
+             * that is still reading it. */
+            bind_src_view(view);
+            aa_lut_init(cmd);
+            aa_run_chain(cmd, VK_NULL_HANDLE, nullptr, 0, 0, 1.0f, 1.0f);
+            if (srcEnd) *srcEnd = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            return false;
+        }
+        /* No view means the chain was not created with SAMPLED after all.
+         * The copy path below reads the same `srcLayout` and is exact. */
+    }
+
     VkImageMemoryBarrier b = barrier(
         colorImage, srcLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -992,90 +1312,53 @@ void aa_run_from_source(VkCommandBuffer cmd, VkImage colorImage,
                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
                             nullptr, 0, nullptr, 1, &srcPost);
 
-    aa_lut_init(cmd);
-    aa_run_chain(cmd);
-}
+    VkFramebuffer lastFb = aa_inplace_target(colorImage, w, h, format);
+    if (lastFb != VK_NULL_HANDLE) {
+        /* The copy above read the image; the pass is about to write it. */
+        VkImageMemoryBarrier toAtt = barrier(
+            colorImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT);
+        g_fn.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                0, 0, nullptr, 0, nullptr, 1, &toAtt);
+    }
 
-/* Copy the finished colour into srcColor, run AA, copy the result back, and
- * leave the target in dstLayout.  Called with the target outside any rendering
- * scope. */
-void aa_process(VkCommandBuffer cmd, VkImage colorImage,
-                VkImageLayout srcLayout, VkImageLayout dstLayout,
-                VkPipelineStageFlags dstStage, VkAccessFlags dstAccess,
-                uint32_t w, uint32_t h)
-{
-    VkImageMemoryBarrier b = barrier(
-        colorImage, srcLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-        VK_IMAGE_ASPECT_COLOR_BIT);
-    g_fn.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
-                            nullptr, 1, &b);
-
-    VkImageMemoryBarrier srcPre = barrier(
-        g_res.srcColor.image, VK_IMAGE_LAYOUT_UNDEFINED,
-        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-        VK_IMAGE_ASPECT_COLOR_BIT);
-    g_fn.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
-                            nullptr, 1, &srcPre);
-
-    VkImageCopy cp{};
-    cp.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    cp.srcSubresource.layerCount = 1;
-    cp.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    cp.dstSubresource.layerCount = 1;
-    cp.extent = { w, h, 1 };
-    g_fn.cmdCopyImage(cmd, colorImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                      g_res.srcColor.image,
-                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
-
-    VkImageMemoryBarrier srcPost = barrier(
-        g_res.srcColor.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
-        VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-    g_fn.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
-                            nullptr, 0, nullptr, 1, &srcPost);
+    /* The set may still name a guest view from a frame that sampled the chain
+     * directly; put srcColor back before the chain reads it. */
+    bind_src_view(g_res.srcColor.view);
 
     aa_lut_init(cmd);
-    aa_run_chain(cmd);
+    aa_run_chain(cmd, lastFb, nullptr, 0, 0, 1.0f, 1.0f);
 
-    VkImageMemoryBarrier bDst = barrier(
-        colorImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
-        VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-    g_fn.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
-                            nullptr, 1, &bDst);
-
-    g_fn.cmdCopyImage(cmd, g_res.color.image,
-                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, colorImage,
-                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
-
-    VkImageMemoryBarrier bOut = barrier(
-        colorImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, dstLayout,
-        VK_ACCESS_TRANSFER_WRITE_BIT, dstAccess, VK_IMAGE_ASPECT_COLOR_BIT);
-    g_fn.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, dstStage, 0,
-                            0, nullptr, 0, nullptr, 1, &bOut);
+    if (lastFb != VK_NULL_HANDLE) {
+        /* The render pass leaves the image in TRANSFER_SRC_OPTIMAL; make the
+         * colour-attachment writes visible to the transfer read that follows. */
+        VkImageMemoryBarrier after = barrier(
+            colorImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT);
+        g_fn.cmdPipelineBarrier(
+            cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+            &after);
+    }
+    if (srcEnd) *srcEnd = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    return lastFb != VK_NULL_HANDLE;
 }
 
-void restore_state(VkCommandBuffer cmd, const CmdBinds &binds)
+/* Present-pass entry point: leave the filtered frame in TRANSFER_SRC_OPTIMAL,
+ * either as g_res.color (read-only source image) or inside the source image
+ * itself. */
+bool aa_run_from_source(VkCommandBuffer cmd, VkImage colorImage,
+                        VkImageLayout srcLayout, uint32_t w, uint32_t h,
+                        VkFormat format, bool sampleSource,
+                        VkImageLayout *srcEnd)
 {
-    /* Pipeline first, then the set: vkCmdBindDescriptorSets requires the
-     * pipeline layout of the currently bound pipeline to be compatible with
-     * the set being bound.  Bound the other way round, the set would be
-     * installed while the chain's last pipeline is still current, which is a
-     * validation error and is allowed to be dropped by the driver - the next
-     * DXVK draw would then run with descriptor set 0 missing and lose its
-     * textures or its transform.  DXVK tracks both per command buffer and
-     * re-emits them only when they change, so both must be restored. */
-    if (binds.pipe)
-        g_fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, binds.pipe);
-    if (binds.desc.restorable())
-        g_fn.cmdBindDescSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                             binds.desc.layout, 0, 1, &binds.desc.set,
-                             binds.desc.dynCount, binds.desc.offsets);
+    return aa_run_chain_from(cmd, colorImage, srcLayout, w, h, format,
+                             sampleSource && g_sampleable, srcEnd);
 }
 
 /* Select the AA resource set that belongs to this command-buffer slot and make
@@ -1161,580 +1444,6 @@ bool aa_activate_scratch(uint64_t key, uint32_t w, uint32_t h, VkFormat fmt)
 /* Fullscreen AA at the end of the depth-bearing main scope.  The caller has
  * already ended the scope, so there is no state to resume and no draw that can
  * land on the unfiltered side. */
-bool aa_apply_fullscreen(VkCommandBuffer cmd, const CmdState &st,
-                         const CmdBinds &binds)
-{
-    if (!g_aaWanted.load(std::memory_order_relaxed) || g_aaFailed) return false;
-    if (!st.color || st.colorFormat == VK_FORMAT_UNDEFINED ||
-        !st.colorW || !st.colorH)
-        return false;
-    if (st.kind == ScopeKind::Dynamic && st.colorCount != 1) {
-        static unsigned many = 0;
-        if (many++ < 3)
-            AA_LOG("fullscreen: %u colour attachments", st.colorCount);
-        return false;
-    }
-    /* The AA chain leaves its own pipeline and descriptor set 0 bound.  DXVK
-     * caches both per command buffer, so a binding that cannot be replayed
-     * exactly would make the next draws sample the AA textures instead of
-     * their own.  Refuse rather than corrupt the frame that follows. */
-    if (!binds.pipe || !binds.desc.restorable()) {
-        static unsigned noSet = 0;
-        if (noSet < 6u || (noSet % 600u) == 0u)
-            AA_LOG("fullscreen: bindings not restorable (pipe=%d valid=%d "
-                   "dyn=%u)",
-                   binds.pipe ? 1 : 0, binds.desc.valid ? 1 : 0,
-                   binds.desc.dynCount);
-        ++noSet;
-        AA_COUNT(noSet);
-        return false;
-    }
-    const VkImageUsageFlags need = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if ((st.colorUsage & need) != need) {
-        static unsigned noUsage = 0;
-        if (noUsage < 6u || (noUsage % 600u) == 0u)
-            AA_LOG("fullscreen: skip %ux%u, target usage 0x%x has no transfer",
-                   st.colorW, st.colorH, (unsigned)st.colorUsage);
-        ++noUsage;
-        AA_COUNT(noUsage);
-        return false;
-    }
-    const VkImageLayout layout = st.kind == ScopeKind::RenderPass
-                                     ? st.colorFinal
-                                     : st.colorLayout;
-    if (layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-        static unsigned noLayout = 0;
-        if (noLayout++ < 3)
-            AA_LOG("fullscreen: %ux%u final layout unknown", st.colorW,
-                   st.colorH);
-        return false;
-    }
-    if (!aa_activate_scratch((uint64_t)(uintptr_t)st.color, st.colorW,
-                             st.colorH, st.colorFormat))
-        return false;
-    if (!g_res.ready) {
-        if (!g_device || !g_gdpa) return false;
-        if (!wc3_aa_prepare(g_device, g_gdpa, st.colorW, st.colorH,
-                            st.colorFormat)) {
-            ++g_prepareFailures;
-            if (g_prepareFailures <= 3u || (g_prepareFailures % 600u) == 0u)
-                AA_LOG("prepare failed at %ux%u fmt=%d (attempt %u)",
-                       st.colorW, st.colorH, (int)st.colorFormat,
-                       g_prepareFailures);
-            return false;
-        }
-    }
-
-    aa_process(cmd, st.color, layout, layout,
-               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-               VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-               st.colorW, st.colorH);
-    restore_state(cmd, binds);
-
-    AA_COUNT(passes);
-#if WC3_DEBUG && WC3_DEBUG_GRAPHICS
-    ++g_status.frames;
-    static unsigned applied = 0;
-    if (applied < 6u || (applied % 600u) == 0u)
-        AA_LOG("fullscreen AA %ux%u fmt=%d layout=%d", st.colorW, st.colorH,
-               (int)st.colorFormat, (int)layout);
-    ++applied;
-    if ((g_status.frames % 240u) == 0u)
-        AA_LOG("status frames=%u mainScopes=%u passes=%u notMain=%u "
-               "noUsage=%u noSet=%u",
-               g_status.frames, g_status.mainScopes, g_status.passes,
-               g_status.notMain, g_status.noUsage, g_status.noSet);
-#endif
-    return true;
-}
-
-[[maybe_unused]] void finish_scope(VkCommandBuffer cmd)
-{
-    CmdState st;
-    CmdBinds binds;
-    bool have = false;
-    {
-        std::lock_guard<std::mutex> lock(g_mapMutex);
-        auto it = g_cmdStates.find(cmd);
-        if (it != g_cmdStates.end() && it->second.kind != ScopeKind::None) {
-            st = it->second;
-            it->second.kind = ScopeKind::None;
-            have = true;
-        }
-        auto b = g_binds.find(cmd);
-        if (b != g_binds.end()) binds = b->second;
-    }
-    if (have && st.mainTarget) aa_apply_fullscreen(cmd, st, binds);
-}
-
-/* ------------------------------------------------------------ wrappers --- */
-
-VKAPI_ATTR VkResult VKAPI_CALL wrap_create_image_view(
-    VkDevice device, const VkImageViewCreateInfo *info,
-    const VkAllocationCallbacks *alloc, VkImageView *view)
-{
-    VkResult r = g_fn.createImageView(device, info, alloc, view);
-    if (r == VK_SUCCESS && view && *view) {
-        ViewInfo v;
-        v.image = info->image;
-        v.format = info->format;
-        v.aspects = info->subresourceRange.aspectMask;
-        std::lock_guard<std::mutex> lock(g_mapMutex);
-        g_views[*view] = v;
-    }
-    return r;
-}
-
-VKAPI_ATTR void VKAPI_CALL wrap_destroy_image_view(
-    VkDevice device, VkImageView view, const VkAllocationCallbacks *alloc)
-{
-    {
-        std::lock_guard<std::mutex> lock(g_mapMutex);
-        g_views.erase(view);
-    }
-    g_fn.destroyImageView(device, view, alloc);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL wrap_create_desc_layout(
-    VkDevice device, const VkDescriptorSetLayoutCreateInfo *info,
-    const VkAllocationCallbacks *alloc, VkDescriptorSetLayout *out)
-{
-    VkResult r = g_fn.createDescLayout(device, info, alloc, out);
-    aa_load_mode();
-    if (r == VK_SUCCESS && out && *out && info &&
-        g_aaWanted.load(std::memory_order_relaxed)) {
-        uint32_t dyn = 0;
-        for (uint32_t i = 0; i < info->bindingCount; ++i) {
-            const VkDescriptorSetLayoutBinding &b = info->pBindings[i];
-            if (is_dynamic_desc(b.descriptorType)) dyn += b.descriptorCount;
-        }
-        std::lock_guard<std::mutex> lock(g_mapMutex);
-        g_descDyn[*out] = dyn;
-    }
-    return r;
-}
-
-VKAPI_ATTR void VKAPI_CALL wrap_destroy_desc_layout(
-    VkDevice device, VkDescriptorSetLayout layout,
-    const VkAllocationCallbacks *alloc)
-{
-    {
-        std::lock_guard<std::mutex> lock(g_mapMutex);
-        g_descDyn.erase(layout);
-    }
-    g_fn.destroyDescLayout(device, layout, alloc);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL wrap_create_pipeline_layout(
-    VkDevice device, const VkPipelineLayoutCreateInfo *info,
-    const VkAllocationCallbacks *alloc, VkPipelineLayout *out)
-{
-    VkResult r = g_fn.createPipelineLayout(device, info, alloc, out);
-    aa_load_mode();
-    if (r == VK_SUCCESS && out && *out && info &&
-        g_aaWanted.load(std::memory_order_relaxed)) {
-        PlInfo pl;
-        pl.count = info->setLayoutCount < 8 ? info->setLayoutCount : 8;
-        for (uint32_t i = 0; i < pl.count; ++i) pl.sets[i] = info->pSetLayouts[i];
-        std::lock_guard<std::mutex> lock(g_mapMutex);
-        g_plInfo[*out] = pl;
-    }
-    return r;
-}
-
-VKAPI_ATTR void VKAPI_CALL wrap_destroy_pipeline_layout(
-    VkDevice device, VkPipelineLayout layout,
-    const VkAllocationCallbacks *alloc)
-{
-    {
-        std::lock_guard<std::mutex> lock(g_mapMutex);
-        g_plInfo.erase(layout);
-    }
-    g_fn.destroyPipelineLayout(device, layout, alloc);
-}
-
-/* DXVK 1.10.3 renders through classic render passes.  Only the final layout is
- * needed now: AA runs after the pass has ended and restores that layout. */
-VKAPI_ATTR VkResult VKAPI_CALL wrap_create_render_pass(
-    VkDevice device, const VkRenderPassCreateInfo *info,
-    const VkAllocationCallbacks *alloc, VkRenderPass *rp)
-{
-    VkResult r = g_fn.createRenderPass(device, info, alloc, rp);
-    aa_load_mode();
-    if (r != VK_SUCCESS || !rp || !*rp || !info ||
-        g_modeRequested == AA_OFF || !info->pAttachments ||
-        info->attachmentCount < 1 || info->subpassCount != 1 ||
-        !info->pSubpasses)
-        return r;
-
-    const VkSubpassDescription &sub = info->pSubpasses[0];
-    if (sub.colorAttachmentCount != 1 || !sub.pColorAttachments) return r;
-    const uint32_t idx = sub.pColorAttachments[0].attachment;
-    if (idx >= info->attachmentCount) return r;
-    const VkImageLayout final = info->pAttachments[idx].finalLayout;
-    if (final == VK_IMAGE_LAYOUT_UNDEFINED) return r;
-
-    RpInfo ri;
-    ri.colorFinal = final;
-    std::lock_guard<std::mutex> lock(g_mapMutex);
-    g_rpInfo[*rp] = ri;
-    return r;
-}
-
-VKAPI_ATTR void VKAPI_CALL wrap_destroy_render_pass(
-    VkDevice device, VkRenderPass rp, const VkAllocationCallbacks *alloc)
-{
-    {
-        std::lock_guard<std::mutex> lock(g_mapMutex);
-        g_rpInfo.erase(rp);
-    }
-    g_fn.destroyRenderPass(device, rp, alloc);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL wrap_create_framebuffer(
-    VkDevice device, const VkFramebufferCreateInfo *info,
-    const VkAllocationCallbacks *alloc, VkFramebuffer *fb)
-{
-    VkResult r = g_fn.createFramebuffer(device, info, alloc, fb);
-    if (r == VK_SUCCESS && fb && *fb && info && info->pAttachments) {
-        FbInfo f;
-        std::lock_guard<std::mutex> lock(g_mapMutex);
-        for (uint32_t i = 0; i < info->attachmentCount; ++i) {
-            auto it = g_views.find(info->pAttachments[i]);
-            if (it == g_views.end()) continue;
-            if (it->second.aspects & (VK_IMAGE_ASPECT_DEPTH_BIT |
-                                      VK_IMAGE_ASPECT_STENCIL_BIT)) {
-                if (!f.depth) f.depth = info->pAttachments[i];
-            } else if (!f.color) {
-                f.color = info->pAttachments[i];
-            }
-        }
-        g_fbs[*fb] = f;
-    }
-    return r;
-}
-
-VKAPI_ATTR void VKAPI_CALL wrap_destroy_framebuffer(
-    VkDevice device, VkFramebuffer fb, const VkAllocationCallbacks *alloc)
-{
-    {
-        std::lock_guard<std::mutex> lock(g_mapMutex);
-        g_fbs.erase(fb);
-    }
-    g_fn.destroyFramebuffer(device, fb, alloc);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL wrap_create_image(
-    VkDevice device, const VkImageCreateInfo *info,
-    const VkAllocationCallbacks *alloc, VkImage *image)
-{
-    aa_load_mode();
-    /* The fullscreen copy needs TRANSFER_SRC/DST on the frame target.  DXVK's
-     * D3D9 back buffer is an ordinary colour-attachment image that has no
-     * reason to ask for them, so add them at creation while AA is requested. */
-    VkImageCreateInfo ci;
-    const VkImageCreateInfo *ciPtr = info;
-    if (info && g_aaWanted.load(std::memory_order_relaxed) &&
-        (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
-        !(info->usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) &&
-        info->mipLevels == 1 && info->arrayLayers == 1 &&
-        info->samples == VK_SAMPLE_COUNT_1_BIT &&
-        info->format != VK_FORMAT_UNDEFINED) {
-        const VkImageUsageFlags need = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        if ((info->usage & need) != need) {
-            ci = *info;
-            ci.usage |= need;
-            ciPtr = &ci;
-        }
-    }
-    VkResult r = g_fn.createImage(device, ciPtr, alloc, image);
-    if (r == VK_SUCCESS && image && *image && info &&
-        (info->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))) {
-        ImageInfo ii;
-        ii.extent = info->extent;
-        ii.format = info->format;
-        ii.usage = ciPtr->usage;
-        ii.samples = info->samples;
-        std::lock_guard<std::mutex> lock(g_mapMutex);
-        g_imageInfo[*image] = ii;
-    }
-    return r;
-}
-
-VKAPI_ATTR void VKAPI_CALL wrap_destroy_image(
-    VkDevice device, VkImage image, const VkAllocationCallbacks *alloc)
-{
-    {
-        std::lock_guard<std::mutex> lock(g_mapMutex);
-        g_imageInfo.erase(image);
-    }
-    g_fn.destroyImage(device, image, alloc);
-}
-
-[[maybe_unused]] VKAPI_ATTR void VKAPI_CALL wrap_cmd_begin_render_pass(
-    VkCommandBuffer cmd, const VkRenderPassBeginInfo *info,
-    VkSubpassContents contents)
-{
-    g_fn.cmdBeginRenderPass(cmd, info, contents);
-    if (!g_aaWanted.load(std::memory_order_relaxed) || !info ||
-        !info->framebuffer)
-        return;
-    if (!kTrackScopes) return;
-
-    CmdState st;
-    st.kind = ScopeKind::RenderPass;
-    st.rp = info->renderPass;
-    st.fb = info->framebuffer;
-
-    std::lock_guard<std::mutex> lock(g_mapMutex);
-    g_cmdStates[cmd] = st;
-
-    auto f = g_fbs.find(info->framebuffer);
-    if (f == g_fbs.end() || !f->second.color) return;
-
-    auto v = g_views.find(f->second.color);
-    if (v == g_views.end()) return;
-    auto ii = g_imageInfo.find(v->second.image);
-    if (ii == g_imageInfo.end() ||
-        ii->second.samples != VK_SAMPLE_COUNT_1_BIT)
-        return;
-
-    st.color = v->second.image;
-    st.colorFormat = ii->second.format;
-    st.colorUsage = ii->second.usage;
-    st.colorW = ii->second.extent.width;
-    st.colorH = ii->second.extent.height;
-    st.hasDepth = f->second.depth != VK_NULL_HANDLE;
-
-    const bool secondary =
-        contents == VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
-    st.mainTarget = st.hasDepth && !secondary && !ii->second.swapchain &&
-                    is_frame_extent(st.colorW, st.colorH);
-
-    auto p = g_rpInfo.find(info->renderPass);
-    if (p != g_rpInfo.end()) st.colorFinal = p->second.colorFinal;
-    if (st.mainTarget && st.colorFinal == VK_IMAGE_LAYOUT_UNDEFINED) {
-        static unsigned noFinal = 0;
-        if (noFinal++ < 3)
-            AA_LOG("scope %ux%u: final layout unknown, fullscreen AA off",
-                   st.colorW, st.colorH);
-        st.mainTarget = false;
-    }
-
-    if (st.mainTarget) {
-        AA_COUNT(mainScopes);
-        static unsigned scopes = 0;
-        if (scopes < 8u || (scopes % 120u) == 0u)
-            AA_LOG("main scope %ux%u fmt=%d depth=%d final=%d", st.colorW,
-                   st.colorH, (int)st.colorFormat, st.hasDepth ? 1 : 0,
-                   (int)st.colorFinal);
-        ++scopes;
-        if (!g_res.ready && g_device && g_gdpa) {
-            if (aa_activate_scratch((uint64_t)(uintptr_t)st.color, st.colorW,
-                                    st.colorH, st.colorFormat) &&
-                !wc3_aa_prepare(g_device, g_gdpa, st.colorW, st.colorH,
-                                st.colorFormat)) {
-                ++g_prepareFailures;
-                if (g_prepareFailures <= 3u ||
-                    (g_prepareFailures % 600u) == 0u)
-                    AA_LOG("prepare failed at %ux%u fmt=%d (attempt %u)",
-                           st.colorW, st.colorH, (int)st.colorFormat,
-                           g_prepareFailures);
-            }
-        }
-    } else if (st.hasDepth && !secondary) {
-        AA_COUNT(notMain);
-    }
-
-    g_cmdStates[cmd] = st;
-}
-
-[[maybe_unused]] VKAPI_ATTR void VKAPI_CALL wrap_cmd_end_render_pass(VkCommandBuffer cmd)
-{
-    g_fn.cmdEndRp(cmd);
-}
-
-[[maybe_unused]] VKAPI_ATTR void VKAPI_CALL wrap_cmd_begin_rendering(
-    VkCommandBuffer cmd, const VkRenderingInfo *info)
-{
-    g_fn.cmdBeginRendering(cmd, info);
-    if (!g_aaWanted.load(std::memory_order_relaxed) || !info) return;
-    if (!kTrackScopes) return;
-
-    CmdState st;
-    st.kind = ScopeKind::Dynamic;
-    st.colorCount = info->colorAttachmentCount;
-
-    std::lock_guard<std::mutex> lock(g_mapMutex);
-    g_cmdStates[cmd] = st;
-
-    if (info->colorAttachmentCount && info->pColorAttachments) {
-        const VkRenderingAttachmentInfo &c0 = info->pColorAttachments[0];
-        if (c0.imageView && !c0.resolveImageView) {
-            auto v = g_views.find(c0.imageView);
-            if (v != g_views.end()) {
-                auto ii = g_imageInfo.find(v->second.image);
-                if (ii != g_imageInfo.end() &&
-                    ii->second.samples == VK_SAMPLE_COUNT_1_BIT) {
-                    st.color = v->second.image;
-                    st.colorFormat = ii->second.format;
-                    st.colorUsage = ii->second.usage;
-                    st.colorW = ii->second.extent.width;
-                    st.colorH = ii->second.extent.height;
-                    st.colorLayout = c0.imageLayout;
-                }
-            }
-        }
-    }
-
-    st.hasDepth = info->pDepthAttachment &&
-                  info->pDepthAttachment->imageView != VK_NULL_HANDLE;
-    const bool secondary =
-        (info->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) != 0;
-    bool swapchain = false;
-    {
-        auto ii = g_imageInfo.find(st.color);
-        swapchain = ii != g_imageInfo.end() && ii->second.swapchain;
-    }
-    st.mainTarget = st.hasDepth && !secondary && !swapchain &&
-                    is_frame_extent(st.colorW, st.colorH);
-
-    if (st.mainTarget) {
-        AA_COUNT(mainScopes);
-        static unsigned scopes = 0;
-        if (scopes < 8u || (scopes % 120u) == 0u)
-            AA_LOG("main scope %ux%u fmt=%d depth=%d load0=%d", st.colorW,
-                   st.colorH, (int)st.colorFormat, st.hasDepth ? 1 : 0,
-                   st.colorCount ? (int)info->pColorAttachments[0].loadOp
-                                 : -1);
-        ++scopes;
-        if (!g_res.ready && g_device && g_gdpa) {
-            if (aa_activate_scratch((uint64_t)(uintptr_t)st.color, st.colorW,
-                                    st.colorH, st.colorFormat) &&
-                !wc3_aa_prepare(g_device, g_gdpa, st.colorW, st.colorH,
-                                st.colorFormat)) {
-                ++g_prepareFailures;
-                if (g_prepareFailures <= 3u ||
-                    (g_prepareFailures % 600u) == 0u)
-                    AA_LOG("prepare failed at %ux%u fmt=%d (attempt %u)",
-                           st.colorW, st.colorH, (int)st.colorFormat,
-                           g_prepareFailures);
-            }
-        }
-    } else if (st.hasDepth && !secondary) {
-        AA_COUNT(notMain);
-    }
-
-    g_cmdStates[cmd] = st;
-}
-
-[[maybe_unused]] VKAPI_ATTR void VKAPI_CALL wrap_cmd_end_rendering(VkCommandBuffer cmd)
-{
-    g_fn.cmdEndRendering(cmd);
-}
-
-[[maybe_unused]] VKAPI_ATTR void VKAPI_CALL wrap_cmd_bind_pipeline(VkCommandBuffer cmd,
-                                                  VkPipelineBindPoint bp,
-                                                  VkPipeline pipeline)
-{
-    g_fn.cmdBindPipeline(cmd, bp, pipeline);
-    if (bp != VK_PIPELINE_BIND_POINT_GRAPHICS) return;
-    if (!kTrackScopes) return;
-    if (!g_aaWanted.load(std::memory_order_relaxed)) return;
-    std::lock_guard<std::mutex> lock(g_mapMutex);
-    g_binds[cmd].pipe = pipeline;
-}
-
-/* Record what DXVK just bound.  Two entry points reach the driver: the core
- * vkCmdBindDescriptorSets, and vkCmdBindDescriptorSets2KHR, which DXVK prefers
- * whenever the loader exposes VK_KHR_maintenance6. */
-void record_bind(VkCommandBuffer cmd, VkShaderStageFlags stages,
-                 VkPipelineLayout layout, uint32_t firstSet,
-                 uint32_t setCount, const VkDescriptorSet *sets,
-                 uint32_t dynCount, const uint32_t *offsets)
-{
-    constexpr VkShaderStageFlags kGraphics =
-        VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_TASK_BIT_EXT |
-        VK_SHADER_STAGE_MESH_BIT_EXT;
-    if (!(stages & kGraphics) || !sets || setCount == 0) return;
-    if (!kTrackScopes) return;
-    if (!g_aaWanted.load(std::memory_order_relaxed)) return;
-    if (firstSet != 0) return;
-
-    std::lock_guard<std::mutex> lock(g_mapMutex);
-    BoundDesc &d = g_binds[cmd].desc;
-
-    /* The offsets of the sets in the call are concatenated in set order.  Find
-     * set 0's layout and take exactly its dynamic-descriptor count from the
-     * front of the array.  Without the layout the split is unknowable, so a
-     * call that carries dynamic offsets is not restorable. */
-    uint32_t d0 = 0;
-    auto pl = g_plInfo.find(layout);
-    if (pl != g_plInfo.end() && pl->second.count != 0) {
-        auto ds = g_descDyn.find(pl->second.sets[0]);
-        if (ds != g_descDyn.end()) {
-            d0 = ds->second;
-        } else if (dynCount != 0) {
-            d.valid = false;
-            d.set = VK_NULL_HANDLE;
-            return;
-        }
-    } else if (dynCount != 0) {
-        d.valid = false;
-        d.set = VK_NULL_HANDLE;
-        return;
-    }
-    if (d0 > 16 || dynCount < d0) {
-        d.valid = false;
-        d.set = VK_NULL_HANDLE;
-        return;
-    }
-
-    d.valid = true;
-    d.layout = layout;
-    d.set = sets[0];
-    d.dynCount = d0;
-    for (uint32_t i = 0; i < d0; ++i) d.offsets[i] = offsets[i];
-}
-
-[[maybe_unused]] VKAPI_ATTR void VKAPI_CALL wrap_cmd_bind_descriptor_sets(
-    VkCommandBuffer cmd, VkPipelineBindPoint bp, VkPipelineLayout layout,
-    uint32_t firstSet, uint32_t setCount, const VkDescriptorSet *sets,
-    uint32_t dynCount, const uint32_t *offsets)
-{
-    g_fn.cmdBindDescSets(cmd, bp, layout, firstSet, setCount, sets, dynCount,
-                         offsets);
-    if (bp != VK_PIPELINE_BIND_POINT_GRAPHICS) return;
-    record_bind(cmd, VK_SHADER_STAGE_ALL_GRAPHICS, layout, firstSet, setCount,
-                sets, dynCount, offsets);
-}
-
-[[maybe_unused]] VKAPI_ATTR void VKAPI_CALL wrap_cmd_bind_descriptor_sets2(
-    VkCommandBuffer cmd, const VkBindDescriptorSetsInfoKHR *info)
-{
-    g_fn.cmdBindDescSets2(cmd, info);
-    if (!info) return;
-    record_bind(cmd, info->stageFlags, info->layout, info->firstSet,
-                info->descriptorSetCount, info->pDescriptorSets,
-                info->dynamicOffsetCount, info->pDynamicOffsets);
-}
-
-[[maybe_unused]] VKAPI_ATTR VkResult VKAPI_CALL wrap_begin_command_buffer(
-    VkCommandBuffer cmd, const VkCommandBufferBeginInfo *info)
-{
-    if (!g_fn.beginCommandBuffer) return VK_ERROR_INITIALIZATION_FAILED;
-    VkResult r = g_fn.beginCommandBuffer(cmd, info);
-    if (r == VK_SUCCESS) {
-        std::lock_guard<std::mutex> lock(g_mapMutex);
-        g_cmdStates.erase(cmd);
-        g_binds.erase(cmd);
-    }
-    return r;
-}
-
 } /* namespace */
 
 extern "C" void wc3_aa_set_memory_properties(
@@ -1764,9 +1473,9 @@ extern "C" void wc3_aa_set_device(VkDevice device,
                (const void *)physical, (const void *)memoryProperties);
     }
 
-    /* width/height are DXVK's swap-chain extent.  They are only a fallback:
-     * frame_extent() prefers the guest mode the mode layer publishes, because
-     * off the grid the swap chain can be larger than the guest back buffer. */
+    /* width/height are DXVK's swap-chain extent when AA is attached.  They are
+     * only recorded for diagnostics: the filter runs at the size the present
+     * pass hands it, which is the guest image's size. */
     if (g_device && g_device != device) {
         /* A video setting change can recreate the device.  Images, pipelines
          * and descriptor sets of the old device are unusable on the new one;
@@ -1779,16 +1488,10 @@ extern "C" void wc3_aa_set_device(VkDevice device,
         g_scratchBuilds = 0;
         g_prepareFailures = 0;
         g_aaFailed = false;
-        std::lock_guard<std::mutex> lock(g_mapMutex);
-        g_scImages.clear();
-        g_views.clear();
-        g_fbs.clear();
-        g_rpInfo.clear();
-        g_imageInfo.clear();
-        g_cmdStates.clear();
-        g_binds.clear();
-        g_descDyn.clear();
-        g_plInfo.clear();
+        /* Handles of the old device: clear without destroying them. */
+        g_inplace.clear();
+        g_inplaceAllowed = false;
+        g_sampleable = false;
     }
     g_device = device;
     g_gdpa = gdpa;
@@ -1818,12 +1521,29 @@ void wc3_aa_note_swapchain_images(const VkImage *images, uint32_t count,
      * old code retired every set here; on a presenter that re-creates its
      * chain often that turned every such change into several unfiltered
      * frames. */
-    (void)images;
-    (void)count;
     (void)format;
     (void)width;
     (void)height;
-    (void)usage;
+
+    if (!images || !count) {
+        /* The chain is gone.  The cached views and framebuffers of the
+         * in-place path point at images the next chain may recycle, and its
+         * render passes may belong to a scratch set that is being retired. */
+        aa_release_inplace();
+        g_inplaceAllowed = false;
+        g_sampleable = false;
+        return;
+    }
+
+    /* Writing the AA result straight into the presented image needs
+     * COLOR_ATTACHMENT on the swap-chain images.  The present pass asks for it
+     * together with TRANSFER_SRC and retries without it, so the usage the chain
+     * was actually created with is the only reliable witness. */
+    g_inplaceAllowed = (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
+    /* Same reasoning for the sampled path: the present pass adds SAMPLED when
+     * the filter is enabled and drops it again if the surface rejects it, so a
+     * chain created without the bit must keep the copy into srcColor. */
+    g_sampleable = (usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
 }
 void wc3_aa_disable(void)
 {
@@ -1915,8 +1635,9 @@ int wc3_aa_prepare(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
         { "vkCmdEndRenderPass", reinterpret_cast<void **>(&g_fn.cmdEndRp) },
         { "vkCmdBindPipeline", reinterpret_cast<void **>(&g_fn.cmdBindPipeline) },
         { "vkCmdBindDescriptorSets", reinterpret_cast<void **>(&g_fn.cmdBindDescSets) },
-        { "vkCmdBindDescriptorSets2KHR", reinterpret_cast<void **>(&g_fn.cmdBindDescSets2) },
-        { "vkCmdBindDescriptorSets2", reinterpret_cast<void **>(&g_fn.cmdBindDescSets2) },
+        { "vkCmdPushConstants", reinterpret_cast<void **>(&g_fn.cmdPushConstants) },
+        { "vkCmdSetViewport", reinterpret_cast<void **>(&g_fn.cmdSetViewport) },
+        { "vkCmdSetScissor", reinterpret_cast<void **>(&g_fn.cmdSetScissor) },
         { "vkCmdDraw", reinterpret_cast<void **>(&g_fn.cmdDraw) },
         { "vkCmdBeginRendering", reinterpret_cast<void **>(&g_fn.cmdBeginRendering) },
         { "vkCmdBeginRenderingKHR", reinterpret_cast<void **>(&g_fn.cmdBeginRendering) },
@@ -1938,7 +1659,8 @@ int wc3_aa_prepare(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
     if (!g_fn.createImage || !g_fn.createPipelines || !g_fn.cmdCopyImage ||
         !g_fn.createDescPool || !g_fn.cmdBindDescSets ||
         !g_fn.updateDescSets || !g_fn.cmdDraw || !g_fn.cmdBindPipeline ||
-        !g_fn.cmdPipelineBarrier || !g_fn.createRenderPass) {
+        !g_fn.cmdPipelineBarrier || !g_fn.createRenderPass ||
+        !g_fn.cmdPushConstants) {
         AA_LOG("prepare: missing device entry points");
         return fail();
     }
@@ -1955,7 +1677,9 @@ int wc3_aa_prepare(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
     }
 
     /* Bound the deferred-destroy queue.  This only runs after a resize or a
-     * chain change filled the queue; it is never on the steady-state path. */
+     * chain change filled the queue; it is never on the steady-state path.
+     * It also drops the cached in-place targets, whose render passes belong to
+     * the sets that are about to be destroyed. */
     if (g_retired.size() >= 4) flush_retired();
 
     g_res.vs = module(aa_fullscreen_vert_spv, AA_FULLSCREEN_VERT_SPV_SIZE);
@@ -2074,7 +1798,25 @@ int wc3_aa_prepare(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
         return fail();
     write_image(g_res.fxaa.set, 0, g_res.linear, g_res.srcColor.view,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    g_res.srcBoundView = g_res.srcColor.view;
     write_ubo(g_res.fxaa.set, 1, UBO_FXAA);
+
+    /* Optional: write the filtered frame straight into the presented image
+     * instead of g_res.color and copying it back.  A driver that refuses the
+     * extra render pass simply keeps the copy-back path, which is why the
+     * failure is logged and not fatal. */
+    if (!make_inplace_pass(g_res.fxaa, g_res.fs[0], &g_res.fxaaInPlace)) {
+        AA_LOG("prepare: no in-place FXAA target, copy-back stays");
+        g_res.fxaaInPlace = Pass{};
+    }
+
+    /* Optional: the same pass writing straight into the screen image at the
+     * scaled target extent, which removes the scale blit (K-5).  Failing to
+     * build it only keeps the two-step path. */
+    if (!make_scaled_pass(g_res.fxaa, g_res.fs[0], &g_res.fxaaScaled)) {
+        AA_LOG("prepare: no fused FXAA target, scale blit stays");
+        g_res.fxaaScaled = Pass{};
+    }
 
     if (g_mode == AA_SMAA) {
         g_res.fs[1] = module(aa_smaa_edges_frag_spv, AA_SMAA_EDGES_FRAG_SPV_SIZE);
@@ -2110,6 +1852,17 @@ int wc3_aa_prepare(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
         write_image(g_res.blendPass.set, 1, g_res.linear, g_res.blend.view,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         write_ubo(g_res.blendPass.set, 2, UBO_BLEND);
+
+        if (!make_inplace_pass(g_res.blendPass, g_res.fs[3],
+                               &g_res.blendInPlace)) {
+            AA_LOG("prepare: no in-place SMAA target, copy-back stays");
+            g_res.blendInPlace = Pass{};
+        }
+        if (!make_scaled_pass(g_res.blendPass, g_res.fs[3],
+                              &g_res.blendScaled)) {
+            AA_LOG("prepare: no fused SMAA target, scale blit stays");
+            g_res.blendScaled = Pass{};
+        }
     }
 
     g_res.ready = true;
@@ -2119,11 +1872,31 @@ int wc3_aa_prepare(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
     return 1;
 }
 
+/* Lazily build the AA objects for the first frame that needs them.  Shared by
+ * the ordinary and the fused entry points so both count and report preparation
+ * failures the same way. */
+bool aa_ensure_prepared(uint32_t width, uint32_t height, VkFormat format)
+{
+    if (g_res.ready) return true;
+    if (!g_device || !g_gdpa) return false;
+    if (!wc3_aa_prepare(g_device, g_gdpa, width, height, format)) {
+        ++g_prepareFailures;
+        if (g_prepareFailures <= 3u || (g_prepareFailures % 600u) == 0u)
+            AA_LOG("prepare failed at %ux%u fmt=%d (attempt %u)", width,
+                   height, (int)format, g_prepareFailures);
+        if (g_prepareFailures >= 3u) wc3_aa_disable();
+        return false;
+    }
+    return true;
+}
+
 extern "C" VkImage wc3_aa_apply_present(VkCommandBuffer cmd, VkImage srcImage,
                                        VkImageLayout srcLayout, uint32_t width,
                                        uint32_t height, VkFormat format,
-                                       uint64_t slotKey)
+                                       uint64_t slotKey, int sampleSource,
+                                       VkImageLayout *srcEndLayout)
 {
+    if (srcEndLayout) *srcEndLayout = srcLayout;
     if (!g_aaWanted.load(std::memory_order_relaxed) || g_aaFailed || !cmd ||
         !srcImage || !width || !height || format == VK_FORMAT_UNDEFINED ||
         srcLayout == VK_IMAGE_LAYOUT_UNDEFINED)
@@ -2132,20 +1905,132 @@ extern "C" VkImage wc3_aa_apply_present(VkCommandBuffer cmd, VkImage srcImage,
     if (!aa_activate_scratch(slotKey, width, height, format))
         return VK_NULL_HANDLE;
 
-    if (!g_res.ready) {
-        if (!g_device || !g_gdpa) return VK_NULL_HANDLE;
-        if (!wc3_aa_prepare(g_device, g_gdpa, width, height, format)) {
-            ++g_prepareFailures;
-            if (g_prepareFailures <= 3u || (g_prepareFailures % 600u) == 0u)
-                AA_LOG("prepare failed at %ux%u fmt=%d (attempt %u)", width,
-                       height, (int)format, g_prepareFailures);
-            if (g_prepareFailures >= 3u) wc3_aa_disable();
-            return VK_NULL_HANDLE;
-        }
+    if (!aa_ensure_prepared(width, height, format))
+        return VK_NULL_HANDLE;
+
+    /* The filtered frame is either in our scratch colour image or, when the
+     * source could take it, already inside srcImage.  Returning srcImage in the
+     * second case keeps every caller's "blit/copy from this image" contract
+     * unchanged, and wc3_aa_apply_present_inplace() detects it by identity to
+     * skip the copy back. */
+    const bool inPlace =
+        aa_run_from_source(cmd, srcImage, srcLayout, width, height, format,
+                           sampleSource != 0, srcEndLayout);
+    return inPlace ? srcImage : g_res.color.image;
+}
+
+extern "C" int wc3_aa_apply_present_scaled(
+    VkCommandBuffer cmd, VkImage srcImage, VkImageLayout srcLayout,
+    uint32_t srcW, uint32_t srcH, VkFormat srcFormat, VkImage dstImage,
+    VkImageLayout dstLayout, uint32_t dstW, uint32_t dstH, uint64_t slotKey,
+    int sampleSource, VkImageLayout *srcEndLayout)
+{
+    if (srcEndLayout) *srcEndLayout = srcLayout;
+
+    /* Every check below is a precondition the caller cannot see.  Refuse
+     * before recording anything: the caller then runs the two-step path on the
+     * same command buffer and the frame is still exact. */
+    if (!g_aaWanted.load(std::memory_order_relaxed) || g_aaFailed || !cmd ||
+        !srcImage || !dstImage || !srcW || !srcH || !dstW || !dstH ||
+        srcFormat == VK_FORMAT_UNDEFINED ||
+        srcLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+        dstLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+        return 0;
+    /* The destination is the screen image.  The pass, its pipeline and the
+     * sampler are built for the guest chain's format, and a copy between
+     * different 32-bit formats would reinterpret texels rather than scale. */
+    if (srcFormat != g_colorFormat) return 0;
+    uint32_t scaleX = 0, scaleY = 0;
+    /* 1:1 is the copy path of the ordinary pass, 2x is the exact canvas; a
+     * fractional relation keeps the two-step path. */
+    if (!wc3_aa_scale_ratio(srcW, srcH, dstW, dstH, &scaleX, &scaleY))
+        return 0;
+
+    if (!aa_activate_scratch(slotKey, srcW, srcH, srcFormat)) return 0;
+    if (!aa_ensure_prepared(srcW, srcH, srcFormat)) return 0;
+
+    const Pass &last =
+        g_mode == AA_FXAA ? g_res.fxaaScaled : g_res.blendScaled;
+    if (last.rp == VK_NULL_HANDLE || last.pipe == VK_NULL_HANDLE) return 0;
+
+    VkFramebuffer fb = aa_scaled_target(dstImage, dstW, dstH, srcFormat, last);
+    if (fb == VK_NULL_HANDLE) return 0;
+
+    /* From here the frame is ours: the filter's last pass writes the screen
+     * image directly and the caller must not copy or blit afterwards. */
+    VkImageView srcView =
+        (sampleSource && g_sampleable) ? aa_view_for(srcImage, srcFormat)
+                                       : VK_NULL_HANDLE;
+    if (srcView != VK_NULL_HANDLE) {
+        VkImageMemoryBarrier toRead = barrier(
+            srcImage, srcLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+        g_fn.cmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
+            1, &toRead);
+        bind_src_view(srcView);
+        if (srcEndLayout)
+            *srcEndLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    } else {
+        VkImageMemoryBarrier toSrc = barrier(
+            srcImage, srcLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+        g_fn.cmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+            &toSrc);
+
+        VkImageMemoryBarrier pre = barrier(
+            g_res.srcColor.image, VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+        g_fn.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                                0, nullptr, 1, &pre);
+
+        VkImageCopy cp{};
+        cp.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        cp.srcSubresource.layerCount = 1;
+        cp.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        cp.dstSubresource.layerCount = 1;
+        cp.extent = { srcW, srcH, 1 };
+        g_fn.cmdCopyImage(cmd, srcImage,
+                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          g_res.srcColor.image,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+
+        VkImageMemoryBarrier post = barrier(
+            g_res.srcColor.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT);
+        g_fn.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+                                nullptr, 0, nullptr, 1, &post);
+        bind_src_view(g_res.srcColor.view);
+        if (srcEndLayout) *srcEndLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     }
 
-    aa_run_from_source(cmd, srcImage, srcLayout, width, height);
-    return g_res.color.image;
+    /* The present pass leaves the screen image in TRANSFER_DST before choosing
+     * a path; the fused render pass needs it as a colour attachment and leaves
+     * it in PRESENT_SRC_KHR, ready for vkQueuePresentKHR. */
+    VkImageMemoryBarrier toAtt = barrier(
+        dstImage, dstLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0,
+        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    g_fn.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                            0, nullptr, 0, nullptr, 1, &toAtt);
+
+    aa_lut_init(cmd);
+    aa_run_chain(cmd, fb, &last, dstW, dstH, (float)scaleX, (float)scaleY);
+    return 1;
 }
 
 extern "C" int wc3_aa_present_wanted(void)
@@ -2159,14 +2044,36 @@ extern "C" int wc3_aa_present_wanted(void)
     return g_aaWanted.load(std::memory_order_relaxed) && !g_aaFailed ? 1 : 0;
 }
 
+extern "C" int wc3_aa_wants_sample(void)
+{
+    aa_load_mode();
+    return g_sampleable && !g_aaFailed &&
+                   g_aaWanted.load(std::memory_order_relaxed)
+               ? 1
+               : 0;
+}
+
 extern "C" int wc3_aa_apply_present_inplace(
     VkCommandBuffer cmd, VkImage srcImage, VkImageLayout srcLayout,
     VkImageLayout dstLayout, uint32_t width, uint32_t height, VkFormat format,
     uint64_t slotKey)
 {
     VkImage filtered = wc3_aa_apply_present(cmd, srcImage, srcLayout, width,
-                                            height, format, slotKey);
+                                            height, format, slotKey, 0, nullptr);
     if (filtered == VK_NULL_HANDLE) return 0;
+
+    if (filtered == srcImage) {
+        /* The chain rendered into the presented image itself.  It is already in
+         * TRANSFER_SRC_OPTIMAL with its writes visible to a transfer read; only
+         * the transition the presentation engine needs is left. */
+        VkImageMemoryBarrier toPresent = barrier(
+            srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dstLayout,
+            VK_ACCESS_TRANSFER_READ_BIT, 0, VK_IMAGE_ASPECT_COLOR_BIT);
+        g_fn.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
+                                nullptr, 0, nullptr, 1, &toPresent);
+        return 1;
+    }
 
     /* The direct WSI path has no second swap chain: the filtered image has to
      * go back into the image VK_KHR_swapchain will present.  The source image
@@ -2199,6 +2106,15 @@ extern "C" int wc3_aa_apply_present_inplace(
     return 1;
 }
 
+extern "C" void wc3_aa_flush_screen_targets(void)
+{
+    /* The caller destroys the screen swap chain around this call; its images
+     * may be recycled by the next chain, so no cached view or framebuffer may
+     * survive.  The caller is responsible for the device being idle, which the
+     * present pass guarantees around every screen-chain rebuild. */
+    aa_release_scaled();
+}
+
 void wc3_aa_shutdown(VkDevice device)
 {
     /* The caller destroys the device immediately after this, with the device
@@ -2206,15 +2122,27 @@ void wc3_aa_shutdown(VkDevice device)
      * old code dropped the handles and relied on device destruction, which
      * made a resize look like a leak until the process ended. */
     if (g_device) {
+        /* The device is idle here by contract: the caller destroys it right
+         * after this call, so the in-place framebuffers are safe to drop. */
+        aa_release_inplace();
         for (Res &r : g_retired) res_destroy(r);
         g_retired.clear();
         res_destroy(g_res);
         for (unsigned i = 0; i < kScratchMax; ++i)
             res_destroy(g_scratch[i].res);
+        /* After every set is gone: the fused cache is keyed by their render
+         * passes. */
+        aa_release_scaled();
     } else {
         g_retired.clear();
+        g_scaledDst.clear();
         g_res = Res{};
     }
+    /* Nothing can be destroyed when the device is already gone, but the handles
+     * are stale in either case. */
+    g_inplace.clear();
+    g_inplaceAllowed = false;
+    g_sampleable = false;
     for (unsigned i = 0; i < kScratchMax; ++i) g_scratch[i] = Scratch{};
     g_activeSlot = -1;
     g_scratchClock = 0;
@@ -2230,17 +2158,5 @@ void wc3_aa_shutdown(VkDevice device)
     g_modeLoaded = false;
     g_aaWanted.store(false, std::memory_order_relaxed);
     g_aaFailed = false;
-    {
-        std::lock_guard<std::mutex> lock(g_mapMutex);
-        g_scImages.clear();
-        g_views.clear();
-        g_fbs.clear();
-        g_imageInfo.clear();
-        g_cmdStates.clear();
-        g_binds.clear();
-        g_rpInfo.clear();
-        g_descDyn.clear();
-        g_plInfo.clear();
-    }
     (void)device;
 }

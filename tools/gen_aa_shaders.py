@@ -32,6 +32,8 @@ SHADERS = [
     ("aa_smaa_edges_frag_spv", "aa_smaa_edges.frag"),
     ("aa_smaa_weights_frag_spv", "aa_smaa_weights.frag"),
     ("aa_smaa_blend_frag_spv", "aa_smaa_blend.frag"),
+    # The half-grid present pass (K-7) shares the full-screen vertex above.
+    ("present_grid_frag_spv", "present_grid.frag"),
 ]
 
 MACRO = {
@@ -40,6 +42,7 @@ MACRO = {
     "aa_smaa_edges_frag_spv": "AA_SMAA_EDGES_FRAG_SPV_SIZE",
     "aa_smaa_weights_frag_spv": "AA_SMAA_WEIGHTS_FRAG_SPV_SIZE",
     "aa_smaa_blend_frag_spv": "AA_SMAA_BLEND_FRAG_SPV_SIZE",
+    "present_grid_frag_spv": "PRESENT_GRID_FRAG_SPV_SIZE",
 }
 
 

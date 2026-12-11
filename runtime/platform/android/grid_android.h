@@ -54,6 +54,39 @@ void grid_android_set_active(int active);
  */
 void grid_android_clear_surface(void);
 
+/*
+ * Present-path state (K-7).  The mask can be drawn by the present pass instead
+ * of a SurfaceView layer, but only while no layer exists: whoever is attached
+ * first owns the mask, so it is never applied twice.  These read atomics that
+ * the launch-settings and surface calls publish; they are safe from any
+ * thread, including the render thread, and never take the module lock.
+ */
+
+/* 1 when the mask is configured (enabled and a positive darken).  `alpha`, when
+ * non-null, receives the premultiplied black alpha 0..255. */
+int grid_android_mask_configured(int *alpha);
+
+/* Phase 0..3 for the mask.  Derived from the monotonic clock anchored at the
+ * last configure, so it keeps cycling while the layer does not exist and the
+ * cycle worker is stopped.  Returns 0 with a non-positive cycle. */
+int grid_android_present_phase(void);
+
+/* 1 while a grid SurfaceView buffer is attached.  The present pass must not
+ * draw the mask in that case: the layer already applies it. */
+int grid_android_layer_installed(void);
+
+/* Called once per frame presented by the pass.  `grid_drawn` is 1 when that
+ * frame carried the mask in the pass.  The activity reads the two values below
+ * to decide whether it needs a layer at all. */
+void grid_android_note_present(int grid_drawn);
+unsigned grid_android_present_frames(void);
+int grid_android_present_grid_active(void);
+
+/* The present target was retired or stopped: no further frame will carry the
+ * mask, so clear the "drawn" flag without inventing a frame.  The activity's
+ * watch then restores the layer. */
+void grid_android_note_pass_retired(void);
+
 #ifdef __cplusplus
 }
 #endif

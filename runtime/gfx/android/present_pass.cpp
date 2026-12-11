@@ -19,12 +19,11 @@
  *   half-resolution grid  2x nearest into a surface-sized image.  At a whole
  *                         factor vkCmdBlitImage with VK_FILTER_NEAREST is
  *                         specified as exact texel replication (destination
- *                         pixel i takes source texel floor(i / 2)), which is
- *                         what the grid mask needs and what a texelFetch
- *                         shader would compute - without a SPIR-V toolchain,
- *                         render pass, descriptor set, sampler or pipeline.
- *                         The project has no shader compiler in the app target;
- *                         DXVK builds its own shaders at archive build time.
+ *                         pixel i takes source texel floor(i / 2)).  When the
+ *                         grid mask is enabled and no SurfaceView layer owns
+ *                         it, the identical texelFetch selection runs together
+ *                         with the mask in one pass (present_grid.cpp, K-7),
+ *                         so the compositor reads one full-screen layer less.
  *
  *   everything else       a 1:1 copy into an image of the game's own size, and
  *                         the Android compositor scales the layer to the view.
@@ -33,8 +32,10 @@
  */
 #include "present_pass.h"
 
-#include "present_aa.h"
+#include "grid_android.h"
 #include "platform.h"
+#include "present_aa.h"
+#include "present_grid.h"
 #include "present_scale.h"
 #include "present_target.h"
 #include "wc3_debug.h"
@@ -65,6 +66,40 @@ constexpr uint32_t kFrames = 3;
 /* DXVK passes exactly one wait semaphore today; anything larger is forwarded
  * untouched to the guest present instead of being copied. */
 constexpr uint32_t kMaxWaitSemaphores = 4;
+
+/* What a failed frame means for the pass (K-4).
+ *
+ * The old code treated every failure as "rebuild the presenter": a transient
+ * out-of-memory on a semaphore create or a fence that simply had not signalled
+ * yet cost a full unpublish, a DXVK presenter rebuild and several unfiltered
+ * frames.  The three classes are distinct:
+ *
+ *   Skip     the frame is dropped, the pass and its objects stay.  A shortage
+ *            or a timeout is retried on the next present.
+ *   Degrade  the screen swap chain is dropped and rebuilt on the next frame.
+ *            The target stays published, so the guest keeps presenting here.
+ *   Retire   the pass cannot continue with this surface/device.  Unpublish and
+ *            let DXVK rebuild on the real window (PS-6, PS-10).
+ */
+enum class PassFailure { Skip, Degrade, Retire };
+
+static PassFailure classify_failure(VkResult result)
+{
+    switch (result) {
+    case VK_ERROR_OUT_OF_HOST_MEMORY:
+    case VK_ERROR_OUT_OF_DEVICE_MEMORY:
+    case VK_TIMEOUT:
+    case VK_NOT_READY:
+        return PassFailure::Skip;
+    case VK_ERROR_DEVICE_LOST:
+    case VK_ERROR_SURFACE_LOST_KHR:
+    case VK_ERROR_INITIALIZATION_FAILED:
+    case VK_ERROR_OUT_OF_DATE_KHR:
+        return PassFailure::Retire;
+    default:
+        return PassFailure::Degrade;
+    }
+}
 
 struct SurfaceFns {
     PFN_vkCreateAndroidSurfaceKHR createSurface = nullptr;
@@ -149,10 +184,16 @@ VkFormat g_screenFormat;
 std::vector<VkImage> g_screenImages;
 
 VkCommandPool g_pool;
-VkCommandBuffer g_cmd[kFrames];
-VkFence g_frameFence[kFrames];
-bool g_frameSubmitted[kFrames];
-VkSemaphore g_imageReady[kFrames];
+/* One slot per frame in flight (K-3).  These were four parallel arrays indexed
+ * by the same `frame`; one object makes "this slot's GPU work is done" a
+ * single fact instead of four that could drift out of step. */
+struct FrameSlot {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    VkSemaphore imageReady = VK_NULL_HANDLE;
+    bool submitted = false;
+};
+FrameSlot g_slots[kFrames];
 /* Per-image binary semaphores: a screen/guest image is reused only after its
  * previous present has completed, so its semaphore wait has been consumed. */
 std::vector<VkSemaphore> g_screenImageDone;
@@ -375,7 +416,20 @@ bool probe_surface(ANativeWindow *window, uint32_t guestW, uint32_t guestH,
            caps.maxImageExtent.width, caps.maxImageExtent.height,
            (unsigned)caps.supportedUsageFlags, usable ? "ok" : "rejected");
 
+    const uint32_t minImages = caps.minImageCount;
     g_surface.destroySurface(g_instance, surface, nullptr);
+
+    /* K-2: the reader is created before any swap chain exists, so its image
+     * count is a guess.  This probe is the first point where the producer
+     * surface reports the real minimum.  DXVK keeps minImageCount + 1 images,
+     * so minImageCount + 2 leaves the drain one spare; anything more is
+     * dormant memory.  The target refuses the resize once a guest swap chain
+     * exists, and it also refuses while a surface may still reference the
+     * reader window (this probe runs at device creation, before DXVK's
+     * presenter creates its surface). */
+    if (usable && producer && minImages)
+        wc3_present_target_resize_reader(minImages + 2u);
+
     return usable;
 }
 
@@ -426,12 +480,7 @@ bool create_device_objects()
     allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     allocInfo.commandPool = g_pool;
     allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    allocInfo.commandBufferCount = kFrames;
-    if (g_dev.allocateCommandBuffers(g_device, &allocInfo, g_cmd) !=
-        VK_SUCCESS) {
-        PP_LOG("device: command buffers failed");
-        return false;
-    }
+    allocInfo.commandBufferCount = 1;
 
     VkSemaphoreCreateInfo semInfo;
     std::memset(&semInfo, 0, sizeof semInfo);
@@ -442,11 +491,14 @@ bool create_device_objects()
     fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
 
     for (uint32_t i = 0; i < kFrames; ++i) {
-        g_frameSubmitted[i] = false;
-        if (g_dev.createSemaphore(g_device, &semInfo, nullptr,
-                                  &g_imageReady[i]) != VK_SUCCESS ||
-            g_dev.createFence(g_device, &fenceInfo, nullptr,
-                              &g_frameFence[i]) != VK_SUCCESS) {
+        FrameSlot &slot = g_slots[i];
+        slot.submitted = false;
+        if (g_dev.allocateCommandBuffers(g_device, &allocInfo, &slot.cmd) !=
+                VK_SUCCESS ||
+            g_dev.createSemaphore(g_device, &semInfo, nullptr,
+                                  &slot.imageReady) != VK_SUCCESS ||
+            g_dev.createFence(g_device, &fenceInfo, nullptr, &slot.fence) !=
+                VK_SUCCESS) {
             PP_LOG("device: frame objects failed at slot %u", i);
             return false;
         }
@@ -459,6 +511,12 @@ bool create_device_objects()
 void destroy_screen()
 {
     const Wc3Platform *platform = platform_or_null();
+
+    /* The fused AA and grid output caches hold views and framebuffers of these
+     * images; the next chain may recycle their handles, so drop them before
+     * the images.  Every caller of this function has the queue idle. */
+    wc3_aa_flush_screen_targets();
+    wc3_grid_flush_screen_targets();
 
     retire_semaphores(g_screenImageDone);
     g_screenImages.clear();
@@ -621,7 +679,8 @@ bool create_screen(VkQueue queue, uintptr_t window, uint32_t wantW, uint32_t wan
      * written into a smaller layer and the compositor scales it again with
      * its own (smooth) filter.  Set it explicitly before asking for caps so
      * currentExtent/maxImageExtent describe the buffer we are about to use. */
-    const int geoRc = ANativeWindow_setBuffersGeometry(
+    /* Only the debug trace reads the result; the call itself is the action. */
+    [[maybe_unused]] const int geoRc = ANativeWindow_setBuffersGeometry(
         native, (int32_t)wantW, (int32_t)wantH, WINDOW_FORMAT_RGBA_8888);
     PP_LOG("screen: geometry %ux%u rc=%d live=%dx%d", wantW, wantH, geoRc,
            ANativeWindow_getWidth(native), ANativeWindow_getHeight(native));
@@ -1173,7 +1232,7 @@ VKAPI_ATTR VkResult VKAPI_CALL pp_vkQueuePresentKHR(VkQueue queue,
      * still alive here (retire defers the delete to reap). */
     const bool readyNow = g_ready.load(std::memory_order_acquire) != 0;
     const bool targetNow = wc3_present_target_active() != 0;
-    const bool sameSwapchain =
+    [[maybe_unused]] const bool sameSwapchain =
         info && info->swapchainCount == 1 && info->pSwapchains &&
         info->pImageIndices && info->pSwapchains[0] == g_guestSwapchain;
     const bool usable =
@@ -1244,8 +1303,20 @@ VKAPI_ATTR VkResult VKAPI_CALL pp_vkQueuePresentKHR(VkQueue queue,
     }
 
     const int halfGrid = wc3_present_target_half_grid();
-    const PresentScalePlan plan =
-        present_scale_plan(guestW, guestH, surfaceW, surfaceH, halfGrid);
+    /* The mode layer owns the plan (K-1): one publication, one generation, one
+     * answer for every reader.  Re-deriving it here from two extent atomics and
+     * the half flag was a second source of truth.  Only a pass that runs before
+     * the first ensure() falls back to the local arithmetic. */
+    PresentScalePlan plan;
+    const int havePlan = wc3_present_target_plan(&plan);
+    if (!havePlan)
+        plan = present_scale_plan(guestW, guestH, surfaceW, surfaceH, halfGrid);
+    if (plan.guest_w && plan.guest_h) {
+        /* The plan describes the frame the game is producing; the extent atomics
+         * can lag a mode change by one ensure(). */
+        guestW = plan.guest_w;
+        guestH = plan.guest_h;
+    }
 
 #if WC3_DEBUG && WC3_DEBUG_GRAPHICS
     /* State-change trace for the scaling decision.  Printed once when any
@@ -1266,7 +1337,7 @@ VKAPI_ATTR VkResult VKAPI_CALL pp_vkQueuePresentKHR(VkQueue queue,
             plan.src_w != lastSrcW || plan.src_h != lastSrcH ||
             g_guestExtent.width != lastImageW ||
             g_guestExtent.height != lastImageH ||
-            plan.filter != lastFilter || source != lastSource;
+            plan.filter != (uint32_t)lastFilter || source != lastSource;
         if (changed || (traceFrames++ % 240u) == 0u) {
             PP_LOG("plan: guest=%ux%u image=%ux%u surface=%ux%u(%s) "
                    "half=%d even=%d exactHalf=%d -> target=%ux%u filter=%s "
@@ -1336,26 +1407,36 @@ VKAPI_ATTR VkResult VKAPI_CALL pp_vkQueuePresentKHR(VkQueue queue,
     /* The command buffer, the acquire semaphore and the screen image of this
      * slot are reusable only after the submit that used them has completed.
      * commandBuffer/semaphore reuse without this wait was undefined. */
-    if (g_frameSubmitted[frame]) {
+    if (g_slots[frame].submitted) {
         const VkResult fenceResult =
-            g_dev.waitForFences(g_device, 1, &g_frameFence[frame], VK_TRUE,
+            g_dev.waitForFences(g_device, 1, &g_slots[frame].fence, VK_TRUE,
                                 UINT64_MAX);
         if (fenceResult != VK_SUCCESS) {
-            PP_LOG("present: fence wait failed %d, recreating pass",
-                   (int)fenceResult);
+            const PassFailure action = classify_failure(fenceResult);
+            PP_LOG("present: fence wait failed %d (class %d)", (int)fenceResult,
+                   (int)action);
+            if (action == PassFailure::Skip) {
+                /* The slot is still in flight.  Keep it marked so the next
+                 * frame waits again; this frame goes to the real window
+                 * instead of unpublishing a working pass. */
+                surface_release(platform, window);
+                return real(queue, info);
+            }
             if (g_dev.queueWaitIdle) g_dev.queueWaitIdle(queue);
             if (g_dev.resetFences)
-                g_dev.resetFences(g_device, 1, &g_frameFence[frame]);
-            g_frameSubmitted[frame] = false;
+                g_dev.resetFences(g_device, 1, &g_slots[frame].fence);
+            g_slots[frame].submitted = false;
             destroy_screen();
             surface_release(platform, window);
-            g_ready.store(0, std::memory_order_release);
-            wc3_present_target_retire();
+            if (action == PassFailure::Retire) {
+                g_ready.store(0, std::memory_order_release);
+                wc3_present_target_retire();
+            }
             return real(queue, info);
         }
         if (g_dev.resetFences)
-            g_dev.resetFences(g_device, 1, &g_frameFence[frame]);
-        g_frameSubmitted[frame] = false;
+            g_dev.resetFences(g_device, 1, &g_slots[frame].fence);
+        g_slots[frame].submitted = false;
     }
 
     /* Resolve the guest image and its present semaphore before touching the
@@ -1372,23 +1453,33 @@ VKAPI_ATTR VkResult VKAPI_CALL pp_vkQueuePresentKHR(VkQueue queue,
 
     uint32_t screenIndex = 0;
     VkResult acquire = g_dev.acquireNextImage(
-        g_device, g_screenSwapchain, UINT64_MAX, g_imageReady[frame],
+        g_device, g_screenSwapchain, UINT64_MAX, g_slots[frame].imageReady,
         VK_NULL_HANDLE, &screenIndex);
     if (acquire != VK_SUCCESS && acquire != VK_SUBOPTIMAL_KHR) {
-        PP_LOG("present: acquire failed %d, recreating screen", (int)acquire);
+        const PassFailure action = classify_failure(acquire);
+        PP_LOG("present: acquire failed %d (class %d), recreating screen",
+               (int)acquire, (int)action);
+        /* The previous submission may still be reading the screen images, and
+         * the AA cache holds views of them.  This is a failure path; waiting
+         * costs nothing on the steady state. */
+        if (g_dev.queueWaitIdle) g_dev.queueWaitIdle(queue);
         destroy_screen();
         surface_release(platform, window);
+        if (action == PassFailure::Retire) {
+            g_ready.store(0, std::memory_order_release);
+            wc3_present_target_retire();
+        }
         return real(queue, info);
     }
     if (screenIndex >= g_screenImages.size() ||
         screenIndex >= g_screenImageDone.size()) {
+        /* The chain is inconsistent with its own bookkeeping.  Rebuilding the
+         * screen chain is enough; the target and the guest chain are fine. */
         PP_LOG("present: acquired screen image %u has no semaphore",
                screenIndex);
         if (g_dev.queueWaitIdle) g_dev.queueWaitIdle(queue);
         destroy_screen();
         surface_release(platform, window);
-        g_ready.store(0, std::memory_order_release);
-        wc3_present_target_retire();
         return real(queue, info);
     }
 
@@ -1402,12 +1493,10 @@ VKAPI_ATTR VkResult VKAPI_CALL pp_vkQueuePresentKHR(VkQueue queue,
         if (g_dev.queueWaitIdle) g_dev.queueWaitIdle(queue);
         destroy_screen();
         surface_release(platform, window);
-        g_ready.store(0, std::memory_order_release);
-        wc3_present_target_retire();
         return real(queue, info);
     }
 
-    VkCommandBuffer cmd = g_cmd[frame];
+    VkCommandBuffer cmd = g_slots[frame].cmd;
     g_dev.resetCommandBuffer(cmd, 0);
 
     VkCommandBufferBeginInfo begin;
@@ -1421,6 +1510,10 @@ VKAPI_ATTR VkResult VKAPI_CALL pp_vkQueuePresentKHR(VkQueue queue,
      * and the 2D UI; filtering it before the screen blit needs no in-frame
      * scope tracking and cannot run more than once per presented frame. */
     VkImage srcImage = guestImage;
+    /* Layout the guest image ends in.  The filter may leave it in
+     * SHADER_READ_ONLY (sampled directly) or TRANSFER_SRC (copied, or written
+     * in place); with no filter at all it ends in TRANSFER_SRC below. */
+    VkImageLayout guestEndLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 
     /* DXVK leaves its swap chain image in the layout of its own blit render
      * pass; PRESENT_SRC_KHR is the layout an acquired WSI image is defined to
@@ -1435,22 +1528,11 @@ VKAPI_ATTR VkResult VKAPI_CALL pp_vkQueuePresentKHR(VkQueue queue,
     VkPipelineStageFlags guestWriteStages =
         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
         VK_PIPELINE_STAGE_TRANSFER_BIT;
-    {
-        VkImageMemoryBarrier toSrc =
-            image_barrier(guestImage, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                              VK_ACCESS_TRANSFER_WRITE_BIT,
-                          VK_ACCESS_TRANSFER_READ_BIT);
-        g_dev.cmdPipelineBarrier(cmd, guestWriteStages,
-                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
-                                 0, nullptr, 1, &toSrc);
-    }
 
     /* The whole screen image is overwritten every frame, so its previous
      * contents do not need to be preserved and UNDEFINED is both the cheapest
      * and the only first-use-safe source layout.  The acquired image is still
-     * owned by the presentation engine until g_imageReady[frame] is waited on,
+     * owned by the presentation engine until g_slots[frame].imageReady is waited on,
      * so this transition must run in the TRANSFER stage, not TOP_OF_PIPE. */
     VkImageMemoryBarrier toDst =
         image_barrier(screenImage, VK_IMAGE_LAYOUT_UNDEFINED,
@@ -1460,67 +1542,159 @@ VKAPI_ATTR VkResult VKAPI_CALL pp_vkQueuePresentKHR(VkQueue queue,
                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
                              nullptr, 1, &toDst);
 
-    /* One filtered image per present.  The guest image is only read; the
-     * result is an internal TRANSFER_SRC image owned by the AA module.  The
-     * AA set is keyed by this command-buffer slot: its fence was waited on
-     * above, so the previous set for this slot is no longer in flight. */
-    VkImage aaImage = wc3_aa_apply_present(
-        cmd, guestImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        g_guestExtent.width, g_guestExtent.height, g_guestFormat,
-        (uint64_t)frame + 1);
-    if (aaImage != VK_NULL_HANDLE) srcImage = aaImage;
+    /* K-5: when the filter is on, its last pass writes the screen image at
+     * the plan's target extent itself — the exact 2x canvas or the ordinary
+     * 1:1 copy.  One full-frame intermediate and the scale blit/copy
+     * disappear.  The module checks every precondition (format, integer
+     * ratio, screen framebuffer) before recording anything and returns 0
+     * untouched, so the two-step path below is the fallback.  The image must
+     * be exactly the guest frame here: the fused pass maps the whole source,
+     * while the fallback blit reads plan.src. */
+    int fused = 0;
+    if (wc3_aa_present_wanted() && plan.target_w && plan.target_h &&
+        g_guestExtent.width == plan.src_w &&
+        g_guestExtent.height == plan.src_h &&
+        (plan.target_w == plan.src_w ||
+         plan.filter == PRESENT_SCALE_FILTER_NEAREST)) {
+        fused = wc3_aa_apply_present_scaled(
+            cmd, guestImage, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, plan.src_w,
+            plan.src_h, g_guestFormat, screenImage,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, plan.target_w, plan.target_h,
+            (uint64_t)frame + 1, wc3_aa_wants_sample(), &guestEndLayout);
+    }
 
-    if (plan.filter == PRESENT_SCALE_FILTER_NEAREST) {
-        VkImageBlit region;
-        std::memset(&region, 0, sizeof region);
-        region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        region.srcSubresource.layerCount = 1;
-        region.srcOffsets[1].x = (int32_t)plan.src_w;
-        region.srcOffsets[1].y = (int32_t)plan.src_h;
-        /* A 2D VkImageBlit still requires z == 1 at the far corner.  A zero
-         * depth makes the region empty and the driver drops the blit, which
-         * is why Turnip left the destination black. */
-        region.srcOffsets[1].z = 1;
-        region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        region.dstSubresource.layerCount = 1;
-        region.dstOffsets[1].x = (int32_t)plan.target_w;
-        region.dstOffsets[1].y = (int32_t)plan.target_h;
-        region.dstOffsets[1].z = 1;
-        g_dev.cmdBlitImage(cmd, srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           screenImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
-                           &region, VK_FILTER_NEAREST);
-    } else {
-        VkImageCopy region;
-        std::memset(&region, 0, sizeof region);
-        region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        region.srcSubresource.layerCount = 1;
-        region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        region.dstSubresource.layerCount = 1;
-        region.extent.width = plan.src_w;
-        region.extent.height = plan.src_h;
-        region.extent.depth = 1;
-        g_dev.cmdCopyImage(cmd, srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           screenImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
-                           &region);
+    /* K-7: the half-grid mask is a function of the destination pixel, so when
+     * this pass already fills the screen at exactly twice the guest size it can
+     * draw the mask itself instead of the compositor reading a second
+     * full-screen layer.  Ownership stays with the layer: the mask is drawn
+     * only while no grid surface is attached (grid_android_layer_installed),
+     * and the activity creates no layer once this path has proven it runs, so
+     * the two never apply the mask together.  AA and the mask are not
+     * combined: with AA on the filter owns the screen image and the mask stays
+     * on its layer. */
+    int gridAlpha = 0;
+    const bool gridWanted =
+        !wc3_aa_present_wanted() &&
+        plan.filter == PRESENT_SCALE_FILTER_NEAREST &&
+        g_guestExtent.width == plan.src_w &&
+        g_guestExtent.height == plan.src_h &&
+        plan.target_w == plan.src_w * 2u && plan.target_h == plan.src_h * 2u &&
+        grid_android_mask_configured(&gridAlpha) &&
+        grid_android_layer_installed() == 0;
+    int gridDrawn = 0;
+
+    if (!fused) {
+        /* Two-step path: one filtered image per present.  When the guest chain
+         * was created with SAMPLED the filter binds the finished frame
+         * directly and pays no copy into srcColor; the returned image is still
+         * TRANSFER_SRC and is either the module's scratch colour image or this
+         * guest image, written in place.  The AA set is keyed by this
+         * command-buffer slot: its fence was waited on above, so the previous
+         * set for this slot is no longer in flight. */
+        VkImage aaImage = wc3_aa_apply_present(
+            cmd, guestImage, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            g_guestExtent.width, g_guestExtent.height, g_guestFormat,
+            (uint64_t)frame + 1, wc3_aa_wants_sample(), &guestEndLayout);
+        if (aaImage != VK_NULL_HANDLE) {
+            srcImage = aaImage;
+        } else {
+            /* No filter ran, so the blit reads the guest image itself.  The
+             * transition stays in the write stage of the guest render for the
+             * reason documented above. */
+            VkImageMemoryBarrier toSrc =
+                image_barrier(guestImage, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                  VK_ACCESS_TRANSFER_WRITE_BIT,
+                              VK_ACCESS_TRANSFER_READ_BIT);
+            g_dev.cmdPipelineBarrier(cmd, guestWriteStages,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                                     nullptr, 0, nullptr, 1, &toSrc);
+            guestEndLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        }
+
+        if (plan.filter == PRESENT_SCALE_FILTER_NEAREST) {
+            /* The fused grid pass replaces the blit it would otherwise run:
+             * same 2x nearest selection, mask added in the same pass.  It
+             * leaves the screen image in PRESENT_SRC_KHR and the guest image
+             * sampled, so both back-transitions below follow its report. */
+            if (gridWanted &&
+                wc3_grid_apply(
+                    cmd, srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    plan.src_w, plan.src_h, g_guestFormat, screenImage,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, plan.target_w,
+                    plan.target_h, frame, grid_android_present_phase(),
+                    gridAlpha, &guestEndLayout)) {
+                gridDrawn = 1;
+            } else {
+                VkImageBlit region;
+                std::memset(&region, 0, sizeof region);
+                region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                region.srcSubresource.layerCount = 1;
+                region.srcOffsets[1].x = (int32_t)plan.src_w;
+                region.srcOffsets[1].y = (int32_t)plan.src_h;
+                /* A 2D VkImageBlit still requires z == 1 at the far corner.  A
+                 * zero depth makes the region empty and the driver drops the
+                 * blit, which is why Turnip left the destination black. */
+                region.srcOffsets[1].z = 1;
+                region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                region.dstSubresource.layerCount = 1;
+                region.dstOffsets[1].x = (int32_t)plan.target_w;
+                region.dstOffsets[1].y = (int32_t)plan.target_h;
+                region.dstOffsets[1].z = 1;
+                g_dev.cmdBlitImage(cmd, srcImage,
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   screenImage,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                                   &region, VK_FILTER_NEAREST);
+            }
+        } else {
+            VkImageCopy region;
+            std::memset(&region, 0, sizeof region);
+            region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            region.srcSubresource.layerCount = 1;
+            region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            region.dstSubresource.layerCount = 1;
+            region.extent.width = plan.src_w;
+            region.extent.height = plan.src_h;
+            region.extent.depth = 1;
+            g_dev.cmdCopyImage(cmd, srcImage,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, screenImage,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                               &region);
+        }
     }
 
     {
-        VkImageMemoryBarrier backGuest =
-            image_barrier(guestImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                          VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                          VK_ACCESS_TRANSFER_READ_BIT, 0);
-        g_dev.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
-                                 nullptr, 0, nullptr, 1, &backGuest);
+        /* The filter may have read the image as a texture (sampled path) or
+         * through a transfer read (copy path, in-place write, no filter). */
+        const bool readByShader =
+            guestEndLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkImageMemoryBarrier backGuest = image_barrier(
+            guestImage, guestEndLayout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            readByShader ? VK_ACCESS_SHADER_READ_BIT
+                         : VK_ACCESS_TRANSFER_READ_BIT,
+            0);
+        g_dev.cmdPipelineBarrier(
+            cmd,
+            readByShader ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                         : VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1,
+            &backGuest);
     }
 
-    VkImageMemoryBarrier backScreen =
-        image_barrier(screenImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                      VK_ACCESS_TRANSFER_WRITE_BIT, 0);
-    g_dev.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr,
-                             0, nullptr, 1, &backScreen);
+    /* The fused AA pass and the fused grid pass already left the screen image
+     * in PRESENT_SRC_KHR; only the plain two-step path wrote it as a transfer
+     * destination. */
+    if (!fused && !gridDrawn) {
+        VkImageMemoryBarrier backScreen =
+            image_barrier(screenImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                          VK_ACCESS_TRANSFER_WRITE_BIT, 0);
+        g_dev.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &backScreen);
+    }
 
     g_dev.endCommandBuffer(cmd);
 
@@ -1529,7 +1703,7 @@ VKAPI_ATTR VkResult VKAPI_CALL pp_vkQueuePresentKHR(VkQueue queue,
      * per-image semaphores, so a semaphore is not re-signalled while the
      * presentation engine may still be waiting on it. */
 
-    /* The screen image was just acquired with g_imageReady[frame], so that
+    /* The screen image was just acquired with g_slots[frame].imageReady, so that
      * image is not readable by the presentation engine yet.  Waiting for the
      * acquire semaphore here is mandatory: without it the blit may overwrite
      * an image the compositor is still scanning out, which shows up as
@@ -1546,7 +1720,7 @@ VKAPI_ATTR VkResult VKAPI_CALL pp_vkQueuePresentKHR(VkQueue queue,
         waitStages[waitCount] = guestWriteStages;
         ++waitCount;
     }
-    waitSemaphores[waitCount] = g_imageReady[frame];
+    waitSemaphores[waitCount] = g_slots[frame].imageReady;
     waitStages[waitCount] = VK_PIPELINE_STAGE_TRANSFER_BIT;
     ++waitCount;
 
@@ -1564,32 +1738,44 @@ VKAPI_ATTR VkResult VKAPI_CALL pp_vkQueuePresentKHR(VkQueue queue,
     submit.pSignalSemaphores = signals;
 
     const VkResult submitResult =
-        g_dev.queueSubmit(queue, 1, &submit, g_frameFence[frame]);
+        g_dev.queueSubmit(queue, 1, &submit, g_slots[frame].fence);
     if (submitResult != VK_SUCCESS) {
         /* The guest's wait semaphores were not consumed, so the ordinary
          * present still owns them; the acquired screen image is dropped with
          * the swap chain and rebuilt on the next frame.  The failed submit
          * leaves the acquire semaphore in an unknown state, so replace it
          * before this slot is used again. */
-        PP_LOG("present: submit failed %d", (int)submitResult);
+        const PassFailure action = classify_failure(submitResult);
+        PP_LOG("present: submit failed %d (class %d)", (int)submitResult,
+               (int)action);
         if (g_dev.queueWaitIdle) g_dev.queueWaitIdle(queue);
-        if (g_dev.destroySemaphore && g_imageReady[frame]) {
-            g_dev.destroySemaphore(g_device, g_imageReady[frame], nullptr);
-            g_imageReady[frame] = VK_NULL_HANDLE;
+        if (g_dev.destroySemaphore && g_slots[frame].imageReady) {
+            g_dev.destroySemaphore(g_device, g_slots[frame].imageReady, nullptr);
+            g_slots[frame].imageReady = VK_NULL_HANDLE;
         }
         VkSemaphoreCreateInfo semInfo;
         std::memset(&semInfo, 0, sizeof semInfo);
         semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-        if (g_dev.createSemaphore(g_device, &semInfo, nullptr,
-                                  &g_imageReady[frame]) != VK_SUCCESS) {
+        const bool replaced =
+            g_dev.createSemaphore(g_device, &semInfo, nullptr,
+                                  &g_slots[frame].imageReady) == VK_SUCCESS;
+        /* An acquired image that is never presented keeps the chain from
+         * recycling it, so the screen chain always goes.  Only the presenter
+         * rebuild is conditional: a transient failure keeps the target
+         * published. */
+        destroy_screen();
+        if (!replaced || action == PassFailure::Retire) {
             g_ready.store(0, std::memory_order_release);
             wc3_present_target_retire();
         }
-        destroy_screen();
         surface_release(platform, window);
         return real(queue, info);
     }
-    g_frameSubmitted[frame] = true;
+    g_slots[frame].submitted = true;
+    /* Publish what this frame did with the mask.  The activity reads it to
+     * decide whether a grid layer is needed at all (K-7); the counter also
+     * tells it whether the pass is running yet. */
+    grid_android_note_present(gridDrawn);
 
     /* Present the visible screen first.  The guest present only releases
      * DXVK's swap-chain image into its AImageReader sink; issuing it after the
@@ -1606,9 +1792,15 @@ VKAPI_ATTR VkResult VKAPI_CALL pp_vkQueuePresentKHR(VkQueue queue,
     screenInfo.pImageIndices = &screenIndex;
     const VkResult screenResult = real(queue, &screenInfo);
     if (screenResult != VK_SUCCESS && screenResult != VK_SUBOPTIMAL_KHR) {
-        PP_LOG("present: screen present failed %d", (int)screenResult);
+        const PassFailure action = classify_failure(screenResult);
+        PP_LOG("present: screen present failed %d (class %d)",
+               (int)screenResult, (int)action);
         g_dev.queueWaitIdle(queue);
         destroy_screen();
+        if (action == PassFailure::Retire) {
+            g_ready.store(0, std::memory_order_release);
+            wc3_present_target_retire();
+        }
     }
 
     VkPresentInfoKHR guestInfo = *info;
@@ -1693,6 +1885,11 @@ static void note_guest_swapchain(VkDevice device, VkSwapchainKHR swapchain,
      * for a different image. */
     if (g_directPool) destroy_direct_aa_objects();
 
+    /* The reader must not be recreated while this chain references its
+     * buffers (K-2).  Set conservatively: a chain outside the reader also
+     * only blocks an optimization that is already done by now. */
+    wc3_present_target_note_guest_swapchain(1);
+
     g_guestSwapchain = swapchain;
     g_guestExtent.width = width;
     g_guestExtent.height = height;
@@ -1713,6 +1910,13 @@ static void note_guest_swapchain(VkDevice device, VkSwapchainKHR swapchain,
         }
         wc3_aa_set_device(g_device, g_realGdpa, g_phys, memProps, width,
                           height);
+        /* The grid pass samples guest images, and this chain may recycle the
+         * handles the previous one used.  Prepare builds the pipeline once;
+         * later calls are a device/format check. */
+        if (wc3_present_target_half_grid()) {
+            wc3_grid_flush_sources();
+            wc3_grid_prepare(g_device, g_realGdpa, format);
+        }
     }
 
     if (!g_dev.getSwapchainImages) load_device_fns();
@@ -1767,16 +1971,25 @@ pp_vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
         if (load_surface_fns()) {
             VkSwapchainCreateInfoKHR direct;
             if (apply_direct_screen_settings(info, &direct)) {
-                /* Present-time AA reads the finished WSI image and copies the
-                 * filtered result back into it.  DXVK asks for COLOR_ATTACHMENT
-                 * | TRANSFER_DST only; TRANSFER_SRC is ours.  A surface that
-                 * rejects it falls back to the untouched DXVK chain rather
-                 * than failing the device. */
+                /* Present-time AA reads the finished WSI image (TRANSFER_SRC)
+                 * and, when the driver allows it, writes the filtered frame
+                 * back into that same image instead of copying it in from a
+                 * scratch target (COLOR_ATTACHMENT).  Ask for both and drop
+                 * them one at a time: a surface that rejects either falls back
+                 * to the untouched DXVK chain rather than failing the device. */
                 const VkImageUsageFlags originalUsage = direct.imageUsage;
                 const bool addAaUsage = wc3_aa_present_wanted() != 0;
                 if (addAaUsage)
-                    direct.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                    direct.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
                 VkResult directResult = real(device, &direct, alloc, swapchain);
+                if (directResult != VK_SUCCESS && addAaUsage) {
+                    PP_LOG("direct: swapchain rejected COLOR_ATTACHMENT (%d), "
+                           "retrying without in-place AA", (int)directResult);
+                    direct.imageUsage =
+                        originalUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                    directResult = real(device, &direct, alloc, swapchain);
+                }
                 if (directResult != VK_SUCCESS && addAaUsage) {
                     PP_LOG("direct: swapchain rejected TRANSFER_SRC (%d), "
                            "retrying without AA", (int)directResult);
@@ -1805,8 +2018,16 @@ pp_vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
             VkSwapchainCreateInfoKHR create = *info;
             const bool addAaUsage = wc3_aa_present_wanted() != 0;
             if (addAaUsage)
-                create.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                create.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
             VkResult r = real(device, &create, alloc, swapchain);
+            if (r != VK_SUCCESS && addAaUsage) {
+                PP_LOG("direct: untuned swapchain rejected COLOR_ATTACHMENT "
+                       "(%d), retrying without in-place AA", (int)r);
+                create.imageUsage =
+                    info->imageUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                r = real(device, &create, alloc, swapchain);
+            }
             if (r != VK_SUCCESS && addAaUsage) {
                 PP_LOG("direct: untuned swapchain rejected TRANSFER_SRC (%d), "
                        "retrying without AA", (int)r);
@@ -1843,10 +2064,38 @@ pp_vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
      * next Present to the real window. */
     const bool addedTransferSrc =
         (info->imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0;
+    const bool addedColorAttachment =
+        wc3_aa_present_wanted() != 0 &&
+        (info->imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0;
+    /* SAMPLED lets the filter read the finished frame where it lies instead of
+     * copying it into its own scratch image, which is one full-frame transfer
+     * pair less per presented frame.  Asked for together with the rest and
+     * dropped again on rejection, because a surface that refuses it can still
+     * run the copy path. */
+    const bool addedSampled =
+        wc3_aa_present_wanted() != 0 &&
+        (info->imageUsage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0;
     VkSwapchainCreateInfoKHR create = *info;
     create.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (addedColorAttachment)
+        create.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (addedSampled) create.imageUsage |= VK_IMAGE_USAGE_SAMPLED_BIT;
 
     VkResult result = real(device, &create, alloc, swapchain);
+    if (result != VK_SUCCESS && addedSampled) {
+        PP_LOG("guest swapchain rejected SAMPLED (%d), retrying without "
+               "direct sampling", (int)result);
+        create.imageUsage &= ~(VkImageUsageFlags)VK_IMAGE_USAGE_SAMPLED_BIT;
+        result = real(device, &create, alloc, swapchain);
+    }
+    if (result != VK_SUCCESS && addedColorAttachment) {
+        /* The pass only needs TRANSFER_SRC; COLOR_ATTACHMENT is what lets AA
+         * write its result straight into the presented image. */
+        PP_LOG("guest swapchain rejected COLOR_ATTACHMENT (%d), retrying "
+               "without in-place AA", (int)result);
+        create.imageUsage = info->imageUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        result = real(device, &create, alloc, swapchain);
+    }
     if (result != VK_SUCCESS && addedTransferSrc) {
         PP_LOG("guest swapchain rejected TRANSFER_SRC (%d), retrying direct",
                (int)result);
@@ -1897,12 +2146,15 @@ pp_vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain,
 
     if (swapchain && swapchain == g_guestSwapchain) {
         g_guestSwapchain = VK_NULL_HANDLE;
+        wc3_present_target_note_guest_swapchain(0);
         g_guestImages.clear();
         g_guestUsage = 0;
         retire_semaphores(g_guestImageDone);
-        /* Forget the AA view of these images: the handles can be recycled by
-         * the next chain and must not keep resolving to a stale target. */
+        /* Forget the AA and grid views of these images: the handles can be
+         * recycled by the next chain and must not keep resolving to a stale
+         * target. */
         wc3_aa_note_swapchain_images(nullptr, 0, VK_FORMAT_UNDEFINED, 0, 0, 0);
+        wc3_grid_flush_sources();
     }
     if (real) real(device, swapchain, alloc);
 
@@ -1932,6 +2184,7 @@ pp_vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *alloc)
         destroy_screen();
         destroy_direct_aa_objects();
         wc3_aa_shutdown(device);
+        wc3_grid_shutdown(device);
 
         if (g_pool && g_dev.destroyCommandPool)
             g_dev.destroyCommandPool(device, g_pool, nullptr);
@@ -1944,16 +2197,16 @@ pp_vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *alloc)
         destroy_semaphores_now(g_retiredSemaphores);
 
         for (uint32_t i = 0; i < kFrames; ++i) {
-            if (g_dev.destroySemaphore && g_imageReady[i]) {
-                g_dev.destroySemaphore(device, g_imageReady[i], nullptr);
-                g_imageReady[i] = VK_NULL_HANDLE;
+            if (g_dev.destroySemaphore && g_slots[i].imageReady) {
+                g_dev.destroySemaphore(device, g_slots[i].imageReady, nullptr);
+                g_slots[i].imageReady = VK_NULL_HANDLE;
             }
-            if (g_dev.destroyFence && g_frameFence[i]) {
-                g_dev.destroyFence(device, g_frameFence[i], nullptr);
-                g_frameFence[i] = VK_NULL_HANDLE;
+            if (g_dev.destroyFence && g_slots[i].fence) {
+                g_dev.destroyFence(device, g_slots[i].fence, nullptr);
+                g_slots[i].fence = VK_NULL_HANDLE;
             }
-            g_frameSubmitted[i] = false;
-            g_cmd[i] = VK_NULL_HANDLE;
+            g_slots[i].submitted = false;
+            g_slots[i].cmd = VK_NULL_HANDLE;
         }
 
         g_guestSwapchain = VK_NULL_HANDLE;
@@ -2011,7 +2264,7 @@ bool probe(VkPhysicalDevice physical, uint32_t guestW, uint32_t guestH,
         targetW = plan.target_w;
         targetH = plan.target_h;
     }
-    const int rc = ANativeWindow_setBuffersGeometry(
+    [[maybe_unused]] const int rc = ANativeWindow_setBuffersGeometry(
         native, (int32_t)targetW, (int32_t)targetH, WINDOW_FORMAT_RGBA_8888);
     PP_LOG("probe: window geometry target=%ux%u guest=%ux%u surface=%ux%u "
            "rc=%d live=%dx%d",

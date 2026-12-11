@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "grid_android.h"
 #include "present_target_policy.h"
 #include "wc3_debug.h"
 
@@ -74,6 +75,55 @@ static _Atomic int g_half_grid;
 static _Atomic int g_direct;
 static _Atomic uint32_t g_direct_width;
 static _Atomic uint32_t g_direct_height;
+
+/* Number of images the reader was created with (K-2).  The default is the
+ * historical 8; the pass replaces it with minImageCount + 2 once it knows the
+ * producer surface's real minimum, which is before DXVK creates its swap
+ * chain.  `g_guest_swapchain_live` prevents a resize after that point: the
+ * reader cannot be destroyed while a swap chain references its buffers. */
+static uint32_t g_reader_images = PT_MAX_IMAGES;
+static _Atomic int g_guest_swapchain_live;
+
+/* Published display plan (K-1).  The mode layer computes it once per change and
+ * every reader takes a snapshot, so the pass, `ensure` and the shim cannot
+ * disagree about the frame's shape.  Written under g_lock; generation 0 means
+ * "nothing published yet".  The struct is tiny and publication happens on a
+ * mode change, so a short copy under the lock is cheaper than a seqlock. */
+static Wc3DisplayPlan g_plan;
+static uint32_t g_plan_generation;
+
+/* Caller holds g_lock. */
+static void pt_publish_plan_locked(const Wc3DisplayPlan *plan)
+{
+    g_plan = *plan;
+    g_plan.generation = ++g_plan_generation;
+}
+
+/* Caller holds g_lock.  A retired target has no canvas and the pass is not
+ * involved until the next ensure() publishes a new plan.  `filter` and
+ * `system_scale` are rewritten so the snapshot is self-consistent: any reader
+ * that recomputes the direct predicate from it gets "pass bypassed", the same
+ * answer `direct` already carries. */
+static void pt_retire_plan_locked(void)
+{
+    g_plan.target_w = 0;
+    g_plan.target_h = 0;
+    g_plan.filter = PRESENT_SCALE_FILTER_NONE;
+    g_plan.system_scale =
+        (g_plan.guest_w != g_plan.surface_w ||
+         g_plan.guest_h != g_plan.surface_h)
+            ? 1
+            : 0;
+    g_plan.direct = 1;
+    g_plan.generation = ++g_plan_generation;
+}
+
+static void pt_publish_plan(const Wc3DisplayPlan *plan)
+{
+    pthread_mutex_lock(&g_lock);
+    pt_publish_plan_locked(plan);
+    pthread_mutex_unlock(&g_lock);
+}
 
 /* Queue-buffer geometry.  Best effort on purpose: the reader was already
  * created at the guest extent and the swap chain extent comes from the surface
@@ -165,6 +215,12 @@ static void pt_retire_locked(void)
         atomic_store_explicit(&g_direct_height, 0, memory_order_relaxed);
         published = 1;
     }
+    /* The plan is retired even when no producer was published: ensure() may
+     * have published a direct plan that a failed start never turned into a
+     * producer, and a stale canvas must not survive into the next frame. */
+    if (g_plan.target_w || g_plan.target_h || !g_plan.direct)
+        pt_retire_plan_locked();
+
     if (!published) return;
 
     atomic_store_explicit(&g_active, 0, memory_order_release);
@@ -206,7 +262,7 @@ int wc3_present_target_start(uint32_t width, uint32_t height)
         (int32_t)width, (int32_t)height, AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
         AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
             AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
-        PT_MAX_IMAGES, &reader);
+        (int32_t)g_reader_images, &reader);
     if (status != AMEDIA_OK || !reader) {
         pthread_mutex_unlock(&g_lock);
         PT_LOG("reader create %ux%u failed status=%d", width, height,
@@ -239,6 +295,9 @@ int wc3_present_target_start(uint32_t width, uint32_t height)
 
     g_reader = reader;
     g_window = window;
+    /* A freshly created reader has no swap chain yet, so the pass may still
+     * resize it once it learns the surface's real minImageCount (K-2). */
+    atomic_store_explicit(&g_guest_swapchain_live, 0, memory_order_release);
     pt_publish(width, height);
     atomic_store_explicit(&g_active, 1, memory_order_release);
 
@@ -338,9 +397,25 @@ int wc3_present_target_ensure(uint32_t guest_w, uint32_t guest_h,
     /* Grid off at a lower mode has no work for the pass: the real window's
      * buffer geometry is the guest extent and the compositor scales it.
      * Half-grid keeps the reader and screen pass for the exact 2x nearest
-     * image the grid masks.  Screen present settings apply to DXVK's final
-     * real-window swap chain, not to a forced 1:1 pass. */
-    const int direct = needed && !halfGrid && !forcePass;
+     * image the grid masks.  The decision is taken by the plan's filter, not
+     * by the raw flag: a half flag on an odd surface (or on a mode below half)
+     * still yields the copy branch, and that copy is exactly what the direct
+     * window does without a reader, a second swap chain or a full-frame copy.
+     * Screen present settings apply to DXVK's final real-window swap chain,
+     * not to a forced 1:1 pass. */
+    const int direct = wc3_present_target_use_direct(
+        guest_w, guest_h, surface_w, surface_h, halfGrid, forcePass);
+
+    /* Publish the one plan every reader will use.  It is computed here, on the
+     * mode-change thread, and not re-derived per frame: `direct` says whether
+     * the pass is involved at all, while `needed` only says the two extents
+     * differ.  A forced pass (debug) keeps the canvas even at a 1:1 size. */
+    {
+        Wc3DisplayPlan plan = wc3_display_plan_compute(
+            guest_w, guest_h, surface_w, surface_h, halfGrid);
+        plan.direct = wc3_display_plan_direct(&plan, forcePass);
+        pt_publish_plan(&plan);
+    }
 
     PT_LOG("ensure guest=%ux%u surface=%ux%u needed=%d direct=%d active=%d "
            "half=%d",
@@ -372,6 +447,9 @@ void wc3_present_target_retire(void)
     pthread_mutex_lock(&g_lock);
     pt_retire_locked();
     pthread_mutex_unlock(&g_lock);
+    /* No further present will reach the pass, so it can no longer own the
+     * half-grid mask (K-7).  The activity's watch puts the layer back. */
+    grid_android_note_pass_retired();
     PT_LOG("retired (reader kept for reap)");
 }
 
@@ -404,6 +482,9 @@ void wc3_present_target_stop(void)
     wc3_android_set_present_target(NULL, 0, 0);
     atomic_store_explicit(&g_width, 0, memory_order_relaxed);
     atomic_store_explicit(&g_height, 0, memory_order_relaxed);
+    /* Shutdown: nobody may read a plan after this point. */
+    memset(&g_plan, 0, sizeof g_plan);
+    g_plan_generation = 0;
     if (reader) pt_destroy_reader(reader, window);
 
     /* Shutdown/fail-safe: DXVK is idle or gone, so retired readers are safe to
@@ -418,6 +499,7 @@ void wc3_present_target_stop(void)
     }
     pthread_mutex_unlock(&g_lock);
 
+    grid_android_note_pass_retired();
     PT_LOG("stopped");
 }
 
@@ -477,6 +559,58 @@ int wc3_present_target_surface_extent(uint32_t *width, uint32_t *height)
     if (width) *width = w;
     if (height) *height = h;
     return 1;
+}
+
+int wc3_present_target_plan(Wc3DisplayPlan *out)
+{
+    if (!out) return 0;
+
+    pthread_mutex_lock(&g_lock);
+    const int have = g_plan_generation != 0;
+    if (have) *out = g_plan;
+    pthread_mutex_unlock(&g_lock);
+    return have;
+}
+
+int wc3_present_target_resize_reader(uint32_t images)
+{
+    if (images < 3u || images > (uint32_t)PT_MAX_IMAGES) return -EINVAL;
+
+    pthread_mutex_lock(&g_lock);
+    const int live = atomic_load_explicit(&g_guest_swapchain_live,
+                                          memory_order_acquire);
+    if (!g_reader || live || g_reader_images == images) {
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+
+    const uint32_t width = atomic_load_explicit(&g_width, memory_order_relaxed);
+    const uint32_t height =
+        atomic_load_explicit(&g_height, memory_order_relaxed);
+    AImageReader *old = g_reader;
+    ANativeWindow *oldWindow = g_window;
+    g_reader = NULL;
+    g_window = NULL;
+    atomic_store_explicit(&g_active, 0, memory_order_release);
+    wc3_android_set_present_target(NULL, 0, 0);
+    atomic_store_explicit(&g_width, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_height, 0, memory_order_relaxed);
+    g_reader_images = images;
+    pthread_mutex_unlock(&g_lock);
+
+    /* No swap chain exists yet (the flag was checked above), so the old reader
+     * can be destroyed immediately instead of being parked. */
+    pt_destroy_reader(old, oldWindow);
+    PT_LOG("reader resized to %u images", images);
+
+    if (!width || !height) return -EINVAL;
+    return wc3_present_target_start(width, height);
+}
+
+void wc3_present_target_note_guest_swapchain(int live)
+{
+    atomic_store_explicit(&g_guest_swapchain_live, live ? 1 : 0,
+                          memory_order_release);
 }
 
 ANativeWindow *wc3_present_target_window(void)
