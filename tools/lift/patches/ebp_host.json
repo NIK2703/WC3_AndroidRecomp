@@ -1,0 +1,43 @@
+{
+  "schema": 2,
+  "id": "ebp_host",
+  "rev": 1,
+  "description": "Keep a host pointer (guest_host_base + ebp) per function and rewrite direct [ebp+disp] accesses to host-pointer loads/stores; runs after gpr_local, which makes ebp a local.",
+  "engine": "ebp_host",
+  "kind": "transform",
+  "mode": "batch",
+  "scope": "all",
+  "order": 82,
+  "after": [
+    "gpr_local"
+  ],
+  "output_layout": "flat",
+  "command": {
+    "args": [
+      "--inputs",
+      "{inputs}",
+      "--out-dir",
+      "{out_dir}",
+      "--report",
+      "{report}",
+      "--quiet"
+    ]
+  },
+  "assertions": [
+    {
+      "kind": "field_equals",
+      "path": "verdict",
+      "equals": "pass"
+    },
+    {
+      "kind": "field_equals",
+      "path": "inputs",
+      "equals_chunk_count": true
+    },
+    {
+      "kind": "field_equals",
+      "path": "files_skipped_existing",
+      "equals": 0
+    }
+  ]
+}

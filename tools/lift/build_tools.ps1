@@ -114,6 +114,8 @@ $targets = @(
     @{ out = 'x87_invalid_outline.exe'; src = @('x87_invalid_outline.c'); dir = $csrcLocal },
     @{ out = 'guest_base.exe'; src = @('guest_base.c'); dir = $csrcLocal },
     @{ out = 'esp_local.exe'; src = @('esp_local.c'); dir = $csrcLocal },
+    @{ out = 'gpr_local.exe'; src = @('gpr_local.c'); dir = $csrcLocal },
+    @{ out = 'ebp_host.exe'; src = @('ebp_host.c'); dir = $csrcLocal },
     @{ out = 'parallel_raycast.exe'; src = @('parallel_raycast.c'); dir = $csrcLocal },
     @{ out = 'return_address_elide.exe'; src = @('return_address_elide.c', 'sha256.c'); dir = $csrcLocal },
     @{ out = 'w3l_compat.exe'; src = @('w3l_compat.c', 'sha256.c'); dir = $csrcLocal },
@@ -232,6 +234,20 @@ if ($Smoke) {
         throw 'lift32 x87 summary self-test failed'
     }
     Write-Host 'smoke: x87 summary self-test OK'
+
+    $gpr = & (Join-Path $bin 'gpr_local.exe') --self-test 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        $gpr | ForEach-Object { Write-Host $_ }
+        throw 'gpr_local dispatch-boundary self-test failed'
+    }
+    Write-Host 'smoke: gpr_local dispatch-boundary self-test OK'
+
+    $ehp = & (Join-Path $bin 'ebp_host.exe') --self-test 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        $ehp | ForEach-Object { Write-Host $_ }
+        throw 'ebp_host rewrite self-test failed'
+    }
+    Write-Host 'smoke: ebp_host rewrite self-test OK'
 
     $outList = Join-Path $bin 'smoke_known.h'
     $merge = & (Join-Path $bin 'lift.exe') known $outList $fixtures 2>&1

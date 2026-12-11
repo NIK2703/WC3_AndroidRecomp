@@ -45,7 +45,15 @@
       "enabled": false
     },
     "parallel_raycast.json",
-    "esp_local.json"
+    "esp_local.json",
+    {
+      "manifest": "gpr_local.json",
+      "enabled": false
+    },
+    {
+      "manifest": "ebp_host.json",
+      "enabled": false
+    }
   ],
   "reserved": [
     {

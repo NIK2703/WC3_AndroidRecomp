@@ -817,6 +817,52 @@ if(WC3_PARALLEL_RAYCAST)
         "parallel_raycast: one L_6F749F90 site, deterministic chunk merge")
 endif()
 
+# Function-scope guest GPR locals (eax/ebx/ecx/edx/esi/edi/ebp), the same
+# model the accepted esp_local/xmm_local passes use.  The 20 304 -> 18 676 A64
+# (-8.02 %, -12.25 % weighted) hot-set figure was measured on the 2026-12-08
+# corpus before the SET8L/SET8H/SET16 write-back fix of 2026-12-11; that build
+# was semantically wrong and the counts must be re-measured
+# (docs/RECOMP_GPR_LOCAL_SEMANTICS_2026-12-11.md).  Enabled in the
+# product configuration on 2026-12-11 by explicit user request; T1 difftest and
+# PM-19 A/B are still outstanding, so this is an adoption by request, not a
+# measured speed claim.  -DWC3_GPR_LOCAL=OFF is the A/B opt-out.  The default
+# follows the pipeline: a host T0 configure without the pipeline keeps it OFF
+# instead of failing.
+set(WC3_GPR_LOCAL_DEFAULT ON)
+if(NOT WC3_PATCH_PIPELINE)
+    set(WC3_GPR_LOCAL_DEFAULT OFF)
+endif()
+option(WC3_GPR_LOCAL
+       "Promote guest GPRs to function-scope locals with call-boundary flush"
+       ${WC3_GPR_LOCAL_DEFAULT})
+if(WC3_GPR_LOCAL AND NOT WC3_PATCH_PIPELINE)
+    message(FATAL_ERROR
+        "WC3_GPR_LOCAL=ON requires WC3_PATCH_PIPELINE=ON")
+endif()
+
+# One host pointer per function for the guest frame base: [ebp+disp] accesses
+# become a single load/store with an immediate offset instead of forming the
+# 32-bit guest address and indexing the window.  Measures 18 676 -> 18 377 A64
+# (-299, -1.60 %, -0.95 % weighted) on the gpr_local hot set; needs gpr_local
+# (ebp must already be a local).  Enabled in the product configuration on
+# 2026-12-11 by the same explicit user request; T1 difftest and PM-19 A/B are
+# outstanding, and -DWC3_EBP_HOST=OFF is the A/B opt-out.
+set(WC3_EBP_HOST_DEFAULT ON)
+if(NOT WC3_PATCH_PIPELINE OR NOT WC3_GPR_LOCAL)
+    set(WC3_EBP_HOST_DEFAULT OFF)
+endif()
+option(WC3_EBP_HOST
+       "Keep a host pointer for the guest ebp and rewrite [ebp+disp] accesses"
+       ${WC3_EBP_HOST_DEFAULT})
+if(WC3_EBP_HOST AND NOT WC3_GPR_LOCAL)
+    message(FATAL_ERROR
+        "WC3_EBP_HOST=ON requires WC3_GPR_LOCAL=ON")
+endif()
+if(WC3_EBP_HOST AND NOT WC3_PATCH_PIPELINE)
+    message(FATAL_ERROR
+        "WC3_EBP_HOST=ON requires WC3_PATCH_PIPELINE=ON")
+endif()
+
 include("${WC3_ROOT}/cmake/Wc3CompilerCache.cmake")
 # O-51/O-52: this must be a directory-level option, before every target that
 # can contain a THREAD_LOCAL object (corpus, boot, shim, HLE, platform and the

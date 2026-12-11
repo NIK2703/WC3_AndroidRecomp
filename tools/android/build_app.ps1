@@ -741,6 +741,11 @@ $configure += '-DWC3_PATCH_PIPELINE=ON'
 $configure += '-DWC3_OUTLINE_CLEAN_DRAIN=ON'
 $configure += '-DWC3_LEAF_GS_COOKIE=ON'
 $configure += '-DWC3_GUEST_BASE_LOCAL=ON'
+# C-lift codegen adopted on 2026-12-11 by explicit user request: function-scope
+# guest GPR locals and the host-pointer guest frame base.  Passed on every
+# configure so a stale cache cannot drop them; -CMakeArgs can still override.
+$configure += '-DWC3_GPR_LOCAL=ON'
+$configure += '-DWC3_EBP_HOST=ON'
 $configure += '-DWC3_CORPUS_WERROR=OFF'
 # Release is the optimized product.  The final release build (PGO use and the
 # explicit -Pgo off A/B mode) uses ThinLTO; the internal training pass skips LTO

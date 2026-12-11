@@ -159,6 +159,26 @@ if(NOT WC3_ESP_LOCAL_EXE)
         "before configuring the relifted corpus")
 endif()
 
+find_program(WC3_GPR_LOCAL_EXE
+    NAMES gpr_local gpr_local.exe
+    HINTS "${WC3_ROOT}/build/lift-tools"
+    NO_DEFAULT_PATH)
+if(WC3_GPR_LOCAL AND NOT WC3_GPR_LOCAL_EXE)
+    message(FATAL_ERROR
+        "gpr_local.exe missing; run tools/lift/build_tools.ps1 "
+        "before configuring with -DWC3_GPR_LOCAL=ON")
+endif()
+
+find_program(WC3_EBP_HOST_EXE
+    NAMES ebp_host ebp_host.exe
+    HINTS "${WC3_ROOT}/build/lift-tools"
+    NO_DEFAULT_PATH)
+if(WC3_EBP_HOST AND NOT WC3_EBP_HOST_EXE)
+    message(FATAL_ERROR
+        "ebp_host.exe missing; run tools/lift/build_tools.ps1 "
+        "before configuring with -DWC3_EBP_HOST=ON")
+endif()
+
 find_program(WC3_PARALLEL_RAYCAST_EXE
     NAMES parallel_raycast parallel_raycast.exe
     HINTS "${WC3_ROOT}/build/lift-tools"
@@ -839,6 +859,14 @@ if(WC3_PATCH_PIPELINE)
         "${WC3_ROOT}/tools/lift/csrc_local/leaf_call.c")
     wc3_require_fresh_pass("${WC3_ESP_LOCAL_EXE}"
         "${WC3_ROOT}/tools/lift/csrc_local/esp_local.c")
+    if(WC3_GPR_LOCAL)
+        wc3_require_fresh_pass("${WC3_GPR_LOCAL_EXE}"
+            "${WC3_ROOT}/tools/lift/csrc_local/gpr_local.c")
+    endif()
+    if(WC3_EBP_HOST)
+        wc3_require_fresh_pass("${WC3_EBP_HOST_EXE}"
+            "${WC3_ROOT}/tools/lift/csrc_local/ebp_host.c")
+    endif()
     if(WC3_X87_FPSR)
         wc3_require_fresh_pass("${WC3_X87_FPSR_EXE}"
             "${WC3_ROOT}/tools/lift/csrc_local/x87_fpsr.c")
@@ -910,9 +938,17 @@ if(WC3_PATCH_PIPELINE)
     if(WC3_GUEST_BASE_LOCAL)
         list(APPEND _patch_stage_args --patch local_base)
     endif()
-    # Must be last: every earlier stage matches exact generated-C templates,
-    # and esp_local inserts its own synchronisation lines.
+    # Must be last of the template-matching stages: every earlier stage matches
+    # exact generated-C templates, and esp_local inserts its own synchronisation
+    # lines.  gpr_local runs after esp_local; it only touches the seven GPR
+    # fields, so the stack sync lines it sees are left intact.
     list(APPEND _patch_stage_args --patch esp_local)
+    if(WC3_GPR_LOCAL)
+        list(APPEND _patch_stage_args --patch gpr_local)
+    endif()
+    if(WC3_EBP_HOST)
+        list(APPEND _patch_stage_args --patch ebp_host)
+    endif()
     set(_patch_param_args)
     file(SHA256 "${WC3_ROOT}/tools/lift/patch_pipeline.py" _patch_pipeline_sha)
     list(APPEND _patch_param_args --param "pipeline_sha=${_patch_pipeline_sha}")

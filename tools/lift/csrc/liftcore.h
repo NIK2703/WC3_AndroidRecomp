@@ -58,6 +58,7 @@ typedef struct {
     uint32_t *reloc;
     size_t nreloc;
     int block_mode;             /* WC3_LIFT_BLOCK=1 */
+    int exact_extent;           /* WC3_LIFT_EXACT=1: never grow a supplied size */
     int x87_top;                /* compile-time virtual x87 top, 0..7 */
     int x87_dirty;              /* emission-time: local x87 state changed */
     int x87_load_pending;       /* emission-time: local st stale; load before next use */

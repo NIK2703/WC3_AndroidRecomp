@@ -2047,7 +2047,17 @@ static int lf_decode_extent(Lifter *L, uint32_t start, uint32_t size,
                  (prev == 0xCC || prev == 0x90 || prev == 0x00)))
                 whole = 1;
         }
-        if (n > 0 && (whole || !last_word_is_term(ins[n - 1].insn.mnemonic))) {
+        if (L->exact_extent && !L->block_mode) {
+            /* The caller supplied a validated whole-function extent.  Never
+             * grow past it: the old whole-entry heuristic is what made full
+             * seeds decode inline data and fabricate dispatch targets. */
+            if (n > 0 && !last_word_is_term(ins[n - 1].insn.mnemonic)) {
+                int k, last = 0;
+                for (k = 0; k < n; k++)
+                    if (last_word_is_term(ins[k].insn.mnemonic)) last = k + 1;
+                if (last) n = last;
+            }
+        } else if (n > 0 && (whole || !last_word_is_term(ins[n - 1].insn.mnemonic))) {
             int grown = 0;
             int cap_grow = whole ? 0x800 : 0x100;
             while (grown < cap_grow) {

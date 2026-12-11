@@ -113,6 +113,8 @@ int lf_lift_files(const char *module, const char *funcs_path, const char *out_c,
     L.image_lo = pe.base;
     L.image_hi = pe.base + pe.image_size;
     L.block_mode = block_mode;
+    L.exact_extent = getenv("WC3_LIFT_EXACT") &&
+                     !strcmp(getenv("WC3_LIFT_EXACT"), "1");
     /* These are part of the generator, not a tunable profile.  The GPR-cache
      * prototype was measured negative and is not an active optimization. */
     L.flag_fusion = 1;

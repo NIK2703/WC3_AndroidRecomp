@@ -1,0 +1,43 @@
+{
+  "schema": 2,
+  "id": "gpr_local",
+  "rev": 1,
+  "description": "Promote the seven guest general-purpose registers to function-scope locals with call-boundary flush/reload; runs after esp_local so its stack synchronisation lines stay intact.",
+  "engine": "gpr_local",
+  "kind": "transform",
+  "mode": "batch",
+  "scope": "all",
+  "order": 81,
+  "after": [
+    "esp_local"
+  ],
+  "output_layout": "flat",
+  "command": {
+    "args": [
+      "--inputs",
+      "{inputs}",
+      "--out-dir",
+      "{out_dir}",
+      "--report",
+      "{report}",
+      "--quiet"
+    ]
+  },
+  "assertions": [
+    {
+      "kind": "field_equals",
+      "path": "verdict",
+      "equals": "pass"
+    },
+    {
+      "kind": "field_equals",
+      "path": "inputs",
+      "equals_chunk_count": true
+    },
+    {
+      "kind": "field_equals",
+      "path": "files_skipped_existing",
+      "equals": 0
+    }
+  ]
+}
