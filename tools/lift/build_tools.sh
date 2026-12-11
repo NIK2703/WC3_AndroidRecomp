@@ -142,6 +142,9 @@ build_target x87_fpsr.exe    "" "$local/x87_fpsr.c"
 build_target x87_invalid_outline.exe "" "$local/x87_invalid_outline.c"
 build_target guest_base.exe  "" "$local/guest_base.c"
 build_target esp_local.exe   "" "$local/esp_local.c"
+build_target gpr_local.exe   "" "$local/gpr_local.c"
+build_target ebp_host.exe    "" "$local/ebp_host.c"
+build_target gpr_host.exe    "" "$local/gpr_host.c"
 build_target parallel_raycast.exe "" "$local/parallel_raycast.c"
 build_target return_address_elide.exe "" "$local/return_address_elide.c $local/sha256.c"
 build_target w3l_compat.exe  "" "$local/w3l_compat.c $local/sha256.c"
@@ -170,7 +173,7 @@ for f in "$bin"/*.exe; do
 done
 
 if [ "$smoke" = 1 ]; then
-    for t in guest_base parallel_raycast dxvk_isolate_archive_elf flag_read_audit audit_tls dxvk_android_probe jobpool; do
+    for t in guest_base gpr_local ebp_host gpr_host parallel_raycast dxvk_isolate_archive_elf flag_read_audit audit_tls dxvk_android_probe jobpool; do
         echo "smoke: $t"
         "$bin/$t.exe" --self-test
     done
