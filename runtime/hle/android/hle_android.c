@@ -759,15 +759,48 @@ static unsigned g_va_free_n;
 static struct { uint32_t addr, size; } g_va_live[VA_LIVE_MAX];
 static unsigned g_va_live_n;
 
-static void va_live_add(uint32_t addr, uint32_t size)
+/* Both tables are shared by every guest thread that imports VirtualAlloc, and
+ * hle_call() runs the handler on the calling thread with no serialization.
+ * The heap allocator has g_heap_lock for exactly this reason; the VA tables
+ * did not, so two concurrent allocations could pick the same empty slot in
+ * va_live_add().  The loser's block stayed mapped but untracked, the next
+ * MEM_COMMIT inside it was rejected as "not reserved", VirtualAlloc returned
+ * NULL, Storm turned that into error 8 and the game raised the fatal "error
+ * 4096" (the REQUEST object crash).  The window is a few instructions wide,
+ * which is why the same build boots fine on the next run.
+ *
+ * Lock order is g_va_lock -> g_lock (guest window): guest_map/unmap take the
+ * window lock inside this one, and no window entry point calls back here.
+ * va_describe() stays lock-free on purpose - the crash report must work even
+ * when the faulting thread died holding this lock. */
+static pthread_mutex_t g_va_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Returns 0 when the table is full.  The caller must then give the block back:
+ * a mapped but untracked range breaks the reservation model in exactly the
+ * same way a lost entry does. */
+static int va_live_add(uint32_t addr, uint32_t size)
 {
     for (unsigned i = 0; i < g_va_live_n; i++)
-        if (!g_va_live[i].addr) { g_va_live[i].addr = addr; g_va_live[i].size = size; return; }
+        if (!g_va_live[i].addr) {
+            g_va_live[i].addr = addr;
+            g_va_live[i].size = size;
+            return 1;
+        }
     if (g_va_live_n < VA_LIVE_MAX) {
         g_va_live[g_va_live_n].addr = addr;
         g_va_live[g_va_live_n].size = size;
         g_va_live_n++;
+        return 1;
     }
+#if WC3_DEBUG && WC3_DEBUG_MEMORY
+    {
+        static unsigned drops;
+        if ((drops++ & 63u) == 0)
+            fprintf(stderr, "[va] live table full (%u slots), dropped %08X+%X\n",
+                    (unsigned)VA_LIVE_MAX, addr, size);
+    }
+#endif
+    return 0;
 }
 
 /* Does [addr, addr+size) touch a block we already own?  Two live entries for
@@ -846,7 +879,12 @@ static int va_fixed_mapped(uint32_t addr, uint32_t size)
 int hle_android_guest_committed(uint32_t addr, uint32_t size)
 {
     if (!size || !guest_ok(addr, size)) return 0;
-    if (va_arena_range(addr, size)) return va_live_covers(addr, size);
+    if (va_arena_range(addr, size)) {
+        pthread_mutex_lock(&g_va_lock);
+        int rc = va_live_covers(addr, size);
+        pthread_mutex_unlock(&g_va_lock);
+        return rc;
+    }
     return 1;
 }
 
@@ -973,7 +1011,14 @@ static uint32_t va_alloc(uint32_t size)
     size = (uint32_t)rounded;
 
     uint32_t p = va_take(size);
-    if (p) { va_live_add(p, size); return p; }
+    if (p) {
+        if (va_live_add(p, size)) return p;
+        /* The range is mapped but the live table is full.  Give it back
+         * instead of handing the guest a block the next MEM_COMMIT cannot
+         * validate; the release path is safe here because nothing covers it. */
+        guest_unmap(p, size);
+        va_release(p, size);
+    }
 
     /* Every bound is 64-bit.  With 32-bit arithmetic `next + size` wrapped,
      * so an arena whose bump pointer sat near 4 GB accepted a 256 MB reserve
@@ -1005,11 +1050,17 @@ static uint32_t va_alloc(uint32_t size)
                 continue;
             *arenas[ai].next += size;
             if (guest_map(q, size)) {
+                if (!va_live_add(q, size)) {
+                    /* Same rule as the free-list path: a block the table
+                     * cannot track is unusable, so unmap it and try the next
+                     * arena.  The bump pointer has already moved past q. */
+                    guest_unmap(q, size);
+                    continue;
+                }
 #if WC3_DEBUG
                 if (g_va_trace)
                     fprintf(stderr, "[va] %s %08X+%X\n", arenas[ai].name, q, size);
 #endif
-                va_live_add(q, size);
                 return q;
             }
 #if WC3_DEBUG
@@ -2782,11 +2833,19 @@ static void h_virtual_alloc_impl(CPU *c)
                 c->eax = 0;
                 return;
             }
+            if (!va_live_add(addr, rounded)) {
+                /* Same rule as the bump and free-list paths: a mapping the
+                 * table cannot track must not reach the guest, because the
+                 * next MEM_COMMIT in it would be rejected.  Give it back and
+                 * report the allocation failure at the call that caused it. */
+                guest_unmap(addr, rounded);
+                c->eax = 0;
+                return;
+            }
 #if WC3_DEBUG
             if (g_va_trace)
                 fprintf(stderr, "[va] reserve %08X+%X\n", addr, rounded);
 #endif
-            va_live_add(addr, rounded);
             c->eax = addr;
             if (want_commit) dyn_register_exec(addr, rounded, prot);
             return;
@@ -2843,6 +2902,7 @@ static void h_virtual_alloc_impl(CPU *c)
 
 static void h_virtual_alloc(CPU *c)
 {
+    pthread_mutex_lock(&g_va_lock);
 #if WC3_DEBUG && WC3_DEBUG_BATTLE_NET
     uint32_t ra = guest_ok(c->esp, 4) ? rd32g(c->esp) : 0;
     uint32_t req_addr = arg32(c, 0), req_size = arg32(c, 1);
@@ -2896,11 +2956,13 @@ static void h_virtual_alloc(CPU *c)
             va_trace_bytes("warden-dst+3078", got + 0x3078, 0x10);
     }
 #endif
+    pthread_mutex_unlock(&g_va_lock);
 }
 
 static void h_virtual_free(CPU *c)
 {
     uint32_t addr = arg32(c, 0), size = arg32(c, 1), type = arg32(c, 2);
+    pthread_mutex_lock(&g_va_lock);
 #if WC3_DEBUG && WC3_DEBUG_BATTLE_NET
     if (addr >= GUEST_VA2_BASE &&
         (uint64_t)addr < (uint64_t)GUEST_VA2_BASE + GUEST_VA2_SIZE)
@@ -2926,6 +2988,7 @@ static void h_virtual_free(CPU *c)
         }
     }
     c->eax = 1;
+    pthread_mutex_unlock(&g_va_lock);
 }
 
 /* The HLE keeps every guest page mapped for the life of the allocation; a
@@ -2941,6 +3004,7 @@ static void h_virtual_protect(CPU *c)
 {
     uint32_t addr = arg32(c, 0), size = arg32(c, 1);
     uint32_t prot = arg32(c, 2), oldp = arg32(c, 3);
+    pthread_mutex_lock(&g_va_lock);
 
 #if WC3_DEBUG && WC3_DEBUG_BATTLE_NET
     if ((addr >= GUEST_VA2_BASE &&
@@ -2973,6 +3037,7 @@ static void h_virtual_protect(CPU *c)
     if (oldp && guest_ok(oldp, 4))
         wr32g(oldp, 0x04u);
     c->eax = 1;
+    pthread_mutex_unlock(&g_va_lock);
 }
 
 /* MEMORY_BASIC_INFORMATION (32-bit) is 28 bytes: BaseAddress, AllocationBase,
@@ -2986,6 +3051,7 @@ static void h_virtual_query(CPU *c)
 
     uint32_t base = addr & ~(VA_PAGE - 1u);
     uint32_t region = VA_PAGE;
+    pthread_mutex_lock(&g_va_lock);
     for (unsigned i = 0; i < g_va_live_n; i++) {
         uint64_t lo = g_va_live[i].addr;
         uint64_t hi = lo + g_va_live[i].size;
@@ -2994,6 +3060,7 @@ static void h_virtual_query(CPU *c)
         region = g_va_live[i].size;
         break;
     }
+    pthread_mutex_unlock(&g_va_lock);
     if (!guest_ok(addr, 1) && region == VA_PAGE) { c->eax = 0; return; }
 
     memset((void *)(uintptr_t)guest_host_ptr(out), 0, 28);
@@ -4931,12 +4998,17 @@ static GHandle *file_map_by_base(uint32_t base)
 static void file_view_release(GHandle *m)
 {
     if (!m || m->kind != 4 || !m->file_map_base) return;
-    uint32_t n = va_live_take(m->file_map_base);
+    /* The view owns a VirtualAlloc block, so its release takes the same lock
+     * as h_virtual_free(). */
+    uint32_t n;
+    pthread_mutex_lock(&g_va_lock);
+    n = va_live_take(m->file_map_base);
     if (!n) n = va_round(m->file_map_size);
     if (n) {
         guest_unmap(m->file_map_base, n);
         va_release(m->file_map_base, n);
     }
+    pthread_mutex_unlock(&g_va_lock);
 #if WC3_DEBUG
     if (g_va_trace)
         fprintf(stderr, "[va] unmap view %08X+%X\n", m->file_map_base, n);
@@ -4985,14 +5057,21 @@ static void h_map_view_of_file(CPU *c)
         if (off_lo >= m->state) { c->hle_last_error = 87; c->eax = 0; return; }
         want = m->state - off_lo;
     }
+    /* Take the lock only for the allocation itself: pread() below is I/O and
+     * must not run under it.  The block is live between the two locked
+     * sections, so no other allocation can claim it. */
+    pthread_mutex_lock(&g_va_lock);
     uint32_t base = va_alloc(want);
+    pthread_mutex_unlock(&g_va_lock);
     if (!base) { c->eax = 0; return; }
     ssize_t r = pread(m->fd, (void *)(uintptr_t)guest_host_ptr(base), want, (off_t)off_lo);
     if (r < 0) {
+        pthread_mutex_lock(&g_va_lock);
         uint32_t n = va_live_take(base);
         if (!n) n = va_round(want);
         guest_unmap(base, n);
         va_release(base, n);
+        pthread_mutex_unlock(&g_va_lock);
         c->eax = 0;
         return;
     }
