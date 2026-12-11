@@ -22,10 +22,11 @@
     <string name="launch_hide_cursor_label">Скрыть игровой курсор</string>
     <string name="launch_cpu_cores_label">Ядро для выполнения основного потока игры</string>
     <string name="launch_cpu_core_description">Ядро CPU %1$d</string>
-    <string name="launch_gesture_mode_label">Жесты тачскрин управления</string>
+    <string name="launch_gesture_mode_label">Схема управления</string>
     <string name="launch_gesture_mode_double">Двойное касание, одиночное с задержкой</string>
     <string name="launch_gesture_mode_single">Без двойного касания, одиночное без задержки</string>
     <string name="launch_gesture_mode_direct">Адаптивное</string>
+    <string name="launch_gesture_mode_keyboard_mouse">Клавиатура и мышь</string>
     <!-- Mirrors the authored Warcraft 3.icp touchscreenGestures and
          wc3_profile_apply_gesture_mode(): the no-double-tap mode clears every
          double-tap package and maps the long press to the right button.  The

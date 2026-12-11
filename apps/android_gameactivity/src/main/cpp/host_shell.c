@@ -9,6 +9,7 @@
  */
 #include <android/asset_manager.h>
 #include <android/configuration.h>
+#include <android/keycodes.h>
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
@@ -220,9 +221,12 @@ static int host_direct_touch_peon_gate(float *left, float *top,
     __android_log_print(ANDROID_LOG_INFO, "wc3ime", __VA_ARGS__)
 #define IME_LOGE(...) \
     __android_log_print(ANDROID_LOG_ERROR, "wc3ime", __VA_ARGS__)
+#define INPUT_LOG(...) \
+    __android_log_print(ANDROID_LOG_INFO, "wc3input", __VA_ARGS__)
 #else
 #define IME_LOG(...) ((void)0)
 #define IME_LOGE(...) ((void)0)
+#define INPUT_LOG(...) ((void)0)
 #endif
 
 #if WC3_DEBUG && WC3_DEBUG_GPU_DRIVERS
@@ -461,6 +465,26 @@ static uint64_t g_window_since_ms;
 static int g_boot_started;
 static pthread_t g_boot_thread;
 
+/* Hardware keyboard/mouse state.  The GameActivity buffer is only transport:
+ * the event is posted to the guest on the same drain pass that wakes the
+ * looper, without entering the touch engine or the unused platform mailbox.
+ * g_hw_mouse_* mirrors the logical buttons and the surface-pixel cursor so a
+ * captured relative stream can be converted to the absolute guest cursor. */
+static uint32_t g_hw_mouse_buttons;
+static float g_hw_mouse_x;
+static float g_hw_mouse_y;
+static int g_hw_mouse_valid;
+static int g_hw_mouse_relative;
+static uint32_t g_hw_mouse_surface_w;
+static uint32_t g_hw_mouse_surface_h;
+static float g_hw_wheel_accum;
+/* Focus loss can happen while a key is held.  The UI thread only raises this
+ * flag and wakes the looper; the drain thread owns the host input state and
+ * performs the actual guest release. */
+static atomic_int g_hw_release_requested;
+
+static void hardware_input_release_all(void);
+
 /*
  * Touch-control overlay host state.
  *
@@ -649,6 +673,11 @@ static int g_double_tap_gestures = 1;
  * bundle enables adaptive direct touch.  The controls layer additionally
  * requires a guest sink before it can use the semantic field path. */
 static int g_direct_touch_enabled;
+/* Hardware-only product scheme.  When set, the touch overlay is never
+ * installed, the controls engine is never initialized and touchscreen motion
+ * is dropped before the direct-touch path.  Hardware mouse/keyboard input
+ * stays on its existing direct route. */
+static int g_keyboard_mouse_enabled;
 static int g_double_tap_timeout_ms;
 static int g_long_press_timeout_ms;
 /* Zero means "use the controls-layer default" for a direct diagnostic launch. */
@@ -1382,6 +1411,14 @@ static void overlay_start(ANativeWindow *window, int width, int height)
         if (window) ANativeWindow_release(window);
         return;
     }
+    /* The Java side does not install the overlay view in the hardware-only
+     * scheme.  Keep the native side dormant too if an older activity or a
+     * diagnostic path still provides a surface. */
+    if (g_keyboard_mouse_enabled) {
+        overlay_stop();
+        ANativeWindow_release(window);
+        return;
+    }
     overlay_stop();
     overlay_android_configure(window, width, height);
 
@@ -1411,6 +1448,14 @@ static void JNICALL native_set_overlay_surface(JNIEnv *env, jobject thiz,
                                                jint height)
 {
     (void)thiz;
+    /* No overlay surface is created in the hardware-only scheme; an older
+     * activity could still deliver one.  Make sure a stale render thread from
+     * a previous activity in this process is stopped, then drop the surface
+     * before acquiring a window. */
+    if (g_keyboard_mouse_enabled) {
+        overlay_stop();
+        return;
+    }
     if (!surface) return;
     ANativeWindow *window = ANativeWindow_fromSurface(env, surface);
     if (!window) {
@@ -1595,6 +1640,7 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
     jboolean sound, jstring extra_args, jstring driver_id, jstring driver_root,
     jstring hook_dir, jstring dxvk_version, jstring dxvk_config_path,
     jboolean double_tap_gestures, jboolean direct_touch_enabled,
+    jboolean keyboard_mouse_enabled,
     jint double_tap_timeout_ms,
     jint long_press_timeout_ms, jint tap_click_delay_ms,
     jint selection_cap, jboolean hide_cursor, jboolean parallel_execution,
@@ -1606,16 +1652,15 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
 {
     /* JNI has no type checking between two jstring parameters.  Keep this
      * order identical to Wc3GameActivity.nativeApplyLaunchSettings: id before
-     * root, DXVK version and config path, then the two gesture flags and
-     * timers, the SIMPLE tap delay, the selection cap (12/24/40), the hideCursor
-     * toggle, the derived parallelExecution flag, the overlay opacity percent,
-     * then
-     * the grid toggle, darken percent and cycle seconds, the presentation
-     * scale string, the screen present mode string plus buffering count, the
-     * comma-separated worker CPU list, the main-thread CPU, the direct-upload
-     * toggle, the D-pad visibility toggle, the direct-touch pan speed
-     * percent, and the AA mode last, or values are copied into the wrong
-     * slot. */
+     * root, DXVK version and config path, then the two gesture flags, the
+     * hardware-only flag and the timers, the SIMPLE tap delay, the selection
+     * cap (12/24/40), the hideCursor toggle, the derived parallelExecution
+     * flag, the overlay opacity percent, then the grid toggle, darken percent
+     * and cycle seconds, the presentation scale string, the screen present
+     * mode string plus buffering count, the comma-separated worker CPU list,
+     * the main-thread CPU, the direct-upload toggle, the D-pad visibility
+     * toggle, the direct-touch pan speed percent, and the AA mode last, or
+     * values are copied into the wrong slot. */
     (void)clazz;
     /* Enable the logcat tee before the first GPU/present log of this process.
      * Those lines arrive before android_main opens the boot log, so the tee
@@ -1626,6 +1671,7 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
                            (int)grid_cycle_seconds);
     g_double_tap_gestures = double_tap_gestures ? 1 : 0;
     g_direct_touch_enabled = direct_touch_enabled ? 1 : 0;
+    g_keyboard_mouse_enabled = keyboard_mouse_enabled ? 1 : 0;
     g_double_tap_timeout_ms = (int)double_tap_timeout_ms;
     g_long_press_timeout_ms = (int)long_press_timeout_ms;
     g_tap_click_delay_ms = (int)tap_click_delay_ms;
@@ -1669,8 +1715,11 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
         setenv("WC3_PAN_SPEED_PERCENT", pan_speed_value, 1);
     }
     /* CCursorFrame::Render checks this before drawing the guest cursor sprite.
-     * "0" explicitly overrides an inherited diagnostic value. */
-    setenv("WC3_HIDE_CURSOR", hide_cursor ? "1" : "0", 1);
+     * The hardware-only scheme needs the cursor on screen, so the stored touch
+     * preference is ignored there.  "0" explicitly overrides an inherited
+     * diagnostic value. */
+    setenv("WC3_HIDE_CURSOR",
+           (hide_cursor && !g_keyboard_mouse_enabled) ? "1" : "0", 1);
     /* Read once by the raycast/vertex/triangle pool startup.  "0" makes every
      * wrapper call the original sequential guest function; "1" lets the
      * existing WC3_PARALLEL_RAYCAST / WC3_VERTEX / WC3_TRIANGLE diagnostics
@@ -2205,7 +2254,8 @@ static void ime_window_insets(GameActivity *activity)
  * empty on every show and receives only the characters typed through this
  * bridge.  Mirroring guest text into the IME would make the IME's own state
  * feedback look like a user edit and can insert stray characters into the
- * newly tapped field. */
+ * newly tapped field.  The hardware-only scheme keeps the soft keyboard
+ * closed and lets the direct guest key path own text entry. */
 static void ime_show(uint32_t field_id, const Wc3LegacyKeyboardRect *rect)
 {
     (void)field_id;
@@ -2221,9 +2271,9 @@ static void ime_show(uint32_t field_id, const Wc3LegacyKeyboardRect *rect)
 
     /* The native reset and show requests travel through the same main-thread
      * work pipe, so the empty editor state is installed before the keyboard
-     * opens.  This is the as-built order.  A Java runOnUiThread() reset uses a
-     * different queue, so its position relative to showSoftInput() is not
-     * defined; keep the native pair. */
+     * opens in the touch schemes.  This is the as-built order.  A Java
+     * runOnUiThread() reset uses a different queue, so its position relative
+     * to showSoftInput() is not defined; keep the native pair. */
     GameTextInputState empty;
     memset(&empty, 0, sizeof empty);
     empty.text_UTF8 = "";
@@ -2233,10 +2283,18 @@ static void ime_show(uint32_t field_id, const Wc3LegacyKeyboardRect *rect)
     empty.composingRegion.start = SPAN_UNDEFINED;
     empty.composingRegion.end = SPAN_UNDEFINED;
     GameActivity_setTextInputState(activity, &empty);
-    GameActivity_showSoftInput(activity,
-                               GAMEACTIVITY_SHOW_SOFT_INPUT_IMPLICIT);
+    /* The hardware-only scheme requires a physical keyboard and has no touch
+     * surface; do not cover the game with the soft keyboard.  The guest field
+     * still owns its text and receives direct WM_KEYDOWN/WM_CHAR input. */
+    if (!g_keyboard_mouse_enabled) {
+        GameActivity_showSoftInput(activity,
+                                   GAMEACTIVITY_SHOW_SOFT_INPUT_IMPLICIT);
+    }
 
-    if (rect) {
+    if (g_keyboard_mouse_enabled) {
+        IME_LOG("show field=%08X rect=%s soft=off", field_id,
+                rect ? "set" : "none");
+    } else if (rect) {
         IME_LOG("show field=%08X rect=%.3f,%.3f..%.3f,%.3f",
                 field_id, rect->left, rect->top, rect->right, rect->bottom);
     } else {
@@ -2414,6 +2472,39 @@ Java_wc3_recomp_Wc3GameActivity_nativeImeBackspace(
     return JNI_TRUE;
 }
 
+/* In the hardware-only scheme Back is consumed by the activity so Android
+ * does not finish the game; the same signal is handed to the guest as Escape,
+ * which is the Warcraft menu key.  This one direct JNI call is the exception
+ * to the GameActivity buffer path because GameActivity's own key-down
+ * currently falls through to AppCompatActivity.onKeyDown(), which finishes
+ * the activity.  Touch schemes keep the normal Back/IME behavior. */
+JNIEXPORT void JNICALL
+Java_wc3_recomp_Wc3GameActivity_nativeKeyEvent(
+    JNIEnv *env, jclass clazz, jint vk, jboolean down)
+{
+    (void)env;
+    (void)clazz;
+#if WC3_WITH_ASBUILT_HLE
+    wc3_legacy_key_event((int)vk, down ? 1 : 0);
+    INPUT_LOG("direct key vk=%02X %s", (int)vk, down ? "down" : "up");
+#else
+    (void)vk;
+    (void)down;
+#endif
+}
+
+/* Focus loss (notification shade, dialog, another window) may eat the key-up.
+ * Keep the JNI callback free of host state and HLE calls: raise a flag, wake
+ * android_main, and let the input drain release the guest on its own thread. */
+JNIEXPORT void JNICALL
+Java_wc3_recomp_Wc3GameActivity_nativeReleaseInput(JNIEnv *env, jclass clazz)
+{
+    (void)env;
+    (void)clazz;
+    atomic_store_explicit(&g_hw_release_requested, 1, memory_order_release);
+    if (g_app && g_app->looper) ALooper_wake(g_app->looper);
+}
+
 static void haptics_init(struct android_app *app)
 {
     if (g_haptics_ready || !app || !app->activity ||
@@ -2581,6 +2672,14 @@ static float host_display_density(void)
 static int overlay_input_start(int width, int height)
 {
     if (width <= 0 || height <= 0) return -1;
+    /* Hardware-only scheme: no touch overlay, controls engine, haptics or
+     * input thread is ever created.  A stale engine can only come from an
+     * activity recreation, so stop it once and stay dormant. */
+    if (g_keyboard_mouse_enabled) {
+        if (atomic_load_explicit(&g_input_ready, memory_order_acquire))
+            overlay_input_stop();
+        return 0;
+    }
     /* The D-pad toggle changes the engine element list, so it must be known
      * before the first profile apply and before a resize reapplies it. */
     controls_set_show_dpad(g_show_dpad != 0);
@@ -2743,6 +2842,7 @@ static int overlay_input_start(int width, int height)
 static void overlay_input_stop(void)
 {
     if (!atomic_exchange_explicit(&g_input_ready, 0, memory_order_acq_rel)) {
+        hardware_input_release_all();
         wc3_game_state_set_wake(NULL, NULL);
         visual_destroy();
         return;
@@ -2759,6 +2859,7 @@ static void overlay_input_stop(void)
 #if WC3_WITH_ASBUILT_HLE
     overlay_actions_release_all();
 #endif
+    hardware_input_release_all();
     controls_set_action_sink(NULL, NULL);
     controls_set_direct_touch_sink(NULL, NULL);
     controls_set_key_signal_vk_map(NULL, NULL);
@@ -2892,6 +2993,11 @@ static void on_app_cmd(struct android_app *app, int32_t cmd)
         }
         break;
     case APP_CMD_PAUSE:
+        /* A captured mouse can be released while a button is held.  Clear the
+         * host mirror and the guest state before the activity stops receiving
+         * events, otherwise the button would stay down after resume. */
+        hardware_input_release_all();
+        /* fall through */
     case APP_CMD_STOP:
     case APP_CMD_SAVE_STATE:
         /* The activity may be finished or killed without the game's own quit
@@ -2982,9 +3088,11 @@ static void on_app_cmd(struct android_app *app, int32_t cmd)
 
 /*
  * Input path.  GameActivity's native glue buffers motion/key events on the
- * activity thread; this thread drains that buffer and pushes one event at a
- * time into the platform's lock-free SPSC mailbox.  No HLE or dispatcher call
- * happens here.
+ * activity thread; this thread drains that buffer.  Touch keeps using the
+ * platform's lock-free SPSC mailbox and the touch engine.  A hardware mouse or
+ * keyboard is a direct guest device: it posts the Win32 message through the
+ * HLE on this same drain pass, with no recognizer and no deferred click.  It
+ * never calls the guest dispatcher.
  */
 static int32_t pointer_coord(float value)
 {
@@ -3000,9 +3108,312 @@ static uint64_t motion_time_ns(int64_t java_milliseconds)
     return (uint64_t)java_milliseconds * 1000000ull;
 }
 
+#if !WC3_WITH_ASBUILT_HLE
 static uint64_t key_time_ns(int64_t nanoseconds)
 {
     return nanoseconds > 0 ? (uint64_t)nanoseconds : 0;
+}
+#endif
+
+/*
+ * A hardware mouse is not a touch gesture.  Its events bypass the direct-touch
+ * recognizer and the platform mailbox: the Win32 message is queued from the
+ * same drain pass that already ran because of the input wake.  That is the
+ * shortest path the current architecture allows without calling guest code
+ * from the Android UI thread.
+ */
+static int motion_is_hardware_mouse(const GameActivityMotionEvent *motion)
+{
+    if (!motion) return 0;
+    const int32_t source = motion->source;
+    if ((source & AINPUT_SOURCE_MOUSE) == AINPUT_SOURCE_MOUSE)
+        return 1;
+    if ((source & AINPUT_SOURCE_MOUSE_RELATIVE) ==
+        AINPUT_SOURCE_MOUSE_RELATIVE)
+        return 1;
+    return motion->pointerCount > 0 &&
+           motion->pointers[0].toolType == AMOTION_EVENT_TOOL_TYPE_MOUSE;
+}
+
+#if WC3_WITH_ASBUILT_HLE
+/*
+ * Android keycodes to the Windows VK values the guest already consumes.
+ * Letters, digits, function keys and the numeric keypad are contiguous.  The
+ * switch owns the layout-dependent keys; the returned VK is always the
+ * unshifted US key, matching hle_key_char_for_state().
+ */
+static int android_keycode_to_vk(int keycode)
+{
+    if (keycode >= AKEYCODE_A && keycode <= AKEYCODE_Z)
+        return 'A' + (keycode - AKEYCODE_A);
+    if (keycode >= AKEYCODE_0 && keycode <= AKEYCODE_9)
+        return '0' + (keycode - AKEYCODE_0);
+    if (keycode >= AKEYCODE_F1 && keycode <= AKEYCODE_F12)
+        return 0x70 + (keycode - AKEYCODE_F1);
+    if (keycode >= AKEYCODE_NUMPAD_0 && keycode <= AKEYCODE_NUMPAD_9)
+        return 0x60 + (keycode - AKEYCODE_NUMPAD_0);
+
+    switch (keycode) {
+    case AKEYCODE_ESCAPE:
+    case AKEYCODE_BACK:          return 0x1B; /* VK_ESCAPE */
+    case AKEYCODE_DEL:           return 0x08; /* VK_BACK */
+    case AKEYCODE_TAB:           return 0x09;
+    case AKEYCODE_ENTER:
+    case AKEYCODE_NUMPAD_ENTER:
+    case AKEYCODE_DPAD_CENTER:   return 0x0D; /* VK_RETURN */
+    case AKEYCODE_SHIFT_LEFT:    return 0xA0;
+    case AKEYCODE_SHIFT_RIGHT:   return 0xA1;
+    case AKEYCODE_CTRL_LEFT:     return 0xA2;
+    case AKEYCODE_CTRL_RIGHT:    return 0xA3;
+    case AKEYCODE_ALT_LEFT:      return 0xA4;
+    case AKEYCODE_ALT_RIGHT:     return 0xA5;
+    case AKEYCODE_META_LEFT:     return 0x5B;
+    case AKEYCODE_META_RIGHT:    return 0x5C;
+    case AKEYCODE_MENU:          return 0x5D; /* VK_APPS */
+    case AKEYCODE_SPACE:         return 0x20;
+    case AKEYCODE_CAPS_LOCK:     return 0x14;
+    case AKEYCODE_NUM_LOCK:      return 0x90;
+    case AKEYCODE_SCROLL_LOCK:   return 0x91;
+    case AKEYCODE_SYSRQ:         return 0x2C;
+    case AKEYCODE_BREAK:         return 0x13;
+    case AKEYCODE_SLEEP:         return 0x5F;
+    case AKEYCODE_INSERT:        return 0x2D;
+    case AKEYCODE_FORWARD_DEL:   return 0x2E;
+    case AKEYCODE_MOVE_HOME:     return 0x24;
+    case AKEYCODE_MOVE_END:      return 0x23;
+    case AKEYCODE_PAGE_UP:       return 0x21;
+    case AKEYCODE_PAGE_DOWN:     return 0x22;
+    case AKEYCODE_DPAD_UP:       return 0x26;
+    case AKEYCODE_DPAD_DOWN:     return 0x28;
+    case AKEYCODE_DPAD_LEFT:     return 0x25;
+    case AKEYCODE_DPAD_RIGHT:    return 0x27;
+    case AKEYCODE_CLEAR:         return 0x0C;
+    case AKEYCODE_GRAVE:         return 0xC0; /* VK_OEM_3 */
+    case AKEYCODE_MINUS:         return 0xBD; /* VK_OEM_MINUS */
+    case AKEYCODE_EQUALS:
+    case AKEYCODE_PLUS:
+    case AKEYCODE_NUMPAD_EQUALS: return 0xBB; /* VK_OEM_PLUS */
+    case AKEYCODE_LEFT_BRACKET:  return 0xDB; /* VK_OEM_4 */
+    case AKEYCODE_RIGHT_BRACKET: return 0xDD; /* VK_OEM_6 */
+    case AKEYCODE_BACKSLASH:     return 0xDC; /* VK_OEM_5 */
+    case AKEYCODE_SEMICOLON:     return 0xBA; /* VK_OEM_1 */
+    case AKEYCODE_APOSTROPHE:    return 0xDE; /* VK_OEM_7 */
+    case AKEYCODE_COMMA:
+    case AKEYCODE_NUMPAD_COMMA:  return 0xBC; /* VK_OEM_COMMA */
+    case AKEYCODE_PERIOD:        return 0xBE; /* VK_OEM_PERIOD */
+    case AKEYCODE_SLASH:         return 0xBF; /* VK_OEM_2 */
+    case AKEYCODE_STAR:          return 0x6A; /* VK_MULTIPLY */
+    case AKEYCODE_NUMPAD_ADD:    return 0x6B;
+    case AKEYCODE_NUMPAD_SUBTRACT: return 0x6D;
+    case AKEYCODE_NUMPAD_MULTIPLY: return 0x6A;
+    case AKEYCODE_NUMPAD_DIVIDE: return 0x6F;
+    case AKEYCODE_NUMPAD_DOT:    return 0x6E;
+    default:                     return 0;
+    }
+}
+#endif /* WC3_WITH_ASBUILT_HLE */
+
+static void hardware_mouse_clear_state(void)
+{
+    g_hw_mouse_buttons = 0;
+    g_hw_mouse_relative = 0;
+    g_hw_wheel_accum = 0.0f;
+}
+
+static void hardware_input_release_all(void)
+{
+    hardware_mouse_clear_state();
+#if WC3_WITH_ASBUILT_HLE
+    wc3_legacy_release_all();
+#endif
+}
+
+static void hardware_mouse_post_position(float x, float y)
+{
+    const float width = g_surface_w > 1u ? (float)g_surface_w : 1.0f;
+    const float height = g_surface_h > 1u ? (float)g_surface_h : 1.0f;
+
+    if (x != x) x = 0.0f;
+    if (y != y) y = 0.0f;
+    if (x < 0.0f) x = 0.0f;
+    if (y < 0.0f) y = 0.0f;
+    if (x > width - 1.0f) x = width - 1.0f;
+    if (y > height - 1.0f) y = height - 1.0f;
+
+    g_hw_mouse_x = x;
+    g_hw_mouse_y = y;
+    g_hw_mouse_valid = 1;
+
+#if WC3_WITH_ASBUILT_HLE
+    /* Use the full surface range, not [0, surface_w): the hardware cursor
+     * must be able to reach the last guest pixel and the screen edge. */
+    const float nx = g_surface_w > 1u
+                         ? x / ((float)g_surface_w - 1.0f)
+                         : 0.5f;
+    const float ny = g_surface_h > 1u
+                         ? y / ((float)g_surface_h - 1.0f)
+                         : 0.5f;
+    wc3_legacy_mouse_move(nx, ny);
+#endif
+}
+
+/*
+ * The first captured event has no absolute coordinate.  Start from the guest
+ * cursor itself instead of jumping to the surface centre, so capture can be
+ * lost and regained without moving the pointer in the game.
+ */
+static void hardware_mouse_ensure_position(void)
+{
+    if (g_hw_mouse_valid) return;
+
+#if WC3_WITH_ASBUILT_HLE
+    int guest_x = 0;
+    int guest_y = 0;
+    int guest_w = 0;
+    int guest_h = 0;
+    wc3_legacy_mouse_position(&guest_x, &guest_y, &guest_w, &guest_h);
+    if (guest_w > 1 && guest_h > 1 && g_surface_w > 1u && g_surface_h > 1u) {
+        if (guest_x < 0) guest_x = 0;
+        if (guest_y < 0) guest_y = 0;
+        if (guest_x > guest_w - 1) guest_x = guest_w - 1;
+        if (guest_y > guest_h - 1) guest_y = guest_h - 1;
+        g_hw_mouse_x = (float)guest_x * ((float)g_surface_w - 1.0f) /
+                       ((float)guest_w - 1.0f);
+        g_hw_mouse_y = (float)guest_y * ((float)g_surface_h - 1.0f) /
+                       ((float)guest_h - 1.0f);
+        g_hw_mouse_valid = 1;
+        return;
+    }
+#endif
+
+    g_hw_mouse_x = g_surface_w > 1u ? (float)g_surface_w * 0.5f : 0.0f;
+    g_hw_mouse_y = g_surface_h > 1u ? (float)g_surface_h * 0.5f : 0.0f;
+    g_hw_mouse_valid = 1;
+}
+
+static void hardware_mouse_update_button(int button, int down)
+{
+    const uint32_t bit = 1u << (unsigned)button;
+    if (down) {
+        if (g_hw_mouse_buttons & bit) return;
+        g_hw_mouse_buttons |= bit;
+    } else {
+        if (!(g_hw_mouse_buttons & bit)) return;
+        g_hw_mouse_buttons &= ~bit;
+    }
+
+#if WC3_WITH_ASBUILT_HLE
+    /* 0 left, 1 middle, 2 right: the same logical buttons the touch path and
+     * the Win32 mouse_event imports use.  The HLE raises the logical state at
+     * press time and clears it when the UP message is dispatched, so a short
+     * click is never lost between game ticks. */
+    wc3_legacy_mouse_button_ex(button, down);
+#endif
+    INPUT_LOG("mouse button %d %s", button, down ? "down" : "up");
+}
+
+static void hardware_mouse_wheel(float vscroll)
+{
+    if (vscroll != vscroll || vscroll == 0.0f) return;
+    g_hw_wheel_accum += vscroll;
+
+    int notches = 0;
+    while (g_hw_wheel_accum >= 1.0f) {
+        g_hw_wheel_accum -= 1.0f;
+        notches++;
+    }
+    while (g_hw_wheel_accum <= -1.0f) {
+        g_hw_wheel_accum += 1.0f;
+        notches--;
+    }
+    if (!notches) return;
+
+#if WC3_WITH_ASBUILT_HLE
+    /* Android reports one wheel notch as 1.0; Win32 WHEEL_DELTA is 120. */
+    wc3_legacy_mouse_wheel(notches * 120);
+#endif
+    INPUT_LOG("mouse wheel %d", notches * 120);
+}
+
+static void hardware_mouse_process(const GameActivityMotionEvent *motion)
+{
+    if (!motion) return;
+
+    const int32_t action = motion->action & AMOTION_EVENT_ACTION_MASK;
+    const int relative =
+        (motion->source & AINPUT_SOURCE_MOUSE_RELATIVE) ==
+        AINPUT_SOURCE_MOUSE_RELATIVE;
+    const GameActivityPointerAxes *pointer =
+        motion->pointerCount ? &motion->pointers[0] : NULL;
+
+    if (action == AMOTION_EVENT_ACTION_CANCEL) {
+        /* Capture was lost (focus change, activity switch).  Android may not
+         * deliver the matching key/button ups to this window, so clear every
+         * guest input state instead of waiting for them. */
+        hardware_input_release_all();
+        return;
+    }
+
+    /* A resize (rotation, multi-window) changes the surface pixel scale.  The
+     * mirror coordinates belong to the old surface, so re-read the guest
+     * cursor before applying another relative delta. */
+    if (g_hw_mouse_surface_w != g_surface_w ||
+        g_hw_mouse_surface_h != g_surface_h) {
+        g_hw_mouse_surface_w = g_surface_w;
+        g_hw_mouse_surface_h = g_surface_h;
+        g_hw_mouse_valid = 0;
+    }
+
+    /* Entering capture turns a fresh relative stream on.  Re-read the guest
+     * cursor at that moment: the game may have warped it since the last touch,
+     * and capture must continue from where the game's own cursor is. */
+    if (relative != g_hw_mouse_relative) {
+        g_hw_mouse_relative = relative;
+        if (relative) g_hw_mouse_valid = 0;
+    }
+
+    if (pointer && action != AMOTION_EVENT_ACTION_SCROLL) {
+        if (relative) {
+            hardware_mouse_ensure_position();
+            /* In pointer-capture mode Android writes the movement to both X/Y
+             * and RELATIVE_X/Y.  Prefer the explicit relative pair, but keep
+             * the X/Y fallback for devices that omit it. */
+            float dx = pointer->axisValues[AMOTION_EVENT_AXIS_RELATIVE_X];
+            float dy = pointer->axisValues[AMOTION_EVENT_AXIS_RELATIVE_Y];
+            if (dx == 0.0f && dy == 0.0f) {
+                dx = pointer->axisValues[AMOTION_EVENT_AXIS_X];
+                dy = pointer->axisValues[AMOTION_EVENT_AXIS_Y];
+            }
+            if (dx != 0.0f || dy != 0.0f)
+                hardware_mouse_post_position(g_hw_mouse_x + dx,
+                                             g_hw_mouse_y + dy);
+        } else {
+            /* Absolute hover/focus motion: the surface is translated while
+             * the IME covers a field, so undo that translation like the touch
+             * path does. */
+            hardware_mouse_post_position(
+                pointer->axisValues[AMOTION_EVENT_AXIS_X],
+                pointer->axisValues[AMOTION_EVENT_AXIS_Y] +
+                    ime_input_pan());
+        }
+    }
+
+    /* The Win32 button state is the transition source, not the Android action:
+     * CursorInputMapper emits ACTION_DOWN/UP for the primary button and
+     * ACTION_BUTTON_PRESS/RELEASE for every button, and all of them carry the
+     * complete state mask.  Comparing the mask makes each transition fire
+     * exactly once. */
+    const uint32_t buttons = (uint32_t)motion->buttonState;
+    hardware_mouse_update_button(
+        0, (buttons & AMOTION_EVENT_BUTTON_PRIMARY) != 0);
+    hardware_mouse_update_button(
+        1, (buttons & AMOTION_EVENT_BUTTON_TERTIARY) != 0);
+    hardware_mouse_update_button(
+        2, (buttons & AMOTION_EVENT_BUTTON_SECONDARY) != 0);
+
+    if (pointer && action == AMOTION_EVENT_ACTION_SCROLL)
+        hardware_mouse_wheel(
+            pointer->axisValues[AMOTION_EVENT_AXIS_VSCROLL]);
 }
 
 static void push_input(const Wc3InputEvent *event)
@@ -3040,11 +3451,20 @@ static void push_pointer(uint32_t kind, const GameActivityPointerAxes *pointer,
         IME_LOG("pointer down x=%d y=%d", event.x, event.y);
     push_input(&event);
 
-#if WC3_WITH_ASBUILT_HLE
     /* The game only consumes one virtual cursor.  The touch fraction of the
      * physical surface is the same fraction of DXVK's scaled client image, so
-     * no display-mode conversion is needed here. */
+     * no display-mode conversion is needed here.  Keep the hardware-mouse
+     * mirror on the same cursor so losing and regaining capture does not jump
+     * the pointer. */
     if (pointer->id == 0) {
+        g_hw_mouse_x = x;
+        g_hw_mouse_y = y;
+        g_hw_mouse_valid = 1;
+        /* A touch used the absolute mapping (and the IME pan).  Force the next
+         * relative hardware event to re-read the guest cursor instead of
+         * adding deltas to a mirror from a different coordinate space. */
+        g_hw_mouse_relative = 0;
+#if WC3_WITH_ASBUILT_HLE
         float nx = g_surface_w ? x / (float)g_surface_w : 0.5f;
         float ny = g_surface_h ? y / (float)g_surface_h : 0.5f;
         wc3_legacy_mouse_move(nx, ny);
@@ -3052,8 +3472,8 @@ static void push_pointer(uint32_t kind, const GameActivityPointerAxes *pointer,
             wc3_legacy_mouse_button(1);
         else if (kind == WC3_INPUT_POINTER_UP)
             wc3_legacy_mouse_button(0);
-    }
 #endif
+    }
 }
 
 static float pointer_x(const GameActivityPointerAxes *pointer)
@@ -3119,7 +3539,20 @@ static void queue_overlay_motion(const GameActivityMotionEvent *motion)
 
 static void process_motion(const GameActivityMotionEvent *motion)
 {
-    if (!motion || motion->pointerCount == 0) return;
+    if (!motion) return;
+
+    /* A hardware mouse is a direct guest pointer, never a touch gesture. */
+    if (motion_is_hardware_mouse(motion)) {
+        hardware_mouse_process(motion);
+        return;
+    }
+
+    /* Hardware-only scheme: the touch engine is never initialized, so every
+     * non-mouse motion ends here.  This is one static branch, not per-event
+     * device tracking. */
+    if (g_keyboard_mouse_enabled) return;
+
+    if (motion->pointerCount == 0) return;
 
     if (atomic_load_explicit(&g_input_ready, memory_order_acquire)) {
         queue_overlay_motion(motion);
@@ -3168,6 +3601,31 @@ static void process_motion(const GameActivityMotionEvent *motion)
 static void process_key(const GameActivityKeyEvent *key, int down)
 {
     if (!key) return;
+
+    /* GameActivity installs its InputConnection as the surface's OnKeyListener.
+     * While the soft keyboard is active, printable and editing keys are
+     * consumed there and reach the guest through the IME text bridge; only
+     * keys the editor declines (function keys, hotkeys) arrive in this buffer.
+     * The hardware-only scheme never opens the soft keyboard, so the same
+     * buffer carries every hardware key.  Do not add a deviceId == -1 filter:
+     * IMEs that use InputConnection.sendKeyEvent rely on this path. */
+#if WC3_WITH_ASBUILT_HLE
+    const int vk = android_keycode_to_vk((int)key->keyCode);
+    if (!vk) {
+        INPUT_LOG("unmapped hardware keycode=%d", (int)key->keyCode);
+        return;
+    }
+
+    /* Direct to the guest Win32 queue.  The platform mailbox has no product
+     * consumer and would only add a second queue between the keyboard and the
+     * game.  Repeat key-downs are real WM_KEYDOWN messages; the HLE marks
+     * only the first transition as a new command. */
+    wc3_legacy_key_event(vk, down);
+    INPUT_LOG("key vk=%02X %s repeat=%d", vk, down ? "down" : "up",
+              (int)key->repeatCount);
+#else
+    /* The non-HLE platform target keeps the Android keycode contract of the
+     * input mailbox; it has no guest Win32 key table to translate into. */
     Wc3InputEvent event;
     memset(&event, 0, sizeof event);
     event.kind = down ? WC3_INPUT_KEY_DOWN : WC3_INPUT_KEY_UP;
@@ -3177,11 +3635,15 @@ static void process_key(const GameActivityKeyEvent *key, int down)
     event.modifiers = (uint32_t)(key->metaState | key->modifiers);
     event.time_ns = key_time_ns(key->eventTime);
     push_input(&event);
+#endif
 }
 
 static void drain_input(struct android_app *app)
 {
     if (!app) return;
+    if (atomic_exchange_explicit(&g_hw_release_requested, 0,
+                                 memory_order_acq_rel))
+        hardware_input_release_all();
     struct android_input_buffer *buffer = android_app_swap_input_buffers(app);
     if (!buffer) return;
 
@@ -3268,6 +3730,15 @@ JNIEXPORT void android_main(struct android_app *app)
     LOGI("android_main pid=%d", (int)getpid());
     g_app = app;
     app->onAppCmd = on_app_cmd;
+
+    /* Relative mouse axes are opt-in in GameActivity.  Enable them before the
+     * first input buffer is swapped: pointer capture writes the movement to
+     * RELATIVE_X/Y and the wheel to VSCROLL/HSCROLL. */
+    GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_RELATIVE_X);
+    GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_RELATIVE_Y);
+    GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_VSCROLL);
+    GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_HSCROLL);
+
     ime_install(app);
 
     /* Exact guest state is process-lifetime state.  The wake consumer is

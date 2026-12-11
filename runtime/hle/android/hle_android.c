@@ -8638,6 +8638,14 @@ static void mouse_client_point(float nx, float ny, int32_t *x, int32_t *y,
     *y = (int32_t)(ny * (float)(*h - 1) + 0.5f);
 }
 
+void hle_android_mouse_position(int *x, int *y, int *w, int *h)
+{
+    if (x) *x = g_mouse_x;
+    if (y) *y = g_mouse_y;
+    if (w) *w = (int)g_win_w;
+    if (h) *h = (int)g_win_h;
+}
+
 void hle_android_mouse_move(float nx, float ny)
 {
     input_activate_main();

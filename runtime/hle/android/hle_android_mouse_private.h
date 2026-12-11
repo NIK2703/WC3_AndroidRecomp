@@ -14,6 +14,9 @@ extern "C" {
 
 /* Relative motion in client pixels (trackpad bindings). */
 void hle_android_mouse_move_delta(int dx, int dy);
+/* Current virtual cursor and the window client size.  Read-only snapshot for
+ * the host capture handoff; it does not post a message or move the cursor. */
+void hle_android_mouse_position(int *x, int *y, int *w, int *h);
 /* Legacy one-finger button and wheel imports. */
 void hle_android_mouse_button(int down);
 void hle_android_guest_mouse_button(int button, int down);

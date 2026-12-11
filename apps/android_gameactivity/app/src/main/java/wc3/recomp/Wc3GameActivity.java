@@ -59,6 +59,7 @@ public class Wc3GameActivity extends GameActivity {
     private SurfaceView overlayView;
     private SurfaceView gridView;
     private boolean gridRuntimeDisabled;
+    private boolean keyboardMouseMode;
     private MoviePlayer moviePlayer;
 
     /* True once this process has started android_main.  The launch overrides
@@ -71,19 +72,21 @@ public class Wc3GameActivity extends GameActivity {
 
     /* JNI matches by name only; host_shell.c must keep the same parameter
      * order (driver id before driver root, DXVK version and config path, then
-     * the two gesture flags and timers, the SIMPLE tap delay, the selection
-     * cap (12/24/40), the hideCursor toggle, the derived parallelExecution
-     * flag, the overlay opacity percent, the grid toggle, darken percent and
-     * cycle seconds, the presentation scale string, the screen present mode
-     * string and buffering count, the comma-separated worker CPU list, the
-     * main-thread CPU id, the direct-upload toggle, the D-pad visibility
-     * toggle, and finally the direct-touch pan speed percent).  Several values
-     * are strings, so a swap compiles and fails only at runtime. */
+     * the two gesture flags, the hardware-only flag and timers, the SIMPLE tap
+     * delay, the selection cap (12/24/40), the hideCursor toggle, the derived
+     * parallelExecution flag, the overlay opacity percent, the grid toggle,
+     * darken percent and cycle seconds, the presentation scale string, the
+     * screen present mode string and buffering count, the comma-separated
+     * worker CPU list, the main-thread CPU id, the direct-upload toggle, the
+     * D-pad visibility toggle, and finally the direct-touch pan speed percent).
+     * Several values are strings, so a swap compiles and fails only at
+     * runtime. */
     private static native void nativeApplyLaunchSettings(
             String gameDir, int width, int height, boolean sound,
             String extraArgs, String driverId, String driverRoot,
             String hookDir, String dxvkVersion, String dxvkConfigPath,
             boolean doubleTapGestures, boolean directTouchEnabled,
+            boolean keyboardMouseEnabled,
             int doubleTapTimeoutMs,
             int longPressTimeoutMs, int tapClickDelayMs,
             int selectionCap, boolean hideCursor, boolean parallelExecution,
@@ -128,6 +131,18 @@ public class Wc3GameActivity extends GameActivity {
      * handling. */
     private native boolean nativeImeBackspace(boolean down);
 
+    /* Direct guest key event for keys that must not reach AppCompatActivity.
+     * In the hardware-only scheme Back is mapped to Escape because the default
+     * Back handling finishes the game before GameActivity can hand it to the
+     * guest. */
+    private static native void nativeKeyEvent(int vk, boolean down);
+
+    /* Focus loss can swallow the key-up.  Native code raises a release flag
+     * and wakes the input drain, which releases the guest on its own thread. */
+    private static native void nativeReleaseInput();
+
+    private static final int VK_ESCAPE = 0x1B;
+
     /**
      * Applies the host-side IME pan on the UI thread.  All full-screen
      * SurfaceViews move together: the game surface, the grid layer and the
@@ -149,6 +164,30 @@ public class Wc3GameActivity extends GameActivity {
                 gridView.setTranslationY(offset);
             }
         });
+    }
+
+    /*
+     * In the hardware-only scheme Android treats Back as "finish the
+     * activity".  Warcraft 3 uses Escape for its menu, so intercept Back
+     * before the activity hierarchy and post Escape to the guest directly.
+     * Returning true keeps the game alive and also covers the key-up.  Touch
+     * schemes keep the normal Back/IME behavior.
+     */
+    @Override
+    public boolean dispatchKeyEvent(final KeyEvent event) {
+        if (keyboardMouseMode &&
+                event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+            final int action = event.getAction();
+            if (action == KeyEvent.ACTION_DOWN) {
+                if (event.getRepeatCount() == 0) {
+                    nativeKeyEvent(VK_ESCAPE, true);
+                }
+            } else if (action == KeyEvent.ACTION_UP) {
+                nativeKeyEvent(VK_ESCAPE, false);
+            }
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     /*
@@ -197,6 +236,10 @@ public class Wc3GameActivity extends GameActivity {
         // ANR before the native boot log opens still needs a report path.
         CrashDiagnostics.install(this, null);
         final Bundle launch = resolveLaunchBundle(getIntent());
+        /* This is derived before super.onCreate so the overlay SurfaceView is
+         * never installed in the hardware-only scheme.  The native side sees
+         * the same value through applyLaunchSettings. */
+        keyboardMouseMode = isKeyboardMouseMode(launch);
         if (!sNativeStarted) {
             applyLaunchSettings(launch);
         }
@@ -218,7 +261,9 @@ public class Wc3GameActivity extends GameActivity {
                         | EditorInfo.IME_FLAG_NO_FULLSCREEN);
 
         installGridSurface(launch);
-        installOverlaySurface();
+        /* The hardware-only scheme has no touch overlay at all: no extra
+         * SurfaceView, no native controls engine and no touch routing. */
+        if (!keyboardMouseMode) installOverlaySurface();
         installMoviePlayer();
     }
 
@@ -226,13 +271,41 @@ public class Wc3GameActivity extends GameActivity {
     protected void onResume() {
         super.onResume();
         applyImmersiveMode();
+        if (hasWindowFocus()) setPointerCapture(true);
+    }
+
+    @Override
+    protected void onPause() {
+        setPointerCapture(false);
+        super.onPause();
     }
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        setPointerCapture(hasFocus);
+        if (!hasFocus) nativeReleaseInput();
         if (hasFocus) {
             applyImmersiveMode();
+        }
+    }
+
+    /**
+     * Pointer capture turns the hardware mouse into a relative device: the
+     * system cursor is hidden and every movement is delivered to GameActivity
+     * as SOURCE_MOUSE_RELATIVE.  Native code feeds those deltas straight to
+     * the guest cursor, so the game pointer is the physical mouse with no
+     * touch recognizer or deferred click in between.
+     */
+    private void setPointerCapture(final boolean capture) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+                mSurfaceView == null || !mSurfaceView.isAttachedToWindow()) {
+            return;
+        }
+        if (capture) {
+            mSurfaceView.requestPointerCapture();
+        } else {
+            mSurfaceView.releasePointerCapture();
         }
     }
 
@@ -325,6 +398,12 @@ public class Wc3GameActivity extends GameActivity {
         return LaunchCoordinator.resolveForHost(this, hostGameMode());
     }
 
+    private static boolean isKeyboardMouseMode(final Bundle settings) {
+        return settings != null && LaunchContract.GESTURE_MODE_KEYBOARD_MOUSE
+                .equals(settings.getString(
+                        LaunchContract.KEY_GESTURE_MODE, ""));
+    }
+
     /**
      * Applies only the environment variables the settings screen owns.  The
      * explicit launch bundle wins; a direct host launch gets the saved values
@@ -392,6 +471,7 @@ public class Wc3GameActivity extends GameActivity {
                 settings.getBoolean(
                         LaunchContract.KEY_DIRECT_TOUCH_ENABLED,
                         LaunchContract.DEFAULT_DIRECT_TOUCH_ENABLED),
+                isKeyboardMouseMode(settings),
                 settings.getInt(
                         LaunchContract.KEY_DOUBLE_TAP_TIMEOUT_MS,
                         LaunchContract.DEFAULT_DOUBLE_TAP_TIMEOUT_MS),

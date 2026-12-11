@@ -504,6 +504,11 @@ void wc3_legacy_mouse_move_delta(int dx, int dy)
     hle_android_mouse_move_delta(dx, dy);
 }
 
+void wc3_legacy_mouse_position(int *x, int *y, int *w, int *h)
+{
+    hle_android_mouse_position(x, y, w, h);
+}
+
 void wc3_legacy_mouse_button(int down)
 {
     hle_android_mouse_button(down);

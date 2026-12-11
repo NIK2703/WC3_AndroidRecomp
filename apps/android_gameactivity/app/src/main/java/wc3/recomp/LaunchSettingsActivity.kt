@@ -136,6 +136,9 @@ class LaunchSettingsActivity : AppCompatActivity() {
     private var presentBufferOptions: List<ValueOption> = emptyList()
     private var drivers: List<VulkanDriverStore.DriverInfo> = emptyList()
     private var binding = false
+    /* Raw touch-mode preference; the hardware-only scheme always shows the
+     * guest cursor and disables the switch without discarding this value. */
+    private var storedHideCursor = LaunchContract.DEFAULT_HIDE_CURSOR
     private var storageRequested = false
     private var driverBusy = false
     private var dxvkConfigImportBusy = false
@@ -183,6 +186,11 @@ class LaunchSettingsActivity : AppCompatActivity() {
                 mode = GestureMode.DIRECT_TOUCH,
                 label = getString(R.string.launch_gesture_mode_direct),
                 hint = getString(R.string.launch_gesture_hint_direct)
+            ),
+            GestureModeOption(
+                mode = GestureMode.KEYBOARD_MOUSE,
+                label = getString(R.string.launch_gesture_mode_keyboard_mouse),
+                hint = null
             ),
             GestureModeOption(
                 mode = GestureMode.DOUBLE_TAP,
@@ -482,6 +490,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
             selectionCapValues.indexOf(settings.selectionCap).coerceAtLeast(0),
             false
         )
+        storedHideCursor = settings.hideCursor
         hideCursorSwitch.isChecked = settings.hideCursor
         bindCpuCores(settings.workerCpus)
         bindGridDarkenSlider(settings.gridDarkenPercent)
@@ -642,9 +651,33 @@ class LaunchSettingsActivity : AppCompatActivity() {
     private fun updateGestureModeHint() {
         val option = gestureModeOptions.getOrNull(gestureModeSpinner.selectedItemPosition)
             ?: return
-        gestureModeHint.text = option.hint
+        /* The hardware-only scheme has no touch-gesture description.  Hide the
+         * helper row instead of leaving an empty gap above the sliders. */
+        val hint = option.hint
+        if (hint != null) {
+            gestureModeHint.text = hint
+            gestureModeHint.visibility = View.VISIBLE
+        } else {
+            gestureModeHint.text = null
+            gestureModeHint.visibility = View.GONE
+        }
         doubleTapDelayGroup.visibility =
             if (option.mode == GestureMode.DOUBLE_TAP) View.VISIBLE else View.GONE
+        /* The hardware-only scheme does not initialize the touch engine, so
+         * these controls have no effect.  Keep the values for the touch
+         * schemes, but make the inactive state explicit. */
+        val touch = option.mode.touchEnabled
+        overlayOpacitySlider.isEnabled = touch
+        panSpeedSlider.isEnabled = touch
+        showDpadSwitch.isEnabled = touch
+        longPressDelaySlider.isEnabled = touch
+        hideCursorSwitch.isEnabled = touch
+        /* The hardware-only scheme needs a visible guest cursor.  Show the
+         * effective state while keeping the stored touch preference. */
+        val previousBinding = binding
+        binding = true
+        hideCursorSwitch.isChecked = touch && storedHideCursor
+        binding = previousBinding
     }
 
     private fun wireListeners() {
@@ -676,8 +709,9 @@ class LaunchSettingsActivity : AppCompatActivity() {
                 override fun onNothingSelected(parent: AdapterView<*>?) = Unit
             }
 
-        hideCursorSwitch.setOnCheckedChangeListener { _, _ ->
+        hideCursorSwitch.setOnCheckedChangeListener { _, checked ->
             if (!binding) {
+                storedHideCursor = checked
                 refreshValidation()
                 saveIfValid()
             }
@@ -1602,7 +1636,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
                     selectionCapValues.lastIndex
                 )
             ],
-            hideCursor = hideCursorSwitch.isChecked,
+            hideCursor = storedHideCursor,
             overlayOpacityPercent = overlayOpacityFromProgress(
                 overlayOpacitySlider.progress
             ),
@@ -1971,7 +2005,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
     private data class GestureModeOption(
         val mode: GestureMode,
         val label: String,
-        val hint: String
+        val hint: String?
     )
 
     private data class DriverOption(

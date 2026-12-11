@@ -167,6 +167,10 @@ int wc3_legacy_resolve_path(const char *guest, char *out, size_t cap);
 
 void wc3_legacy_mouse_move(float nx, float ny);
 void wc3_legacy_mouse_move_delta(int dx, int dy);
+/* Current guest cursor and client size.  The host uses this once when pointer
+ * capture starts so a relative stream continues from the cursor the game was
+ * already showing instead of jumping to the surface centre. */
+void wc3_legacy_mouse_position(int *x, int *y, int *w, int *h);
 void wc3_legacy_mouse_button(int down);
 void wc3_legacy_mouse_button_ex(int button, int down);
 void wc3_legacy_mouse_wheel(int delta);

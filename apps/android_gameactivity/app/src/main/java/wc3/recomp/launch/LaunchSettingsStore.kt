@@ -48,13 +48,13 @@ class LaunchSettingsStore(context: Context) {
         } else {
             LaunchContract.DEFAULT_SELECTION_CAP
         }
-        /* Three mutually exclusive schemes.  A file written by a build that
-         * has the direct-touch key keeps its explicit three-way choice.  In a
-         * file that predates the key, the legacy boolean false is an explicit
-         * single-tap choice and stays; the legacy true value was the old
-         * default and is indistinguishable from no choice, so it moves to the
-         * new adaptive default. */
-        val gestureMode = when {
+        /* The explicit mode string is authoritative when present.  A file
+         * written by a build that predates it is migrated from the two legacy
+         * booleans; keyboard/mouse did not exist there, so both false is
+         * single tap, not the hardware-only scheme. */
+        val gestureMode = GestureMode.fromId(
+            prefs.getString(KEY_GESTURE_MODE, null)
+        ) ?: when {
             prefs.contains(KEY_DIRECT_TOUCH_ENABLED) -> when {
                 prefs.getBoolean(KEY_DIRECT_TOUCH_ENABLED, false) ->
                     GestureMode.DIRECT_TOUCH
@@ -211,6 +211,7 @@ class LaunchSettingsStore(context: Context) {
             .putString(KEY_DXVK_VERSION, settings.dxvkVersion)
             .putString(KEY_DXVK_CONFIG, settings.dxvkConfig)
             .putString(KEY_AA_MODE, settings.aaMode)
+            .putString(KEY_GESTURE_MODE, settings.gestureMode.id)
             .putBoolean(
                 KEY_DOUBLE_TAP_GESTURES,
                 settings.gestureMode.doubleTapGestures
@@ -286,6 +287,7 @@ class LaunchSettingsStore(context: Context) {
         private const val KEY_AA_MODE = "aa_mode"
         const val KEY_DOUBLE_TAP_GESTURES = "double_tap_gestures"
         const val KEY_DIRECT_TOUCH_ENABLED = "direct_touch_enabled"
+        const val KEY_GESTURE_MODE = "gesture_mode"
         const val KEY_DOUBLE_TAP_TIMEOUT_MS = "double_tap_timeout_ms"
         const val KEY_LONG_PRESS_TIMEOUT_MS = "long_press_timeout_ms"
         const val KEY_SELECTION_CAP = "selection_cap"

@@ -28,10 +28,11 @@ data class LaunchSettings(
     val dxvkConfig: String = LaunchContract.DEFAULT_DXVK_CONFIG,
     /* Depth-gated AA mode: off (default, exact copy/blit), fxaa or smaa. */
     val aaMode: String = LaunchContract.DEFAULT_AA_MODE,
-    /* One of the three product schemes: adaptive semantic direct touch (the
-     * product default), authored double tap, or single tap with no double-tap
-     * wait.  The enum is the single discriminator; the bundle publishes the
-     * legacy overlay boolean and the direct-touch flag from it. */
+    /* One of the four product schemes: adaptive semantic direct touch (the
+     * product default), hardware keyboard/mouse with touch disabled, authored
+     * double tap, or single tap with no double-tap wait.  The enum is the
+     * single discriminator; the bundle publishes the explicit mode string and
+     * the two legacy booleans for older native builds. */
     val gestureMode: GestureMode = GestureMode.DIRECT_TOUCH,
     /* Gesture timers in milliseconds.  The settings UI clamps them to
      * 50..200 in 10 ms steps; the native product helper repeats the clamp. */
@@ -165,6 +166,7 @@ data class LaunchSettings(
             if (aaMode in LaunchContract.AA_MODES) aaMode
             else LaunchContract.DEFAULT_AA_MODE
         )
+        putString(LaunchContract.KEY_GESTURE_MODE, gestureMode.id)
         putBoolean(
             LaunchContract.KEY_DOUBLE_TAP_GESTURES,
             gestureMode.doubleTapGestures
@@ -180,7 +182,10 @@ data class LaunchSettings(
             LaunchContract.KEY_SELECTION_CAP,
             LaunchContract.normalizeSelectionCap(selectionCap)
         )
-        putBoolean(LaunchContract.KEY_HIDE_CURSOR, hideCursor)
+        putBoolean(
+            LaunchContract.KEY_HIDE_CURSOR,
+            hideCursor && gestureMode.touchEnabled
+        )
         putInt(LaunchContract.KEY_OVERLAY_OPACITY_PERCENT, overlayOpacityPercent)
         putInt(
             LaunchContract.KEY_PAN_SPEED_PERCENT,

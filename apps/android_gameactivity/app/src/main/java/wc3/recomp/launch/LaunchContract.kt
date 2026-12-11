@@ -44,6 +44,11 @@ object LaunchContract {
      * controls layer cannot use the semantic field path. */
     const val KEY_DIRECT_TOUCH_ENABLED = "direct_touch_enabled"
     const val DEFAULT_DIRECT_TOUCH_ENABLED = true
+    /* Explicit discriminator for the four product schemes.  The two legacy
+     * booleans above cannot distinguish "single tap" from the hardware-only
+     * scheme, so new bundles carry this string as well. */
+    const val KEY_GESTURE_MODE = "gesture_mode"
+    const val GESTURE_MODE_KEYBOARD_MOUSE = "keyboard_mouse"
     const val KEY_DOUBLE_TAP_TIMEOUT_MS = "double_tap_timeout_ms"
     const val KEY_LONG_PRESS_TIMEOUT_MS = "long_press_timeout_ms"
     const val KEY_TAP_CLICK_DELAY_MS = "tap_click_delay_ms"
