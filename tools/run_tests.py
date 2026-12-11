@@ -5689,6 +5689,21 @@ def test_direct_touch_wiring() -> int:
     if "wc3_dt_point_in_rect" not in hud:
         errors.append("HUD rectangle does not use the half-open helper")
 
+    # A published HUD point must never enter the field tap deferral.  The
+    # peon icon sits inside the field rectangle and has no guest pointer
+    # handler, so the generic native gateway is its only owner: without this
+    # check the raw press is held and replayed as a semantic world tap.
+    defer = function_body("static int dt_native_defer_pointer(")
+    if not defer:
+        errors.append("field tap deferral missing")
+    else:
+        if "dt_field_hud_contains(" not in defer:
+            errors.append("field deferral ignores published HUD rectangles")
+        if "wc3_dt_field_defer_allowed(" not in defer:
+            errors.append("field deferral bypasses the pure HUD policy")
+    if "wc3_hle_direct_touch_peon_rect(" not in hud:
+        errors.append("HUD exclusion misses the idle-worker icon")
+
     # D16: host gates keep the explicit inclusive helper.  D17/D18: pointer
     # activity and surface normalisation have one named host helper.
     if "direct_touch_rect_contains_inclusive" not in controls:

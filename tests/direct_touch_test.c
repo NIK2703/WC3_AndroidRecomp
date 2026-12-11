@@ -2399,6 +2399,20 @@ static void test_field_release_resolution(void)
     assert(wc3_dt_field_release(0, 1, 0) == WC3_DT_FIELD_RELEASE_DEFER);
 }
 
+static void test_field_defer_hud(void)
+{
+    /* The field rectangle alone owns a raw press. */
+    assert(wc3_dt_field_defer_allowed(1, 0));
+    assert(!wc3_dt_field_defer_allowed(0, 0));
+    /* A published HUD rectangle owns the point even when it lies inside the
+     * field.  The idle-worker icon is the concrete case: without this rule
+     * the peon press is held and replayed as a semantic world tap.  The hero
+     * handler covers the hero's in-field target-mode presses; the peon has no
+     * such handler. */
+    assert(!wc3_dt_field_defer_allowed(1, 1));
+    assert(!wc3_dt_field_defer_allowed(0, 1));
+}
+
 static void test_field_drag_keep(void)
 {
     /* An idle field can start a drag only while the route is FIELD. */
@@ -3250,6 +3264,7 @@ int main(void)
     test_physical_route();
     test_menu_event_policy();
     test_field_release_resolution();
+    test_field_defer_hud();
     test_field_drag_keep();
     test_pointer_phases();
     test_portrait_gesture();

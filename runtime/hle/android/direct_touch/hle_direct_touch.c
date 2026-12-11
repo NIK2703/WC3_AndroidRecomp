@@ -4672,8 +4672,18 @@ static int dt_native_defer_pointer(CPU *c, const Wc3DirectTouchEvent *ev)
         const int on_minimap =
             wc3_hle_direct_touch_minimap_input_rect(&ml, &mt, &mr, &mb) &&
             wc3_dt_minimap_input_contains(ev->x, ev->y, ml, mt, mr, mb);
+        /* A published HUD rectangle owns its point even when it lies inside
+         * the battlefield rectangle.  The idle-worker icon and, on short
+         * surfaces, the lower hero slots are exactly that case.  Command,
+         * inventory and grid consume their contact in their guest handlers;
+         * the hero handler consumes target-mode presses.  The idle-worker
+         * icon has no guest handler, so without this check its NATIVE press
+         * is held and replayed as a semantic world tap at the icon. */
+        const int on_hud = dt_field_hud_contains(ev->x, ev->y);
         const int inside_field =
-            !on_minimap && dt_field_contains(ev->x, ev->y);
+            !on_minimap &&
+            wc3_dt_field_defer_allowed(dt_field_contains(ev->x, ev->y),
+                                       on_hud);
         const int load_defer =
             inside_field && !g_native_release.left &&
             !hle_android_mouse_is_down(0) &&
@@ -5129,7 +5139,10 @@ int dt_camera_conflict_active(void)
  * same snapshots the controls layer uses for its route priority; no
  * frame-registry scan or DFS is involved.  Hero must be part of this list:
  * controls claims it before the field rectangle, and a tap that starts in
- * the field can release over the hero bar on short surfaces. */
+ * the field can release over the hero bar on short surfaces.  The peon icon
+ * is the complementary case: its top edge overlaps the field rectangle, so
+ * without this entry the field deferral turns its native click into a world
+ * order whenever the press lands on the overlapping part. */
 int dt_field_hud_contains(float x, float y)
 {
     float left = 0.0f;
@@ -5161,6 +5174,14 @@ int dt_field_hud_contains(float x, float y)
         return 1;
     }
     if (wc3_hle_direct_touch_hero_rect(&left, &top, &right, &bottom) &&
+        wc3_dt_point_in_rect(x, y, left, top, right, bottom)) {
+        return 1;
+    }
+    /* The idle-worker icon sits inside the battlefield rectangle and has no
+     * guest pointer handler of its own.  It has its own controls gate and
+     * native CPeonBar owner, so a field tap here must be rejected like any
+     * other HUD point. */
+    if (wc3_hle_direct_touch_peon_rect(&left, &top, &right, &bottom) &&
         wc3_dt_point_in_rect(x, y, left, top, right, bottom)) {
         return 1;
     }

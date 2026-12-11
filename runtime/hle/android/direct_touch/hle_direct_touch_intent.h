@@ -190,6 +190,20 @@ static inline int wc3_dt_minimap_contact_ended(int active, int tracked,
            pointer == tracked;
 }
 
+/*
+ * A raw press can start the field tap deferral only while the battlefield
+ * owns the point.  A point already inside a published HUD rectangle has its
+ * own native owner, even when the rectangle lies inside the field: the idle
+ * worker icon and the lower hero slots do.  Deferring such a press lets the
+ * release resolver replay it as a semantic world tap, so the native click is
+ * lost and the unit under the icon receives a move order instead.
+ */
+static inline int wc3_dt_field_defer_allowed(int inside_field,
+                                             int hud_claimed)
+{
+    return inside_field && !hud_claimed;
+}
+
 /* Total release outcome for a field contact that reached the guest. */
 typedef enum {
     WC3_DT_FIELD_RELEASE_SEMANTIC = 0,
