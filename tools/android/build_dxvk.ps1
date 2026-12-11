@@ -471,7 +471,21 @@ function Test-DxvkSourcesNewerThanObjects {
     return [bool]($newestSrc -and ($newestSrc.LastWriteTimeUtc -gt $newestObj.LastWriteTimeUtc))
 }
 
+$tlsFlags = @('-fno-emulated-tls', '-ftls-model=global-dynamic')
+$tlsStamp = $tlsFlags -join ' '
 $forceFull = [bool]$Full
+# DXVK object files are shared across variants.  A flag change must invalidate
+# them, otherwise a cached emutls object silently survives a native-TLS build.
+foreach ($objDir in @($obj1, $obj3, $objLL)) {
+    $stampPath = Join-Path $objDir 'tls-flags.txt'
+    $stamp = if (Test-Path -LiteralPath $stampPath) {
+        (Get-Content -LiteralPath $stampPath -Raw).Trim()
+    } else { '' }
+    if ($stamp -ne $tlsStamp) {
+        Write-Host '[dxvk] TLS flags changed; forcing full object rebuild'
+        $forceFull = $true
+    }
+}
 if (-not $forceFull) {
     $stale1 = Test-DxvkSourcesNewerThanObjects -SourceRoots @((Join-Path $dxvk1 'src'), $shim) -ObjDir $obj1
     $stale3 = Test-DxvkSourcesNewerThanObjects -SourceRoots @((Join-Path $dxvk3 'src'), $shim) -ObjDir $obj3
@@ -540,6 +554,9 @@ $objectsLL = @(Get-ChildItem $objLL -File -Filter '*.o' | ForEach-Object { $_.Fu
 if ($objects1.Count -lt 100) { throw "only $($objects1.Count) DXVK 1.10.3 objects; run with -Full" }
 if ($objects3.Count -lt 190) { throw "only $($objects3.Count) DXVK 3.1.1 objects; run with -Full" }
 if ($objectsLL.Count -lt 201) { throw "only $($objectsLL.Count) DXVK low-latency objects; run with -Full" }
+foreach ($objDir in @($obj1, $obj3, $objLL)) {
+    Set-Content -LiteralPath (Join-Path $objDir 'tls-flags.txt') -Value $tlsStamp -NoNewline
+}
 
 # ---- Win32 surface -------------------------------------------------------
 $win32Src = Join-Path $shim 'dxvk_win32.cpp'
@@ -549,7 +566,8 @@ $commonFlags = @(
     "--sysroot=$($ndkInfo.Sysroot)",
     '-std=c++17', '-O0', '-fPIC', '-fshort-wchar', '-fdeclspec',
     '-DNOMINMAX', '-D_WIN32_WINNT=0xa00',
-    '-I', $shim, '-I', $directx
+    '-I', $shim, '-I', $directx,
+    '-fno-emulated-tls', '-ftls-model=global-dynamic'
 ) + $debugFlags
 $wrapper = Join-Path $root 'build\lift-tools\ccache_wrapper.exe'
 if (-not (Test-Path $wrapper)) {
@@ -612,8 +630,14 @@ try {
     $env:TMP = $oldTmp
 }
 
+$nm = Join-Path $ndkInfo.Bin 'llvm-nm.exe'
 foreach ($a in @($iso1, $iso3, $isoLL)) {
     if (-not (Test-Path $a)) { throw "DXVK archive was not produced: $a" }
+    $refs = & $nm -u $a 2>$null
+    if ($LASTEXITCODE -ne 0) { throw "llvm-nm failed for DXVK archive: $a" }
+    if ($refs -match '__emutls_get_address') {
+        throw "DXVK archive still references emulated TLS: $a"
+    }
     Write-Host "[dxvk] $(Split-Path -Leaf $a) $((Get-Item $a).Length) bytes"
 }
 Complete-Wc3BuildWarningLog -Status ok -ExitCode 0

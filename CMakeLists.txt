@@ -56,12 +56,20 @@ option(WC3_WITH_ASBUILT_HLE "Link the transitional lifted corpus and as-built HL
 # The lifted corpus and HLE use it by default; the legacy corpus is not a
 # supported product path after the SoftFloat removal.
 set(_wc3_native_tls_default OFF)
-if(ANDROID AND WC3_RELIFTED_CORPUS_ROOT)
+if(ANDROID)
     set(_wc3_native_tls_default ON)
 endif()
 option(WC3_NATIVE_TLS
        "Use native ELF TLS for product code"
        ${_wc3_native_tls_default})
+# The product is always an Android dlopen'ed library on bionic.  Keep the
+# option for the explicit T0/headless A/B, but never let a product configure
+# silently select the emulated-TLS runtime.
+if(ANDROID AND WC3_BUILD_APP AND NOT WC3_NATIVE_TLS)
+    message(FATAL_ERROR
+        "WC3_NATIVE_TLS=OFF is not supported for libwc3gameactivity.so; "
+        "the product path always uses native ELF TLS.")
+endif()
 # O-52: initial-exec is not deployable for a dlopen'ed Android app library.
 # Bionic only allocates a static TLS offset before the process starts; after
 # that, an IE relocation in a dlopen'ed module fails at load with

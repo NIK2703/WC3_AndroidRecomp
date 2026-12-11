@@ -818,6 +818,13 @@ static void build_command_argv(const char *clang, const char *sysroot,
         size_t i;
         for (i = 0; i < args.n; i++) sv_push_copy(cmd, args.v[i]);
     }
+    /* DXVK is a target-owned Android build product.  The upstream Meson
+     * command line is a Windows recipe and does not select an Android TLS
+     * model, so force native ELF TLS after every replayed flag.  This is the
+     * same policy as the product CMake build; prebuilt vendor archives are
+     * not affected by this compile-time switch. */
+    sv_push_copy(cmd, "-fno-emulated-tls");
+    sv_push_copy(cmd, "-ftls-model=global-dynamic");
     if (obj) {
         sv_push_copy(cmd, "-c");
         sv_push_copy(cmd, "-o");

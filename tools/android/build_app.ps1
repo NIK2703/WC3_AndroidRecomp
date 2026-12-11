@@ -814,7 +814,12 @@ $configure += "-DWC3_SYMBOL_ORDER_FILE=$effectiveSymbolOrderFile"
 # for either variant.
 $packDynRelocsValue = 'ON'
 $packDynRelocsMode = 'android'
+# O-51/O-52: this is not an A/B switch in the product script.  Both variants
+# use native ELF TLS; the only supported model is global-dynamic.
 $nativeTlsValue = 'ON'
+if ($nativeTlsValue -ne 'ON') {
+    throw 'product native TLS must be ON'
+}
 $thinSkipCopyinValue = 'ON'
 $configure += "-DWC3_PACK_DYN_RELOCS=$packDynRelocsValue"
 $configure += "-DWC3_PACK_DYN_RELOCS_MODE=$packDynRelocsMode"

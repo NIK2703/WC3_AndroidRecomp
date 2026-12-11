@@ -353,6 +353,18 @@ objll=$build_root/obj/low-latency
 out=$build_root/$variant
 mkdir -p "$obj1" "$obj3" "$objll" "$out" "$build_root/tmp"
 
+# DXVK objects are shared across variants.  Changing the TLS policy must
+# invalidate them, otherwise cached emutls objects survive a native-TLS build.
+tls_flags=(-fno-emulated-tls -ftls-model=global-dynamic)
+tls_stamp="${tls_flags[*]}"
+for obj_dir in "$obj1" "$obj3" "$objll"; do
+    stamp_file=$obj_dir/tls-flags.txt
+    if [ ! -f "$stamp_file" ] || [ "$(cat "$stamp_file")" != "$tls_stamp" ]; then
+        echo '[dxvk] TLS flags changed; forcing full object rebuild'
+        full=1
+    fi
+done
+
 echo "[dxvk] variant $variant api $api -> $out"
 echo "[dxvk] ndk $ndk"
 echo "[dxvk] ccache $ccache"
@@ -378,6 +390,9 @@ while IFS= read -r f; do objectsll+=("$f"); done < <(find "$objll" -type f -name
 [ "${#objects1[@]}" -ge 100 ] || { echo "[dxvk] only ${#objects1[@]} 1.10.3 objects; rerun with --full" >&2; exit 1; }
 [ "${#objects3[@]}" -ge 190 ] || { echo "[dxvk] only ${#objects3[@]} 3.1.1 objects; rerun with --full" >&2; exit 1; }
 [ "${#objectsll[@]}" -ge 201 ] || { echo "[dxvk] only ${#objectsll[@]} low-latency objects; rerun with --full" >&2; exit 1; }
+for obj_dir in "$obj1" "$obj3" "$objll"; do
+    printf '%s' "$tls_stamp" > "$obj_dir/tls-flags.txt"
+done
 
 # ---- Win32 surface --------------------------------------------------------
 win32_src=$shim/dxvk_win32.cpp
@@ -394,6 +409,7 @@ if [ "$needs_shim" = 1 ]; then
         -std=c++17 -O0 -fPIC -fshort-wchar -fdeclspec \
         -DNOMINMAX -D_WIN32_WINNT=0xa00 \
         -I "$shim" -I "$directx" ${debug_flags[@]+"${debug_flags[@]}"} \
+        -fno-emulated-tls -ftls-model=global-dynamic \
         -c "$win32_src" -o "$win32_obj"
 fi
 
@@ -431,8 +447,13 @@ echo '[dxvk] isolating 3.1.1 symbols'
 echo '[dxvk] isolating low-latency symbols'
 "$isolate" wc3_dxvkll_ "$isoll" "$archivell"
 
+nm=$(wc3_ndk_tool "$ndk" llvm-nm)
 for a in "$iso1" "$iso3" "$isoll"; do
     [ -f "$a" ] || { echo "[dxvk] archive was not produced: $a" >&2; exit 1; }
+    if "$nm" -u "$a" 2>/dev/null | grep -q '__emutls_get_address'; then
+        echo "[dxvk] archive still references emulated TLS: $a" >&2
+        exit 1
+    fi
     echo "[dxvk] $(basename "$a") $(wc3_file_size "$a") bytes"
 done
 echo "[dxvk] built ($variant)"
