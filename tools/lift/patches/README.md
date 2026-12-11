@@ -198,6 +198,9 @@ The manifest form writes a text file with one report path per line and passes
 | `parallel_raycast` | batch | all | Parallel-raycast rewriting after `leaf_call`. |
 | `local_base` | batch | all | Per-function snapshot of the write-once guest base; enabled in the product build. |
 | `esp_local` | batch | all | Write-through promotion of guest `esp` to a host local; always last so pattern-matching stages keep their templates. |
+| `gpr_local` | batch | all | Function-scope guest GPR locals with call-boundary flush; product default with the pipeline. |
+| `ebp_host` | batch | all | Host pointer for the guest `ebp`; product default when `gpr_local` is on. |
+| `gpr_host` | batch | all | Host pointers for eligible non-`ebp` GPRs; product default when `gpr_local` is on. |
 
 `xmm_local`, `xmm_lane`, `devirtualize`, `return_address_elide` and
 `dead_flags` are present but disabled by default because the current build base
@@ -207,8 +210,13 @@ optimization candidate awaiting a device A/B; on 2026-11-21 it was enabled in
 the product build by explicit user request together with
 `-DWC3_GUEST_BASE_LOCAL=ON` (which also selects the stage).  The standalone
 `--all` selection still skips it because the registry entry stays disabled;
-CMake passes the stage explicitly.  Select the other stages explicitly, or use
-the `raw` pipeline for a pre-save split base.
+CMake passes the stage explicitly.  `gpr_local`, `ebp_host` and `gpr_host`
+follow the same pattern: their registry entries stay disabled, while the CMake
+options default them ON for every configure that has `WC3_PATCH_PIPELINE` (and
+`WC3_GPR_LOCAL`, where required), so product and debug builds do not need an
+extra flag; `-DWC3_GPR_LOCAL=OFF`, `-DWC3_EBP_HOST=OFF` and
+`-DWC3_GPR_HOST=OFF` remain the A/B opt-outs.  Select the other stages
+explicitly, or use the `raw` pipeline for a pre-save split base.
 Guest-data and link-map stages remain reserved.
 
 ## Proof status
@@ -251,6 +259,9 @@ ladder, and runs:
    `xmm_lane`, `w3l_compat`, `selection`, `leaf_call`, `local_base`,
    `parallel_raycast`, `esp_local`; `local_base` is appended when
    `WC3_GUEST_BASE_LOCAL=ON`, which the product build now selects).
+   `gpr_local`, `ebp_host` and `gpr_host` are appended in that order when their
+   CMake options are ON; those options default ON with the pipeline, so the
+   product/debug build does not pass an extra flag.
 3. The chunk list from `patch-overlay/overlay.json` becomes
    `WC3_RELIFTED_SOURCES`.
 

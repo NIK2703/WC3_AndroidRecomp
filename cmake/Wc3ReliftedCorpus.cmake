@@ -179,6 +179,16 @@ if(WC3_EBP_HOST AND NOT WC3_EBP_HOST_EXE)
         "before configuring with -DWC3_EBP_HOST=ON")
 endif()
 
+find_program(WC3_GPR_HOST_EXE
+    NAMES gpr_host gpr_host.exe
+    HINTS "${WC3_ROOT}/build/lift-tools"
+    NO_DEFAULT_PATH)
+if(WC3_GPR_HOST AND NOT WC3_GPR_HOST_EXE)
+    message(FATAL_ERROR
+        "gpr_host.exe missing; run tools/lift/build_tools.ps1 "
+        "before configuring with -DWC3_GPR_HOST=ON")
+endif()
+
 find_program(WC3_PARALLEL_RAYCAST_EXE
     NAMES parallel_raycast parallel_raycast.exe
     HINTS "${WC3_ROOT}/build/lift-tools"
@@ -867,6 +877,10 @@ if(WC3_PATCH_PIPELINE)
         wc3_require_fresh_pass("${WC3_EBP_HOST_EXE}"
             "${WC3_ROOT}/tools/lift/csrc_local/ebp_host.c")
     endif()
+    if(WC3_GPR_HOST)
+        wc3_require_fresh_pass("${WC3_GPR_HOST_EXE}"
+            "${WC3_ROOT}/tools/lift/csrc_local/gpr_host.c")
+    endif()
     if(WC3_X87_FPSR)
         wc3_require_fresh_pass("${WC3_X87_FPSR_EXE}"
             "${WC3_ROOT}/tools/lift/csrc_local/x87_fpsr.c")
@@ -948,6 +962,9 @@ if(WC3_PATCH_PIPELINE)
     endif()
     if(WC3_EBP_HOST)
         list(APPEND _patch_stage_args --patch ebp_host)
+    endif()
+    if(WC3_GPR_HOST)
+        list(APPEND _patch_stage_args --patch gpr_host)
     endif()
     set(_patch_param_args)
     file(SHA256 "${WC3_ROOT}/tools/lift/patch_pipeline.py" _patch_pipeline_sha)

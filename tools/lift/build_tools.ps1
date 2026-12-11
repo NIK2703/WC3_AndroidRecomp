@@ -116,6 +116,7 @@ $targets = @(
     @{ out = 'esp_local.exe'; src = @('esp_local.c'); dir = $csrcLocal },
     @{ out = 'gpr_local.exe'; src = @('gpr_local.c'); dir = $csrcLocal },
     @{ out = 'ebp_host.exe'; src = @('ebp_host.c'); dir = $csrcLocal },
+    @{ out = 'gpr_host.exe'; src = @('gpr_host.c'); dir = $csrcLocal },
     @{ out = 'parallel_raycast.exe'; src = @('parallel_raycast.c'); dir = $csrcLocal },
     @{ out = 'return_address_elide.exe'; src = @('return_address_elide.c', 'sha256.c'); dir = $csrcLocal },
     @{ out = 'w3l_compat.exe'; src = @('w3l_compat.c', 'sha256.c'); dir = $csrcLocal },
@@ -248,6 +249,13 @@ if ($Smoke) {
         throw 'ebp_host rewrite self-test failed'
     }
     Write-Host 'smoke: ebp_host rewrite self-test OK'
+
+    $ghp = & (Join-Path $bin 'gpr_host.exe') --self-test 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        $ghp | ForEach-Object { Write-Host $_ }
+        throw 'gpr_host rewrite self-test failed'
+    }
+    Write-Host 'smoke: gpr_host rewrite self-test OK'
 
     $outList = Join-Path $bin 'smoke_known.h'
     $merge = & (Join-Path $bin 'lift.exe') known $outList $fixtures 2>&1

@@ -863,6 +863,34 @@ if(WC3_EBP_HOST AND NOT WC3_PATCH_PIPELINE)
         "WC3_EBP_HOST=ON requires WC3_PATCH_PIPELINE=ON")
 endif()
 
+# One host pointer per eligible non-ebp guest GPR (eax/ebx/ecx/edx/esi/edi):
+# direct [reg+disp] accesses become a single load/store with an immediate
+# offset.  A register is selected only when it has at least three direct
+# accessor sites and more sites than assignments.  Measures 18 676 -> 17 253
+# A64 (-1 423, -7.62 %) on the gpr_local hot set with the C pass; the Python
+# prototype measured 17 240.  Needs gpr_local; ebp_host is independent and
+# owns ebp.  Enabled in the product configuration on 2026-12-11 by explicit
+# user request; T1 difftest and PM-19 A/B are outstanding, so this is an
+# adoption by request, not a measured speed claim.  The default follows the
+# pipeline: every product configure with gpr_local gets it without an extra
+# flag, while a host T0 configure without the pipeline keeps it OFF.
+# -DWC3_GPR_HOST=OFF is the A/B opt-out.
+set(WC3_GPR_HOST_DEFAULT ON)
+if(NOT WC3_PATCH_PIPELINE OR NOT WC3_GPR_LOCAL)
+    set(WC3_GPR_HOST_DEFAULT OFF)
+endif()
+option(WC3_GPR_HOST
+       "Keep host pointers for eligible guest GPRs and fold [reg+disp] accesses"
+       ${WC3_GPR_HOST_DEFAULT})
+if(WC3_GPR_HOST AND NOT WC3_GPR_LOCAL)
+    message(FATAL_ERROR
+        "WC3_GPR_HOST=ON requires WC3_GPR_LOCAL=ON")
+endif()
+if(WC3_GPR_HOST AND NOT WC3_PATCH_PIPELINE)
+    message(FATAL_ERROR
+        "WC3_GPR_HOST=ON requires WC3_PATCH_PIPELINE=ON")
+endif()
+
 include("${WC3_ROOT}/cmake/Wc3CompilerCache.cmake")
 # O-51/O-52: this must be a directory-level option, before every target that
 # can contain a THREAD_LOCAL object (corpus, boot, shim, HLE, platform and the

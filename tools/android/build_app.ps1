@@ -746,6 +746,11 @@ $configure += '-DWC3_GUEST_BASE_LOCAL=ON'
 # configure so a stale cache cannot drop them; -CMakeArgs can still override.
 $configure += '-DWC3_GPR_LOCAL=ON'
 $configure += '-DWC3_EBP_HOST=ON'
+# The product/debug native builds keep the measured host-pointer pass on.  The
+# pass is independent of ebp_host (it owns the other GPRs) and requires
+# gpr_local; CMake now defaults it ON with the pipeline, and passing it here
+# every configure prevents a stale cache from dropping it.
+$configure += '-DWC3_GPR_HOST=ON'
 $configure += '-DWC3_CORPUS_WERROR=OFF'
 # Release is the optimized product.  The final release build (PGO use and the
 # explicit -Pgo off A/B mode) uses ThinLTO; the internal training pass skips LTO

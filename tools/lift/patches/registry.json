@@ -53,6 +53,10 @@
     {
       "manifest": "ebp_host.json",
       "enabled": false
+    },
+    {
+      "manifest": "gpr_host.json",
+      "enabled": false
     }
   ],
   "reserved": [
