@@ -17,21 +17,21 @@ Buckets:
 
 Patterns (each maps to an emitter pass):
   redundant_load   str [sp,#k] then ldr of the same slot within 3 insns
-                   -> --elide-redundant-stack-loads
+                   -> redundant stack-load elision
   dead_store       str [sp,#k] overwritten before any load in the block
-                   -> --elide-dead-stack-stores
+                   -> dead stack-store elision
   const_spill      mov wT,#imm then str wT,[sp,#k]
-                   -> --fold-immediates / --coalesce
+                   -> immediate folding / copy coalescing
   imm_via_reg      mov wT,#imm then add/sub wD,wS,wT
-                   -> --fold-immediates
+                   -> immediate folding
   movcopy          mov wD,wS
-                   -> --coalesce
+                   -> copy coalescing
   fallthrough_br   b <next instruction>
-                   -> --elide-fallthrough-branches
+                   -> fall-through branch elision
   parity_adr       adr x9,<table> emitted more than once per function
-                   -> --inline-parity / --elide-unused-parity-adr
+                   -> inline parity / parity-adr elision
   guest_addr_pair  adrp+add or movz+movk building a guest address
-                   -> --fold-addresses
+                   -> address folding
 
 Usage:
   python tools/analysis/fncmp_bloat.py --top 300
@@ -204,14 +204,14 @@ def main() -> int:
         print("  %-10s %10d  %5.1f%%" % (k, v, 100.0 * v / max(ins_total, 1)))
     print("\nremovable patterns (instruction count, pass that removes it):")
     flags = {
-        "redundant_load": "--elide-redundant-stack-loads",
-        "dead_store": "--elide-dead-stack-stores",
-        "const_spill": "--fold-immediates/--coalesce",
-        "imm_via_reg": "--fold-immediates",
-        "movcopy": "--coalesce",
-        "fallthrough_br": "--elide-fallthrough-branches",
+        "redundant_load": "redundant stack-load elision",
+        "dead_store": "dead stack-store elision",
+        "const_spill": "immediate folding / copy coalescing",
+        "imm_via_reg": "immediate folding",
+        "movcopy": "copy coalescing",
+        "fallthrough_br": "fall-through branch elision",
         "parity_adr": "--inline-parity",
-        "guest_addr_pair": "--fold-addresses",
+        "guest_addr_pair": "address folding",
     }
     for k, v in sorted(pat.items(), key=lambda kv: -kv[1]):
         print("  %-16s %8d  %5.1f%%  %s" % (k, v, 100.0 * v / max(ins_total, 1),

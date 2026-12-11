@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """fncmp_elide.py - how much the stack-elision passes can remove, by variant.
 
-The product corpus was emitted with `--elide-unused-frame` only, so the two
-slot-elision passes (`--elide-redundant-stack-loads`,
-`--elide-dead-stack-stores`) never ran.  This probe replays their exact rules
+The product corpus is emitted with unused-frame elision, but the two
+slot-elision passes (redundant stack-load elision and dead stack-store
+elision) never ran.  This probe replays their exact rules
 over the disassembly of the built binary and measures each variant, so a change
 is justified by a number before the emitter is rebuilt.
 
