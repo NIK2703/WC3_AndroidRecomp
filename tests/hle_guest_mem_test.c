@@ -14,6 +14,29 @@
 #include <stdio.h>
 #include <string.h>
 
+/* The range table is what this test observes; the host window path is not
+ * exercised (identity mode keeps the historical mapping calls). */
+int wc3_guest_window_active(void) { return 0; }
+int wc3_guest_window_init(void) { return 0; }
+int wc3_guest_window_map(uint32_t gva, uint32_t size)
+{
+    (void)gva;
+    (void)size;
+    return -1;
+}
+int wc3_guest_window_commit(uint32_t gva, uint32_t size)
+{
+    (void)gva;
+    (void)size;
+    return -1;
+}
+int wc3_guest_window_release(uint32_t gva, uint32_t size)
+{
+    (void)gva;
+    (void)size;
+    return -1;
+}
+
 static int failures;
 
 static void check_u32(const char *what, uint32_t want, uint32_t got)
@@ -123,6 +146,36 @@ static void test_page_index_tracks_widening(void)
     expect_ok(0x50001000u, 0x1000u, 1);
 }
 
+/* Growth that leaves a page partially covered must not index it, and a later
+ * call that completes the page must index it.  Only pages the old bounds did
+ * not cover are published, which is the check that a widening does not re-walk
+ * the whole range. */
+static void test_page_index_tracks_boundary(void)
+{
+    reset_ranges();
+    guest_range_add(0x70002000u, 0x1000u);
+    expect_page(0x70002000u, 1u);
+
+    /* Extend into the previous page without completing it. */
+    guest_range_add(0x70001800u, 0xA00u);
+    expect_range(0, 0x70001800u, 0x70003000u);
+    expect_page(0x70001000u, 0u);
+    expect_page(0x70002000u, 1u);
+    expect_ok(0x70001800u, 0x1800u, 1);
+
+    /* Completing the page makes it fully covered, so it gets indexed. */
+    guest_range_add(0x70001000u, 0x800u);
+    expect_range(0, 0x70001000u, 0x70003000u);
+    expect_page(0x70001000u, 1u);
+    expect_ok(0x70001000u, 0x2000u, 1);
+
+    /* Re-adding a sub-range of a mapped range changes nothing. */
+    guest_range_add(0x70001400u, 0x400u);
+    expect_range(0, 0x70001000u, 0x70003000u);
+    expect_page(0x70001000u, 1u);
+    check_int("noop count", 1, g_extra_n);
+}
+
 /* Zero and wrapping inputs are rejected before a slot is claimed or a page is
  * marked. */
 static void test_invalid_inputs(void)
@@ -144,6 +197,7 @@ int main(void)
     test_older_slot_fallback();
     test_unfilled_last_slot();
     test_page_index_tracks_widening();
+    test_page_index_tracks_boundary();
     test_invalid_inputs();
 
     if (failures != 0) {

@@ -474,6 +474,50 @@ int main(void)
     CHECK(invoke("tolower", 'A', 0, 0) == 'a', "tolower ascii");
     CHECK(invoke("tolower", 0xC0u, 0, 0) == 0xC0u, "tolower high byte");
 
+    /* CP-5: the readers validate 64-byte windows instead of single bytes, so
+     * a string that ends on the last mapped byte - or that runs into the
+     * unmapped tail - must behave exactly as before and never read past the
+     * end of the arena. */
+    const uint32_t edge = ARENA_SIZE - 4u;   /* 0xFFFC, no terminator after */
+    memcpy(guest_at(edge, 4), "xyzq", 4);
+    CHECK(invoke("strnlen", edge, 100, 0) == 4u,
+          "strnlen stops at the mapped end");
+    CHECK(invoke("strchr", edge, 'q', 0) == ARENA_SIZE - 1u,
+          "strchr reaches the last mapped byte");
+    CHECK(invoke("strchr", edge, 'w', 0) == 0u,
+          "strchr miss stops at the mapped end");
+    CHECK(invoke("atoi", edge, 0, 0) == 0u, "atoi stops at the mapped end");
+
+    /* A match needs one readable haystack byte after it: the reader checks
+     * that byte before it looks at the needle's NUL, exactly as the per-byte
+     * version did, so the arena's last byte cannot complete a match. */
+    memcpy(guest_at(ARENA_SIZE - 4u, 2), "az", 2);   /* 0xFFFC..0xFFFD */
+    put_string(0x500, "z");
+    CHECK(invoke("strstr", ARENA_SIZE - 4u, 0x500, 0) == ARENA_SIZE - 3u,
+          "strstr match with a readable byte after it");
+
+    memcpy(guest_at(ARENA_SIZE - 2u, 2), "zq", 2);   /* 0xFFFE..0xFFFF */
+    put_string(0x520, "zq");
+    CHECK(invoke("strstr", ARENA_SIZE - 2u, 0x520, 0) == 0u,
+          "strstr does not match across the mapped end");
+
+    /* Wide units: the same rule in units of two bytes. */
+    const uint16_t w_ab[] = { 'a', 'b', 0 };
+    put_wide(ARENA_SIZE - 6u, w_ab);
+    put_wide(0x4100, w_ab);
+    CHECK(invoke("wcsstr", ARENA_SIZE - 6u, 0x4100, 0) == ARENA_SIZE - 6u,
+          "wcsstr matches when the unit after the match is readable");
+
+    const uint16_t w_ab2[] = { 'a', 'b' };
+    memcpy(guest_at(ARENA_SIZE - 4u, 4), w_ab2, 4);  /* terminator unmapped */
+    CHECK(invoke("wcsstr", ARENA_SIZE - 4u, 0x4100, 0) == 0u,
+          "wcsstr does not match across the mapped end");
+
+    const uint16_t w_a = 'a';
+    memcpy(guest_at(ARENA_SIZE - 2u, 2), &w_a, 2);
+    CHECK(invoke("wcsrchr", ARENA_SIZE - 2u, 'a', 0) == ARENA_SIZE - 2u,
+          "wcsrchr reaches the last mapped unit");
+
     printf("msvcr80 string OK (%d handlers)\n", installed);
     return 0;
 }

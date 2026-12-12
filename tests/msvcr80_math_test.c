@@ -138,7 +138,7 @@ static void clear_args(void)
 
 static double pop_x87(CPU *c)
 {
-    return fpop(c).v.d;
+    return fpop(c);
 }
 
 static double call_x87_1(const char *name, double x)

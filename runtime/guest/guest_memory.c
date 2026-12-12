@@ -80,12 +80,9 @@ _Static_assert(sizeof g_arenas / sizeof g_arenas[0] < GUEST_PAGE_OVERLAP,
 #define GUEST_DYN_PAGE_OVERFLOW 0xFFu
 static _Atomic uint8_t g_dyn_page_id[GUEST_PAGE_COUNT];
 
-static void dyn_page_mark(uint32_t base, uint32_t size, uint32_t id)
+/* Publish `id` for the pages [first, last). */
+static void dyn_page_mark_pages(uint64_t first, uint64_t last, uint32_t id)
 {
-    if (size == 0u || id == 0u || id > GUEST_DYN_PAGE_MAX_ID) return;
-    uint64_t first =
-        ((uint64_t)base + GUEST_PAGE_SIZE - 1u) >> GUEST_PAGE_SHIFT;
-    uint64_t last = ((uint64_t)base + size) >> GUEST_PAGE_SHIFT;
     for (uint64_t p = first; p < last; p++) {
         uint8_t cur = atomic_load_explicit(&g_dyn_page_id[p],
                                            memory_order_acquire);
@@ -98,6 +95,34 @@ static void dyn_page_mark(uint32_t base, uint32_t size, uint32_t id)
                 break;
         }
     }
+}
+
+/* Mark the page hints for a range that grew from [old_lo, old_hi) into
+ * [new_lo, new_hi), where the old interval is contained in the new one (an
+ * addition never narrows a range).  Only pages the old interval did not cover
+ * end to end are touched, so extending a large range by one allocation costs
+ * one or two index bytes instead of a walk over the whole merged range.
+ * A page is marked only when [new_lo, new_hi) contains it completely; the hint
+ * must name a range that owns the page end to end. */
+static void dyn_page_mark_grown(uint32_t old_lo, uint64_t old_hi,
+                                uint32_t new_lo, uint64_t new_hi, uint32_t id)
+{
+    if (id == 0u || id > GUEST_DYN_PAGE_MAX_ID) return;
+    uint64_t first =
+        ((uint64_t)new_lo + GUEST_PAGE_SIZE - 1u) >> GUEST_PAGE_SHIFT;
+    uint64_t last = new_hi >> GUEST_PAGE_SHIFT;
+    if (last <= first) return;              /* no page is fully covered */
+    uint64_t old_first =
+        ((uint64_t)old_lo + GUEST_PAGE_SIZE - 1u) >> GUEST_PAGE_SHIFT;
+    uint64_t old_last = (uint64_t)old_hi >> GUEST_PAGE_SHIFT;
+    if (old_last <= old_first) {            /* old covered no whole page */
+        dyn_page_mark_pages(first, last, id);
+        return;
+    }
+    if (first < old_first)
+        dyn_page_mark_pages(first, old_first < last ? old_first : last, id);
+    if (last > old_last)
+        dyn_page_mark_pages(old_last > first ? old_last : first, last, id);
 }
 
 static void dyn_page_unmark(uint32_t base, uint32_t size, uint32_t id)
@@ -136,9 +161,11 @@ static _Atomic uint64_t g_ranges[GUEST_RANGE_MAX];
 static _Atomic uint32_t g_range_count;
 static _Atomic uint32_t g_range_overflow;
 
-/* Every visible change to g_ranges bumps this epoch with release.  A reader
- * that validates at an epoch can reuse its per-thread last range only while
- * the epoch is unchanged; any coalesce, append, or removal invalidates it. */
+/* Bumped by every change that can narrow or move a range: a removal, or a
+ * split.  Additions only widen ranges, so a reader's cached (narrower) range
+ * stays a subset of a mapped range and does not need invalidation.  A reader
+ * that validates at an epoch reuses its per-thread last range only while the
+ * epoch is unchanged. */
 static _Atomic uint64_t g_range_epoch;
 
 /* Last dynamic range accepted by this thread.  Zero is never a valid range
@@ -168,10 +195,30 @@ static uint32_t range_count(void)
     return n > GUEST_RANGE_MAX ? GUEST_RANGE_MAX : n;
 }
 
+/* Claim a slot a removal has cleared.  The high-water count never shrinks, so
+ * without reuse a long alloc/free session would run out of slots and start
+ * dropping live ranges.  A cleared slot is safe to republish: range_remove
+ * clears the page hints of the range it drops before zeroing the slot, and a
+ * hint that still names the old range only costs a fallback to the exact scan.
+ * Returns GUEST_RANGE_MAX when every slot is still occupied. */
+static uint32_t range_slot_claim(uint32_t base, uint32_t size)
+{
+    uint64_t value = range_encode(base, size);
+    for (uint32_t i = 0; i < GUEST_RANGE_MAX; i++) {
+        uint64_t expect = 0u;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_ranges[i], &expect, value, memory_order_acq_rel,
+                memory_order_acquire))
+            return i;
+    }
+    return GUEST_RANGE_MAX;
+}
+
 void wc3_guest_range_add(uint32_t base, uint32_t size)
 {
     if (base == 0u || size == 0u) return;
-    if ((uint64_t)base + size > 0x100000000ull) return;
+    uint64_t end = (uint64_t)base + size;
+    if (end > 0x100000000ull) return;
 
     /* Coalesce with an existing overlapping/adjacent range when possible.  A
      * stale reader still sees the old, narrower range, which is safe. */
@@ -182,17 +229,19 @@ void wc3_guest_range_add(uint32_t base, uint32_t size)
         uint32_t lo, len;
         range_decode(old, &lo, &len);
         uint64_t hi = (uint64_t)lo + len;
-        uint64_t new_hi = (uint64_t)base + size;
-        if (new_hi < lo || base > hi) continue;
+        if (end < lo || base > hi) continue;
+        if (base >= lo && end <= hi)
+            return;                     /* already mapped: nothing to change */
         uint32_t merged_lo = base < lo ? base : lo;
-        uint64_t merged_hi = new_hi > hi ? new_hi : hi;
+        uint64_t merged_hi = end > hi ? end : hi;
         uint64_t merged =
             range_encode(merged_lo, (uint32_t)(merged_hi - merged_lo));
         if (atomic_compare_exchange_strong_explicit(
                 &g_ranges[i], &old, merged, memory_order_acq_rel,
                 memory_order_acquire)) {
-            dyn_page_mark(merged_lo, (uint32_t)(merged_hi - merged_lo), i + 1u);
-            range_epoch_bump();
+            /* Only the pages the old bounds did not cover are new; the rest
+             * keep the hint they got when that part of the range grew. */
+            dyn_page_mark_grown(lo, hi, merged_lo, merged_hi, i + 1u);
             return;
         }
         /* Lost the race: retry the scan with the new value. */
@@ -202,13 +251,20 @@ void wc3_guest_range_add(uint32_t base, uint32_t size)
     uint32_t slot = atomic_fetch_add_explicit(&g_range_count, 1u,
                                               memory_order_acq_rel);
     if (slot >= GUEST_RANGE_MAX) {
-        atomic_fetch_add_explicit(&g_range_overflow, 1u, memory_order_relaxed);
+        /* The count is a high-water mark, so reuse a slot a removal cleared
+         * before declaring the table exhausted. */
+        slot = range_slot_claim(base, size);
+        if (slot >= GUEST_RANGE_MAX) {
+            atomic_fetch_add_explicit(&g_range_overflow, 1u,
+                                      memory_order_relaxed);
+            return;
+        }
+        dyn_page_mark_grown(base, base, base, end, slot + 1u);
         return;
     }
     atomic_store_explicit(&g_ranges[slot], range_encode(base, size),
                           memory_order_release);
-    dyn_page_mark(base, size, slot + 1u);
-    range_epoch_bump();
+    dyn_page_mark_grown(base, base, base, end, slot + 1u);
 }
 
 static int range_remove(uint32_t base, uint32_t size)

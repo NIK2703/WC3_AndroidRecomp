@@ -1700,6 +1700,9 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if ((g_presents & 511u) == 0) thin_dump_stats();
 #endif
         thin_count(THIN_STAT_PRESENT);
+        /* CP-9: the frame ends here, so the copy-in/copy-out share that
+         * wc3_thin_frame_boundary() reports is per presented frame. */
+        wc3_thin_frame_boundary();
         if (hr == D3D_OK) hle_android_note_present();
         thin_after_present();
         c->eax = (uint32_t)hr;
@@ -1736,6 +1739,9 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if ((g_presents & 511u) == 0) thin_dump_stats();
 #endif
         thin_count(THIN_STAT_PRESENT);
+        /* CP-9: the frame ends here, so the copy-in/copy-out share that
+         * wc3_thin_frame_boundary() reports is per presented frame. */
+        wc3_thin_frame_boundary();
         if (hr == D3D_OK) hle_android_note_present();
         thin_after_present();
         c->eax = (uint32_t)hr;

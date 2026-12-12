@@ -324,6 +324,20 @@ void thin_lock_reset(void);
  * the fixed shadow table. */
 void thin_lock_forget(void *host);
 
+/* CP-9: close the frame for the direct-upload copy attribution.  Both
+ * IDirect3DDevice9::Present and IDirect3DSwapChain9::Present call it, so a
+ * frame counts once no matter which path the guest used.
+ *
+ * The counters are debug-only, so in a product build the call must not exist
+ * at all: an empty function would still put a call on the Present path with
+ * nothing behind it.  Here it collapses to nothing, and d3d9_thin_lock.cpp
+ * does not define the symbol when WC3_DEBUG_PERF is off. */
+#if WC3_DEBUG && WC3_DEBUG_PERF
+void wc3_thin_frame_boundary(void);
+#else
+#define wc3_thin_frame_boundary() ((void)0)
+#endif
+
 /* D3DPRESENT_PARAMETERS conversion shared by Reset/CreateDevice. */
 void thin_pp_from_guest(uint32_t g, D3DPRESENT_PARAMETERS *pp);
 void thin_pp_to_guest(uint32_t g, const D3DPRESENT_PARAMETERS *pp);

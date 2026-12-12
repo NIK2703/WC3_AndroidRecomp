@@ -99,6 +99,11 @@ struct ThinLockStats {
     /* Registry pressure: how many direct ranges the bridge handed to the
      * validator, and how many slots the validator has claimed. */
     unsigned long long range_reg_calls;
+    /* CP-9: how many frames carried a copy-in / copy-out at all.  The byte
+     * counters above say how much the thin layer moves; these say how often,
+     * which is what decides whether the direct-upload policy is worth
+     * changing.  Frames are closed at Present (wc3_thin_frame_boundary). */
+    unsigned long long frames, frames_copy_in, frames_copy_out;
 };
 static ThinLockStats g_lk;
 
@@ -108,6 +113,13 @@ extern "C" int guest_range_dbg_count(void);
 
 #define LK_INC(f) (++g_lk.f)
 #define LK_ADD(f, n) (g_lk.f += (unsigned long long)(n))
+
+/* Set by the copy sites, consumed at the frame boundary.  A frame with fifty
+ * copying locks still counts once, so the ratio is "share of frames", not
+ * "share of locks". */
+static unsigned frame_copy_in, frame_copy_out;
+#define LK_FRAME_COPY_IN() (frame_copy_in = 1u)
+#define LK_FRAME_COPY_OUT() (frame_copy_out = 1u)
 
 static void thin_lock_stats_dump(const char *why)
 {
@@ -122,7 +134,8 @@ static void thin_lock_stats_dump(const char *why)
             "bdiscard=%llu rdiscard=%llu breadonly=%llu rreadonly=%llu "
             "rfb_partial=%llu rfb_nopersist=%llu rfb_low=%llu "
             "rfb_zero=%llu rfb_bpp0=%llu rfb_ro=%llu rfb_def=%llu "
-            "range_n=%d range_reg=%llu\n",
+            "range_n=%d range_reg=%llu frames=%llu fcopyin=%llu "
+            "fcopyout=%llu\n",
             why,
             g_lk.buffer_locks, g_lk.buffer_unlocks,
             g_lk.rect_locks, g_lk.rect_unlocks,
@@ -145,7 +158,8 @@ static void thin_lock_stats_dump(const char *why)
             g_lk.rect_fb_low_reject, g_lk.rect_fb_zero_bytes,
             g_lk.rect_fb_bpp0, g_lk.rect_fb_readonly,
             g_lk.rect_fb_default_backed,
-            guest_range_dbg_count(), g_lk.range_reg_calls);
+            guest_range_dbg_count(), g_lk.range_reg_calls,
+            g_lk.frames, g_lk.frames_copy_in, g_lk.frames_copy_out);
 
 #if WC3_DEBUG && WC3_DEBUG_PERF
     /* The P0 placement counters live in the guest-window module and are
@@ -169,8 +183,28 @@ static void thin_lock_stats_maybe_dump(void)
 #else
 #define LK_INC(f) ((void)0)
 #define LK_ADD(f, n) ((void)0)
+#define LK_FRAME_COPY_IN() ((void)0)
+#define LK_FRAME_COPY_OUT() ((void)0)
 #define thin_lock_stats_dump(why) ((void)0)
 #define thin_lock_stats_maybe_dump() ((void)0)
+#endif
+
+#if WC3_DEBUG && WC3_DEBUG_PERF
+/* Defined only when the counters exist: the header turns the call itself into
+ * nothing otherwise, so a product build carries neither the call nor this
+ * symbol. */
+void wc3_thin_frame_boundary(void)
+{
+    ++g_lk.frames;
+    if (frame_copy_in) {
+        ++g_lk.frames_copy_in;
+        frame_copy_in = 0u;
+    }
+    if (frame_copy_out) {
+        ++g_lk.frames_copy_out;
+        frame_copy_out = 0u;
+    }
+}
 #endif
 
 /* A/B switch for "a D3DUSAGE_WRITEONLY buffer does not need the copy-in".
@@ -408,7 +442,15 @@ static void *low_alloc(size_t n)
                              (uint32_t)(uintptr_t)p, (uint32_t)span);
                     return NULL;
                 }
-                memset(p, 0, span);
+                /* No memset.  Both consumers are the staging paths below, and
+                 * they initialise every byte they can observe: the shadow
+                 * Lock copies the locked region in (only skipped for
+                 * DISCARD/WRITEONLY, where D3D9 declares the contents
+                 * undefined) and Unlock copies back exactly the same region.
+                 * The arena is never decommitted, so a recycled run comes back
+                 * with old bytes, not zeros - zeroing the whole span here cost
+                 * a 256 KiB write per texture allocation on the main thread
+                 * and changed nothing the guest can see. */
                 return p;
             }
             i += run + 1;
@@ -1317,10 +1359,12 @@ uint32_t thin_lock_rect(CPU *c, ThinObj *o, int kind, uint32_t sub,
             }
             LK_ADD(copy_in_bytes, (unsigned long long)rw * bpp * rh * rd);
             LK_ADD(rect_copy_in_bytes, (unsigned long long)rw * bpp * rh * rd);
+            LK_FRAME_COPY_IN();
         } else {
             memcpy(s->staging + s->lock_off, native, s->lock_bytes);
             LK_ADD(copy_in_bytes, s->lock_bytes);
             LK_ADD(rect_copy_in_bytes, s->lock_bytes);
+            LK_FRAME_COPY_IN();
         }
     }
 
@@ -1459,10 +1503,12 @@ uint32_t thin_unlock_rect(CPU *c, ThinObj *o, int kind, uint32_t sub)
                    (unsigned long long)copy_w * s->rh * s->rd);
             LK_ADD(rect_copy_out_bytes,
                    (unsigned long long)copy_w * s->rh * s->rd);
+            LK_FRAME_COPY_OUT();
         } else {
             memcpy(s->native, s->staging + s->lock_off, s->lock_bytes);
             LK_ADD(copy_out_bytes, s->lock_bytes);
             LK_ADD(rect_copy_out_bytes, s->lock_bytes);
+            LK_FRAME_COPY_OUT();
         }
     }
 
@@ -1599,6 +1645,7 @@ uint32_t thin_lock_buffer(CPU *c, ThinObj *o, uint32_t off, uint32_t size,
                 memcpy(s->staging + off, ptr, n);
                 LK_ADD(copy_in_bytes, n);
                 LK_ADD(buffer_copy_in_bytes, n);
+                LK_FRAME_COPY_IN();
             }
         }
     }
@@ -1675,6 +1722,7 @@ uint32_t thin_unlock_buffer(CPU *c, ThinObj *o)
         memcpy(s->native, s->staging + f->off, f->bytes);
         LK_ADD(copy_out_bytes, f->bytes);
         LK_ADD(buffer_copy_out_bytes, f->bytes);
+        LK_FRAME_COPY_OUT();
     }
 
     HRESULT hr;

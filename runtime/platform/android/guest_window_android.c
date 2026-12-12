@@ -71,6 +71,7 @@ static uintptr_t g_lowmem_next = WC3_LOWMEM_BEGIN;
  * wc3_direct_upload_enabled(). */
 static pthread_once_t g_direct_once = PTHREAD_ONCE_INIT;
 static int g_direct_enabled = 1;
+static int g_direct_latched;
 #if WC3_DEBUG && WC3_DEBUG_MEMORY
 static unsigned long long g_place_calls, g_place_ok, g_place_fail;
 #endif
@@ -156,6 +157,39 @@ static int gw_covered_locked(uint32_t lo, uint32_t hi)
                     break;
                 }
             }
+        }
+        if (!advanced) return 0;
+    }
+    return 1;
+}
+
+/* True when [lo, hi) is page-aligned and the range table already records the
+ * requested protection for all of it, i.e. the mprotect would change nothing.
+ * Used by commit only; the decommit/protect paths keep their unconditional
+ * call because a placed driver range is recorded with protection 0 although
+ * the driver mapped it, and skipping there would change what the guest sees.
+ *
+ * Page alignment is part of the contract, not a convenience: gw_mprotect()
+ * rounds outward, so a sub-page transition changes neighbours inside the same
+ * page while the table keeps their old protection.  That can only make the
+ * table claim better protection than the page really has, and the only shape
+ * it can take is a non-matching hole inside that page - which is exactly what
+ * this scan refuses to accept.  Aligned calls are the ones that matter (the
+ * staging arena commits whole 256 KiB runs and recycles them). */
+static int gw_prot_ready_locked(uint32_t lo, uint32_t hi, int prot)
+{
+    if (hi <= lo) return 0;
+    uint32_t mask = (uint32_t)(g_page - 1u);
+    if ((lo & mask) != 0u || (hi & mask) != 0u) return 0;
+    uint32_t at = lo;
+    while (at < hi) {
+        int advanced = 0;
+        for (unsigned i = 0; i < g_range_count; i++) {
+            if (g_ranges[i].prot != prot) continue;
+            if (g_ranges[i].lo > at || at >= g_ranges[i].hi) continue;
+            at = g_ranges[i].hi < hi ? g_ranges[i].hi : hi;
+            advanced = 1;
+            break;
         }
         if (!advanced) return 0;
     }
@@ -347,9 +381,16 @@ int wc3_guest_window_commit(uint32_t gva, uint32_t size)
     pthread_mutex_lock(&g_lock);
     int rc = -1;
     if (gw_covered_locked(gva, gva + size)) {
-        rc = gw_mprotect(gva, size, PROT_READ | PROT_WRITE);
-        if (rc == 0) rc = gw_set_prot_locked(gva, gva + size,
-                                             PROT_READ | PROT_WRITE);
+        /* CP-4: the staging arena commits a whole run per texture allocation
+         * and the next allocation reuses it, so the same pages are committed
+         * over and over.  When the range table already says the pages are RW,
+         * the mprotect is a syscall that changes nothing. */
+        int ready = gw_prot_ready_locked(gva, gva + size,
+                                         PROT_READ | PROT_WRITE);
+        rc = ready ? 0 : gw_mprotect(gva, size, PROT_READ | PROT_WRITE);
+        if (rc == 0 && !ready)
+            rc = gw_set_prot_locked(gva, gva + size,
+                                    PROT_READ | PROT_WRITE);
     }
     pthread_mutex_unlock(&g_lock);
     return rc;
@@ -412,10 +453,18 @@ static void direct_policy_init(void)
 {
     const char *value = getenv("WC3_THIN_DIRECT");
     g_direct_enabled = !(value && value[0] == '0' && value[1] == '\0');
+    /* Published after the value above: readers pair this with an acquire. */
+    __atomic_store_n(&g_direct_latched, 1, __ATOMIC_RELEASE);
 }
 
 int wc3_direct_upload_enabled(void)
 {
+    /* Called on every Lock.  pthread_once is already a cheap branch, but it is
+     * still a libc call; after the first one the answer is one acquire load.
+     * The once-object stays so the getenv() runs exactly once and two threads
+     * cannot both win. */
+    if (__atomic_load_n(&g_direct_latched, __ATOMIC_ACQUIRE))
+        return g_direct_enabled;
     pthread_once(&g_direct_once, direct_policy_init);
     return g_direct_enabled;
 }

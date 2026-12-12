@@ -39,12 +39,38 @@ static int g_extra_n;   /* claimed slots; may run ahead of the filled ones */
  * the page path matters there too. */
 static uint8_t g_extra_page[GUEST_PAGE_COUNT];
 
-static void guest_pages_mark(uint32_t base, uint32_t hi)
+/* Publish the page-index bytes for [first, last). */
+static void guest_pages_mark(uint64_t first, uint64_t last)
 {
-    uint64_t first = ((uint64_t)base + GUEST_PAGE_SIZE - 1u) >> GUEST_PAGE_SHIFT;
-    uint64_t last = (uint64_t)hi >> GUEST_PAGE_SHIFT;
     for (uint64_t p = first; p < last; p++)
         __atomic_store_n(&g_extra_page[p], 1, __ATOMIC_RELEASE);
+}
+
+/* Mark the pages a range has just made fully covered by growing from
+ * [old_lo, old_hi) to [new_lo, new_hi) (the old interval is contained in the
+ * new one: a range only ever widens).  Pages fully inside the old interval are
+ * already indexed, so a lock that extends the staging arena by one page-run
+ * touches one index byte instead of re-walking the whole arena.  A page is
+ * marked only when the new interval contains it completely; the exact table
+ * stays authoritative for a partial page. */
+static void guest_pages_mark_grown(uint32_t old_lo, uint32_t old_hi,
+                                   uint32_t new_lo, uint32_t new_hi)
+{
+    uint64_t first =
+        ((uint64_t)new_lo + GUEST_PAGE_SIZE - 1u) >> GUEST_PAGE_SHIFT;
+    uint64_t last = (uint64_t)new_hi >> GUEST_PAGE_SHIFT;
+    if (last <= first) return;              /* no page is fully covered */
+    uint64_t old_first =
+        ((uint64_t)old_lo + GUEST_PAGE_SIZE - 1u) >> GUEST_PAGE_SHIFT;
+    uint64_t old_last = (uint64_t)old_hi >> GUEST_PAGE_SHIFT;
+    if (old_last <= old_first) {            /* old covered no whole page */
+        guest_pages_mark(first, last);
+        return;
+    }
+    if (first < old_first)
+        guest_pages_mark(first, old_first < last ? old_first : last);
+    if (last > old_last)
+        guest_pages_mark(old_last > first ? old_last : first, last);
 }
 
 static int guest_page_marked(uint32_t page)
@@ -108,20 +134,27 @@ void guest_range_add(uint32_t base, uint32_t size)
      * recently claimed slot first; the full scan stays the exact fallback. */
     if (n > 0) {
         int i = n - 1;
-        if (g_extra[i].lo && g_extra[i].hi &&
-            hi >= g_extra[i].lo && base <= g_extra[i].hi) {
-            if (base < g_extra[i].lo) g_extra[i].lo = base;
-            if (hi > g_extra[i].hi) g_extra[i].hi = hi;
-            guest_pages_mark(g_extra[i].lo, g_extra[i].hi);
+        uint32_t old_lo = g_extra[i].lo, old_hi = g_extra[i].hi;
+        if (old_lo && old_hi && hi >= old_lo && base <= old_hi) {
+            if (base >= old_lo && hi <= old_hi) return;   /* already covered */
+            uint32_t new_lo = base < old_lo ? base : old_lo;
+            uint32_t new_hi = hi > old_hi ? hi : old_hi;
+            g_extra[i].lo = new_lo;
+            g_extra[i].hi = new_hi;
+            guest_pages_mark_grown(old_lo, old_hi, new_lo, new_hi);
             return;
         }
     }
     for (int i = 0; i < n; i++) {
-        if (!g_extra[i].lo || !g_extra[i].hi) continue;
-        if (hi >= g_extra[i].lo && base <= g_extra[i].hi) {
-            if (base < g_extra[i].lo) g_extra[i].lo = base;
-            if (hi > g_extra[i].hi) g_extra[i].hi = hi;
-            guest_pages_mark(g_extra[i].lo, g_extra[i].hi);
+        uint32_t old_lo = g_extra[i].lo, old_hi = g_extra[i].hi;
+        if (!old_lo || !old_hi) continue;
+        if (hi >= old_lo && base <= old_hi) {
+            if (base >= old_lo && hi <= old_hi) return;   /* already covered */
+            uint32_t new_lo = base < old_lo ? base : old_lo;
+            uint32_t new_hi = hi > old_hi ? hi : old_hi;
+            g_extra[i].lo = new_lo;
+            g_extra[i].hi = new_hi;
+            guest_pages_mark_grown(old_lo, old_hi, new_lo, new_hi);
             return;
         }
     }
@@ -129,7 +162,7 @@ void guest_range_add(uint32_t base, uint32_t size)
     if (slot < GUEST_EXTRA_MAX) {
         g_extra[slot].lo = base;
         g_extra[slot].hi = hi;
-        guest_pages_mark(base, hi);
+        guest_pages_mark_grown(base, base, base, hi);
     } else {
         /* Dropping a range here makes guest_ok() refuse real, mapped memory,
          * and the caller is told the copy succeeded - the exact failure mode
@@ -137,7 +170,7 @@ void guest_range_add(uint32_t base, uint32_t size)
          * pages anyway so a small access fully inside one covered page still
          * passes; the exact table remains authoritative for larger or partial
          * queries, which then take the shadow/fallback path. */
-        guest_pages_mark(base, hi);
+        guest_pages_mark_grown(base, base, base, hi);
         static int warned;
         if (!warned) {
             warned = 1;

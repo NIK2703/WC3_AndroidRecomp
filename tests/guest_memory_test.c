@@ -151,6 +151,49 @@ static void test_partial_pages(void)
     expect_page(0x30001000u, 0u);
 }
 
+static void test_incremental_growth(void)
+{
+    reset_ranges();
+
+    /* A page-aligned range, then a growth into the previous page that does not
+     * complete it: the boundary page must stay unmarked. */
+    wc3_guest_range_add(0x20002000u, 0x1000u);
+    expect_page(0x20002000u, 1u);
+    wc3_guest_range_add(0x20001800u, 0xA00u);
+    expect_page(0x20001000u, 0u);
+    expect_page(0x20002000u, 1u);
+    expect_ok(0x20001800u, 0x1800u, 1);
+
+    /* Completing the page indexes it through the same slot. */
+    wc3_guest_range_add(0x20001000u, 0x800u);
+    expect_page(0x20001000u, 1u);
+    expect_page(0x20002000u, 1u);
+    expect_ok(0x20001000u, 0x2000u, 1);
+
+    /* An addition only widens a range, so it must not touch a page that was
+     * already covered before it: the page keeps a foreign hint instead of
+     * being re-published (as a whole-range re-mark would). */
+    atomic_store_explicit(&g_dyn_page_id[0x20001000u >> GUEST_PAGE_SHIFT], 7u,
+                          memory_order_relaxed);
+    wc3_guest_range_add(0x20003000u, 0x1000u);
+    expect_page(0x20001000u, 7u);
+    expect_page(0x20003000u, 1u);
+    expect_ok(0x20001000u, 0x1000u, 1);   /* stale hint falls back to the scan */
+    expect_ok(0x20001000u, 0x3000u, 1);
+
+    /* Adding never invalidates a reader's cached range: only a removal can
+     * narrow one. */
+    const uint64_t epoch =
+        atomic_load_explicit(&g_range_epoch, memory_order_relaxed);
+    wc3_guest_range_add(0x20001000u, 0x1000u);    /* contained: no-op */
+    wc3_guest_range_add(0x20005000u, 0x1000u);    /* new slot */
+    if (atomic_load_explicit(&g_range_epoch, memory_order_relaxed) != epoch) {
+        fprintf(stderr, "FAIL epoch bumped by an addition\n");
+        failures++;
+    }
+    expect_page(0x20001000u, 7u);
+}
+
 static void test_stale_hint_cannot_widen(void)
 {
     reset_ranges();
@@ -180,12 +223,57 @@ static void test_stale_hint_cannot_widen(void)
     expect_ok(0x40001000u, 0x1000u, 0);
 }
 
+static void test_slot_reuse_after_removal(void)
+{
+    reset_ranges();
+
+    /* Fill every slot with a range that cannot coalesce with its neighbours. */
+    for (uint32_t i = 0; i < GUEST_RANGE_MAX; i++)
+        wc3_guest_range_add(0x10000000u + i * 0x10000u, 0x1000u);
+    if (atomic_load_explicit(&g_range_overflow, memory_order_relaxed) != 0u) {
+        fprintf(stderr, "FAIL overflow before the table was full\n");
+        failures++;
+    }
+
+    /* A full table is a genuine drop and must be counted. */
+    g_cached_range = 0u;
+    g_cached_epoch = 0u;
+    wc3_guest_range_add(0x30000000u, 0x1000u);
+    expect_ok(0x30000000u, 0x1000u, 0);
+    if (atomic_load_explicit(&g_range_overflow, memory_order_relaxed) != 1u) {
+        fprintf(stderr, "FAIL a full table did not count the drop\n");
+        failures++;
+    }
+
+    /* Removing one range frees a slot; the next add must reuse it instead of
+     * widening the overflow count. */
+    if (!range_remove(0x10000000u, 0x1000u)) {
+        fprintf(stderr, "FAIL removal of a live range failed\n");
+        failures++;
+    }
+    wc3_guest_range_add(0x30000000u, 0x1000u);
+    g_cached_range = 0u;
+    g_cached_epoch = 0u;
+    expect_ok(0x30000000u, 0x1000u, 1);
+    if (atomic_load_explicit(&g_range_overflow, memory_order_relaxed) != 1u) {
+        fprintf(stderr, "FAIL a reused slot counted as overflow\n");
+        failures++;
+    }
+    /* The ranges that kept their slots still resolve.  The fill strides by
+     * 0x10000, so the second range starts at 0x10010000, not 0x10001000. */
+    g_cached_range = 0u;
+    g_cached_epoch = 0u;
+    expect_ok(0x10010000u, 0x1000u, 1);
+}
+
 int main(void)
 {
     test_aligned_merge_and_split();
     test_split_remainders();
     test_partial_pages();
+    test_incremental_growth();
     test_stale_hint_cannot_widen();
+    test_slot_reuse_after_removal();
 
     if (failures != 0) {
         fprintf(stderr, "guest memory: %d failure(s)\n", failures);

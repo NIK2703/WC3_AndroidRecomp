@@ -21,14 +21,75 @@
 #include "cpu.h"
 #include "hle_bridge.h"
 
-static int add_ok(uint32_t base, uint32_t off)
+/* A chunked reader over guest memory (CP-5).
+ *
+ * Every byte used to cost one call into the range validator, and that call
+ * consults two tables.  A 200-byte string therefore cost 200 validator calls
+ * on the guest's hot UI path.  The reader validates a 64-byte window once and
+ * then answers from it, so the same string costs four calls.
+ *
+ * The per-byte contract is unchanged.  A byte that is not mapped still reads
+ * as 0 (or reports "not readable" through bstr_read), and an address that
+ * wraps the 32-bit space is still not readable.  The window is only trusted
+ * after wc3_legacy_guest_ok() accepted the whole run, so a window never spans
+ * into an unmapped page; when the run is rejected, the readable prefix is
+ * measured with single-byte checks and the next window starts after it.
+ */
+#define BSTR_WINDOW 64u
+
+typedef struct {
+    uint32_t base;  /* 0 means "null pointer": nothing is readable */
+    uint32_t at;    /* offset of the validated window */
+    uint32_t len;   /* bytes validated at `at` */
+} BStr;
+
+static void bstr_init(BStr *s, uint32_t base)
 {
-    return base <= UINT32_MAX - off;
+    s->base = base;
+    s->at = 0;
+    s->len = 0;
 }
 
-static int byte_ok(uint32_t base, uint32_t off)
+/* Bytes from base+off to the end of the address space, 0 when the sum wraps. */
+static uint32_t bstr_room(uint32_t base, uint32_t off)
 {
-    return add_ok(base, off) && wc3_legacy_guest_ok(base + off, 1);
+    if (off > UINT32_MAX - base) return 0;
+    return (uint32_t)(0x100000000ull - (uint64_t)(base + off));
+}
+
+static void bstr_load(BStr *s, uint32_t off)
+{
+    const uint32_t room = bstr_room(s->base, off);
+    uint32_t want = room < BSTR_WINDOW ? room : BSTR_WINDOW;
+    uint32_t got = 0;
+    if (want && wc3_legacy_guest_ok(s->base + off, want)) {
+        got = want;
+    } else {
+        while (got < want && wc3_legacy_guest_ok(s->base + off + got, 1u))
+            got++;
+    }
+    s->at = off;
+    s->len = got;
+}
+
+/* 1 when the byte is readable, with the value in *out.  Equivalent to
+ * byte_ok(base, off) followed by wc3_legacy_rd8g(base + off). */
+static int bstr_read(BStr *s, uint32_t off, uint8_t *out)
+{
+    if (!s->base) return 0;
+    if (off < s->at || off - s->at >= s->len) bstr_load(s, off);
+    if (off - s->at >= s->len) return 0;
+    *out = wc3_legacy_rd8g(s->base + off);
+    return 1;
+}
+
+/* The byte, or 0 when it is not readable.  Equivalent to the common
+ * `byte_ok(base, off) ? wc3_legacy_rd8g(base + off) : 0`. */
+static uint8_t bstr_at(BStr *s, uint32_t off)
+{
+    uint8_t ch = 0;
+    (void)bstr_read(s, off, &ch);
+    return ch;
 }
 
 static void h_memcpy(CPU *c)
@@ -64,11 +125,11 @@ static void h_strncpy(CPU *c)
     const uint32_t src = wc3_legacy_arg32(c, 1);
     const uint32_t n = wc3_legacy_arg32(c, 2);
     if (n && dst && wc3_legacy_guest_ok(dst, n)) {
+        BStr s;
+        bstr_init(&s, src);
         uint32_t i = 0;
         for (; i < n; i++) {
-            const uint8_t ch = (src && byte_ok(src, i))
-                                   ? wc3_legacy_rd8g(src + i)
-                                   : 0;
+            const uint8_t ch = bstr_at(&s, i);
             wc3_legacy_wr8g(dst + i, ch);
             if (!ch) {
                 i++;
@@ -86,9 +147,12 @@ static void h_strncmp(CPU *c)
     const uint32_t b = wc3_legacy_arg32(c, 1);
     const uint32_t n = wc3_legacy_arg32(c, 2);
     int r = 0;
+    BStr sa, sb;
+    bstr_init(&sa, a);
+    bstr_init(&sb, b);
     for (uint32_t i = 0; i < n; i++) {
-        const uint8_t ca = (a && byte_ok(a, i)) ? wc3_legacy_rd8g(a + i) : 0;
-        const uint8_t cb = (b && byte_ok(b, i)) ? wc3_legacy_rd8g(b + i) : 0;
+        const uint8_t ca = bstr_at(&sa, i);
+        const uint8_t cb = bstr_at(&sb, i);
         if (ca != cb) {
             r = (int)ca - (int)cb;
             break;
@@ -110,11 +174,12 @@ static void h_strnicmp(CPU *c)
     const uint32_t b = wc3_legacy_arg32(c, 1);
     const uint32_t n = wc3_legacy_arg32(c, 2);
     int r = 0;
+    BStr sa, sb;
+    bstr_init(&sa, a);
+    bstr_init(&sb, b);
     for (uint32_t i = 0; i < n; i++) {
-        const uint8_t ca =
-            ascii_upper((a && byte_ok(a, i)) ? wc3_legacy_rd8g(a + i) : 0);
-        const uint8_t cb =
-            ascii_upper((b && byte_ok(b, i)) ? wc3_legacy_rd8g(b + i) : 0);
+        const uint8_t ca = ascii_upper(bstr_at(&sa, i));
+        const uint8_t cb = ascii_upper(bstr_at(&sb, i));
         if (ca != cb) {
             r = (int)ca - (int)cb;
             break;
@@ -130,9 +195,11 @@ static void h_strchr(CPU *c)
     const uint8_t ch = (uint8_t)wc3_legacy_arg32(c, 1);
     c->eax = 0;
     if (!s) return;
+    BStr r;
+    bstr_init(&r, s);
     for (uint32_t i = 0;; i++) {
-        if (!byte_ok(s, i)) return;
-        const uint8_t cur = wc3_legacy_rd8g(s + i);
+        uint8_t cur = 0;
+        if (!bstr_read(&r, i, &cur)) return;
         if (cur == ch) {
             c->eax = s + i;
             return;
@@ -150,9 +217,11 @@ static void h_strrchr(CPU *c)
         c->eax = 0;
         return;
     }
+    BStr r;
+    bstr_init(&r, s);
     for (uint32_t i = 0;; i++) {
-        if (!byte_ok(s, i)) break;
-        const uint8_t cur = wc3_legacy_rd8g(s + i);
+        uint8_t cur = 0;
+        if (!bstr_read(&r, i, &cur)) break;
         if (cur == ch) found = s + i;
         if (!cur) break;
     }
@@ -161,14 +230,15 @@ static void h_strrchr(CPU *c)
 
 static int match_at(uint32_t hay, uint32_t needle, uint32_t offset)
 {
+    BStr h, n;
+    bstr_init(&h, hay);
+    bstr_init(&n, needle);
     for (uint32_t j = 0;; j++) {
         if (j > UINT32_MAX - offset) return 0;
         const uint32_t ho = offset + j;
-        if (!byte_ok(hay, ho)) return 0;
-        const uint8_t hc = wc3_legacy_rd8g(hay + ho);
-
-        if (!byte_ok(needle, j)) return 0;
-        const uint8_t nc = wc3_legacy_rd8g(needle + j);
+        uint8_t hc = 0, nc = 0;
+        if (!bstr_read(&h, ho, &hc)) return 0;
+        if (!bstr_read(&n, j, &nc)) return 0;
         if (!nc) return 1;
         if (hc != nc) return 0;
     }
@@ -185,22 +255,27 @@ static void h_strstr(CPU *c)
         c->eax = hay; /* empty needle, including the empty haystack */
         return;
     }
+    BStr r;
+    bstr_init(&r, hay);
     for (uint32_t i = 0;; i++) {
-        if (!byte_ok(hay, i)) return;
+        uint8_t cur = 0;
+        if (!bstr_read(&r, i, &cur)) return;
         if (match_at(hay, needle, i)) {
             c->eax = hay + i;
             return;
         }
-        if (!wc3_legacy_rd8g(hay + i)) return;
+        if (!cur) return;
     }
 }
 
 static int accept_has(uint32_t set, uint8_t ch)
 {
     if (!set) return 0;
+    BStr r;
+    bstr_init(&r, set);
     for (uint32_t i = 0;; i++) {
-        if (!byte_ok(set, i)) return 0;
-        const uint8_t cur = wc3_legacy_rd8g(set + i);
+        uint8_t cur = 0;
+        if (!bstr_read(&r, i, &cur)) return 0;
         if (!cur) return 0;
         if (cur == ch) return 1;
     }
@@ -212,9 +287,11 @@ static void h_strpbrk(CPU *c)
     const uint32_t accept = wc3_legacy_arg32(c, 1);
     c->eax = 0;
     if (!s || !accept) return;
+    BStr r;
+    bstr_init(&r, s);
     for (uint32_t i = 0;; i++) {
-        if (!byte_ok(s, i)) return;
-        const uint8_t cur = wc3_legacy_rd8g(s + i);
+        uint8_t cur = 0;
+        if (!bstr_read(&r, i, &cur)) return;
         if (!cur) return;
         if (accept_has(accept, cur)) {
             c->eax = s + i;
@@ -232,9 +309,11 @@ static void h_strspn(CPU *c)
         c->eax = 0;
         return;
     }
+    BStr r;
+    bstr_init(&r, s);
     for (;; n++) {
-        if (!byte_ok(s, n)) break;
-        const uint8_t cur = wc3_legacy_rd8g(s + n);
+        uint8_t cur = 0;
+        if (!bstr_read(&r, n, &cur)) break;
         if (!cur || !accept_has(accept, cur)) break;
     }
     c->eax = n;
@@ -249,9 +328,11 @@ static void h_strcspn(CPU *c)
         c->eax = 0;
         return;
     }
+    BStr r;
+    bstr_init(&r, s);
     for (;; n++) {
-        if (!byte_ok(s, n)) break;
-        const uint8_t cur = wc3_legacy_rd8g(s + n);
+        uint8_t cur = 0;
+        if (!bstr_read(&r, n, &cur)) break;
         if (!cur || accept_has(reject, cur)) break;
     }
     c->eax = n;
@@ -263,8 +344,11 @@ static void h_strnlen(CPU *c)
     const uint32_t max = wc3_legacy_arg32(c, 1);
     uint32_t n = 0;
     if (s) {
+        BStr r;
+        bstr_init(&r, s);
         for (; n < max; n++) {
-            if (!byte_ok(s, n) || !wc3_legacy_rd8g(s + n)) break;
+            uint8_t cur = 0;
+            if (!bstr_read(&r, n, &cur) || !cur) break;
         }
     }
     c->eax = n;
@@ -274,9 +358,11 @@ static void h_strupr(CPU *c)
 {
     const uint32_t s = wc3_legacy_arg32(c, 0);
     if (s) {
+        BStr r;
+        bstr_init(&r, s);
         for (uint32_t i = 0;; i++) {
-            if (!byte_ok(s, i)) break;
-            const uint8_t cur = wc3_legacy_rd8g(s + i);
+            uint8_t cur = 0;
+            if (!bstr_read(&r, i, &cur)) break;
             if (!cur) break;
             wc3_legacy_wr8g(s + i, ascii_upper(cur));
         }
@@ -288,9 +374,11 @@ static void h_strlwr(CPU *c)
 {
     const uint32_t s = wc3_legacy_arg32(c, 0);
     if (s) {
+        BStr r;
+        bstr_init(&r, s);
         for (uint32_t i = 0;; i++) {
-            if (!byte_ok(s, i)) break;
-            uint8_t cur = wc3_legacy_rd8g(s + i);
+            uint8_t cur = 0;
+            if (!bstr_read(&r, i, &cur)) break;
             if (!cur) break;
             if (cur >= 'A' && cur <= 'Z') cur = (uint8_t)(cur + ('a' - 'A'));
             wc3_legacy_wr8g(s + i, cur);
@@ -348,9 +436,12 @@ static void h_strdup(CPU *c)
     if (!s) return;
 
     uint32_t len = 0;
+    BStr r;
+    bstr_init(&r, s);
     for (;; len++) {
-        if (!byte_ok(s, len)) return;
-        if (!wc3_legacy_rd8g(s + len)) break;
+        uint8_t cur = 0;
+        if (!bstr_read(&r, len, &cur)) return;
+        if (!cur) break;
     }
     if (len == UINT32_MAX) return;
 
@@ -363,37 +454,38 @@ static void h_strdup(CPU *c)
 
 static int32_t parse_decimal(uint32_t s)
 {
+    BStr r;
+    bstr_init(&r, s);
     uint32_t i = 0;
-    while (byte_ok(s, i)) {
-        const uint8_t ch = wc3_legacy_rd8g(s + i);
+    for (;; i++) {
+        uint8_t ch = 0;
+        if (!bstr_read(&r, i, &ch)) break;
         if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\v' ||
-            ch == '\f' || ch == '\r') {
-            i++;
+            ch == '\f' || ch == '\r')
             continue;
-        }
         break;
     }
 
     int negative = 0;
-    if (byte_ok(s, i)) {
-        const uint8_t ch = wc3_legacy_rd8g(s + i);
-        if (ch == '+' || ch == '-') {
-            negative = ch == '-';
+    uint8_t sign = 0;
+    if (bstr_read(&r, i, &sign)) {
+        if (sign == '+' || sign == '-') {
+            negative = sign == '-';
             i++;
         }
     }
 
     uint64_t magnitude = 0;
     int any = 0;
-    while (byte_ok(s, i)) {
-        const uint8_t ch = wc3_legacy_rd8g(s + i);
+    for (;; i++) {
+        uint8_t ch = 0;
+        if (!bstr_read(&r, i, &ch)) break;
         if (ch < '0' || ch > '9') break;
         any = 1;
         if (magnitude <= 2147483648ULL) {
             magnitude = magnitude * 10u + (uint32_t)(ch - '0');
             if (magnitude > 2147483648ULL) magnitude = 2147483648ULL;
         }
-        i++;
     }
     if (!any) return 0;
     if (negative)
@@ -448,9 +540,12 @@ static void h_strcmp(CPU *c)
     const uint32_t a = wc3_legacy_arg32(c, 0);
     const uint32_t b = wc3_legacy_arg32(c, 1);
     int r = 0;
+    BStr sa, sb;
+    bstr_init(&sa, a);
+    bstr_init(&sb, b);
     for (uint32_t i = 0;; i++) {
-        const uint8_t ca = (a && byte_ok(a, i)) ? wc3_legacy_rd8g(a + i) : 0;
-        const uint8_t cb = (b && byte_ok(b, i)) ? wc3_legacy_rd8g(b + i) : 0;
+        const uint8_t ca = bstr_at(&sa, i);
+        const uint8_t cb = bstr_at(&sb, i);
         if (ca != cb) {
             r = (int)ca - (int)cb;
             break;
@@ -465,11 +560,12 @@ static void h_stricmp(CPU *c)
     const uint32_t a = wc3_legacy_arg32(c, 0);
     const uint32_t b = wc3_legacy_arg32(c, 1);
     int r = 0;
+    BStr sa, sb;
+    bstr_init(&sa, a);
+    bstr_init(&sb, b);
     for (uint32_t i = 0;; i++) {
-        const uint8_t ca =
-            ascii_upper((a && byte_ok(a, i)) ? wc3_legacy_rd8g(a + i) : 0);
-        const uint8_t cb =
-            ascii_upper((b && byte_ok(b, i)) ? wc3_legacy_rd8g(b + i) : 0);
+        const uint8_t ca = ascii_upper(bstr_at(&sa, i));
+        const uint8_t cb = ascii_upper(bstr_at(&sb, i));
         if (ca != cb) {
             r = (int)ca - (int)cb;
             break;
@@ -536,17 +632,52 @@ static void h_isxdigit(CPU *c)
                  : 0u;
 }
 
-/* Guest wchar_t is the 16-bit Windows unit, not the host's 32-bit wchar_t. */
-static int wide_unit_ok(uint32_t base, uint32_t index)
+/* Guest wchar_t is the 16-bit Windows unit, not the host's 32-bit wchar_t.
+ *
+ * Same chunked reader as BStr, in units: 32 units (64 bytes) per validator
+ * call.  wcsstr used to validate four times per compared unit (needle, text,
+ * and both again for the values), which made a wide scan the most expensive
+ * loop in this file. */
+#define WSTR_WINDOW 32u
+
+typedef struct {
+    uint32_t base;  /* 0 means "null pointer": nothing is readable */
+    uint32_t at;    /* unit index of the validated window */
+    uint32_t len;   /* units validated at `at` */
+} WStr;
+
+static void wstr_init(WStr *s, uint32_t base)
 {
-    if (index > UINT32_MAX / 2u) return 0;
-    const uint32_t off = index * 2u;
-    return add_ok(base, off) && wc3_legacy_guest_ok(base + off, 2);
+    s->base = base;
+    s->at = 0;
+    s->len = 0;
 }
 
-static uint16_t wide_unit(uint32_t base, uint32_t index)
+static void wstr_load(WStr *s, uint32_t index)
 {
-    return wide_unit_ok(base, index) ? wc3_legacy_rd16g(base + index * 2u) : 0;
+    const uint32_t off = index * 2u;   /* callers bound index first */
+    const uint32_t room = bstr_room(s->base, off) / 2u;
+    uint32_t want = room < WSTR_WINDOW ? room : WSTR_WINDOW;
+    uint32_t got = 0;
+    if (want && wc3_legacy_guest_ok(s->base + off, want * 2u)) {
+        got = want;
+    } else {
+        while (got < want &&
+               wc3_legacy_guest_ok(s->base + off + got * 2u, 2u))
+            got++;
+    }
+    s->at = index;
+    s->len = got;
+}
+
+/* 1 when the unit is readable, with the value in *out. */
+static int wstr_read(WStr *s, uint32_t index, uint16_t *out)
+{
+    if (!s->base || index > UINT32_MAX / 2u) return 0;
+    if (index < s->at || index - s->at >= s->len) wstr_load(s, index);
+    if (index - s->at >= s->len) return 0;
+    *out = wc3_legacy_rd16g(s->base + index * 2u);
+    return 1;
 }
 
 static void h_wcsrchr(CPU *c)
@@ -554,9 +685,12 @@ static void h_wcsrchr(CPU *c)
     const uint32_t text = wc3_legacy_arg32(c, 0);
     const uint16_t ch = (uint16_t)wc3_legacy_arg32(c, 1);
     uint32_t found = 0;
+    WStr r;
+    wstr_init(&r, text);
 
-    for (uint32_t i = 0; wide_unit_ok(text, i); i++) {
-        const uint16_t unit = wide_unit(text, i);
+    for (uint32_t i = 0;; i++) {
+        uint16_t unit = 0;
+        if (!wstr_read(&r, i, &unit)) break;
         if (unit == ch) found = text + i * 2u;
         if (!unit) break;
     }
@@ -565,12 +699,14 @@ static void h_wcsrchr(CPU *c)
 
 static int wide_prefix_at(uint32_t text, uint32_t needle, uint32_t offset)
 {
+    WStr t, n;
+    wstr_init(&t, text);
+    wstr_init(&n, needle);
     for (uint32_t i = 0;; i++) {
-        if (!wide_unit_ok(needle, i)) return 0;
+        uint16_t want = 0, got = 0;
+        if (!wstr_read(&n, i, &want)) return 0;
         if (offset > UINT32_MAX - i) return 0;
-        if (!wide_unit_ok(text, offset + i)) return 0;
-        const uint16_t want = wide_unit(needle, i);
-        const uint16_t got = wide_unit(text, offset + i);
+        if (!wstr_read(&t, offset + i, &got)) return 0;
         if (got != want) return 0;
         if (!want) return 1;
     }
@@ -580,23 +716,29 @@ static void h_wcsstr(CPU *c)
 {
     const uint32_t text = wc3_legacy_arg32(c, 0);
     const uint32_t needle = wc3_legacy_arg32(c, 1);
+    WStr t, n;
+    wstr_init(&t, text);
+    wstr_init(&n, needle);
 
-    if (!text || !needle || !wide_unit_ok(text, 0) ||
-        !wide_unit_ok(needle, 0)) {
+    uint16_t first_t = 0, first_n = 0;
+    if (!text || !needle || !wstr_read(&t, 0, &first_t) ||
+        !wstr_read(&n, 0, &first_n)) {
         c->eax = 0;
         return;
     }
-    if (wide_unit(needle, 0) == 0) {
+    if (!first_n) {
         c->eax = text;
         return;
     }
 
-    for (uint32_t i = 0; wide_unit_ok(text, i); i++) {
+    for (uint32_t i = 0;; i++) {
+        uint16_t unit = 0;
+        if (!wstr_read(&t, i, &unit)) break;
         if (wide_prefix_at(text, needle, i)) {
             c->eax = text + i * 2u;
             return;
         }
-        if (!wide_unit(text, i)) break;
+        if (!unit) break;
     }
     c->eax = 0;
 }

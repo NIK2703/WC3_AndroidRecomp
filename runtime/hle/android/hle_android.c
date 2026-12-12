@@ -26,6 +26,7 @@
 #include <math.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,6 +48,8 @@
 #include "direct_touch/hle_direct_touch.h"
 #include "hle_input_state.h"
 #include "hle_registry.h"
+#include "cs_table.h"
+#include "wc3_frame_count.h"
 #include "dyn_x86.h"
 #include "wc3_crash.h"
 #include "wc3_trace.h"
@@ -1100,7 +1103,10 @@ static uint32_t g_sync_next;
 static uint32_t gh_new_sync(void)
 {
     uint32_t n = (SYNC_MID - SYNC_BASE) / 4u;
-    return SYNC_BASE + (g_sync_next++ % n) * 4u;
+    /* CP-3: several guest threads create events/semaphores at once; a plain
+     * increment lost handles and could hand out the same slot twice. */
+    uint32_t slot = __atomic_fetch_add(&g_sync_next, 1u, __ATOMIC_RELAXED);
+    return SYNC_BASE + (slot % n) * 4u;
 }
 
 typedef struct {
@@ -1121,16 +1127,27 @@ typedef struct {
 
 static GHandle g_handles[GH_MAX];
 static GHandle g_sync_dummy;
+static uint32_t g_gh_hint;
 
 static uint32_t gh_new(int kind)
 {
-    for (int i = 0; i < GH_MAX; i++) {
-        if (g_handles[i].used) continue;
-        memset(&g_handles[i], 0, sizeof g_handles[i]);
-        g_handles[i].used = 1;
-        g_handles[i].kind = kind;
-        g_handles[i].fd = -1;
-        return GH_BASE + (uint32_t)i * 4u;
+    /* CP-3: claim the slot with a CAS so two guest threads creating files at
+     * the same time cannot hand out the same handle, and start the scan at a
+     * monotone hint so the common create/close wave does not walk all 512
+     * entries every time.  Zeroing starts after `used` so the claim survives. */
+    for (uint32_t n = 0; n < GH_MAX; n++) {
+        uint32_t i = (g_gh_hint + n) % GH_MAX;
+        GHandle *g = &g_handles[i];
+        int expect = 0;
+        if (!__atomic_compare_exchange_n(&g->used, &expect, 1, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            continue;
+        memset((char *)g + offsetof(GHandle, kind), 0,
+               sizeof *g - offsetof(GHandle, kind));
+        g->kind = kind;
+        g->fd = -1;
+        g_gh_hint = (i + 1u) % GH_MAX;
+        return GH_BASE + i * 4u;
     }
     return GH_INVALID;
 }
@@ -1141,14 +1158,15 @@ static GHandle *gh_get(uint32_t h)
         /* A stateless sync object: re-arm the dummy on every lookup so that a
          * CloseHandle() memset cannot leave it looking free. */
         memset(&g_sync_dummy, 0, sizeof g_sync_dummy);
-        g_sync_dummy.used = 1;
+        __atomic_store_n(&g_sync_dummy.used, 1, __ATOMIC_RELAXED);
         g_sync_dummy.kind = 3;
         g_sync_dummy.fd = -1;
         return &g_sync_dummy;
     }
     if (h < GH_BASE) return NULL;
     uint32_t i = (h - GH_BASE) / 4u;
-    if (i >= GH_MAX || !g_handles[i].used) return NULL;
+    if (i >= GH_MAX || !__atomic_load_n(&g_handles[i].used, __ATOMIC_ACQUIRE))
+        return NULL;
     return &g_handles[i];
 }
 
@@ -2053,7 +2071,11 @@ static void h_close_handle(CPU *c)
     if (g->fd >= 0) close(g->fd);
     if (g->dir) closedir(g->dir);
     if (g->kind == 4) file_view_release(g);
-    memset(g, 0, sizeof *g);
+    /* Clear the payload first, then publish the slot as free: a concurrent
+     * gh_new() claims it with a CAS and must not see stale fields. */
+    memset((char *)g + offsetof(GHandle, kind), 0,
+           sizeof *g - offsetof(GHandle, kind));
+    __atomic_store_n(&g->used, 0, __ATOMIC_RELEASE);
     c->eax = 1;
 }
 
@@ -6547,63 +6569,27 @@ static void h_create_thread(CPU *c)
  * The mapping is kept in a side table rather than in the guest's 24 bytes: the
  * guest owns that memory and writing a host pointer into it would break as
  * soon as the CRT initialises the structure itself.
+ *
+ * CP-3: the table itself lives in cs_table.c — direct-mapped, lock-free on the
+ * lookup path, so Enter/Leave no longer take a global lock or scan.
  */
-#define CS_MAX 512
-static struct { uint32_t addr; pthread_mutex_t *m; } g_cs[CS_MAX];
-static int g_cs_count;
-static pthread_mutex_t g_cs_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static pthread_mutex_t *cs_get(uint32_t addr, int create)
-{
-    if (!addr) return NULL;
-    pthread_mutex_lock(&g_cs_lock);
-    for (int i = 0; i < g_cs_count; i++) {
-        if (g_cs[i].addr == addr) {
-            pthread_mutex_t *m = g_cs[i].m;
-            pthread_mutex_unlock(&g_cs_lock);
-            return m;
-        }
-    }
-    pthread_mutex_t *m = NULL;
-    if (create && g_cs_count < CS_MAX) {
-        m = (pthread_mutex_t *)malloc(sizeof *m);
-        if (m) {
-            pthread_mutexattr_t a;
-            pthread_mutexattr_init(&a);
-            pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-            pthread_mutex_init(m, &a);
-            pthread_mutexattr_destroy(&a);
-            g_cs[g_cs_count].addr = addr;
-            g_cs[g_cs_count].m = m;
-            g_cs_count++;
-        }
-    }
-    pthread_mutex_unlock(&g_cs_lock);
-    return m;
-}
-
-static void h_init_cs(CPU *c) { (void)cs_get(arg32(c, 0), 1); c->eax = 0; }
+static void h_init_cs(CPU *c) { (void)wc3_cs_get(arg32(c, 0), 1); c->eax = 0; }
 static void h_delete_cs(CPU *c)
 {
-    uint32_t addr = arg32(c, 0);
-    pthread_mutex_lock(&g_cs_lock);
-    for (int i = 0; i < g_cs_count; i++) {
-        if (g_cs[i].addr != addr) continue;
-        pthread_mutex_destroy(g_cs[i].m);
-        free(g_cs[i].m);
-        g_cs[i] = g_cs[--g_cs_count];
-        break;
-    }
-    pthread_mutex_unlock(&g_cs_lock);
+    /* The address keeps its mutex: entries are never removed, so a racing
+     * lookup cannot touch freed memory.  Windows only releases the object's
+     * resources here; the next InitializeCriticalSection on the same address
+     * reuses the (unlocked) mutex. */
+    (void)c;
 }
 static void h_enter_cs(CPU *c)
 {
-    pthread_mutex_t *m = cs_get(arg32(c, 0), 1);
+    pthread_mutex_t *m = wc3_cs_get(arg32(c, 0), 1);
     if (m) pthread_mutex_lock(m);
 }
 static void h_leave_cs(CPU *c)
 {
-    pthread_mutex_t *m = cs_get(arg32(c, 0), 0);
+    pthread_mutex_t *m = wc3_cs_get(arg32(c, 0), 0);
     if (m) pthread_mutex_unlock(m);
 }
 
@@ -9937,6 +9923,10 @@ static int      g_half_resolution;
 /* Set after the guest's first successful Present.  Before that, startup mode
  * requests keep the forced half; after it, a different mode is a user choice. */
 static int      g_guest_presented;
+#if WC3_DEBUG && WC3_DEBUG_INPUT
+/* CP-6 denominator: see wc3_frame_count.h. */
+static unsigned long long g_present_frames;
+#endif
 static hle_android_grid_disabled_fn g_grid_disabled_cb;
 
 /* 1.27-only fixup, implemented by the widescreen wrapper object.  The weak
@@ -10088,8 +10078,22 @@ void hle_android_set_half_resolution(int enabled)
 
 int hle_android_half_resolution(void) { return g_half_resolution; }
 
-void hle_android_note_present(void) { g_guest_presented = 1; }
+void hle_android_note_present(void)
+{
+    g_guest_presented = 1;
+#if WC3_DEBUG && WC3_DEBUG_INPUT
+    ++g_present_frames;
+#endif
+}
 int hle_android_guest_presented(void) { return g_guest_presented; }
+
+#if WC3_DEBUG && WC3_DEBUG_INPUT
+/* CP-6: frames are the denominator of the direct-touch measurement, so the
+ * counter lives where Present already reports (device and swapchain both call
+ * hle_android_note_present).  Release has neither the counter nor the
+ * accessor. */
+unsigned long long wc3_present_frames(void) { return g_present_frames; }
+#endif
 
 void hle_android_set_grid_disabled_callback(hle_android_grid_disabled_fn fn)
 {

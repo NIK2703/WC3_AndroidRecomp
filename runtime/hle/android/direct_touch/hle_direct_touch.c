@@ -37,12 +37,14 @@
 #include <math.h>
 #include <pthread.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "guest_host.h"
 #include "guest_memory.h"
 #include "hle_android.h"
 #include "wc3_debug.h"
+#include "wc3_frame_count.h"
 
 /* The live Orc Burrow ability list contains abilities whose +0x2FC slot is
  * not a cargo validator.  Calling such a slot reaches an unknown dispatch
@@ -1590,6 +1592,40 @@ static void dt_trace_context_failure(void)
  * Pointer-only: no guest calls, no dispatch.  Runs on the main guest thread
  * through wc3_hle_direct_touch_can_service().
  */
+#if WC3_DEBUG && WC3_DEBUG_INPUT
+/* CP-6 measurement: the idle pump republishes nine control snapshots, and the
+ * control layer reads them.  Deciding whether to throttle that needs the
+ * number per *frame*, not per pump, so count pumps, published snapshots and
+ * the idle share, and print the shares every 256 pumps against the presented
+ * frame count (wc3_frame_count.h).  Debug-only; release compiles none of it. */
+static unsigned long long dt_c6_pumps, dt_c6_snaps, dt_c6_idle;
+static unsigned long long dt_c6_last_pumps, dt_c6_last_snaps;
+static unsigned long long dt_c6_last_idle, dt_c6_last_frames;
+
+static void dt_c6_dump(void)
+{
+    unsigned long long frames = wc3_present_frames();
+    unsigned long long dp = dt_c6_pumps - dt_c6_last_pumps;
+    unsigned long long ds = dt_c6_snaps - dt_c6_last_snaps;
+    unsigned long long di = dt_c6_idle - dt_c6_last_idle;
+    unsigned long long df = frames - dt_c6_last_frames;
+
+    dt_c6_last_pumps = dt_c6_pumps;
+    dt_c6_last_snaps = dt_c6_snaps;
+    dt_c6_last_idle = dt_c6_idle;
+    dt_c6_last_frames = frames;
+    fprintf(stderr,
+            "[direct-touch] cp6 pumps=%llu snaps=%llu idle=%llu frames=%llu "
+            "pumps/frame=%.2f snaps/frame=%.2f idle/frame=%.2f\n",
+            dp, ds, di, df,
+            df ? (double)dp / (double)df : 0.0,
+            df ? (double)ds / (double)df : 0.0,
+            df ? (double)di / (double)df : 0.0);
+}
+#else
+#define dt_c6_dump() ((void)0)
+#endif
+
 static void dt_sync_idle_context(uint32_t width, uint32_t height)
 {
     uint32_t ui = 0;
@@ -1603,6 +1639,8 @@ static void dt_sync_idle_context(uint32_t width, uint32_t height)
      * must not hit a stale frame. */
     dt_snapshot_all(ui, width, height);
 #if WC3_DEBUG && WC3_DEBUG_INPUT
+    ++dt_c6_snaps;
+    ++dt_c6_idle;
     dt_trace_snapshots("idle");
 #endif
     /* The snapshot decides between FIELD, MENU and NATIVE, including menus
@@ -6079,6 +6117,10 @@ static int dt_event_starts_new_gesture(uint32_t kind)
 void wc3_hle_direct_touch_service(CPU *c, uint32_t width, uint32_t height)
 {
     if (!c || !wc3_hle_direct_touch_can_service()) return;
+#if WC3_DEBUG && WC3_DEBUG_INPUT
+    ++dt_c6_pumps;
+    if ((dt_c6_pumps & 255ull) == 0ull) dt_c6_dump();
+#endif
     g_service_surface_width = width > 0 ? width : 1;
     g_service_surface_height = height > 0 ? height : 1;
     dt_scratch_reset();
@@ -6207,6 +6249,7 @@ void wc3_hle_direct_touch_service(CPU *c, uint32_t width, uint32_t height)
      * batch so the next touch sees the new UI. */
     dt_snapshot_all(cur_ui, width, height);
 #if WC3_DEBUG && WC3_DEBUG_INPUT
+    ++dt_c6_snaps;
     dt_trace_snapshots("service");
 #endif
 
@@ -6531,6 +6574,7 @@ void wc3_hle_direct_touch_service(CPU *c, uint32_t width, uint32_t height)
         }
         dt_snapshot_all(final_ui, width, height);
 #if WC3_DEBUG && WC3_DEBUG_INPUT
+        ++dt_c6_snaps;
         dt_trace_snapshots("final");
 #endif
     }
