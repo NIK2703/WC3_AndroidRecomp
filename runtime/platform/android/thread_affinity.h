@@ -79,10 +79,16 @@ wc3_affinity_fast_mask(unsigned long long cpus, int main_cpu,
     return fast;
 }
 
-/* Before the first pthread_create.  cpus is the captured process cpuset and
- * main_cpu is WC3_MAIN_CPU (-1 when unset).  Masks are written once; after
- * the first thread starts they are read-only. */
+/* Startup, before the first pthread_create.  cpus is the captured process
+ * cpuset and main_cpu is WC3_MAIN_CPU (-1 when unset).  The published masks
+ * are atomic: refresh() may recompute them later. */
 void wc3_affinity_init(unsigned long long cpus, int main_cpu);
+
+/* boot_thread, after pin_game_main_thread(): Android may still have been on
+ * its narrow starting cpuset when android_main called init().  Re-read the
+ * live process cpuset and recompute the masks if the startup snapshot was
+ * too narrow.  Keeps the registered main tid; call before the supervisor. */
+void wc3_affinity_refresh(int main_cpu);
 
 int wc3_affinity_enabled(void);              /* policy is active */
 unsigned long long wc3_affinity_child(void); /* FAST; 0 = keep inherited */

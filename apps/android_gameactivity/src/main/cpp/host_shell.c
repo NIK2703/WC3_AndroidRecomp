@@ -363,12 +363,14 @@ static unsigned long long captured_process_cpu_mask(void)
 
 /* Product affinity policy: children never start on the main core.  When the
  * policy is off (no WC3_MAIN_CPU, a one-core cpuset, or the debug `off`
- * variant) keep the as-built behaviour and restore the process cpuset. */
+ * variant) keep the as-built behaviour and restore the captured process
+ * cpuset.  The applied mask is intersected with the live leader cpuset: the
+ * startup snapshot can be narrower than the foreground cpuset. */
 static void apply_child_cpu_mask(void)
 {
     unsigned long long mask = wc3_affinity_child();
     if (!mask) mask = captured_process_cpu_mask();
-    if (mask) (void)set_thread_cpu_mask(mask);
+    if (mask) (void)wc3_affinity_apply_current(mask);
 }
 
 /* P2: background host threads (overlay cache, audio tap, audio supervisor)
@@ -2956,6 +2958,13 @@ static void *boot_thread(void *arg)
     /* This is the guest main thread: wc3_app_boot_start() runs the game here.
      * Keep it on the most performant selected core for the whole session. */
     pin_game_main_thread();
+    /* android_main can run before Android promotes the process to its
+     * foreground cpuset.  Re-read the live cpuset here, with the surface
+     * present and the activity resumed; a narrow startup snapshot (for
+     * example 0-2) would otherwise leave the policy off for the whole
+     * session even though the main pin succeeds.  This runs before the guest
+     * main starts, so later guest, DXVK and audio threads see the result. */
+    wc3_affinity_refresh(read_main_cpu_env());
     /* Register this tid before the supervisor's first scan: the scan must
      * never move the main thread off its core, even for an instant. */
     wc3_affinity_set_main_tid((int)syscall(__NR_gettid));

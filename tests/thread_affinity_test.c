@@ -47,10 +47,20 @@ int main(void)
     eq_mask("child empty cpuset",
             wc3_affinity_child_mask(0ull, 7, 3), 0ull);
 
+    /* Android can hand android_main a narrow starting cpuset.  The live
+     * foreground set on the test device is 0-2,4-7 (CPU3 is absent); the
+     * boot-thread refresh must still exclude main CPU7 from every child. */
+    eq_mask("child foreground 0xF7 main 7",
+            wc3_affinity_child_mask(0xF7ull, 7, 3), 0x77ull);
+
     /* 1 prime + 3 big + 4 little.  The 70% threshold keeps CPU4-6 fast. */
     const int caps[8] = {100, 100, 100, 100, 700, 750, 800, 1024};
     eq_mask("fast main 7", wc3_affinity_fast_mask(0xFFull, 7, caps, 8),
             0x70ull);
+    /* Same classification when CPU3 is absent from the cpuset. */
+    const int caps_absent3[8] = {100, 100, 100, 0, 700, 750, 800, 1024};
+    eq_mask("fast 0xF7 main 7",
+            wc3_affinity_fast_mask(0xF7ull, 7, caps_absent3, 8), 0x70ull);
     /* With CPU5 as main, CPU6/7 still qualify (750, 1024). */
     eq_mask("fast main 5", wc3_affinity_fast_mask(0xFFull, 5, caps, 8),
             0xC0ull);

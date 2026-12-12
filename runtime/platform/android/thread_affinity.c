@@ -10,6 +10,14 @@
  * to the FAST mask.  The scan is independent of names and creation sites.
  * Names are used only for the P2 class split (DXVK, AudioTrack).
  *
+ * The startup cpuset is not final on Android.  android_main can run while the
+ * process is still in the narrow starting cpuset (for example 0-2), and the
+ * foreground promotion happens around the first surface.  init() therefore
+ * publishes an initial decision, and boot_thread calls refresh() with the live
+ * cpuset once the app is resumed.  All published values are atomic: the
+ * trampoline may create threads while refresh() runs.  The values are
+ * independent masks, so a reader that observes a mix still sees a valid mask.
+ *
  * The supervisor is the only periodic work here.  It sleeps almost all the
  * time and runs off the hot path: Present, dispatch, HLE and the thin bridge
  * are not touched.
@@ -23,6 +31,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,16 +54,25 @@
 #define AFF_LOGE(...) ((void)0)
 #endif
 
-static unsigned long long g_cpus;
-static unsigned long long g_fast;
-static unsigned long long g_slow;
-static unsigned long long g_child;
-static int g_main_cpu = -1;
-static int g_main_tid;
-static int g_enabled;
-static int g_child_enabled;
-static int g_scan_enabled;
-static int g_slow_enabled = 1;
+#define AFF_LOAD_ULL(var) \
+    atomic_load_explicit(&(var), memory_order_acquire)
+#define AFF_LOAD_INT(var) \
+    atomic_load_explicit(&(var), memory_order_acquire)
+#define AFF_STORE_ULL(var, value) \
+    atomic_store_explicit(&(var), (value), memory_order_release)
+#define AFF_STORE_INT(var, value) \
+    atomic_store_explicit(&(var), (value), memory_order_release)
+
+static _Atomic unsigned long long g_cpus;
+static _Atomic unsigned long long g_fast;
+static _Atomic unsigned long long g_slow;
+static _Atomic unsigned long long g_child;
+static _Atomic int g_main_cpu = -1;
+static _Atomic int g_main_tid;
+static _Atomic int g_enabled;
+static _Atomic int g_child_enabled;
+static _Atomic int g_scan_enabled;
+static _Atomic int g_slow_enabled = 1;
 
 static int read_int_file(const char *path)
 {
@@ -130,97 +148,152 @@ int wc3_affinity_apply_current(unsigned long long mask)
     return apply_mask_to_tid(0, mask);
 }
 
-void wc3_affinity_init(unsigned long long cpus, int main_cpu)
+/* Recompute every published value from one cpuset snapshot.  init() resets
+ * main_tid; refresh() preserves it because boot_thread registers its tid
+ * right after the call. */
+static void affinity_configure(unsigned long long cpus, int main_cpu,
+                               int preserve_main_tid, const char *why)
 {
     int caps[64];
-    unsigned cores;
-    unsigned long long b, f;
+    unsigned cores = wc3_affinity_count(cpus);
+    unsigned long long b = 0ull, f = 0ull;
+    unsigned long long fast = 0ull, slow = 0ull, child = 0ull;
+    int main_ok = -1;
+    int enabled = 0;
+    int child_enabled = 0;
+    int scan_enabled = 0;
+    int slow_enabled = 1;
 
-    g_cpus = cpus;
-    g_main_cpu = -1;
-    g_fast = 0;
-    g_slow = 0;
-    g_child = 0;
-    g_main_tid = 0;
-    g_enabled = 0;
-    g_child_enabled = 0;
-    g_scan_enabled = 0;
-    g_slow_enabled = 1;
-
-    if (!wc3_affinity_has(cpus, main_cpu)) return;
-    cores = wc3_affinity_count(cpus);
-    if (cores < 2) return;
-
-    g_main_cpu = main_cpu;
-    g_enabled = 1;
+    (void)why;
 
     memset(caps, 0, sizeof caps);
-    for (unsigned cpu = 0; cpu < 64u; ++cpu) {
-        if (cpus & (1ull << cpu)) caps[cpu] = read_cpu_capacity(cpu);
-    }
+    if (wc3_affinity_has(cpus, main_cpu) && cores >= 2) {
+        main_ok = main_cpu;
+        enabled = 1;
+        for (unsigned cpu = 0; cpu < 64u; ++cpu) {
+            if (cpus & (1ull << cpu)) caps[cpu] = read_cpu_capacity(cpu);
+        }
 
-    b = wc3_affinity_child_mask(cpus, main_cpu, 2);
-    f = wc3_affinity_fast_mask(cpus, main_cpu, caps, 64);
-    g_fast = f ? f : b;         /* I1 and P2 always have somewhere to go */
-    g_slow = f ? (b & ~f) : 0ull; /* L = B \ F; empty means P2 degrades */
+        b = wc3_affinity_child_mask(cpus, main_cpu, 2);
+        f = wc3_affinity_fast_mask(cpus, main_cpu, caps, 64);
+        fast = f ? f : b;         /* I1 and P2 always have somewhere to go */
+        slow = f ? (b & ~f) : 0ull; /* L = B \ F; empty means P2 degrades */
 
-    if (cores >= 3) {
-        /* Child mask: F only when it has at least two cores; otherwise B.
-         * Two cores with main inside never compress every child into one. */
-        g_child = (f && wc3_affinity_count(f) >= 2)
-                ? f
-                : wc3_affinity_child_mask(cpus, main_cpu, 3);
+        if (cores >= 3) {
+            /* Child mask: F only when it has at least two cores; otherwise B.
+             * Two cores with main inside never compress every child into one. */
+            child = (f && wc3_affinity_count(f) >= 2)
+                    ? f
+                    : wc3_affinity_child_mask(cpus, main_cpu, 3);
+        }
+        child_enabled = (child != 0);
+        scan_enabled = 1;
     }
-    g_child_enabled = (g_child != 0);
-    g_scan_enabled = 1;
 
 #if WC3_DEBUG && WC3_DEBUG_CPU
-    {
+    if (main_ok >= 0) {
         const char *policy = getenv("WC3_AFFINITY_POLICY");
-        const char *slow = getenv("WC3_AFFINITY_SLOW");
+        const char *slow_env = getenv("WC3_AFFINITY_SLOW");
 
         if (policy && policy[0]) {
             if (strcmp(policy, "off") == 0) {
-                g_child = 0;
-                g_child_enabled = 0;
-                g_scan_enabled = 0;
+                child = 0;
+                child_enabled = 0;
+                scan_enabled = 0;
             } else if (strcmp(policy, "child") == 0) {
-                g_scan_enabled = 0;
+                scan_enabled = 0;
             } else if (strcmp(policy, "scan") == 0) {
-                g_child = 0;
-                g_child_enabled = 0;
+                child = 0;
+                child_enabled = 0;
             } else if (strcmp(policy, "bg") == 0) {
-                g_child = wc3_affinity_child_mask(cpus, main_cpu, 3);
-                g_child_enabled = (g_child != 0);
+                child = wc3_affinity_child_mask(cpus, main_cpu, 3);
+                child_enabled = (child != 0);
             } else if (strcmp(policy, "both") != 0) {
                 AFF_LOGE("WC3_AFFINITY_POLICY='%s' ignored", policy);
             }
         }
-        if (slow && strcmp(slow, "0") == 0) g_slow_enabled = 0;
-
-        AFF_LOG("cpus=0x%llx main=%d fast=0x%llx slow=0x%llx child=0x%llx "
-                "child_on=%d scan=%d slow_on=%d",
-                g_cpus, g_main_cpu, g_fast, g_slow, g_child,
-                g_child_enabled, g_scan_enabled, g_slow_enabled);
+        if (slow_env && strcmp(slow_env, "0") == 0) slow_enabled = 0;
     }
 #endif
 
-    if (!g_child_enabled && !g_scan_enabled) g_enabled = 0;
+    if (!child_enabled && !scan_enabled) enabled = 0;
+
+    /* Publish masks before their enable flags: a reader that observes a flag
+     * set also observes the values it guards. */
+    AFF_STORE_ULL(g_cpus, cpus);
+    AFF_STORE_INT(g_main_cpu, main_ok);
+    AFF_STORE_ULL(g_fast, fast);
+    AFF_STORE_ULL(g_slow, slow);
+    AFF_STORE_ULL(g_child, child);
+    if (!preserve_main_tid) AFF_STORE_INT(g_main_tid, 0);
+    AFF_STORE_INT(g_slow_enabled, slow_enabled);
+    AFF_STORE_INT(g_child_enabled, child_enabled);
+    AFF_STORE_INT(g_scan_enabled, scan_enabled);
+    AFF_STORE_INT(g_enabled, enabled);
+
+#if WC3_DEBUG && WC3_DEBUG_CPU
+    if (main_ok < 0) {
+        AFF_LOG("%s off: cpus=0x%llx main=%d cores=%u", why, cpus,
+                main_cpu, cores);
+    } else {
+        AFF_LOG("%s cpus=0x%llx main=%d fast=0x%llx slow=0x%llx "
+                "child=0x%llx child_on=%d scan=%d slow_on=%d",
+                why, cpus, main_ok, fast, slow, child, child_enabled,
+                scan_enabled, slow_enabled);
+    }
+#endif
+}
+
+void wc3_affinity_init(unsigned long long cpus, int main_cpu)
+{
+    affinity_configure(cpus, main_cpu, 0, "init");
+}
+
+/* boot_thread, after pin_game_main_thread(): the process is now in its
+ * foreground cpuset.  If the startup snapshot was too narrow (main_cpu was
+ * not in it, or it had fewer cores), recompute and publish the real masks.
+ * The call happens before the guest main starts, so DXVK, guest and audio
+ * threads created after it see the refreshed policy. */
+void wc3_affinity_refresh(int main_cpu)
+{
+    unsigned long long live = 0ull;
+    unsigned long long cur_cpus;
+    int cur_main;
+    int cur_enabled;
+
+    if (main_cpu < 0) return;
+    if (!read_mask_for(getpid(), &live)) return;
+
+    /* Still on the narrow starting cpuset: keep the startup decision rather
+     * than disabling an already valid policy.  The pin has its own validation
+     * and reports the same condition. */
+    if (!wc3_affinity_has(live, main_cpu) ||
+        wc3_affinity_count(live) < 2) {
+        AFF_LOG("refresh skipped: live=0x%llx main=%d", live, main_cpu);
+        return;
+    }
+
+    cur_cpus = AFF_LOAD_ULL(g_cpus);
+    cur_main = AFF_LOAD_INT(g_main_cpu);
+    cur_enabled = AFF_LOAD_INT(g_enabled);
+    if (cur_enabled && cur_main == main_cpu && cur_cpus == live) return;
+
+    affinity_configure(live, main_cpu, 1, "refresh");
 }
 
 int wc3_affinity_enabled(void)
 {
-    return g_enabled;
+    return AFF_LOAD_INT(g_enabled);
 }
 
 unsigned long long wc3_affinity_child(void)
 {
-    return g_child_enabled ? g_child : 0ull;
+    return AFF_LOAD_INT(g_child_enabled) ? AFF_LOAD_ULL(g_child) : 0ull;
 }
 
 unsigned long long wc3_affinity_fast(void)
 {
-    return g_fast;
+    return AFF_LOAD_ULL(g_fast);
 }
 
 /* P2 is part of the supervisor phase: with the scan off there is no one to
@@ -228,13 +301,14 @@ unsigned long long wc3_affinity_fast(void)
  * comparable to the `child`/`scan` variants. */
 unsigned long long wc3_affinity_slow(void)
 {
-    if (!g_scan_enabled || !g_slow_enabled) return 0ull;
-    return g_slow;
+    if (!AFF_LOAD_INT(g_scan_enabled) || !AFF_LOAD_INT(g_slow_enabled))
+        return 0ull;
+    return AFF_LOAD_ULL(g_slow);
 }
 
 void wc3_affinity_set_main_tid(int tid)
 {
-    if (tid > 0) g_main_tid = tid;
+    if (tid > 0) AFF_STORE_INT(g_main_tid, tid);
 }
 
 static int starts_with(const char *text, const char *prefix)
@@ -249,15 +323,24 @@ static int starts_with(const char *text, const char *prefix)
  * sync with third_party/dxvk when the backend moves. */
 static unsigned long long class_mask_for_name(const char *comm)
 {
+    unsigned long long fast;
+    unsigned long long child;
+
     if (!comm || !comm[0]) return 0ull;
 
-    if (g_slow_enabled && g_slow) {
-        if (starts_with(comm, "dxvk-shader") ||
-            strcmp(comm, "dxvk-writer") == 0 ||
-            strcmp(comm, "dxvk-cache") == 0)
-            return g_slow;
+    if (AFF_LOAD_INT(g_slow_enabled)) {
+        unsigned long long slow = AFF_LOAD_ULL(g_slow);
+
+        if (slow) {
+            if (starts_with(comm, "dxvk-shader") ||
+                strcmp(comm, "dxvk-writer") == 0 ||
+                strcmp(comm, "dxvk-cache") == 0)
+                return slow;
+        }
     }
 
+    fast = AFF_LOAD_ULL(g_fast);
+    child = AFF_LOAD_ULL(g_child);
     if (strcmp(comm, "dxvk-cs") == 0 ||
         strcmp(comm, "dxvk-submit") == 0 ||
         strcmp(comm, "dxvk-queue") == 0 ||
@@ -266,7 +349,7 @@ static unsigned long long class_mask_for_name(const char *comm)
         starts_with(comm, "dxvk-adapter-") ||
         starts_with(comm, "AudioTrack") ||
         starts_with(comm, "AAudio"))
-        return g_fast ? g_fast : g_child;
+        return fast ? fast : child;
 
     return 0ull;
 }
@@ -303,12 +386,26 @@ static int read_comm(int tid, char *out, size_t cap)
 
 static void affinity_scan_once(int self, int leader)
 {
-    unsigned long long allowed = g_cpus;
+    unsigned long long allowed;
+    unsigned long long fast;
+    unsigned long long child;
+    int main_tid;
+    int main_cpu;
+    int enabled;
+    int scan_enabled;
     DIR *dir;
     struct dirent *entry;
 
-    if (!g_enabled || !g_scan_enabled || g_main_tid <= 0 || g_main_cpu < 0)
+    enabled = AFF_LOAD_INT(g_enabled);
+    scan_enabled = AFF_LOAD_INT(g_scan_enabled);
+    main_tid = AFF_LOAD_INT(g_main_tid);
+    main_cpu = AFF_LOAD_INT(g_main_cpu);
+    if (!enabled || !scan_enabled || main_tid <= 0 || main_cpu < 0)
         return;
+    allowed = AFF_LOAD_ULL(g_cpus);
+    fast = AFF_LOAD_ULL(g_fast);
+    child = AFF_LOAD_ULL(g_child);
+
     /* Read the leader's cpuset on every scan: it is the live process cpuset,
      * not the value captured at startup, and it can shrink or grow. */
     (void)read_mask_for((pid_t)leader, &allowed);
@@ -329,7 +426,7 @@ static void affinity_scan_once(int self, int leader)
         int have_comm;
         int tid = parse_tid(entry->d_name);
 
-        if (tid <= 0 || tid == g_main_tid || tid == leader || tid == self)
+        if (tid <= 0 || tid == main_tid || tid == leader || tid == self)
             continue;
 
         CPU_ZERO(&set);
@@ -338,13 +435,13 @@ static void affinity_scan_once(int self, int leader)
             if (!CPU_ISSET(cpu, &set)) continue;
             cur |= 1ull << (unsigned)cpu;
             ++bits;
-            if (cpu != g_main_cpu) only_main = 0;
+            if (cpu != main_cpu) only_main = 0;
         }
 
         have_comm = read_comm(tid, comm, sizeof comm);
         if (have_comm) want = class_mask_for_name(comm);
         if (!want && bits == 1 && only_main)
-            want = g_fast ? g_fast : g_child;
+            want = fast ? fast : child;
         if (!want) continue;
 
         want &= allowed;
@@ -391,7 +488,9 @@ void wc3_affinity_start_supervisor(void)
 {
     pthread_t thread;
 
-    if (!g_enabled || !g_scan_enabled || g_main_tid <= 0) return;
+    if (!AFF_LOAD_INT(g_enabled) || !AFF_LOAD_INT(g_scan_enabled) ||
+        AFF_LOAD_INT(g_main_tid) <= 0)
+        return;
     if (pthread_create(&thread, NULL, affinity_supervisor, NULL) != 0) {
         AFF_LOGE("supervisor start failed");
         return;
