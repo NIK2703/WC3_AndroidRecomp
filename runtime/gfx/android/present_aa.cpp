@@ -107,6 +107,15 @@ Mode g_modeRequested = AA_OFF;
 bool g_modeLoaded = false;
 std::atomic<bool> g_aaWanted{false};
 bool g_aaFailed = false;
+/* 1 while the D3D9 bridge reports that it is building the mask for the
+ * current device.  The post-process must never filter without a mask: the
+ * guest's own Clear writes alpha 1 into the back buffer, so a filter running
+ * over an unwritten mask reads "every pixel is a 3D layer" and touches the
+ * whole screen, UI included - the one outcome the mode exists to prevent.
+ * It is consulted per frame, so the bridge and this module cannot disagree
+ * across a device recreation, a Reset or a game restart inside one process.
+ * Set by wc3_aa_note_mask_armed(). */
+std::atomic<bool> g_maskArmed{false};
 
 /* Per-image view and framebuffer for writing the AA result straight into the
  * presented image.  Owned by this module, keyed by the swap-chain image
@@ -402,15 +411,55 @@ bool is_depth_format(VkFormat f)
            f == VK_FORMAT_S8_UINT;
 }
 
+/* True when a swap-chain format stores an alpha channel.  The layer modes keep
+ * their coverage mask there, so a chain format without alpha cannot carry it.
+ * The list mirrors the formats DXVK's presenter can choose
+ * (third_party/dxvk/3.1.1/src/dxvk/dxvk_presenter.cpp, pickFormat) plus the
+ * usual Android surface formats.  Formats added after Vulkan 1.0 (the
+ * R5G5B5A1 / B5G5R5A1 aliases of A1R5G5B5 / B5G5R5A1) are deliberately not
+ * named here, because naming them requires a newer NDK header; they answer
+ * false and only cost the filter.  Anything unknown answers false on purpose:
+ * the layer mode then degrades to "off" (bit-identical to AA=off) instead of
+ * filtering a frame whose mask is unreadable, which is the only failure that
+ * would let a halo reach the UI. */
+bool format_has_alpha(VkFormat f)
+{
+    switch (f) {
+    case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
+    case VK_FORMAT_B5G5R5A1_UNORM_PACK16:
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB:
+    case VK_FORMAT_B8G8R8A8_UNORM:
+    case VK_FORMAT_B8G8R8A8_SNORM:
+    case VK_FORMAT_B8G8R8A8_SRGB:
+    case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+    case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
+    case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+    case VK_FORMAT_R16G16B16A16_UNORM:
+    case VK_FORMAT_R16G16B16A16_SNORM:
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void aa_load_mode()
 {
     if (g_modeLoaded) return;
     const char *mode = getenv("WC3_AA_MODE");
-    /* msaa2/msaa4 are D3D9 multisample modes, not post-process modes.  The
-     * D3D9 thin layer forces them through D3DPRESENT_PARAMETERS.  Keeping the
-     * post-process off here makes MSAA and FXAA/SMAA mutually exclusive. */
-    g_modeRequested = mode && std::strcmp(mode, "fxaa") == 0 ? AA_FXAA
-                   : mode && std::strcmp(mode, "smaa") == 0 ? AA_SMAA : AA_OFF;
+    /* The only post-process modes are the layer-restricted pair.  Both run the
+     * same two filters and read the coverage mask the D3D9 bridge keeps in the
+     * alpha channel of the guest frame, so the filter only ever touches the
+     * three 3D layers.  A full-frame mode does not exist: any other value
+     * leaves AA off, which also keeps MSAA (msaa2/msaa4) exclusive with the
+     * post-process because those never reach this pass. */
+    g_modeRequested = mode && std::strcmp(mode, "layer-fxaa") == 0 ? AA_FXAA
+                   : mode && std::strcmp(mode, "layer-smaa") == 0 ? AA_SMAA
+                   : AA_OFF;
     g_aaWanted.store(g_modeRequested != AA_OFF, std::memory_order_relaxed);
     g_modeLoaded = true;
     AA_LOG("mode env=%s requested=%d", mode ? mode : "(unset)",
@@ -885,18 +934,27 @@ void write_ubo(VkDescriptorSet set, uint32_t binding, UboSlot slot)
 
 void fill_ubo()
 {
+    /* The layer flag is part of the uniform data, so make sure the mode has
+     * been read even if the caller got here before the first swap chain. */
+    aa_load_mode();
     constexpr uint32_t kFloatsPerSlot = kUboStride / sizeof(float);
     float data[kFloatsPerSlot * kUboSlots] = {};
     const float invW = 1.0f / (float)g_width;
     const float invH = 1.0f / (float)g_height;
+    /* The mask test is enabled only when the bridge says it is writing one:
+     * a mode alone is a request, and filtering a frame whose alpha is still
+     * the guest's Clear colour would touch the whole screen. */
+    const bool layer = g_maskArmed.load(std::memory_order_relaxed);
 
-    /* FXAA: { invRes } */
+    /* FXAA: { invRes, layerMask } */
     data[UBO_FXAA * kFloatsPerSlot + 0] = invW;
     data[UBO_FXAA * kFloatsPerSlot + 1] = invH;
+    data[UBO_FXAA * kFloatsPerSlot + 2] = layer ? 1.0f : 0.0f;
 
-    /* Edges: { invRes } */
+    /* Edges: { invRes, layerMask } */
     data[UBO_EDGES * kFloatsPerSlot + 0] = invW;
     data[UBO_EDGES * kFloatsPerSlot + 1] = invH;
+    data[UBO_EDGES * kFloatsPerSlot + 2] = layer ? 1.0f : 0.0f;
 
     /* Weights: { invRes, viewport, subsample } - SMAA 1x has zero subsample
      * indices, so the area texture is addressed from sub-tile 0. */
@@ -1545,13 +1603,35 @@ void wc3_aa_note_swapchain_images(const VkImage *images, uint32_t count,
      * chain created without the bit must keep the copy into srcColor. */
     g_sampleable = (usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
 }
-void wc3_aa_disable(void)
+extern "C" void wc3_aa_disable(void)
 {
     g_mode = AA_OFF;
     g_res.ready = false;
     g_aaFailed = true;
     g_aaWanted.store(false, std::memory_order_relaxed);
     AA_LOG("disabled");
+}
+
+/* The same disarm, for a caller that knows no frame is in flight: the D3D9
+ * bridge calls this from CreateDevice/Reset when the back buffer cannot carry
+ * the mask.  Only this entry point waits for idle and frees what the filter had
+ * prepared; wc3_aa_disable() itself stays device-free because it is also
+ * reached from inside the present path when prepare keeps failing. */
+extern "C" void wc3_aa_disable_idle(void)
+{
+    retire_res(g_res);
+    wc3_aa_disable();
+    flush_retired();
+}
+
+/* The D3D9 bridge owns the mask, so it is the only module that knows whether
+ * one is being written.  It arms this on a device it will build the mask on
+ * and disarms it whenever the protocol stops (carrier lost, state block
+ * applied, device dropped).  Called on the guest thread; the filter reads it
+ * once per frame with relaxed ordering, like g_aaWanted. */
+extern "C" void wc3_aa_note_mask_armed(int armed)
+{
+    g_maskArmed.store(armed != 0, std::memory_order_relaxed);
 }
 
 int wc3_aa_prepare(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
@@ -1561,6 +1641,18 @@ int wc3_aa_prepare(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
     if (g_modeRequested == AA_OFF || g_aaFailed || !width || !height ||
         colorFormat == VK_FORMAT_UNDEFINED) {
         g_mode = AA_OFF;
+        return 0;
+    }
+
+    /* The mask travels in the guest frame's alpha channel.  Without an alpha
+     * channel in the chain format there is no mask to test, and filtering
+     * anyway would filter the 2D UI too - the one thing this mode must never
+     * do.  Turning the post-process off keeps the output bit-identical to
+     * AA=off. */
+    if (!format_has_alpha(colorFormat)) {
+        g_mode = AA_OFF;
+        g_aaFailed = true;
+        g_aaWanted.store(false, std::memory_order_relaxed);
         return 0;
     }
 
@@ -2158,5 +2250,8 @@ void wc3_aa_shutdown(VkDevice device)
     g_modeLoaded = false;
     g_aaWanted.store(false, std::memory_order_relaxed);
     g_aaFailed = false;
+    /* A restarted game gets a fresh bridge that arms this again on its own
+     * device; until then no frame may be filtered. */
+    g_maskArmed.store(false, std::memory_order_relaxed);
     (void)device;
 }

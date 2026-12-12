@@ -40,6 +40,7 @@
 
 #include "d3d9_thin.h"
 #include "d3d9_thin_iids.h"
+#include "layer_aa.h"
 #include "hle_android_mouse_private.h"
 #include "platform.h"
 
@@ -982,6 +983,35 @@ static void thin_build_pp(D3DPRESENT_PARAMETERS *pp, int w, int h, int windowed,
                                      : D3DPRESENT_INTERVAL_IMMEDIATE;
 }
 
+/* The layer-AA mask lives in the alpha channel of the back buffer, and DXVK's
+ * present blit samples that channel through the texture's format mapping.
+ * X8R8G8B8 maps to alpha = ONE (d3d9_format.cpp), which erases the mask before
+ * the present pass can read it; A8R8G8B8 maps to identity and carries it
+ * through.  The guest's own present parameters are untouched - GetPresentParameters
+ * keeps returning g_pp - and the X8 colour result is restored exactly by the
+ * destination-alpha blend-factor rewrite in layer_aa.cpp, so this changes
+ * neither what the guest asked for nor what it sees on screen.  Only the layer
+ * modes take this path; off/msaa keep the guest's format. */
+static void thin_layer_aa_format(D3DPRESENT_PARAMETERS *pp)
+{
+    if (!pp) return;
+    if (!layer_aa_mode_wanted()) {
+        layer_aa_note_backbuffer(0);
+        return;
+    }
+    if (pp->BackBufferFormat == D3DFMT_X8R8G8B8) {
+        pp->BackBufferFormat = D3DFMT_A8R8G8B8;
+        layer_aa_note_backbuffer(1);
+        return;
+    }
+    /* A8R8G8B8 already has an identity alpha channel, so the mask survives the
+     * present blit unchanged.  Every other format either loses alpha in DXVK's
+     * mapping (X1R5G5B5 and friends read as 1) or has no room for an exact 0/1
+     * mask; the mode turns itself off instead of filtering with a mask that
+     * never arrives. */
+    layer_aa_note_backbuffer(pp->BackBufferFormat == D3DFMT_A8R8G8B8);
+}
+
 /* MSAA is a D3D9 presentation mode, not a post-process: forcing it on the
  * back buffer and auto-depth-stencil lets DXVK render and resolve the real
  * multisampled target.  The launcher exposes msaa2/msaa4 through WC3_AA_MODE;
@@ -1435,7 +1465,9 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (g_dev) {
             D3DPRESENT_PARAMETERS pp;
             thin_build_pp(&pp, w, h, windowed, vsync, bb_fmt, depth_fmt);
+            thin_layer_aa_format(&pp);
             thin_apply_forced_msaa(&pp);
+            layer_aa_drop_device();
             thin_detach_all();
             HRESULT hr;
             try {
@@ -1454,9 +1486,13 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
                 g_device_retired = 0;
                 uint32_t g = thin_device_wrapper();
                 if (!g) {
+                    layer_aa_drop_device();
                     c->eax = E_OUTOFMEMORY;
                     return;
                 }
+                /* Bind after the wrapper exists: a failed wrapper releases the
+                 * CreateDevice reference and clears g_dev. */
+                layer_aa_bind_device(g_dev, w, h);
                 wr32g(out, g);
                 thin_log_real_caps();
                 hle_android_after_d3d9(c);
@@ -1465,6 +1501,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
             }
             THIN_LOG("CreateDevice reset failed hr=%08lX; recreating",
                      (unsigned long)hr);
+            layer_aa_drop_device();
             g_dev->Release();
             g_dev = NULL;
             g_device_retired = 0;
@@ -1478,6 +1515,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
         }
         D3DPRESENT_PARAMETERS pp;
         thin_build_pp(&pp, w, h, windowed, vsync, bb_fmt, depth_fmt);
+        thin_layer_aa_format(&pp);
         thin_apply_forced_msaa(&pp);
         THIN_LOG("CreateDevice: window=%p hwnd=%p", wc3_android_window(),
                  (void *)pp.hDeviceWindow);
@@ -1515,9 +1553,13 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
         g_device_retired = 0;
         uint32_t g = thin_device_wrapper();
         if (!g) {
+            layer_aa_drop_device();
             c->eax = E_OUTOFMEMORY;
             return;
         }
+        /* Bind after the wrapper exists: a failed wrapper releases the
+         * CreateDevice reference and clears g_dev. */
+        layer_aa_bind_device(g_dev, w, h);
         wr32g(out, g);
         THIN_LOG("CreateDevice -> guest=%08X", g);
         thin_log_real_caps();
@@ -1622,7 +1664,9 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
         hle_android_request_display_mode((uint32_t)w, (uint32_t)h);
         D3DPRESENT_PARAMETERS pp;
         thin_build_pp(&pp, w, h, windowed, vsync, bfmt, dfmt);
+        thin_layer_aa_format(&pp);
         thin_apply_forced_msaa(&pp);
+        layer_aa_drop_device();
         thin_detach_all();
         thin_count(THIN_STAT_RESET);
         HRESULT hr;
@@ -1639,6 +1683,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
             hr = E_FAIL;
         }
         THIN_LOG("Reset %dx%d -> %08lX", w, h, (unsigned long)hr);
+        if (SUCCEEDED(hr)) layer_aa_bind_device(g_dev, w, h);
         c->eax = (uint32_t)hr;
         return;
     }
@@ -1862,6 +1907,10 @@ static void thin_entry(CPU *c)
     case 0x0111: /* IDirect3DDevice9::Present */
     case 0x0303: /* IDirect3DSwapChain9::Present */
         if (thin_video_gate()) {
+            /* A movie owns the screen, so nothing is submitted.  The layer
+             * mask still has to end its frame here, or the guest's render
+             * state would stay under the mask takeover for the whole clip. */
+            if (layer_aa_interesting(s->key)) (void)layer_aa_call(c, s->key);
             thin_video_pace();
             c->eax = D3D_OK;
             return;
@@ -1878,6 +1927,12 @@ static void thin_entry(CPU *c)
         break;
     }
 
+    /* Layer AA mask protocol.  Runs after the video gate so a movie never
+     * touches the guest's render state, and before dispatch so the arguments
+     * this module rewrites are the ones the bridge forwards. */
+    int aa_answered = 0;
+    if (layer_aa_interesting(s->key)) aa_answered = layer_aa_call(c, s->key);
+
 #if WC3_DEBUG && WC3_DEBUG_GRAPHICS
     static int trace = -1;
     if (trace < 0) {
@@ -1890,8 +1945,11 @@ static void thin_entry(CPU *c)
                  (unsigned long)GetCurrentThreadId());
     }
 #endif
-    if (s->hw) thin_hw_call(c, s, o);
-    else       thin_gen_call(c, s, o);
+    /* A call the mask protocol answered itself never reaches the device. */
+    if (!aa_answered) {
+        if (s->hw) thin_hw_call(c, s, o);
+        else       thin_gen_call(c, s, o);
+    }
 }
 
 static void thin_build_vtables(void)

@@ -20,24 +20,41 @@ object LaunchContract {
     const val KEY_DRIVER_ID = "vulkan_driver_id"
     const val KEY_DXVK_VERSION = "dxvk_version"
     const val KEY_DXVK_CONFIG = "dxvk_config"
-    /* Optional antialiasing.  "off" keeps the exact copy/blit path; "fxaa" and
-     * "smaa" run the post-process on the finished frame.  "msaa2"/"msaa4" are
-     * native D3D9 multisample modes and do not run the post-process. */
+    /* Optional antialiasing.  "off" keeps the exact copy/blit path;
+     * "layer-fxaa"/"layer-smaa" run the post-process restricted to the three
+     * 3D layers: the D3D9 bridge keeps a coverage mask in the alpha channel and
+     * the present shader skips every pixel whose kernel touches the 2D UI.
+     * "msaa2"/"msaa4" are native D3D9 multisample modes and do not run the
+     * post-process.  There is no full-frame mode: the UI is never filtered. */
     const val KEY_AA_MODE = "aa_mode"
     const val AA_MODE_OFF = "off"
-    const val AA_MODE_FXAA = "fxaa"
-    const val AA_MODE_SMAA = "smaa"
     const val AA_MODE_MSAA2 = "msaa2"
     const val AA_MODE_MSAA4 = "msaa4"
+    const val AA_MODE_LAYER_FXAA = "layer-fxaa"
+    const val AA_MODE_LAYER_SMAA = "layer-smaa"
     @JvmField
     val AA_MODES = listOf(
         AA_MODE_OFF,
-        AA_MODE_FXAA,
-        AA_MODE_SMAA,
+        AA_MODE_LAYER_FXAA,
+        AA_MODE_LAYER_SMAA,
         AA_MODE_MSAA2,
         AA_MODE_MSAA4
     )
     const val DEFAULT_AA_MODE = AA_MODE_OFF
+
+    /* A build that still offered the removed full-frame modes stored "fxaa" or
+     * "smaa".  Those are the same two filters, now masked to the 3D layers, so
+     * the saved choice keeps its meaning instead of silently turning AA off.
+     * Everything else unknown falls back to off. */
+    @JvmStatic
+    fun normalizeAaMode(saved: String?): String {
+        if (saved == null) return DEFAULT_AA_MODE
+        return when (saved) {
+            "fxaa" -> AA_MODE_LAYER_FXAA
+            "smaa" -> AA_MODE_LAYER_SMAA
+            else -> if (saved in AA_MODES) saved else DEFAULT_AA_MODE
+        }
+    }
     const val KEY_DOUBLE_TAP_GESTURES = "double_tap_gestures"
     /* The adaptive variant and the product default.  False keeps the authored
      * overlay path; true also requires the native guest sink, otherwise the

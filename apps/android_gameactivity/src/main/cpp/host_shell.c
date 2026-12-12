@@ -1722,10 +1722,10 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
      * Zero keeps a diagnostic launch's own value; the camera unit clamps
      * 100..400 and latches the value on the first camera gesture. */
     /* Values are the indices of LaunchContract.AA_MODES:
-     * 0 off, 1 fxaa, 2 smaa, 3 msaa2, 4 msaa4. */
+     * 0 off, 1 layer-fxaa, 2 layer-smaa, 3 msaa2, 4 msaa4. */
     {
-        const char *mode = aa_mode == 1 ? "fxaa"
-                         : aa_mode == 2 ? "smaa"
+        const char *mode = aa_mode == 1 ? "layer-fxaa"
+                         : aa_mode == 2 ? "layer-smaa"
                          : aa_mode == 3 ? "msaa2"
                          : aa_mode == 4 ? "msaa4" : "off";
         setenv("WC3_AA_MODE", mode, 1);

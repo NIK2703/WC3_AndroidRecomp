@@ -182,6 +182,10 @@ def gcc() -> str | None:
     return shutil.which("gcc") or shutil.which("clang")
 
 
+def cxx() -> str | None:
+    return shutil.which("g++") or shutil.which("clang++")
+
+
 LIFT_TOOLS = Path(os.environ.get("WC3_LIFT_TOOLS",
                                  ROOT / "build" / "lift-tools"))
 
@@ -1483,6 +1487,116 @@ def test_lift_flag_plan() -> int:
 def test_lift_x87_summary() -> int:
     """D1 source check: only proven x87/MMX-free callees skip the flush."""
     return run_host_tool("lift32", ["--self-test-x87"])
+
+
+def test_aa_halo() -> int:
+    """P8 gate self-test: the halo comparison must fail on a leak."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "analysis" / "aa_halo_check.py"),
+                "--self-test"])
+
+
+def test_aa_ubo() -> int:
+    """UBO slot/binding/offset and push-constant size vs the shaders."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "analysis" / "check_aa_ubo.py")])
+
+
+def test_aa_blobs() -> int:
+    """Header SPIR-V blobs vs the .spv next to each shader (and a recompile)."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "analysis" / "check_aa_blobs.py")])
+
+
+def test_aa_methods() -> int:
+    """Key -> method/arity contract against runtime/hle/android/d3d9_tables.h."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "analysis" / "check_layer_aa_methods.py")])
+
+
+def test_aa_keys() -> int:
+    """Layer-AA fast path and handler must list the same device keys."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "analysis" / "check_layer_aa_keys.py")])
+
+
+def test_aa_mask() -> int:
+    """Shader-side layer mask: kernel taps, threshold, early-out, 3 weights."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "analysis" / "check_aa_mask.py")])
+
+
+def test_aa_state() -> int:
+    """Shadow, restore, GetRenderState and defaults cover the same state set."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "analysis" / "check_aa_state.py")])
+
+
+def test_aa_maskflow() -> int:
+    """The alpha mask never outlives the image it was written into."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "analysis" / "check_aa_maskflow.py")])
+
+
+def test_aa_modes() -> int:
+    """One AA mode string from the Kotlin list to the shaders and back."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "analysis" / "check_aa_modes.py")])
+
+
+def test_aa_present_compile() -> int:
+    """Target-exact syntax check of the layer-AA present side (NDK clang)."""
+    rc = run([sys.executable,
+              str(ROOT / "tools" / "analysis" / "check_aa_present_compile.py")])
+    # 2 = NDK not installed on this host; the file compiles or it does not, and
+    # the gate reports `unavailable` rather than a pass (V1.2).
+    return rc
+
+
+def test_aa_protocol() -> int:
+    """Execute the layer mask protocol on a fake D3D9 device (T0).
+
+    The 14 scenarios pin the mask state machine in the product build
+    (WC3_DEBUG=0).  One process per scenario: the mode and the `lost` latch
+    are per loaded module.
+    """
+    cx = cxx()
+    if not cx:
+        print("layer AA protocol: unavailable (no host C++ compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    include = [
+        "-I" + str(ROOT / "runtime" / "hle" / "d3d9"),
+        "-I" + str(ROOT / "runtime" / "hle" / "android"),
+        "-I" + str(ROOT / "runtime" / "diag"),
+        "-I" + str(ROOT / "runtime" / "cpu"),
+        "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "third_party" / "dxvk" / "shim"),
+        "-I" + str(ROOT / "third_party" / "dxvk" / "3.1.1" / "include"
+                   / "native" / "directx"),
+    ]
+    base = [cx, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+            # The stubs below d3d9.h intentionally ignore their arguments.
+            "-Wno-unused-parameter", "-DNDEBUG", "-D_WIN32_WINNT=0xa00",
+            *include,
+            str(ROOT / "tests" / "layer_aa_protocol_test.cpp"),
+            str(ROOT / "runtime" / "hle" / "d3d9" / "layer_aa.cpp")]
+    # One process per scenario: the mode and the `lost` latch are per module.
+    scenarios = ("layer", "reseed", "carrier", "drop", "surface",
+                 "surface-first", "nosize", "phase", "off", "apply",
+                 "swapchain", "front", "unfixable", "masklost")
+    exe = BUILD / ("layer_aa_protocol" + (".exe" if os.name == "nt" else ""))
+    rc = run(base + ["-o", str(exe)])
+    if rc != 0:
+        return rc
+    for scenario in scenarios:
+        rc = run([str(exe), scenario])
+        if rc != 0:
+            print(f"layer AA protocol: scenario '{scenario}' failed")
+            return rc
+    return 0
+
 
 
 def test_save_list_display_pass() -> int:
@@ -6199,6 +6313,17 @@ TESTS = {
     "release_hygiene": test_release_hygiene,
     "null_gfx": test_null_gfx,
     "difftest": test_difftest,
+    "aa_halo": test_aa_halo,
+    "aa_protocol": test_aa_protocol,
+    "aa_keys": test_aa_keys,
+    "aa_methods": test_aa_methods,
+    "aa_blobs": test_aa_blobs,
+    "aa_ubo": test_aa_ubo,
+    "aa_mask": test_aa_mask,
+    "aa_state": test_aa_state,
+    "aa_maskflow": test_aa_maskflow,
+    "aa_modes": test_aa_modes,
+    "aa_present_compile": test_aa_present_compile,
 }
 
 T0_TESTS = list(TESTS)

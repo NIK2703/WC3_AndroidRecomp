@@ -83,9 +83,9 @@ class LaunchSettingsStore(context: Context) {
              * must stay empty. */
             dxvkConfig = prefs.getString(KEY_DXVK_CONFIG, null)
                 ?: LaunchContract.DEFAULT_DXVK_CONFIG,
-            aaMode = prefs.getString(KEY_AA_MODE, null)
-                ?.takeIf { it in LaunchContract.AA_MODES }
-                ?: LaunchContract.DEFAULT_AA_MODE,
+            aaMode = LaunchContract.normalizeAaMode(
+                prefs.getString(KEY_AA_MODE, null)
+            ),
             /* A file that predates both gesture keys gets the adaptive
              * direct-touch scheme. */
             gestureMode = gestureMode,

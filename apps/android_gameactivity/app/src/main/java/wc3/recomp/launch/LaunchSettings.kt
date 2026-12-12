@@ -163,8 +163,7 @@ data class LaunchSettings(
         putString(LaunchContract.KEY_DXVK_CONFIG, dxvkConfig)
         putString(
             LaunchContract.KEY_AA_MODE,
-            if (aaMode in LaunchContract.AA_MODES) aaMode
-            else LaunchContract.DEFAULT_AA_MODE
+            LaunchContract.normalizeAaMode(aaMode)
         )
         putString(LaunchContract.KEY_GESTURE_MODE, gestureMode.id)
         putBoolean(

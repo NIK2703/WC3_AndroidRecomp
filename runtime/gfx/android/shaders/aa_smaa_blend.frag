@@ -61,6 +61,15 @@ void main() {
   vec4 color;
 
   // Fetch the blending weights for current pixel:
+  //
+  // Invariant for WC3_AA_MODE=layer-smaa (see aa_smaa_edges.frag): the layer
+  // mask lets a pixel be blended only towards a neighbour whose own 3x3
+  // kernel is clean, and the colour taps below are within one texel, which
+  // that kernel covers.  That argument needs exactly these three weight
+  // fetches - the pixel itself and its right and top neighbours.  Reading a
+  // weight from further away (or from the left/bottom neighbour) would let a
+  // suppressed pixel pull colour across a layer boundary and would need the
+  // mask widened in the edges pass.
   vec4 a;
   a.x = texture(uBlendTexture, vOffset.xy).a; // Right
   a.y = texture(uBlendTexture, vOffset.zw).g; // Top

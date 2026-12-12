@@ -227,11 +227,11 @@ class LaunchSettingsActivity : AppCompatActivity() {
                 getString(R.string.launch_aa_mode_off)
             ),
             ValueOption(
-                LaunchContract.AA_MODE_FXAA,
+                LaunchContract.AA_MODE_LAYER_FXAA,
                 getString(R.string.launch_aa_mode_fxaa)
             ),
             ValueOption(
-                LaunchContract.AA_MODE_SMAA,
+                LaunchContract.AA_MODE_LAYER_SMAA,
                 getString(R.string.launch_aa_mode_smaa)
             ),
             ValueOption(
