@@ -69,26 +69,29 @@ static int g_page_map_ready;
 _Static_assert(sizeof g_arenas / sizeof g_arenas[0] < GUEST_PAGE_OVERLAP,
                "arena id must fit the page map");
 
-/* O-07: one byte per 4 KiB page for the dynamic range table.  Zero means
- * "no fully covered dynamic page"; 1..254 is a range slot plus one; 0xFF means
- * two ranges overlap on this page or the slot index does not fit, so the exact
- * linear scan below remains the fallback.  Only pages wholly inside a range are
- * marked: a partially covered page must not become a positive hint.  The table
- * is a hint, not the authority; the selected range is still bounds-checked
- * against the complete [base, hi) request. */
-#define GUEST_DYN_PAGE_MAX_ID 0xFEu
-#define GUEST_DYN_PAGE_OVERFLOW 0xFFu
-static _Atomic uint8_t g_dyn_page_id[GUEST_PAGE_COUNT];
+/* One hint per 4 KiB page for the dynamic range table.  Zero means "no fully
+ * covered dynamic page"; 1..65534 is a range slot plus one; 0xFFFF means two
+ * ranges overlap on this page, so the exact linear scan below remains the
+ * fallback.  The id must address every slot of a full table: with a one-byte
+ * hint, slots 254..511 were never marked and every validation of those ranges
+ * fell back to the 512-entry scan, which is exactly the "FPS degrades over a
+ * session" path (D3D9 never removes a range).  Only pages wholly inside a
+ * range are marked: a partially covered page must not become a positive hint.
+ * The table is a hint, not the authority; the selected range is still
+ * bounds-checked against the complete [base, hi) request. */
+#define GUEST_DYN_PAGE_MAX_ID 0xFFFEu
+#define GUEST_DYN_PAGE_OVERFLOW 0xFFFFu
+static _Atomic uint16_t g_dyn_page_id[GUEST_PAGE_COUNT];
 
 /* Publish `id` for the pages [first, last). */
 static void dyn_page_mark_pages(uint64_t first, uint64_t last, uint32_t id)
 {
     for (uint64_t p = first; p < last; p++) {
-        uint8_t cur = atomic_load_explicit(&g_dyn_page_id[p],
-                                           memory_order_acquire);
+        uint16_t cur = atomic_load_explicit(&g_dyn_page_id[p],
+                                            memory_order_acquire);
         for (;;) {
-            if (cur == (uint8_t)id) break;
-            uint8_t want = cur == 0u ? (uint8_t)id : GUEST_DYN_PAGE_OVERFLOW;
+            if (cur == (uint16_t)id) break;
+            uint16_t want = cur == 0u ? (uint16_t)id : GUEST_DYN_PAGE_OVERFLOW;
             if (atomic_compare_exchange_weak_explicit(
                     &g_dyn_page_id[p], &cur, want, memory_order_acq_rel,
                     memory_order_acquire))
@@ -132,9 +135,9 @@ static void dyn_page_unmark(uint32_t base, uint32_t size, uint32_t id)
         ((uint64_t)base + GUEST_PAGE_SIZE - 1u) >> GUEST_PAGE_SHIFT;
     uint64_t last = ((uint64_t)base + size) >> GUEST_PAGE_SHIFT;
     for (uint64_t p = first; p < last; p++) {
-        uint8_t cur = atomic_load_explicit(&g_dyn_page_id[p],
-                                           memory_order_acquire);
-        while (cur == (uint8_t)id) {
+        uint16_t cur = atomic_load_explicit(&g_dyn_page_id[p],
+                                            memory_order_acquire);
+        while (cur == (uint16_t)id) {
             if (atomic_compare_exchange_weak_explicit(
                     &g_dyn_page_id[p], &cur, 0u, memory_order_acq_rel,
                     memory_order_acquire))
@@ -172,6 +175,13 @@ static _Atomic uint64_t g_range_epoch;
  * encoding (base and size are both non-zero), so zero means "empty". */
 static _Thread_local uint64_t g_cached_range;
 static _Thread_local uint64_t g_cached_epoch;
+
+/* Slot this thread folded a commit into last, plus one; zero means none.  The
+ * D3D9 staging arena is committed one page-run at a time, so the next commit
+ * almost always borders the previous one.  Probing this slot first keeps the
+ * common commit O(1); the ordered scan stays the exact fallback.  Thread-local
+ * so committing threads do not write one shared cache line. */
+static _Thread_local uint32_t g_range_hint;
 
 static void range_epoch_bump(void)
 {
@@ -214,38 +224,62 @@ static uint32_t range_slot_claim(uint32_t base, uint32_t size)
     return GUEST_RANGE_MAX;
 }
 
+/* Fold [base, end) into slot `i` when the two overlap or are adjacent.
+ * Returns 1 when the request is covered afterwards, 0 when the slot is
+ * unrelated, and -1 when the CAS lost to another writer and the same slot
+ * must be retried with the value that writer published. */
+static int range_try_merge(uint32_t i, uint32_t base, uint64_t end)
+{
+    uint64_t old = atomic_load_explicit(&g_ranges[i], memory_order_acquire);
+    if (old == 0u) return 0;
+    uint32_t lo, len;
+    range_decode(old, &lo, &len);
+    uint64_t hi = (uint64_t)lo + len;
+    if (end < lo || base > hi) return 0;
+    if (base >= lo && end <= hi)
+        return 1;                       /* already mapped: nothing to change */
+    uint32_t merged_lo = base < lo ? base : lo;
+    uint64_t merged_hi = end > hi ? end : hi;
+    uint64_t merged =
+        range_encode(merged_lo, (uint32_t)(merged_hi - merged_lo));
+    if (!atomic_compare_exchange_strong_explicit(
+            &g_ranges[i], &old, merged, memory_order_acq_rel,
+            memory_order_acquire))
+        return -1;
+    /* Only the pages the old bounds did not cover are new; the rest keep the
+     * hint they got when that part of the range grew. */
+    dyn_page_mark_grown(lo, hi, merged_lo, merged_hi, i + 1u);
+    g_range_hint = i + 1u;
+    return 1;
+}
+
 void wc3_guest_range_add(uint32_t base, uint32_t size)
 {
     if (base == 0u || size == 0u) return;
     uint64_t end = (uint64_t)base + size;
     if (end > 0x100000000ull) return;
 
+    /* Probe the slot this thread merged into last.  A stale hint only costs
+     * the scan below: the slot is still bounds-checked against the request. */
+    uint32_t hint = g_range_hint;
+    if (hint != 0u) {
+        for (;;) {
+            int rc = range_try_merge(hint - 1u, base, end);
+            if (rc > 0) return;
+            if (rc == 0) break;
+        }
+    }
+
     /* Coalesce with an existing overlapping/adjacent range when possible.  A
      * stale reader still sees the old, narrower range, which is safe. */
     uint32_t n = range_count();
     for (uint32_t i = 0; i < n; i++) {
-        uint64_t old = atomic_load_explicit(&g_ranges[i], memory_order_acquire);
-        if (old == 0u) continue;
-        uint32_t lo, len;
-        range_decode(old, &lo, &len);
-        uint64_t hi = (uint64_t)lo + len;
-        if (end < lo || base > hi) continue;
-        if (base >= lo && end <= hi)
-            return;                     /* already mapped: nothing to change */
-        uint32_t merged_lo = base < lo ? base : lo;
-        uint64_t merged_hi = end > hi ? end : hi;
-        uint64_t merged =
-            range_encode(merged_lo, (uint32_t)(merged_hi - merged_lo));
-        if (atomic_compare_exchange_strong_explicit(
-                &g_ranges[i], &old, merged, memory_order_acq_rel,
-                memory_order_acquire)) {
-            /* Only the pages the old bounds did not cover are new; the rest
-             * keep the hint they got when that part of the range grew. */
-            dyn_page_mark_grown(lo, hi, merged_lo, merged_hi, i + 1u);
-            return;
+        for (;;) {
+            int rc = range_try_merge(i, base, end);
+            if (rc > 0) return;
+            if (rc == 0) break;
+            /* Lost the race: retry this slot with the new value. */
         }
-        /* Lost the race: retry the scan with the new value. */
-        i--;
     }
 
     uint32_t slot = atomic_fetch_add_explicit(&g_range_count, 1u,
@@ -260,11 +294,13 @@ void wc3_guest_range_add(uint32_t base, uint32_t size)
             return;
         }
         dyn_page_mark_grown(base, base, base, end, slot + 1u);
+        g_range_hint = slot + 1u;
         return;
     }
     atomic_store_explicit(&g_ranges[slot], range_encode(base, size),
                           memory_order_release);
     dyn_page_mark_grown(base, base, base, end, slot + 1u);
+    g_range_hint = slot + 1u;
 }
 
 static int range_remove(uint32_t base, uint32_t size)
@@ -388,9 +424,9 @@ int wc3_guest_range_ok(uint32_t base, uint32_t size)
     /* O-07: the page hint names one range that fully covers the page.  It is
      * only a candidate: the whole request is still checked against that
      * range's exact bounds, so a stale hint can cause a fallback but never a
-     * wider accepted set.  A page shared by two ranges is 0xFF and falls back
-     * to the exact scan. */
-    const uint8_t dyn =
+     * wider accepted set.  A page shared by two ranges is 0xFFFF and falls
+     * back to the exact scan. */
+    const uint16_t dyn =
         atomic_load_explicit(&g_dyn_page_id[base >> GUEST_PAGE_SHIFT],
                              memory_order_acquire);
     if (dyn != 0u && dyn != GUEST_DYN_PAGE_OVERFLOW) {

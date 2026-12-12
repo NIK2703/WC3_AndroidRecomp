@@ -13,19 +13,19 @@
 
 static int failures;
 
-static void fail_u8(const char *what, uint32_t addr, uint8_t want,
-                    uint8_t got)
+static void fail_u16(const char *what, uint32_t addr, uint16_t want,
+                     uint16_t got)
 {
-    fprintf(stderr, "FAIL %s at 0x%08X: want 0x%02X, got 0x%02X\n", what, addr,
+    fprintf(stderr, "FAIL %s at 0x%08X: want 0x%04X, got 0x%04X\n", what, addr,
             want, got);
     failures++;
 }
 
-static void expect_page(uint32_t addr, uint8_t want)
+static void expect_page(uint32_t addr, uint16_t want)
 {
-    uint8_t got = atomic_load_explicit(&g_dyn_page_id[addr >> GUEST_PAGE_SHIFT],
-                                       memory_order_relaxed);
-    if (got != want) fail_u8("page hint", addr, want, got);
+    uint16_t got = atomic_load_explicit(&g_dyn_page_id[addr >> GUEST_PAGE_SHIFT],
+                                        memory_order_relaxed);
+    if (got != want) fail_u16("page hint", addr, want, got);
 }
 
 static void expect_ok(uint32_t base, uint32_t size, int want)
@@ -49,6 +49,7 @@ static void reset_ranges(void)
         atomic_store_explicit(&g_dyn_page_id[i], 0u, memory_order_relaxed);
     g_cached_range = 0u;
     g_cached_epoch = 0u;
+    g_range_hint = 0u;
 }
 
 static void test_aligned_merge_and_split(void)
@@ -235,6 +236,12 @@ static void test_slot_reuse_after_removal(void)
         failures++;
     }
 
+    /* The page hint must address every slot.  With the old one-byte hint,
+     * slots 254..511 were never marked and every validation of those ranges
+     * fell back to the 512-entry linear scan. */
+    expect_page(0x10000000u + 255u * 0x10000u, 256u);
+    expect_page(0x10000000u + 300u * 0x10000u, 301u);
+
     /* A full table is a genuine drop and must be counted. */
     g_cached_range = 0u;
     g_cached_epoch = 0u;
@@ -266,6 +273,43 @@ static void test_slot_reuse_after_removal(void)
     expect_ok(0x10010000u, 0x1000u, 1);
 }
 
+static void test_hint_covers_full_table(void)
+{
+    reset_ranges();
+
+    /* A full table must stay addressable from the page hint.  With a one-byte
+     * id, slots 254..511 were never marked, so every validation of those
+     * ranges fell back to the 512-entry scan.  The stride keeps every range
+     * disjoint from its neighbours, so the fill cannot coalesce. */
+    for (uint32_t i = 0; i < GUEST_RANGE_MAX; i++) {
+        uint32_t base = 0x20000000u + i * 0x20000u;
+        wc3_guest_range_add(base, 0x1000u);
+        g_cached_range = 0u;
+        g_cached_epoch = 0u;
+        expect_ok(base, 0x1000u, 1);
+        expect_page(base, (uint16_t)(i + 1u));
+    }
+    if (atomic_load_explicit(&g_range_overflow, memory_order_relaxed) != 0u) {
+        fprintf(stderr, "FAIL the hint fill overflowed the table\n");
+        failures++;
+    }
+    /* The last add published its slot as this thread's commit hint, and a
+     * repeat of the same commit is served by that slot alone. */
+    if (g_range_hint != GUEST_RANGE_MAX) {
+        fprintf(stderr, "FAIL commit hint %u, want %u\n", g_range_hint,
+                GUEST_RANGE_MAX);
+        failures++;
+    }
+    uint32_t before =
+        atomic_load_explicit(&g_range_count, memory_order_relaxed);
+    wc3_guest_range_add(0x20000000u + (GUEST_RANGE_MAX - 1u) * 0x20000u,
+                        0x1000u);
+    if (atomic_load_explicit(&g_range_count, memory_order_relaxed) != before) {
+        fprintf(stderr, "FAIL a repeat commit grew the table\n");
+        failures++;
+    }
+}
+
 int main(void)
 {
     test_aligned_merge_and_split();
@@ -274,6 +318,7 @@ int main(void)
     test_incremental_growth();
     test_stale_hint_cannot_widen();
     test_slot_reuse_after_removal();
+    test_hint_covers_full_table();
 
     if (failures != 0) {
         fprintf(stderr, "guest memory: %d failure(s)\n", failures);
