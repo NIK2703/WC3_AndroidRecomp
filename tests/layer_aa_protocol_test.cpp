@@ -185,15 +185,6 @@ static int count_in(size_t from, const char *needle)
     return n;
 }
 
-/* The seed quad's colour write, as one reusable needle. */
-static const char *nd_rs_wrap(DWORD v)
-{
-    static char buf[64];
-    snprintf(buf, sizeof buf, "RS %u %u\n", (unsigned)D3DRS_TEXTUREFACTOR,
-             (unsigned)v);
-    return buf;
-}
-
 static const char *nd_rs(char *buf, size_t cap, D3DRENDERSTATETYPE s, DWORD v)
 {
     snprintf(buf, cap, "RS %u %u\n", (unsigned)s, (unsigned)v);
@@ -549,6 +540,8 @@ static const uint32_t STACK_VA = MEM_BASE + 0x2000u;
 static const uint32_t MATRIX_VA = MEM_BASE + 0x3000u;
 static const uint32_t OUT_VA = MEM_BASE + 0x3100u;
 static const uint32_t RECT_VA = MEM_BASE + 0x3200u;
+static const uint32_t VIEWPORT_VA = MEM_BASE + 0x3300u;
+static const uint32_t SCISSOR_VA = MEM_BASE + 0x3400u;
 
 struct Call {
     CPU cpu;
@@ -581,22 +574,86 @@ static void setup(void)
     layer_aa_bind_device(&g_dev, 0, 0);
 }
 
-static void clear_full(void)
+/* A guest whole-target colour clear.  The colour carries a non-opaque alpha so
+ * the rewrite the protocol applies to argument 4 is observable; the return
+ * value is what the guest's stack slot holds after the hook ran. */
+static uint32_t clear_color(uint32_t argb)
 {
-    Call c = mk(3);
-    arg(c, 1, 0);                       /* Count = 0: whole target */
+    Call c = mk(6);
+    arg(c, 1, 0);                       /* Count = 0: whole viewport region */
     arg(c, 2, 0);
     arg(c, 3, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER);
+    arg(c, 4, argb);
+    call(c, 0x012b);
+    return argr(c, 4);
+}
+
+static void clear_full(void) { (void)clear_color(0x40123456u); }
+
+/* DXVK clears a rect list verbatim: the region is whatever the guest lists, so
+ * the protocol cannot tell how much of the target it covered. */
+static void clear_rects(void)
+{
+    Call c = mk(6);
+    arg(c, 1, 1);                       /* Count = 1 */
+    arg(c, 2, RECT_VA);
+    arg(c, 3, D3DCLEAR_TARGET);
+    arg(c, 4, 0x40123456u);
     call(c, 0x012b);
 }
 
 static void clear_partial(void)
 {
-    Call c = mk(3);
+    Call c = mk(6);
     arg(c, 1, 1);                       /* Count = 1: part of the target */
     arg(c, 2, RECT_VA);
     arg(c, 3, D3DCLEAR_TARGET);
+    arg(c, 4, 0x40123456u);
     call(c, 0x012b);
+}
+
+/* Returns the colour slot, so a depth-only clear can be shown to leave the
+ * guest's argument alone: rewriting it would be a silent colour change to a
+ * call that has no colour. */
+static uint32_t clear_depth(void)
+{
+    Call c = mk(6);
+    arg(c, 1, 0);
+    arg(c, 2, 0);
+    arg(c, 3, D3DCLEAR_ZBUFFER);
+    arg(c, 4, 0x40123456u);
+    call(c, 0x012b);
+    return argr(c, 4);
+}
+
+/* SetViewport/SetScissorRect are tracked because DXVK bounds a Clear by
+ * viewport ∩ scissor, not by the whole render target. */
+static void set_viewport(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+    memset(at(VIEWPORT_VA), 0, 0x18u);
+    wr32g(VIEWPORT_VA + 0x00u, x);
+    wr32g(VIEWPORT_VA + 0x04u, y);
+    wr32g(VIEWPORT_VA + 0x08u, w);
+    wr32g(VIEWPORT_VA + 0x0cu, h);
+    {
+        Call c = mk(1);
+        arg(c, 1, VIEWPORT_VA);
+        call(c, 0x012f);
+    }
+}
+
+static void set_scissor(long l, long t, long r, long b)
+{
+    memset(at(SCISSOR_VA), 0, 0x10u);
+    wr32g(SCISSOR_VA + 0x00u, (uint32_t)l);
+    wr32g(SCISSOR_VA + 0x04u, (uint32_t)t);
+    wr32g(SCISSOR_VA + 0x08u, (uint32_t)r);
+    wr32g(SCISSOR_VA + 0x0cu, (uint32_t)b);
+    {
+        Call c = mk(1);
+        arg(c, 1, SCISSOR_VA);
+        call(c, 0x014b);
+    }
 }
 
 static void set_proj(float m32)
@@ -666,7 +723,8 @@ static void scenario_layer(void)
     check(g_armed == 1, "binding the device arms the present filter");
 
     /* ---- frame 1: seed, layer phase, UI phase, Present -------------- */
-    clear_full();
+    check(clear_color(0x40123456u) == 0xFF123456u,
+          "the whole-target Clear seeds the mask through its own alpha");
     check(g_log_len == 0, "Clear issues no device call");
     set_proj(-1.0f);
     guest_rs(D3DRS_ALPHABLENDENABLE, TRUE);
@@ -686,24 +744,15 @@ static void scenario_layer(void)
 
     size_t m1 = mark();
     draw();
-
-    int i_cw = pos_from(m1, nd_rs(b, sizeof b, D3DRS_COLORWRITEENABLE,
-                                  D3DCOLORWRITEENABLE_ALPHA));
-    int i_tf = pos_from(m1, nd_rs(b, sizeof b, D3DRS_TEXTUREFACTOR, 0xFF000000u));
-    int i_vp = pos_from(m1, "VP 0 0 64 64\n");
-    int i_up = pos_from(m1, "DRAWUP\n");
-    check(i_cw >= 0 && i_tf > i_cw,
-          "the seed quad writes alpha only");
-    check(i_vp >= 0 && i_up > i_vp, "the seed quad covers the render target");
-    check(i_up > i_tf, "the seed quad is drawn after its states are set");
+    check(!found(m1, "DRAWUP\n"),
+          "a frame seeded by its Clear draws no seed quad");
     check(found(m1, nd_rs(b, sizeof b, D3DRS_SEPARATEALPHABLENDENABLE, TRUE)),
           "separate alpha blending is forced on");
     check(found(m1, nd_rs(b, sizeof b, D3DRS_SRCBLENDALPHA, D3DBLEND_ZERO)),
           "the alpha source factor is pinned to ZERO");
     check(found(m1, nd_rs(b, sizeof b, D3DRS_BLENDOPALPHA, D3DBLENDOP_ADD)),
           "the alpha blend op is pinned to ADD");
-    check(pos_from(m1, nd_rs(b, sizeof b, D3DRS_DESTBLENDALPHA,
-                             D3DBLEND_ONE)) > i_up,
+    check(found(m1, nd_rs(b, sizeof b, D3DRS_DESTBLENDALPHA, D3DBLEND_ONE)),
           "a layer draw preserves the marker (DESTBLENDALPHA = ONE)");
 
     /* The UI projection is +0.5, not a perspective camera. */
@@ -821,18 +870,17 @@ static void scenario_layer(void)
                                            D3DCOLORWRITEENABLE_GREEN |
                                            D3DCOLORWRITEENABLE_BLUE));
         int i_rt = pos_from(m8, "RT 0\n");
-        check(i_rt > 0 && i_zero >= 0 && i_zero < i_rt,
-              "switching render target 0 to a texture zeroes the mask while "
-              "the back buffer is still bound");
-        check(i_up >= 0 && i_up < i_rt, "the zeroing quad completes before the switch");
-        check(i_rest > i_up && i_rest < i_rt,
+        check(i_zero < 0 && i_up < 0,
+              "switching render target 0 to a texture keeps the mask: the quad "
+              "would land in the guest's texture");
+        check(i_rest > 0 && i_rest < i_rt,
               "the guest's state is returned before the switch");
     }
 
     size_t m9 = mark();
     draw();
-    check(!found(m9, "DRAWUP\n"),
-          "a frame that rendered into a texture is never seeded again");
+    check(g_log_len == m9,
+          "while a texture is render target 0 the hook issues no device call");
 
     /* SetRenderTarget(0, NULL) is not a switch: DXVK keeps the old target. */
     set_rt0(0);
@@ -846,11 +894,24 @@ static void scenario_layer(void)
     check(!found(m11, nd_rs(b, sizeof b, D3DRS_TEXTUREFACTOR, 0)),
           "Present does not draw its quad into the guest's texture");
 
+    /* Back on the back buffer the mask that was written before the switch is
+     * still the frame's mask, so the next frame seeds and filters normally
+     * instead of losing the layer. */
     set_rt0(1);                         /* the guest re-binds the back buffer */
+    g_dev.SetRenderTarget(0, &g_backbuffer);
+    check(clear_color(0x40123456u) == 0xFF123456u,
+          "the frame after the switch seeds through its own Clear");
+    set_proj(-1.0f);
     size_t m12 = mark();
+    draw();
+    check(!found(m12, "DRAWUP\n"), "the resumed frame draws no seed quad");
+    check(found(m12, nd_rs(b, sizeof b, D3DRS_DESTBLENDALPHA, D3DBLEND_ONE)),
+          "the takeover resumes after the texture releases render target 0");
+
+    size_t m13 = mark();
     present();
-    check(found(m12, nd_rs(b, sizeof b, D3DRS_TEXTUREFACTOR, 0)),
-          "the next frame without a draw presents an empty mask");
+    check(!found(m13, nd_rs(b, sizeof b, D3DRS_TEXTUREFACTOR, 0)),
+          "a resumed frame with a trusted mask needs no cancel quad");
 
     check(layer_aa_enabled() == 1, "the happy path never disarms the mode");
     check(g_disabled == 0 && g_armed == 1, "the present filter stays armed");
@@ -885,11 +946,17 @@ static void scenario_apply(void)
     clear_full();
     set_proj(-1.0f);
     draw();
+    /* The frame is open and the takeover is applied, so a restore would be
+     * visible: `Apply` is the one disarm that must *not* write our shadow back
+     * over the block the guest just applied. */
+    size_t m0 = mark();
     {
         Call c = mk(1);
         arg(c, 1, 0);                   /* IDirect3DStateBlock9::Apply */
         call(c, 0x0205);
     }
+    check(!found(m0, "RS "),
+          "a state block does not get our shadow written back over it");
     check(layer_aa_enabled() == 0, "a state block stops the mask protocol");
     check(g_armed == 0, "a state block disarms the present filter");
     check(g_disabled == 1, "a state block switches the filter off");
@@ -986,37 +1053,246 @@ static void scenario_reseed(void)
     draw();
 
     /* A whole-target colour clear in the middle of a frame wipes the seed:
-     * every pixel is the clear colour again, so the next draw has to re-seed
-     * over it. */
+     * every pixel is the clear colour again and the clear itself carries the
+     * seed, so the next draw neither re-seeds nor repeats the phase write. */
     size_t m = mark();
-    clear_full();
+    check(clear_color(0x40123456u) == 0xFF123456u,
+          "a whole-target colour clear seeds the mask through its own alpha");
     draw();
-    int i_tf = pos_from(m, nd_rs(b, sizeof b, D3DRS_TEXTUREFACTOR, 0xFF000000u));
-    int i_up = pos_from(m, "DRAWUP\n");
-    check(i_tf >= 0 && i_up > i_tf,
-          "a whole-target colour clear makes the next draw re-seed");
-    check(count_in(m, "DRAWUP\n") == 1, "the seed is re-applied exactly once");
-    /* The phase did not change, so the layer/UI blend state must not be
-     * rewritten again. */
+    check(g_log_len == m, "the clear's own alpha replaces the seed quad");
     check(!found(m, nd_rs(b, sizeof b, D3DRS_DESTBLENDALPHA, D3DBLEND_ONE)),
           "a re-seed does not repeat the phase write");
 
     /* A depth-only clear leaves the alpha channel alone; re-seeding after one
      * would mark already-drawn non-layer pixels as layer. */
     size_t m2 = mark();
-    {
-        Call c = mk(3);
-        arg(c, 1, 0);
-        arg(c, 2, 0);
-        arg(c, 3, D3DCLEAR_ZBUFFER);
-        call(c, 0x012b);
-    }
+    clear_depth();
     draw();
     check(g_log_len == m2,
           "a depth-only clear and the draw after it write nothing");
 
     present();
     check(layer_aa_enabled() == 1, "the reseed path never disarms the mode");
+
+    /* The same clear in a frame that no colour Clear opened: it must not seed
+     * either.  It carries no colour to rewrite and it does not make the back
+     * buffer a known surface, so the next draw stays uninstrumented instead of
+     * starting the takeover on an image of unknown content. */
+    set_proj(-1.0f);
+    size_t m3 = mark();
+    check(clear_depth() == 0x40123456u,
+          "a depth-only clear leaves its colour argument alone");
+    draw();
+    check(g_log_len == m3, "a depth-only clear does not open a frame");
+}
+
+static void scenario_seed(void)
+{
+    char b[128];
+
+    setup();
+
+    /* DXVK clips a Clear to the current viewport, so a viewport that does not
+     * cover the target leaves the rest of the alpha channel as it was: the
+     * clear cannot seed, and the frame falls back to the explicit quad. */
+    set_viewport(8, 8, 48, 48);
+    check(clear_color(0x40123456u) == 0x40123456u,
+          "a sub-rect viewport Clear is not rewritten");
+    set_proj(-1.0f);
+    size_t m = mark();
+    draw();
+    check(found(m, nd_rs(b, sizeof b, D3DRS_TEXTUREFACTOR, 0xFF000000u)),
+          "the sub-rect viewport frame falls back to the seed quad");
+    check(count_in(m, "DRAWUP\n") == 1, "the fallback seed is one quad");
+
+    /* A scissor that cuts into the target has the same effect. */
+    present();
+    set_viewport(0, 0, 64, 64);
+    guest_rs(D3DRS_SCISSORTESTENABLE, TRUE);
+    set_scissor(4, 4, 60, 60);
+    check(clear_color(0x40123456u) == 0x40123456u,
+          "a clipped scissor Clear is not rewritten");
+    set_proj(-1.0f);
+    size_t m2 = mark();
+    draw();
+    check(found(m2, nd_rs(b, sizeof b, D3DRS_TEXTUREFACTOR, 0xFF000000u)),
+          "the clipped scissor frame falls back to the seed quad");
+
+    /* A scissor that contains the target does not clip anything. */
+    present();
+    set_scissor(0, 0, 64, 64);
+    check(clear_color(0x40123456u) == 0xFF123456u,
+          "a scissor that contains the target lets the Clear seed");
+    set_proj(-1.0f);
+    size_t m3 = mark();
+    draw();
+    check(!found(m3, "DRAWUP\n"), "and the frame draws no seed quad");
+    check(layer_aa_enabled() == 1, "the seed path never disarms the mode");
+
+    /* A viewport of the target's size that starts away from the origin still
+     * leaves a strip unpainted: the extent test alone would call that a seed,
+     * the origin test is what catches it. */
+    present();
+    set_viewport(8, 8, 64, 64);
+    check(clear_color(0x40123456u) == 0x40123456u,
+          "a viewport offset from the origin is not rewritten");
+    set_proj(-1.0f);
+    size_t mo = mark();
+    draw();
+    check(found(mo, nd_rs(b, sizeof b, D3DRS_TEXTUREFACTOR, 0xFF000000u)),
+          "an offset viewport falls back to the seed quad");
+
+    /* A Clear seeded the whole target, then a second Clear repainted only part
+     * of it: the earlier seed is no longer true over the region the second one
+     * touched, so the next draw has to seed the target again. */
+    present();
+    set_viewport(0, 0, 64, 64);
+    check(clear_color(0x40123456u) == 0xFF123456u,
+          "the frame seeds through its own Clear");
+    set_viewport(8, 8, 48, 48);
+    check(clear_color(0x40123456u) == 0x40123456u,
+          "a second, clipped Clear cannot seed");
+    set_proj(-1.0f);
+    size_t mr = mark();
+    draw();
+    check(found(mr, nd_rs(b, sizeof b, D3DRS_TEXTUREFACTOR, 0xFF000000u)),
+          "a Clear that cannot seed makes the next draw seed again");
+
+    /* The rect-list cases below assume the whole target is the viewport. */
+    present();
+    set_viewport(0, 0, 64, 64);
+
+    /* Count == 0 and a NULL rect list are the same clear to DXVK; a real rect
+     * list is a region this module cannot reason about and cancels the frame. */
+    present();
+    guest_rs(D3DRS_SCISSORTESTENABLE, FALSE);
+    {
+        Call c = mk(6);
+        arg(c, 1, 1);                   /* Count = 1 */
+        arg(c, 2, 0);                   /* pRects = NULL: whole region */
+        arg(c, 3, D3DCLEAR_TARGET);
+        arg(c, 4, 0x40123456u);
+        call(c, 0x012b);
+        check(argr(c, 4) == 0xFF123456u,
+              "Count > 0 with a NULL rect list seeds like Count == 0");
+    }
+    set_proj(-1.0f);
+    size_t m4 = mark();
+    draw();
+    check(!found(m4, "DRAWUP\n"), "a NULL rect list needs no seed quad");
+
+    present();
+    check(clear_color(0x40123456u) == 0xFF123456u, "the frame seeds again");
+    set_proj(-1.0f);
+    draw();
+    size_t m5 = mark();
+    clear_rects();                       /* Count = 1 and a real rect list */
+    draw();
+    check(g_log_len == m5, "a rect-list clear issues no device call");
+    size_t m6 = mark();
+    present();
+    check(found(m6, nd_rs(b, sizeof b, D3DRS_TEXTUREFACTOR, 0)),
+          "a rect-list clear cancels the frame instead of guessing");
+}
+
+static void scenario_mrt(void)
+{
+    setup();
+    clear_full();
+    set_proj(-1.0f);
+    draw();
+
+    /* A D3D9 blend equation is per device and a Clear writes every bound
+     * target, so with render target 1 in use the takeover and the seed would
+     * reach the guest's own textures. */
+    {
+        Call c = mk(2);
+        arg(c, 1, 1);                   /* render target 1 */
+        arg(c, 2, 2);                   /* a texture */
+        call(c, 0x0125);
+    }
+    check(layer_aa_enabled() == 0, "render target 1 stops the mask protocol");
+    check(g_armed == 0, "the present filter is disarmed");
+    check(g_disabled == 1, "the filter is switched off");
+    size_t m = mark();
+    draw();
+    present();
+    check(g_log_len == m, "after render target 1 no call reaches the device");
+
+    /* Unbinding it does not revive the session: the state the takeover would
+     * rewrite from is no longer known. */
+    {
+        Call c = mk(2);
+        arg(c, 1, 1);
+        arg(c, 2, 0);
+        call(c, 0x0125);
+    }
+    check(layer_aa_enabled() == 0, "unbinding render target 1 does not revive it");
+}
+
+static void scenario_rt_resume(void)
+{
+    char b[128];
+
+    setup();
+    clear_full();
+    set_proj(-1.0f);
+    draw();
+    set_rt0(2);                          /* render target 0 is a texture */
+    g_dev.SetRenderTarget(0, &g_texture);
+
+    /* A colour Clear now paints the guest's texture, not the back buffer: the
+     * rewrite would seed an alpha nobody reads and claim a back buffer that
+     * was not touched was reseeded this frame. */
+    check(clear_color(0x40123456u) == 0x40123456u,
+          "a Clear into a guest texture is not rewritten");
+
+    /* A copy into the back buffer while the texture is bound: the quad cannot
+     * zero the alpha at that moment, so the frame is cancelled and the switch
+     * back repairs it as soon as the quad lands where it belongs again. */
+    {
+        Call sc = mk(5);
+        arg(sc, 1, 2);                   /* src = the texture */
+        arg(sc, 3, 1);                   /* dst = the back buffer */
+        call(sc, 0x0122);                /* StretchRect */
+    }
+    check(layer_aa_enabled() == 1,
+          "a copy the protocol cannot undo does not end the session");
+    size_t m = mark();
+    set_rt0(1);
+    g_dev.SetRenderTarget(0, &g_backbuffer);
+    check(found(m, nd_rs(b, sizeof b, D3DRS_TEXTUREFACTOR, 0)),
+          "the switch back zeroes the alpha the copy left in the back buffer");
+    check(found(m, "DRAWUP\n"), "the repair is a quad in the back buffer");
+
+    size_t m2 = mark();
+    present();
+    check(found(m2, nd_rs(b, sizeof b, D3DRS_TEXTUREFACTOR, 0)),
+          "the copied frame is presented with an empty mask");
+
+    /* And the next frame is an ordinary seeded frame again. */
+    check(clear_color(0x40123456u) == 0xFF123456u,
+          "the next frame seeds through its own Clear");
+    set_proj(-1.0f);
+    size_t m3 = mark();
+    draw();
+    check(!found(m3, "DRAWUP\n"), "the next frame needs no seed quad");
+    check(found(m3, nd_rs(b, sizeof b, D3DRS_DESTBLENDALPHA, D3DBLEND_ONE)),
+          "the takeover is back on the layer phase");
+
+    /* `SetRenderTarget(0, NULL)` is not a switch back either: DXVK rejects it
+     * and keeps the texture bound, so the next draw must not seed - the quad
+     * would land in the guest's texture. */
+    present();
+    clear_full();
+    set_proj(-1.0f);
+    draw();
+    set_rt0(2);
+    g_dev.SetRenderTarget(0, &g_texture);
+    set_rt0(0);                          /* NULL: not a switch */
+    size_t m4 = mark();
+    draw();
+    check(g_log_len == m4, "a NULL render target does not resume the protocol");
 }
 
 static void scenario_carrier(void)
@@ -1101,12 +1377,14 @@ static void scenario_drop(void)
 
     layer_aa_bind_device(&g_dev, 0, 0);
     check(g_armed == 1, "binding the new device re-arms the filter");
-    clear_full();
+    check(clear_color(0x40123456u) == 0xFF123456u,
+          "the new device seeds through the frame's own Clear");
     set_proj(-1.0f);
     size_t m3 = mark();
     draw();
-    check(found(m3, nd_rs(b, sizeof b, D3DRS_TEXTUREFACTOR, 0xFF000000u)),
-          "the new device gets its own seed");
+    check(!found(m3, "DRAWUP\n"), "the new device draws no seed quad");
+    check(found(m3, nd_rs(b, sizeof b, D3DRS_DESTBLENDALPHA, D3DBLEND_ONE)),
+          "the new device takes the layer phase over");
 }
 
 static void scenario_surface(void)
@@ -1170,12 +1448,14 @@ static void scenario_surface(void)
     check(found(m6, nd_rs(b, sizeof b, D3DRS_TEXTUREFACTOR, 0)),
           "a frame that was read back is cancelled");
 
-    /* ---- render target 1 is not the mask's target ------------------- */
+    /* ---- render target 1 stops the session -------------------------- */
     clear_full();
     set_proj(-1.0f);
     draw();
-    /* The mask lives in the render target the device presents; a switch of
-     * render target 1 is somebody else's image and must not even zero it. */
+    /* The mask lives in the render target the device presents, but a D3D9
+     * blend equation is per device and a Clear writes every bound target: with
+     * render target 1 in use the takeover and the seed would reach the guest's
+     * own texture.  See scenario_mrt. */
     size_t m7 = mark();
     {
         Call c = mk(2);
@@ -1183,13 +1463,16 @@ static void scenario_surface(void)
         arg(c, 2, 2);
         call(c, 0x0125);
     }
-    check(g_log_len == m7,
-          "switching render target 1 writes no device state");
     g_dev.SetRenderTarget(1, &g_texture);    /* the bridge dispatches it */
+    check(layer_aa_enabled() == 0, "render target 1 stops the session");
+    check(g_armed == 0, "render target 1 disarms the present filter");
+    int i_rest = pos_from(m7, nd_rs(b, sizeof b, D3DRS_SEPARATEALPHABLENDENABLE,
+                                    FALSE));
+    check(i_rest > 0,
+          "the guest's state is returned before the session stops");
     size_t m8 = mark();
     draw();
-    check(g_log_len == m8, "and the frame behind it is untouched");
-    check(layer_aa_enabled() == 1, "the surface paths never disarm the mode");
+    check(g_log_len == m8, "and the hook issues no device call afterwards");
 }
 
 /* The guest reads the back buffer as the first thing in a frame, before any
@@ -1236,12 +1519,12 @@ static void scenario_surface_first(void)
     check(g_armed == 1, "a pre-seed read does not disarm the session");
 
     /* ---- frame 2: an ordinary frame is normal again ----------------- */
-    clear_full();
+    check(clear_color(0x40123456u) == 0xFF123456u,
+          "the next frame seeds through its own Clear");
     set_proj(-1.0f);
     size_t m4 = mark();
     draw();
-    check(found(m4, nd_rs(b, sizeof b, D3DRS_TEXTUREFACTOR, 0xFF000000u)),
-          "the next frame seeds again");
+    check(!found(m4, "DRAWUP\n"), "the next frame draws no seed quad");
     check(found(m4, nd_rs(b, sizeof b, D3DRS_DESTBLENDALPHA, D3DBLEND_ONE)),
           "and a layer draw keeps the mask alive");
 }
@@ -1296,11 +1579,105 @@ static void scenario_nosize(void)
     layer_aa_bind_device(&g_dev, 0, 0);
     check(g_armed == 1, "a measurable target arms the filter again");
     size_t m2 = mark();
-    clear_full();
+    check(clear_color(0x40123456u) == 0xFF123456u,
+          "and the new target seeds through its own Clear");
     set_proj(-1.0f);
     draw();
-    check(found(m2, nd_rs_wrap(0xFF000000u)),
-          "and the new target gets its seed");
+    check(!found(m2, "DRAWUP\n"), "the new target draws no seed quad");
+}
+
+/* A layer phase that starts after a non-layer draw owns its pixels: the guest
+ * issued it later and depth rejection writes nothing, so the seed is restored
+ * before the phase's first draw.  The cinematic portrait is this case (the
+ * letterbox panel is a UI draw and the portrait lands inside it); the in-game
+ * portrait is not, and must stay free. */
+static void scenario_afterui(void)
+{
+    char b[128];
+
+    setup();
+    clear_full();
+
+    /* In-game order: the layer opens the frame, the clear's own alpha is the
+     * seed, and no quad is drawn. */
+    set_proj(-1.0f);
+    size_t m0 = mark();
+    draw();
+    check(!found(m0, "DRAWUP\n"),
+          "a layer that opens the frame draws no seed quad");
+    check(found(m0, nd_rs(b, sizeof b, D3DRS_DESTBLENDALPHA, D3DBLEND_ONE)),
+          "and still writes the layer phase");
+
+    /* The UI draw that owns the panel: non-layer, it zeroes the channel. */
+    set_proj(0.5f);
+    size_t m1 = mark();
+    draw();
+    check(found(m1, nd_rs(b, sizeof b, D3DRS_DESTBLENDALPHA, D3DBLEND_ZERO)),
+          "the non-layer phase clears the marker");
+
+    /* Cinematic order: the portrait lands inside the panel that was just
+     * painted, so its pixels are no longer the clear's seed. */
+    set_proj(-1.0f);
+    size_t m2 = mark();
+    draw();
+    check(count_in(m2, "DRAWUP\n") == 1,
+          "a layer phase after a non-layer draw re-seeds once");
+    check(found(m2, nd_rs(b, sizeof b, D3DRS_TEXTUREFACTOR, 0xFF000000u)),
+          "the restore writes alpha 1, not 0");
+    check(pos_from(m2, "DRAWUP\n") <
+              pos_from(m2, nd_rs(b, sizeof b, D3DRS_DESTBLENDALPHA,
+                                 D3DBLEND_ONE)),
+          "the seed lands before the phase's own draw");
+
+    /* One seed per phase, not one per draw. */
+    size_t m3 = mark();
+    draw();
+    check(g_log_len == m3, "the seed is drawn once per phase");
+
+    /* A second layer phase after another non-layer draw gets its own seed:
+     * the first seed belongs to the previous interval, not to the frame. */
+    set_proj(0.5f);
+    draw();
+    set_proj(-1.0f);
+    size_t m4 = mark();
+    draw();
+    check(count_in(m4, "DRAWUP\n") == 1,
+          "each layer phase after a non-layer draw re-seeds");
+
+    /* A whole-target Clear repaints every pixel, so the phase after it is
+     * already seeded and must not spend a quad. */
+    check(clear_color(0x40123456u) == 0xFF123456u,
+          "the clear seeds the mask through its own alpha");
+    set_proj(0.5f);
+    draw();
+    check(clear_color(0x40123456u) == 0xFF123456u,
+          "and seeds again after the non-layer draw");
+    set_proj(-1.0f);
+    size_t m5 = mark();
+    draw();
+    check(!found(m5, "DRAWUP\n"),
+          "a layer after a whole-target clear re-seeds nothing");
+
+    /* A clear that cannot prove coverage falls back to the explicit seed, and
+     * that quad repaints every pixel: the non-layer draw it covers counts as
+     * consumed, so the layer's own draw adds no second quad. */
+    set_proj(0.5f);
+    draw();                             /* uiDrawn = 1 */
+    set_viewport(8, 8, 48, 48);         /* the next clear cannot cover 64x64 */
+    check(clear_color(0x40123456u) == 0x40123456u,
+          "a clear that cannot prove coverage keeps the guest's colour");
+    set_proj(-1.0f);
+    size_t m6 = mark();
+    draw();
+    check(count_in(m6, "DRAWUP\n") == 1,
+          "the fallback seed is drawn once, not again by the layer draw");
+    set_viewport(0, 0, 64, 64);
+
+    size_t m7 = mark();
+    present();
+    check(layer_aa_enabled() == 1, "the re-seed never disarms the mode");
+    check(!found(m7, "DRAWUP\n"),
+          "the frame stays filterable: Present draws no cancel quad");
 }
 
 static void scenario_phase(void)
@@ -1418,12 +1795,16 @@ int main(int argc, char **argv)
 
     if (strcmp(g_scenario, "layer") == 0)          scenario_layer();
     else if (strcmp(g_scenario, "reseed") == 0)    scenario_reseed();
+    else if (strcmp(g_scenario, "seed") == 0)      scenario_seed();
+    else if (strcmp(g_scenario, "mrt") == 0)       scenario_mrt();
+    else if (strcmp(g_scenario, "rt-resume") == 0) scenario_rt_resume();
     else if (strcmp(g_scenario, "carrier") == 0)   scenario_carrier();
     else if (strcmp(g_scenario, "drop") == 0)      scenario_drop();
     else if (strcmp(g_scenario, "surface") == 0)   scenario_surface();
     else if (strcmp(g_scenario, "surface-first") == 0)
         scenario_surface_first();
     else if (strcmp(g_scenario, "nosize") == 0)    scenario_nosize();
+    else if (strcmp(g_scenario, "afterui") == 0)   scenario_afterui();
     else if (strcmp(g_scenario, "phase") == 0)     scenario_phase();
     else if (strcmp(g_scenario, "off") == 0)       scenario_off();
     else if (strcmp(g_scenario, "apply") == 0)     scenario_apply();

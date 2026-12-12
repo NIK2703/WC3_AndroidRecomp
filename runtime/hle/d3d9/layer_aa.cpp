@@ -5,9 +5,13 @@
  * layer_aa.h.  This file implements the two halves of the mask protocol:
  *
  *   1. a render-state takeover that keeps the alpha channel of the guest
- *      backbuffer equal to "this pixel was touched only by 3D layers", and
- *   2. a single fullscreen alpha-only quad per frame that seeds that channel,
- *      drawn with the fixed-function pipeline and no shader of its own.
+ *      backbuffer equal to "the pixels of this image that 3D layers own"
+ *      (a non-layer draw clears it, a layer draw preserves it), and
+ *   2. the seed of that channel: the alpha byte of the guest's own whole-target
+ *      colour Clear when it can be proven to cover the back buffer, a single
+ *      fullscreen alpha-only quad (fixed-function, no shader) otherwise, and
+ *      one such quad again before a layer drawn over a non-layer element (the
+ *      cinematic portrait over its letterbox panel).
  *
  * The takeover is expressed as argument rewriting on the guest stack, so the
  * guest's own COM calls stay the only ones the bridge dispatches: the device
@@ -61,13 +65,24 @@ struct LayerAa {
     IDirect3DSurface9 *rt0;
     int      w, h;
 
+    /* The region the guest's next colour Clear will cover.  DXVK's Clear
+     * touches the current viewport intersected with the scissor rect, not the
+     * whole surface (third_party/dxvk/3.1.1/src/d3d9/d3d9_device.cpp), so the
+     * seed can only be taken from the clear when that region covers the back
+     * buffer.  Both are tracked through their own rare hooks and start at the
+     * device defaults after CreateDevice/Reset. */
+    D3DVIEWPORT9 vp;
+    RECT     sc;
+    int      scEnabled;   /* D3DRS_SCISSORTESTENABLE, as the guest set it */
+
     int      frame_open;
-    int      marker_ok;   /* marker quad has been drawn for this frame */
-    int      cleared;     /* full D3DCLEAR_TARGET seen since the last Present:
-                           * the only state in which the seed is trustworthy */
+    int      marker_ok;   /* the alpha channel is 1 wherever no non-layer draw
+                           * has touched it since the last whole-target Clear */
+    int      cleared;     /* a colour Clear covering the whole target was seen
+                           * since the last Present: the only state in which
+                           * the seed is trustworthy */
     int      maskDirty;   /* a mask value has been written since the last cancel */
     int      rtTexture;   /* render target 0 is currently a texture */
-    int      rtSeen;      /* a texture was bound as RT 0 in this frame */
     int      cancelled;   /* frame must not be filtered (partial clear) */
     int      maskLost;    /* the alpha the presented back buffer holds was
                            * written by somebody other than this module and
@@ -76,6 +91,8 @@ struct LayerAa {
     int      trusted;     /* alpha channel belongs to this module */
     int      phase;
     int      applied;     /* PH_LAYER / PH_UI currently installed */
+    int      uiDrawn;     /* a non-layer draw has run since the last seed, so
+                           * the alpha under anything drawn later is already 0 */
     GuestState guest;
     int      dirty;       /* device state differs from the guest's */
 };
@@ -105,11 +122,11 @@ void reset_frame(void)
     g.maskDirty  = 0;
     g.trusted    = 0;
     g.rtTexture  = 0;
-    g.rtSeen     = 0;
     g.cancelled  = 0;
     g.maskLost   = 0;
     g.phase      = PH_UNKNOWN;
     g.applied    = PH_UNKNOWN;
+    g.uiDrawn    = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -178,9 +195,11 @@ void frame_begin(void)
 {
     if (!g.dev) return;
     g.frame_open = 1;
-    g.marker_ok  = 0;
-    g.trusted    = 1;
     g.applied    = PH_UNKNOWN;
+    /* `marker_ok` is not touched here: a whole-target Clear may already have
+     * seeded the channel (its alpha byte), and the takeover that starts at the
+     * first draw must not make the caller seed a second time. */
+    g.trusted    = 1;
     g.dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, TRUE);
     g.dev->SetRenderState(D3DRS_SRCBLENDALPHA, D3DBLEND_ZERO);
     g.dev->SetRenderState(D3DRS_BLENDOPALPHA, D3DBLENDOP_ADD);
@@ -226,6 +245,25 @@ void restore_guest(void)
 /* ------------------------------------------------------------------ */
 /* marker quad                                                        */
 /* ------------------------------------------------------------------ */
+
+/* 1 when the region the guest's next colour Clear will paint covers the whole
+ * back buffer, i.e. when the alpha that clear leaves behind is a valid seed.
+ *
+ * DXVK computes the clear rectangle from the current viewport and then
+ * intersects it with the scissor rect (third_party/dxvk/3.1.1/src/d3d9/
+ * d3d9_device.cpp, Clear): a viewport that starts at 0,0 and is at least as
+ * large as the target, and a scissor that does not cut into it when scissor
+ * testing is enabled.  Anything else may leave rows or columns holding the
+ * previous frame's alpha, which the clear did not overwrite. */
+int clear_covers_target(void)
+{
+    if (g.w <= 0 || g.h <= 0) return 0;
+    if (g.vp.X != 0 || g.vp.Y != 0) return 0;
+    if ((int)g.vp.Width < g.w || (int)g.vp.Height < g.h) return 0;
+    if (!g.scEnabled) return 1;
+    return g.sc.left <= 0 && g.sc.top <= 0 &&
+           g.sc.right >= g.w && g.sc.bottom >= g.h;
+}
 
 /* The states this quad touches, saved and restored by hand.  A D3D9 state
  * block would be the shorter route, but Capture/Apply must not be called
@@ -415,15 +453,13 @@ void surface_write(CPU *c, unsigned argn)
 
 void before_draw(void)
 {
-    /* A frame that ever rendered into a texture has no meaningful mask: the
-     * guest's own texture content is not ours to touch with the marker or the
-     * blend takeover, so the frame keeps the plain path and the present step
-     * cancels whatever mask the previous frame left behind.  `rtTexture` is
-     * the same statement for a texture still bound from the previous frame:
-     * a seed drawn now would land in the guest's texture, not the back
-     * buffer. */
-    if (!g.dev || g.rtSeen || g.rtTexture) return;
-    /* Only a full colour Clear makes the back buffer a known surface for the
+    /* A seed drawn while render target 0 is a guest texture would land in that
+     * texture, not in the back buffer whose alpha the filter reads.  A texture
+     * that took render target 0 earlier in the frame and was switched back
+     * from leaves `rtTexture` clear again, and the mask the back buffer still
+     * holds is resumed by this function. */
+    if (!g.dev || g.rtTexture) return;
+    /* Only a colour Clear makes the back buffer a known surface for the
      * seed: without one the image may already hold a drawn scene (a Present in
      * the middle of a frame, or a frame that reused the previous content), and
      * painting alpha 1 over it would mark drawn UI pixels as layer. */
@@ -437,13 +473,42 @@ void before_draw(void)
     if (!g.marker_ok) {
         /* The backbuffer holds nothing but the clear colour until the first
          * draw of the frame, so seeding the whole target here marks exactly
-         * the pixels no non-layer element has touched yet.  A Clear later in
-         * the frame invalidates the seed and the next draw re-applies it. */
+         * the pixels no non-layer element has touched yet.  Reached when the
+         * frame's Clear could not be proven to cover the target (a sub-rect
+         * viewport, a scissor, a rect list); a Clear later in the frame
+         * invalidates the seed and the next draw re-applies it. */
         marker_quad(1.0f);
         g.marker_ok = 1;
         g.maskDirty = 1;
+        g.uiDrawn = 0;      /* the quad repainted every pixel as layer */
     }
     int ph = g.phase == PH_LAYER ? PH_LAYER : PH_UI;
+    if (ph == PH_LAYER) {
+        /* A layer phase that starts after a non-layer draw is on top of it:
+         * the guest issued it later, and depth rejection writes nothing - not
+         * even alpha.  The takeover alone would leave that layer unmarked,
+         * because a non-layer draw has already forced the channel to 0 under
+         * it, so the seed is restored for this phase.  The cinematic portrait
+         * is exactly this case: the letterbox panel is a UI draw and the
+         * portrait lands inside it (docs/research/
+         * LAYER_AA_IDENTIFIERS_2026-12-12.md).
+         *
+         * The flag is consumed here rather than counted per phase: a phase
+         * is exactly the interval a projection runs for, so a non-layer draw
+         * can only be followed by a layer draw after the projection changed,
+         * and the next non-layer draw arms it again.  One quad per run of
+         * layer draws; `uiDrawn == 0` keeps the common case free, where a
+         * layer opens the frame (in-game world and portrait) and already
+         * carries the clear's own seed. */
+        if (g.uiDrawn) {
+            marker_quad(1.0f);
+            g.uiDrawn = 0;
+        }
+    } else {
+        /* Zeroed where it draws; recorded so that a layer drawn after it can
+         * tell that the channel is no longer the clear's seed. */
+        g.uiDrawn = 1;
+    }
     if (ph != g.applied) {
         g.dev->SetRenderState(D3DRS_DESTBLENDALPHA,
                               ph == PH_LAYER ? D3DBLEND_ONE : D3DBLEND_ZERO);
@@ -512,6 +577,13 @@ void state_call(CPU *c)
         g.guest.op_a = v;
         if (g.frame_open) wr32g(slot, (uint32_t)D3DBLENDOP_ADD);
         break;
+    case D3DRS_SCISSORTESTENABLE:
+        /* Not rewritten: tracked only so a Clear can be compared against the
+         * region it really paints (clear_covers_target).  The marker quad
+         * saves and restores this state through its own calls, which never
+         * reach this hook, so the shadow always holds the guest's value. */
+        g.scEnabled = v ? 1 : 0;
+        break;
     default:
         break;
     }
@@ -547,6 +619,43 @@ int shadow_get(CPU *c)
     }
     *(DWORD *)(void *)out = v;
     return 1;
+}
+
+/* The viewport and the scissor rect decide how much of the target a Clear
+ * paints (clear_covers_target).  Both are rare calls and neither is rewritten,
+ * so tracking them costs a struct copy.  An unreadable or empty argument is
+ * stored as "covers nothing", which only ever costs the frame the free seed -
+ * the explicit quad takes over. */
+void viewport_call(CPU *c)
+{
+    uint32_t p = thin_arg(c, 1);
+    if (!p || !hle_android_guest_ok(p, sizeof(D3DVIEWPORT9))) {
+        g.vp.X = 1;                 /* never 0,0: cannot pass the coverage test */
+        g.vp.Y = 0;
+        g.vp.Width = 0;
+        g.vp.Height = 0;
+        return;
+    }
+    g.vp.X      = rd32g(p + 0x00u);
+    g.vp.Y      = rd32g(p + 0x04u);
+    g.vp.Width  = rd32g(p + 0x08u);
+    g.vp.Height = rd32g(p + 0x0cu);
+    g.vp.MinZ   = 0.0f;
+    g.vp.MaxZ   = 1.0f;
+}
+
+void scissor_call(CPU *c)
+{
+    uint32_t p = thin_arg(c, 1);
+    if (!p || !hle_android_guest_ok(p, sizeof(RECT))) {
+        g.sc.left = g.sc.top = 1;   /* empty rect: covers nothing */
+        g.sc.right = g.sc.bottom = 0;
+        return;
+    }
+    g.sc.left   = (LONG)rd32g(p + 0x00u);
+    g.sc.top    = (LONG)rd32g(p + 0x04u);
+    g.sc.right  = (LONG)rd32g(p + 0x08u);
+    g.sc.bottom = (LONG)rd32g(p + 0x0cu);
 }
 
 /* Projection phase from m[3][2] of the matrix the guest just bound. */
@@ -616,6 +725,26 @@ static void note_armed(int armed)
     if (wc3_aa_note_mask_armed) wc3_aa_note_mask_armed(armed);
 }
 
+/* Stop the mask protocol for the rest of the session.  Every caller is a state
+ * in which no mask can be proven any more (a read of the presented image, a
+ * second swap chain, a state block that rewrote the render state under the
+ * takeover, render target 1..3 bound), and a filter running over a frame whose
+ * alpha nobody maintains would smooth whatever that channel happens to hold -
+ * on an opaque image the whole screen, UI included.
+ *
+ * `restore` returns the guest's render state first.  It is off for the state
+ * block, where the applied block is the authority and writing the shadow back
+ * would overwrite exactly the state the guest just restored. */
+static void disarm_session(int restore)
+{
+    if (restore) restore_guest();
+    g.frame_open = 0;
+    g.lost = 1;
+    note_armed(0);
+    if (wc3_aa_disable) wc3_aa_disable();
+    reset_frame();
+}
+
 extern "C" void layer_aa_note_backbuffer(int alphaCarrier)
 {
     alphaCarrier = alphaCarrier ? 1 : 0;
@@ -680,6 +809,19 @@ extern "C" void layer_aa_bind_device(IDirect3DDevice9 *dev, int width,
     }
     g.w = width;
     g.h = height;
+    /* D3D9 defaults for the two regions a Clear is bounded by: the viewport
+     * covers the whole target and scissor testing is off. */
+    g.vp.X = 0;
+    g.vp.Y = 0;
+    g.vp.Width = (DWORD)(width > 0 ? width : 0);
+    g.vp.Height = (DWORD)(height > 0 ? height : 0);
+    g.vp.MinZ = 0.0f;
+    g.vp.MaxZ = 1.0f;
+    g.sc.left = 0;
+    g.sc.top = 0;
+    g.sc.right = (LONG)width;
+    g.sc.bottom = (LONG)height;
+    g.scEnabled = 0;
     g.dirty = 0;
     guest_defaults(&g.guest);
     reset_frame();
@@ -752,13 +894,10 @@ void surface_read(CPU *c, unsigned argn)
      * session instead of leaving values in a channel the guest now reads.
      *
      * `rtTexture` also implies the SetRenderTarget branch already returned the
-     * guest's render state and closed the frame, so reset_frame() drops
+     * guest's render state and closed the frame, so the disarm drops
      * bookkeeping only and leaves nothing of ours in the device. */
     if (g.rtTexture || g.w <= 0 || g.h <= 0) {
-        note_armed(0);
-        if (wc3_aa_disable) wc3_aa_disable();
-        g.lost = 1;
-        reset_frame();
+        disarm_session(1);
         return;
     }
     marker_quad(1.0f);
@@ -775,31 +914,70 @@ extern "C" int layer_aa_call(CPU *c, unsigned key)
     case 0x012c: /* SetTransform */
         projection_call(c);
         break;
-    case 0x012b: /* Clear */
+    case 0x012f: /* SetViewport */
+        viewport_call(c);
+        break;
+    case 0x014b: /* SetScissorRect */
+        scissor_call(c);
+        break;
+    case 0x012b: { /* Clear(count, rects, flags, color, z, stencil) */
         /* Only a colour clear rewrites the alpha channel.  A depth- or
          * stencil-only Clear leaves the mask intact, and re-seeding after one
          * would mark every already-drawn non-layer pixel as layer. */
-        if (thin_arg(c, 3) & D3DCLEAR_TARGET) {
-            if (thin_arg(c, 1) == 0) {
-                /* Whole target: the seed is gone, the next draw re-applies it
-                 * over a back buffer that again holds only the clear colour. */
-                g.marker_ok = 0;
-                g.cleared = 1;
-            } else {
-                /* A partial colour clear leaves part of the alpha channel
-                 * outside our control; cancel the frame rather than guess. */
-                g.cancelled = 1;
-                g.cleared = 0;
-            }
+        if (!(thin_arg(c, 3) & D3DCLEAR_TARGET)) break;
+        /* Clearing a guest texture as render target 0 does not touch the back
+         * buffer, so the mask it holds stays valid across the interval. */
+        if (g.rtTexture) break;
+        /* DXVK treats Count == 0 and a NULL rect list alike: clear the whole
+         * viewport region.  A real rect list may cover less; a partial colour
+         * clear leaves part of the alpha channel outside our control, so that
+         * frame is cancelled rather than guessed. */
+        if (thin_arg(c, 1) && thin_arg(c, 2)) {
+            g.cancelled = 1;
+            g.cleared = 0;
+            break;
         }
+        g.cleared = 1;
+        if (!clear_covers_target()) {
+            /* The clear painted only the current viewport region (DXVK clears
+             * viewport ∩ scissor), so the alpha it left outside that region is
+             * the previous frame's.  The frame keeps the explicit whole-target
+             * quad, which is what every frame did before the clear itself could
+             * seed; the quad normalises the channel the clear did not touch. */
+            g.marker_ok = 0;
+            break;
+        }
+        /* The clear replaced every pixel of the back buffer, so it already
+         * wrote "1" wherever it painted - provided the guest's clear colour
+         * carries an opaque alpha, which is the only part of the argument this
+         * rewrites.  RGB is untouched and not a single device call is issued:
+         * the seed is the guest's own clear. */
+        {
+            uint32_t slot = c->esp + 4u + 4u * 4u;   /* arg 4: Color */
+            wr32g(slot, (rd32g(slot) & 0x00FFFFFFu) | 0xFF000000u);
+        }
+        g.cancelled = 0;
+        g.maskLost = 0;
+        g.marker_ok = 1;
+        g.maskDirty = 1;
+        g.trusted = 1;
+        /* The clear repainted every pixel, so nothing but the clear colour is
+         * on the target any more: a layer phase after it needs no re-seed. */
+        g.uiDrawn = 0;
         break;
+    }
     case 0x0125: { /* SetRenderTarget(index, surface) */
-        /* Only render target 0 is the one the mask lives on.  Switching it to
-         * a texture invalidates the mask for the rest of the frame; switching
-         * back does not make the frame trustworthy again.  The back buffer
-         * itself is not such a switch: the guest may re-bind the surface it
-         * got from GetRenderTarget/GetBackBuffer. */
-        if (thin_arg(c, 1) != 0) break;
+        /* Render target 0 is the one the mask lives on.  A D3D9 blend equation
+         * is per device and the clear colour goes to every bound target, so
+         * with render target 1..3 in use the takeover would reach the guest's
+         * own textures and the seed would rewrite their alpha.  Nothing about
+         * the mask can stay exact there: stop the session (never happens in a
+         * 1.27 frame, which binds a single target, but the cost of guessing
+         * wrong is corrupted guest textures). */
+        if (thin_arg(c, 1) != 0) {
+            if (thin_unwrap(thin_arg(c, 2))) disarm_session(1);
+            break;
+        }
         void *surf = thin_unwrap(thin_arg(c, 2));
         /* A NULL render target is not a switch: DXVK rejects
          * SetRenderTarget(0, NULL) with D3DERR_INVALIDCALL and keeps the
@@ -807,45 +985,35 @@ extern "C" int layer_aa_call(CPU *c, unsigned key)
          * cannot unwrap reaches it as NULL.  Recording "the back buffer is
          * bound again" here would let the next draw seed alpha into whatever
          * is really bound - the guest's texture - which is the corruption
-         * AA-11 exists to prevent.  Leaving `rtTexture` as it is keeps the
-         * seed refused, and the mask was already zeroed when the texture took
-         * over, so the frame is presented unfiltered rather than filtered
-         * with a mask that describes nothing. */
+         * AA-11 exists to prevent. */
         if (!surf) break;
         if (surf == (void *)g.rt0) {
+            /* Back to the back buffer.  Its alpha is still this frame's mask:
+             * nothing but this module writes that channel while render target 0
+             * is a texture, and every copy into it is tracked by
+             * surface_write().  A copy did land there if `maskLost` is set, and
+             * now that the quad lands in the right image again it can be
+             * zeroed; the frame stays cancelled either way. */
             g.rtTexture = 0;
+            if (g.maskLost) {
+                marker_quad(0.0f);
+                g.maskLost = 0;
+                g.maskDirty = 0;
+                g.trusted = 0;
+            }
             break;
         }
-        /* The image that gets presented is still the back buffer, whatever
-         * render target 0 becomes; this module just stops writing a mask
-         * for the frame (rtSeen).  So the back buffer keeps the mask it
-         * has now, while the guest may keep drawing - into the texture -
-         * and Present() will *skip* the cancel quad when render target 0
-         * is still a texture at present time, because the quad must not be
-         * drawn into the guest's texture.  That combination would hand the
-         * filter a mask that no longer describes the image: a seed marking
-         * the world as layer, UI drawn over it in a later segment, and a
-         * presenter that never gets a chance to zero the alpha.
-         *
-         * Zeroing it here, while the back buffer is still bound and the
-         * quad still lands where it belongs, makes every later ordering
-         * safe: the frame is presented with an empty mask and the filter
-         * passes it through untouched.  It costs one alpha-only quad per
-         * switch to a texture, and only in frames that render to one. */
-        if (!g.rtTexture) {
-            marker_quad(0.0f);
-            g.maskDirty = 0;
-            g.maskLost = 0;
-        }
-        g.rtTexture = 1;
-        g.rtSeen = 1;
-        g.trusted = 0;
-        /* Stop writing the alpha mask into the guest's texture. */
+        /* A texture took render target 0.  Stop writing the mask - the seed and
+         * the takeover would land in the guest's texture - but keep the back
+         * buffer's mask for the switch back.  No cancel quad is needed: the
+         * image that gets presented is still the back buffer, and its alpha is
+         * untouched until something tracked writes it.  Present() only has to
+         * skip its own quad while a texture is bound here. */
         if (g.frame_open) {
             restore_guest();
             g.frame_open = 0;
-            g.marker_ok = 0;
         }
+        g.rtTexture = 1;
         break;
     }
     case 0x011e: /* UpdateSurface(src, pSrcRect, dst, pDstPoint) */
@@ -874,10 +1042,7 @@ extern "C" int layer_aa_call(CPU *c, unsigned key)
          * front image is not something a quad here can repaint before the
          * copy (it is DXVK's swap-chain image), so the mode stops instead of
          * handing the guest an alpha it would never have seen. */
-        note_armed(0);
-        if (wc3_aa_disable) wc3_aa_disable();
-        g.lost = 1;
-        reset_frame();
+        disarm_session(1);
         break;
     case 0x0123: /* ColorFill(surface, pRect, color) */
         surface_write(c, 1);
@@ -897,7 +1062,7 @@ extern "C" int layer_aa_call(CPU *c, unsigned key)
     case 0x0154: /* DrawIndexedPrimitiveUP */
         before_draw();
         break;
-    case 0x0205: { /* IDirect3DStateBlock9::Apply */
+    case 0x0205: /* IDirect3DStateBlock9::Apply */
         /* A state block rewrites device state without a single SetRenderState
          * call, so every shadow this protocol rewrites from would be stale
          * from here on, and the alpha writes that carry the mask would follow
@@ -905,14 +1070,10 @@ extern "C" int layer_aa_call(CPU *c, unsigned key)
          * either: the block may have been captured while the takeover was
          * active, so what it restores is our values, not the guest's.  The
          * protocol and the filter therefore stop for this session, and the
-         * guest's own Apply reaches a device nobody is rewriting. */
-        g.frame_open = 0;   /* no restore: Apply itself is the authority now */
-        g.lost = 1;
-        note_armed(0);
-        if (wc3_aa_disable) wc3_aa_disable();
-        reset_frame();
+         * guest's own Apply reaches a device nobody is rewriting.  No state
+         * restore: the applied block is the authority from here on. */
+        disarm_session(0);
         break;
-    }
     case 0x010d: /* CreateAdditionalSwapChain */
         /* The mask lives in the back buffer of the *implicit* swap chain, and
          * the present pass filters that chain's image.  An additional chain
@@ -923,10 +1084,7 @@ extern "C" int layer_aa_call(CPU *c, unsigned key)
          * over an image without a mask is exactly the halo this design
          * forbids.  The guest still gets its chain - the call is dispatched
          * normally - but the mode stops for the session. */
-        note_armed(0);
-        if (wc3_aa_disable) wc3_aa_disable();
-        g.lost = 1;
-        reset_frame();
+        disarm_session(1);
         break;
     case 0x0111: /* Present */
     case 0x0303: /* IDirect3DSwapChain9::Present */
@@ -946,10 +1104,12 @@ extern "C" int layer_aa_call(CPU *c, unsigned key)
          * alpha-only quad that zeroes the mask, so the filter touches nothing.
          * When render target 0 is still a guest texture at present time, the
          * quad is skipped - it would land in the guest's texture - and the
-         * mask is empty because binding that texture already zeroed it while
-         * the back buffer was still bound.  The one thing that can put alpha
-         * back after that is a copy straight into the back buffer, and that
-         * case cannot be undone here: the filter is switched off instead. */
+         * back buffer keeps whatever mask it had when the texture took over.
+         * It is a valid mask for the image that gets presented, because the
+         * whole interval in between is tracked: no draw seeds then, and every
+         * copy into the back buffer cancels the frame.  The one thing that can
+         * put alpha there after that cannot be undone here - the quad cannot
+         * follow into the texture - and the filter is switched off instead. */
         if (!g.rtTexture &&
             !(g.frame_open && g.maskDirty && g.trusted && !g.cancelled)) {
             marker_quad(0.0f);
@@ -963,12 +1123,8 @@ extern "C" int layer_aa_call(CPU *c, unsigned key)
              * provable, so the filter goes off rather than smooth whatever
              * those alpha values happen to be - on a blitted, opaque image that
              * is the whole screen, UI included. */
-            note_armed(0);
-            if (wc3_aa_disable) wc3_aa_disable();
-            g.lost = 1;
-            g.maskLost = 0;
+            disarm_session(1);
         }
-        g.rtSeen = 0;
         g.cancelled = 0;
         g.cleared = 0;
         g.maskDirty = 0;
@@ -976,8 +1132,8 @@ extern "C" int layer_aa_call(CPU *c, unsigned key)
         if (g.frame_open) {
             restore_guest();
             g.frame_open = 0;
-            g.marker_ok = 0;
         }
+        g.marker_ok = 0;
         break;
     default:
         break;

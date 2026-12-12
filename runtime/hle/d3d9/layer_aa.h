@@ -22,12 +22,21 @@
  * front-buffer read - either restore the X8 value first or stop the mode (see
  * surface_read() and the GetFrontBufferData case in layer_aa.cpp).  Per frame:
  *
- *   first draw                 alpha = 1 over the whole backbuffer (marker)
+ *   whole-target colour Clear alpha = 1 through the clear itself (no draw)
+ *   first draw (if the clear could not seed)  alpha = 1 over the backbuffer
  *   layer draw (m32 < 0)       alpha preserved
  *   non-layer draw             alpha forced to 0 where the draw rasterises
+ *   layer draw after a non-layer draw  alpha = 1 over the backbuffer once,
+ *                              before that draw
  *
  * The alpha channel therefore ends the frame as "1 = only 3D layers touched
- * this pixel, 0 = a non-layer element touched it".  The present filter keeps
+ * this pixel, 0 = a non-layer element touched it" - or, for a layer drawn
+ * after a non-layer element, as "1 = 3D layers are on top here".  The last
+ * clause exists because the guest composites the cinematic portrait into the
+ * letterbox panel: the panel is a UI draw and the portrait lands inside it, so
+ * the preserved-alpha rule alone would leave the portrait unmarked (measured
+ * 1905/1905 cinematic frames, docs/research/
+ * LAYER_AA_IDENTIFIERS_2026-12-12.md).  The present filter keeps
  * its existing algorithm and only adds a mask test: it filters a pixel when
  * its 3x3 kernel is entirely 1, and returns the unfiltered centre otherwise.
  * That is why a halo can never reach a non-layer element: FXAA leaves a pixel
@@ -57,17 +66,22 @@
  *
  * Failure always degrades to less AA, never to a halo:
  *   - no usable projection matrix           -> draw treated as non-layer
- *   - guest renders into a texture this frame -> the mask is zeroed when the
- *                                              texture takes render target 0
- *                                              (while the back buffer is still
- *                                              bound), so nothing is filtered;
- *                                              no seed or takeover runs
- *                                              afterwards, and Present skips
- *                                              its quad because that would
- *                                              land in the guest's texture
+ *   - guest renders into a texture this frame -> the protocol is suspended for
+ *                                              that interval: no seed, no
+ *                                              takeover and no quad goes into
+ *                                              the guest's texture, while the
+ *                                              back buffer keeps the mask it
+ *                                              already has.  Rendering back
+ *                                              into the back buffer resumes the
+ *                                              protocol if that mask is intact
+ *                                              (see the SetRenderTarget case)
  *   - a surface write targets the back buffer -> whole-frame mask cleared
  *     (or, when render target 0 is a texture at that moment, the alpha cannot
  *     be zeroed before the swap and AA is switched off for the session)
+ *   - render target 1..3 is bound (MRT)     -> AA switched off for the session:
+ *     a D3D9 blend equation is per device, so the alpha takeover would also
+ *     reach the guest's textures, and the Clear that seeds RT 0 writes the same
+ *     colour into all of them
  *   - SetRenderTarget(0, NULL) is not a switch -> DXVK keeps the target that
  *     is bound, so the seed stays refused instead of being drawn into the
  *     guest's texture
@@ -87,7 +101,9 @@
  *   - no full colour Clear since the last present, so the frame was never
  *     opened and never seeded          -> whole-frame mask cleared at present
  *     (the previous frame's mask is not reused on new pixels)
- *   - Clear after the marker                -> marker re-applied at next draw
+ *   - Clear after the marker                -> marker re-applied at next draw,
+ *     or seeded through the clear itself when the clear covers the whole
+ *     target (see below)
  *   - guest leaves an exotic rasteriser or texture-stage state -> the marker
  *     and cancel quads save it and force FILLMODE to SOLID and RESULTARG to
  *     CURRENT before drawing, so a point/wireframe fill mode or a guest that
@@ -100,6 +116,18 @@
  *     (marker_quad needs the extent) and refuses to seed, so the frame keeps
  *     the alpha the guest's Clear left and nothing is filtered
  *   - mode off / device lost                -> filter untouched, exact path
+ *
+ * Why the Clear seeds instead of a quad: a colour Clear already writes every
+ * pixel of the region it covers, so the alpha channel is already "every pixel
+ * is a layer" when the guest clears with an opaque alpha - and the one thing
+ * this module has to change is the alpha byte of the argument.  The seed quad
+ * stays for the case where the clear cannot be proven to cover the whole
+ * target.  DXVK's Clear covers the *current viewport* intersected with the
+ * scissor (third_party/dxvk/3.1.1/src/d3d9/d3d9_device.cpp), not the whole
+ * surface, so the viewport and the scissor rect are tracked here (two rare
+ * device calls) and the rewrite only happens when that region covers the back
+ * buffer.  An unprovable clear falls back to the explicit full-target quad,
+ * which is what the protocol did for every frame before.
  *
  * The filter modes are WC3_AA_MODE=layer-fxaa and WC3_AA_MODE=layer-smaa.
  * WC3_AA_MODE=off keeps the bit-identical no-AA path: this module does not
@@ -184,7 +212,9 @@ int layer_aa_call(CPU *c, unsigned key);
  * lives in, which under the guest's own X8R8G8B8 format would have read 1 in
  * every pixel.  CreateAdditionalSwapChain is here because a second chain has
  * back buffers and images of its own, so the mask protocol stops before it has
- * to reason about which image the guest presents. */
+ * to reason about which image the guest presents.  SetViewport/SetScissorRect
+ * are tracked so a Clear can be told apart from the region it does not cover
+ * (DXVK clears viewport ∩ scissor, not the whole target). */
 static inline int layer_aa_interesting(unsigned key)
 {
     switch (key) {
@@ -194,8 +224,10 @@ static inline int layer_aa_interesting(unsigned key)
     case 0x012b: /* Clear */
     case 0x0125: /* SetRenderTarget */
     case 0x012c: /* SetTransform */
+    case 0x012f: /* SetViewport */
     case 0x0139: /* SetRenderState */
     case 0x013a: /* GetRenderState */
+    case 0x014b: /* SetScissorRect */
     case 0x0205: /* IDirect3DStateBlock9::Apply */
     case 0x011e: /* UpdateSurface */
     case 0x0120: /* GetRenderTargetData */

@@ -43,10 +43,14 @@ CONTRACT = {
     0x0122: ("IDirect3DDevice9::StretchRect", 3),     # surface_write(c, 3)
     0x0123: ("IDirect3DDevice9::ColorFill", 1),       # surface_write(c, 1)
     0x0125: ("IDirect3DDevice9::SetRenderTarget", 2),
-    0x012b: ("IDirect3DDevice9::Clear", 3),           # Count, Flags
+    0x012b: ("IDirect3DDevice9::Clear", 4),           # Count, pRects, Flags,
+                                                      # and the colour slot the
+                                                      # seed rewrites
     0x012c: ("IDirect3DDevice9::SetTransform", 2),
+    0x012f: ("IDirect3DDevice9::SetViewport", 1),     # clear coverage
     0x0139: ("IDirect3DDevice9::SetRenderState", 2),
     0x013a: ("IDirect3DDevice9::GetRenderState", 2),
+    0x014b: ("IDirect3DDevice9::SetScissorRect", 1),  # clear coverage
     0x0151: ("IDirect3DDevice9::DrawPrimitive", 0),
     0x0152: ("IDirect3DDevice9::DrawIndexedPrimitive", 0),
     0x0153: ("IDirect3DDevice9::DrawPrimitiveUP", 0),

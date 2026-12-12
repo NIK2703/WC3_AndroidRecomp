@@ -1556,7 +1556,7 @@ def test_aa_present_compile() -> int:
 def test_aa_protocol() -> int:
     """Execute the layer mask protocol on a fake D3D9 device (T0).
 
-    The 14 scenarios pin the mask state machine in the product build
+    The 18 scenarios pin the mask state machine in the product build
     (WC3_DEBUG=0).  One process per scenario: the mode and the `lost` latch
     are per loaded module.
     """
@@ -1583,7 +1583,8 @@ def test_aa_protocol() -> int:
             str(ROOT / "tests" / "layer_aa_protocol_test.cpp"),
             str(ROOT / "runtime" / "hle" / "d3d9" / "layer_aa.cpp")]
     # One process per scenario: the mode and the `lost` latch are per module.
-    scenarios = ("layer", "reseed", "carrier", "drop", "surface",
+    scenarios = ("layer", "reseed", "seed", "afterui", "mrt", "rt-resume",
+                 "carrier", "drop", "surface",
                  "surface-first", "nosize", "phase", "off", "apply",
                  "swapchain", "front", "unfixable", "masklost")
     exe = BUILD / ("layer_aa_protocol" + (".exe" if os.name == "nt" else ""))

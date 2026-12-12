@@ -941,10 +941,13 @@ void fill_ubo()
     float data[kFloatsPerSlot * kUboSlots] = {};
     const float invW = 1.0f / (float)g_width;
     const float invH = 1.0f / (float)g_height;
-    /* The mask test is enabled only when the bridge says it is writing one:
-     * a mode alone is a request, and filtering a frame whose alpha is still
-     * the guest's Clear colour would touch the whole screen. */
-    const bool layer = g_maskArmed.load(std::memory_order_relaxed);
+    /* The two post-process modes are both layer-restricted, so the shaders
+     * always test the mask.  Whether a mask is actually being written is a per
+     * frame question and is answered where the pass is recorded
+     * (aa_frame_allowed), not here: this buffer is only rewritten when the
+     * pass is rebuilt, and a flag latched at build time would keep a stale
+     * answer for the whole life of a swap chain. */
+    const bool layer = (g_modeRequested != AA_OFF);
 
     /* FXAA: { invRes, layerMask } */
     data[UBO_FXAA * kFloatsPerSlot + 0] = invW;
@@ -1982,6 +1985,29 @@ bool aa_ensure_prepared(uint32_t width, uint32_t height, VkFormat format)
     return true;
 }
 
+/* 1 when this frame may be filtered at all.
+ *
+ * The two modes are mask-based: the shaders run their 3x3 kernel only where
+ * the guest back buffer's alpha says "3D layer", so the mask test is what keeps
+ * the filter off the 2D UI.  A frame whose alpha nobody wrote is not "the
+ * guest's clear colour": it is either the previous frame's mask or plain opaque
+ * alpha, and filtering it would smooth the whole screen - the halo this mode
+ * exists to prevent.  The bridge arms this while it is writing a mask (device
+ * bound, carrier present, protocol not lost) and disarms it across a Reset,
+ * where the back buffer it armed is gone.
+ *
+ * Read per frame, relaxed, like g_aaWanted: the value only changes on device
+ * create/reset, i.e. between presents, and a stale read can only cost one
+ * unfiltered frame - never a frame filtered without a mask, because the flag
+ * moves to "armed" before the first masked frame is recorded and to
+ * "disarmed" only after the frame that wrote it was presented. */
+static bool aa_frame_allowed(void)
+{
+    if (g_aaFailed) return false;
+    if (!g_aaWanted.load(std::memory_order_relaxed)) return false;
+    return g_maskArmed.load(std::memory_order_relaxed);
+}
+
 extern "C" VkImage wc3_aa_apply_present(VkCommandBuffer cmd, VkImage srcImage,
                                        VkImageLayout srcLayout, uint32_t width,
                                        uint32_t height, VkFormat format,
@@ -1989,7 +2015,7 @@ extern "C" VkImage wc3_aa_apply_present(VkCommandBuffer cmd, VkImage srcImage,
                                        VkImageLayout *srcEndLayout)
 {
     if (srcEndLayout) *srcEndLayout = srcLayout;
-    if (!g_aaWanted.load(std::memory_order_relaxed) || g_aaFailed || !cmd ||
+    if (!aa_frame_allowed() || !cmd ||
         !srcImage || !width || !height || format == VK_FORMAT_UNDEFINED ||
         srcLayout == VK_IMAGE_LAYOUT_UNDEFINED)
         return VK_NULL_HANDLE;
@@ -2022,7 +2048,7 @@ extern "C" int wc3_aa_apply_present_scaled(
     /* Every check below is a precondition the caller cannot see.  Refuse
      * before recording anything: the caller then runs the two-step path on the
      * same command buffer and the frame is still exact. */
-    if (!g_aaWanted.load(std::memory_order_relaxed) || g_aaFailed || !cmd ||
+    if (!aa_frame_allowed() || !cmd ||
         !srcImage || !dstImage || !srcW || !srcH || !dstW || !dstH ||
         srcFormat == VK_FORMAT_UNDEFINED ||
         srcLayout == VK_IMAGE_LAYOUT_UNDEFINED ||

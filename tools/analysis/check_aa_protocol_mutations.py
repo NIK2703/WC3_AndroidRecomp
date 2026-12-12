@@ -16,9 +16,14 @@ A mutation that no scenario catches is a hole in the gate, not a pass.  The
 unmutated baseline is built and run first: a suite whose baseline is red would
 report every mutation as "caught" and prove nothing.
 
-This is deliberately not part of `tools/run_tests.py`: 34 extra compiles would
-slow every full run.  It is the evidence behind the "34/34" claim in the plan;
-run it after any change to `layer_aa.cpp` or to the protocol test.
+The mutations below cover the three seed sources (a whole-target Clear's own
+alpha, the explicit quad, the copy repair), the two suspension paths (render
+target 0 becomes a texture, render target 1..3 appears), the viewport/scissor
+coverage test, and the single place that latches the session off.
+
+This is deliberately not part of `tools/run_tests.py`: one compile per mutation
+would slow every full run.  Run it after any change to `layer_aa.cpp` or to the
+protocol test.
 
 Exit codes: 0 every mutation was caught, 1 at least one mutation survived the
 whole suite (a real hole in the gate), 2 the tool itself is stale - an anchor
@@ -56,9 +61,9 @@ INCLUDES = [
 ]
 
 SCENARIOS = (
-    "layer", "reseed", "carrier", "drop", "surface", "surface-first",
-    "nosize", "phase", "off", "apply", "swapchain", "front", "unfixable",
-    "masklost",
+    "layer", "reseed", "seed", "afterui", "mrt", "rt-resume", "carrier",
+    "drop", "surface", "surface-first", "nosize", "phase", "off", "apply",
+    "swapchain", "front", "unfixable", "masklost",
 )
 
 # name -> [(exact source text, replacement)]; each edit must apply exactly once.
@@ -66,43 +71,137 @@ MUTATIONS: dict[str, list[tuple[str, str]]] = {
     "phase-always-layer": [
         ("g.phase = (m32 < -1e-6f) ? PH_LAYER : PH_UI;",
          "g.phase = PH_LAYER; (void)m32;")],
-    "null-rt-is-switch": [
-        ("        if (!surf) break;\n",
-         "        if (!surf) { g.rtTexture = 0; break; }\n")],
-    "no-zero-quad": [
-        ("        if (!g.rtTexture) {\n            marker_quad(0.0f);\n",
-         "        if (!g.rtTexture) {\n")],
-    "no-restore-on-switch": [
-        ("        if (g.frame_open) {\n            restore_guest();\n"
-         "            g.frame_open = 0;\n            g.marker_ok = 0;\n"
-         "        }\n        break;\n    }\n    case 0x011e:",
-         "        if (g.frame_open) {\n"
-         "            g.frame_open = 0;\n            g.marker_ok = 0;\n"
-         "        }\n        break;\n    }\n    case 0x011e:")],
-    "front-keeps-alive": [
-        ("        if (wc3_aa_disable) wc3_aa_disable();\n        g.lost = 1;\n"
-         "        reset_frame();\n        break;\n    case 0x0123:",
-         "        if (wc3_aa_disable) wc3_aa_disable();\n"
-         "        reset_frame();\n        break;\n    case 0x0123:")],
+    # --- the explicit seed ----------------------------------------------
+    "no-rt-guard": [
+        ("    if (!g.dev || g.rtTexture) return;",
+         "    if (!g.dev) return;")],
+    "no-cleared-guard": [
+        ("    if (!g.cleared) return;\n", "\n")],
     "seed-alpha-255": [
         ("alpha >= 0.5f ? 0xFF000000u : 0x00000000u",
          "alpha >= 0.5f ? 0xFFFFFFFFu : 0x00000000u")],
-    "off-mode-runs": [
-        ("    if (!layer_aa_enabled() || !g.dev) return 0;",
-         "    if (!g.dev) return 0;")],
     "no-x8-paint": [
         ("    marker_quad(1.0f);\n    g.cancelled = 1;\n    g.maskDirty = 0;\n"
          "    g.trusted = 0;",
          "    g.cancelled = 1;\n    g.maskDirty = 0;\n    g.trusted = 0;")],
-    # Only the `surface-first` scenario reads the back buffer before the seed;
-    # the others always seed first, so they cannot see this edit.
+    # Only `surface-first` reads the back buffer before the seed; the others
+    # always seed first, so they cannot see this edit.
     "paint-only-when-open": [
         ("    marker_quad(1.0f);\n    g.cancelled = 1;\n    g.maskDirty = 0;\n",
          "    if (g.cleared) marker_quad(1.0f);\n    g.cancelled = 1;\n"
          "    g.maskDirty = 0;\n")],
-    "no-rt-guard": [
-        ("    if (!g.dev || g.rtSeen || g.rtTexture) return;",
-         "    if (!g.dev) return;")],
+    # --- the Clear seed --------------------------------------------------
+    "clear-ignores-flags": [
+        ("        if (!(thin_arg(c, 3) & D3DCLEAR_TARGET)) break;",
+         "        if (0) break;")],
+    "clear-seeds-texture": [
+        ("        if (g.rtTexture) break;\n", "        if (0) break;\n")],
+    "rects-trusted": [
+        ("        if (thin_arg(c, 1) && thin_arg(c, 2)) {",
+         "        if (0) {")],
+    "clear-ignores-coverage": [
+        ("        if (!clear_covers_target()) {", "        if (0) {")],
+    "clear-wrong-slot": [
+        ("c->esp + 4u + 4u * 4u", "c->esp + 4u + 3u * 4u")],
+    "clear-loses-rgb": [
+        ("(rd32g(slot) & 0x00FFFFFFu) | 0xFF000000u", "0xFF000000u")],
+    "clear-keeps-guest-alpha": [
+        ("(rd32g(slot) & 0x00FFFFFFu) | 0xFF000000u",
+         "(rd32g(slot) & 0x00FFFFFFu)")],
+    # Two edits have no test and cannot have one, because they are equivalent
+    # mutants rather than holes:
+    #
+    #   * dropping `g.trusted = 1` in the Clear branch: `Present` reads `trusted`
+    #     only under `frame_open`, and `frame_begin()` - the only writer of
+    #     `frame_open` - sets `trusted = 1` again, so the Clear's value is always
+    #     overwritten before it is read;
+    #   * dropping `g.marker_ok = 0` in Present: `marker_ok` is read only under
+    #     `g.cleared`, and the only writer of `cleared = 1` (the Clear branch)
+    #     also writes `marker_ok` in all three of its exits.
+    #
+    # Both stay in the code as the named AA-11 flags, and neither is listed
+    # below rather than being reported as "not caught" forever.
+    # --- the layer re-seed (a layer drawn after a non-layer draw) --------
+    "layer-reseed-ignores-ui": [
+        ("        if (g.uiDrawn) {", "        if (1) {")],
+    "layer-reseed-every-draw": [
+        ("            marker_quad(1.0f);\n            g.uiDrawn = 0;\n",
+         "            marker_quad(1.0f);\n")],
+    "layer-never-reseeds": [
+        ("        if (g.uiDrawn) {", "        if (0) {")],
+    "ui-not-recorded": [
+        ("        g.uiDrawn = 1;\n", "")],
+    "fallback-seed-keeps-ui-record": [
+        ("        g.maskDirty = 1;\n        g.uiDrawn = 0;      /* the quad "
+         "repainted every pixel as layer */\n", "        g.maskDirty = 1;\n")],
+    "clear-keeps-ui-record": [
+        ("        g.uiDrawn = 0;\n        break;\n", "        break;\n")],
+    "no-reseed": [
+        ("            g.marker_ok = 0;\n            break;",
+         "            break;")],
+    "partial-clear-trusted": [
+        ("            g.cancelled = 1;\n            g.cleared = 0;",
+         "            g.cleared = 0;")],
+    # --- the coverage test -----------------------------------------------
+    "scissor-ignored": [
+        ("    if (!g.scEnabled) return 1;", "    if (1) return 1;")],
+    "viewport-origin-ignored": [
+        ("    if (g.vp.X != 0 || g.vp.Y != 0) return 0;", "    (void)0;")],
+    "viewport-wrong-slot": [
+        ("void viewport_call(CPU *c)\n{\n    uint32_t p = thin_arg(c, 1);",
+         "void viewport_call(CPU *c)\n{\n    uint32_t p = thin_arg(c, 2);")],
+    "scissor-wrong-slot": [
+        ("void scissor_call(CPU *c)\n{\n    uint32_t p = thin_arg(c, 1);",
+         "void scissor_call(CPU *c)\n{\n    uint32_t p = thin_arg(c, 2);")],
+    # --- render target 0 becomes a texture -------------------------------
+    "null-rt-is-switch": [
+        ("        if (!surf) break;\n",
+         "        if (!surf) { g.rtTexture = 0; break; }\n")],
+    "no-restore-on-switch": [
+        ("        if (g.frame_open) {\n            restore_guest();\n"
+         "            g.frame_open = 0;\n        }\n        g.rtTexture = 1;",
+         "        if (g.frame_open) {\n"
+         "            g.frame_open = 0;\n        }\n        g.rtTexture = 1;")],
+    "quad-into-texture": [
+        ("        g.rtTexture = 1;\n        break;\n    }\n    case 0x011e:",
+         "        g.rtTexture = 1;\n        marker_quad(0.0f);\n"
+         "        break;\n    }\n    case 0x011e:")],
+    "no-repair-on-return": [
+        ("            if (g.maskLost) {\n                marker_quad(0.0f);\n",
+         "            if (g.maskLost) {\n")],
+    "return-not-recorded": [
+        ("            g.rtTexture = 0;\n", "\n")],
+    # --- render target 1..3 ---------------------------------------------
+    "mrt-ignored": [
+        ("        if (thin_arg(c, 1) != 0) {\n"
+         "            if (thin_unwrap(thin_arg(c, 2))) disarm_session(1);\n"
+         "            break;\n        }",
+         "        if (0) {\n"
+         "            if (thin_unwrap(thin_arg(c, 2))) disarm_session(1);\n"
+         "            break;\n        }")],
+    # --- Present ---------------------------------------------------------
+    "trust-cancelled": [
+        ("!(g.frame_open && g.maskDirty && g.trusted && !g.cancelled)",
+         "!(g.frame_open && g.maskDirty)")],
+    "present-reads-stolen-mask": [
+        ("        } else if (g.rtTexture && g.maskLost) {",
+         "        } else if (0) {")],
+    # --- the single latch ------------------------------------------------
+    "disarm-keeps-armed": [
+        ("    g.lost = 1;\n    note_armed(0);", "    g.lost = 1;")],
+    "disarm-always-restores": [
+        ("    if (restore) restore_guest();", "    restore_guest();")],
+    "swapchain-alive": [
+        ("        disarm_session(1);\n        break;\n    case 0x0111:",
+         "        reset_frame();\n        break;\n    case 0x0111:")],
+    "front-keeps-alive": [
+        ("        disarm_session(1);\n        break;\n    case 0x0123:",
+         "        reset_frame();\n        break;\n    case 0x0123:")],
+    "grtd-cannot-paint-but-lives": [
+        ("    if (g.rtTexture || g.w <= 0 || g.h <= 0) {\n"
+         "        disarm_session(1);",
+         "    if (g.rtTexture || g.w <= 0 || g.h <= 0) {")],
+    # --- the state takeover ----------------------------------------------
     "no-destalpha-remap": [
         ("    if (f == D3DBLEND_DESTALPHA)   return D3DBLEND_ONE;\n"
          "    if (f == D3DBLEND_INVDESTALPHA) return D3DBLEND_ZERO;",
@@ -112,44 +211,36 @@ MUTATIONS: dict[str, list[tuple[str, str]]] = {
          "            wr32g(slot, (uint32_t)D3DBLENDOP_ADD);",
          "        if (g.frame_open && !g.guest.blend)\n"
          "            wr32g(slot, (uint32_t)v);")],
-    "trust-cancelled": [
-        ("!(g.frame_open && g.maskDirty && g.trusted && !g.cancelled)",
-         "!(g.frame_open && g.maskDirty)")],
-    "swapchain-alive": [
-        ("        g.lost = 1;\n        reset_frame();\n        break;\n"
-         "    case 0x0111:",
-         "        reset_frame();\n        break;\n    case 0x0111:")],
     "no-alpha-restore": [
         ("    g.dev->SetRenderState(D3DRS_SRCBLENDALPHA, g.guest.src_a);",
          "    /* mutation: no alpha factor restore */")],
-    "depth-clear-reseeds": [
-        ("        if (thin_arg(c, 3) & D3DCLEAR_TARGET) {", "        if (1) {")],
-    "partial-clear-trusted": [
-        ("                g.cancelled = 1;\n                g.cleared = 0;",
-         "                g.cleared = 0;")],
     "carrier-keeps-filter": [
         ("        note_armed(0);\n        if (wc3_aa_disable_idle) "
          "wc3_aa_disable_idle();\n    } else if (wanted && g.lost) {",
          "    } else if (wanted && g.lost) {")],
     "drop-no-restore": [
         ("    restore_guest();\n    g.dev = NULL;", "    g.dev = NULL;")],
+    "off-mode-runs": [
+        ("    if (!layer_aa_enabled() || !g.dev) return 0;",
+         "    if (!g.dev) return 0;")],
+    # --- routing ----------------------------------------------------------
     "colorfill-dst-arg": [
         ("    case 0x0123: /* ColorFill(surface, pRect, color) */\n"
          "        surface_write(c, 1);",
          "    case 0x0123: /* ColorFill(surface, pRect, color) */\n"
          "        surface_write(c, 3);")],
-    "no-reseed": [
-        ("                g.marker_ok = 0;\n                g.cleared = 1;",
-         "                g.cleared = 1;")],
     "grtd-writes-instead": [
         ("        surface_read(c, 1);\n        break;\n    case 0x0121:",
          "        surface_write(c, 2);\n        break;\n    case 0x0121:")],
-    "rt-index-ignored": [
-        ("        if (thin_arg(c, 1) != 0) break;\n", "")],
     "arm-without-size": [
         ("note_armed(g.dev && layer_aa_enabled() && g.w > 0 && g.h > 0 && "
          "g.rt0);",
          "note_armed(g.dev && layer_aa_enabled() && g.rt0);")],
+    "arm-without-rt0": [
+        ("note_armed(g.dev && layer_aa_enabled() && g.w > 0 && g.h > 0 && "
+         "g.rt0);",
+         "note_armed(g.dev && layer_aa_enabled() && g.w > 0 && g.h > 0);")],
+    # --- the projection phase ---------------------------------------------
     "any-transform": [
         ("    if (thin_arg(c, 1) != (unsigned)D3DTS_PROJECTION) return;\n", "")],
     "unreadable-is-layer": [
@@ -159,10 +250,6 @@ MUTATIONS: dict[str, list[tuple[str, str]]] = {
         ("    default:\n        return 0;                            "
          "/* not ours: the device answers */",
          "    default:\n        v = 0;\n        break;")],
-    "arm-without-rt0": [
-        ("note_armed(g.dev && layer_aa_enabled() && g.w > 0 && g.h > 0 && "
-         "g.rt0);",
-         "note_armed(g.dev && layer_aa_enabled() && g.w > 0 && g.h > 0);")],
 }
 
 
