@@ -384,12 +384,10 @@ void wc3_legacy_guest_free(uint32_t addr)
 
 uint32_t wc3_legacy_guest_size(uint32_t addr)
 {
-    /* GBlk { uint32_t size; uint32_t next; } lives immediately before the
-     * payload.  Validate both the header range and the recorded size before
-     * trusting either. */
-    if (!addr || addr < 8u || !hle_android_guest_ok(addr - 8u, 8u)) return 0;
-    uint32_t size = rd32g(addr - 8u);
-    return (size && size <= GUEST_HLE_HEAP_SIZE - 8u) ? size : 0;
+    /* The block header and its free flag are private to the allocator behind
+     * hle_guest_size(); the bridge only needs the Win32-visible payload size
+     * of a live block.  A freed or foreign pointer yields 0. */
+    return hle_guest_size(addr);
 }
 
 void wc3_legacy_guest_copy(uint32_t dst, uint32_t src, uint32_t size)
@@ -431,6 +429,11 @@ void wc3_legacy_post_message(uint32_t hwnd, uint32_t msg, uint32_t wp,
 void wc3_legacy_set_message_wait_tick(void (*fn)(CPU *c))
 {
     hle_android_set_message_wait_tick(fn);
+}
+
+void wc3_legacy_set_message_wait_slice(uint32_t (*fn)(CPU *c))
+{
+    hle_android_set_message_wait_slice(fn);
 }
 
 int wc3_legacy_resolve_path(const char *guest, char *out, size_t cap)

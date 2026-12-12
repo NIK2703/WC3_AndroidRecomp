@@ -168,6 +168,18 @@ static Row *find_row(const char *dll, const char *name)
     return NULL;
 }
 
+/* The timer module registers its pump hooks through the bridge; this test
+ * links the module without the real bridge, so it owns the two setters. */
+void wc3_legacy_set_message_wait_tick(void (*fn)(CPU *c))
+{
+    (void)fn;
+}
+
+void wc3_legacy_set_message_wait_slice(uint32_t (*fn)(CPU *c))
+{
+    (void)fn;
+}
+
 int wc3_legacy_hle_add(const char *dll, const char *name, int argc,
                        int cdecl_abi, void (*impl)(CPU *c))
 {

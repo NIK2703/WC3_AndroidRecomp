@@ -226,6 +226,35 @@ def test_cpu_helpers() -> int:
     return run([str(exe)])
 
 
+def test_thread_affinity() -> int:
+    """T0: pure CPU affinity mask helpers (child/fast/count/has)."""
+    cc = gcc()
+    if not cc:
+        print("thread affinity: unavailable (no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    exe = BUILD / "thread_affinity_test.exe"
+    obj = BUILD / "thread_affinity_test.o"
+    include = [
+        "-I" + str(ROOT / "runtime" / "platform" / "android"),
+    ]
+    rc = run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+              *include, "-c", str(ROOT / "tests" / "thread_affinity_test.c"),
+              "-o", str(obj)])
+    if rc != 0:
+        return rc
+    rc = run([cc, str(obj), "-o", str(exe)])
+    if rc != 0:
+        return rc
+    return run([str(exe)])
+
+
+def test_affinity_report() -> int:
+    """T0: M1 aggregation parser and steal_share math (synthetic fixtures)."""
+    py = sys.executable or "python3"
+    return run([py, str(ROOT / "tools" / "affinity_report.py"), "--selftest"])
+
+
 def test_grid_pattern() -> int:
     """T0: half-resolution grid phase and darken mapping."""
     cc = gcc()
@@ -3455,6 +3484,46 @@ def test_msvcr80_heap() -> int:
     return 0
 
 
+def test_guest_heap() -> int:
+    """T0: HLE guest heap - invariants, O(1) steps, first-fit parity."""
+    cc = gcc()
+    if not cc:
+        print("guest heap: unavailable (no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    include = [
+        "-I" + str(ROOT / "runtime" / "cpu"),
+        "-I" + str(ROOT / "runtime" / "hle" / "android"),
+        "-I" + str(ROOT / "runtime" / "diag"),
+    ]
+    common = [
+        cc,
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-pthread",
+        *include,
+        str(ROOT / "runtime" / "hle" / "android" / "guest_heap.c"),
+        str(ROOT / "runtime" / "cpu" / "guest_host.c"),
+        str(ROOT / "tests" / "guest_heap_test.c"),
+    ]
+    for name, flags in (
+        ("guest_heap_test_debug.exe",
+         ["-DWC3_DEBUG=1", "-DWC3_DEBUG_MEMORY=1"]),
+        ("guest_heap_test_release.exe", ["-DWC3_DEBUG=0"]),
+    ):
+        exe = BUILD / name
+        rc = run([*common, *flags, "-o", str(exe)])
+        if rc != 0:
+            return rc
+        rc = run([str(exe)])
+        if rc != 0:
+            return rc
+    return 0
+
+
 def test_hle_bridge() -> int:
     """T0: real H6.3 bridge against a fake registry and low guest mapping."""
     cc = gcc()
@@ -3480,6 +3549,7 @@ def test_hle_bridge() -> int:
         "-Wno-unused-parameter",
         "-Wno-sign-compare",
         *include,
+        str(ROOT / "runtime" / "cpu" / "guest_host.c"),
         str(ROOT / "runtime" / "hle" / "hle_bridge.c"),
         str(ROOT / "runtime" / "hle" / "abi" / "hle_abi.c"),
         str(ROOT / "runtime" / "guest" / "guest_memory.c"),
@@ -6202,6 +6272,8 @@ TESTS = {
     "hero_target": test_hero_target,
     "cpu_helpers": test_cpu_helpers,
     "cpu_selftest": test_cpu_selftest,
+    "thread_affinity": test_thread_affinity,
+    "affinity_report": test_affinity_report,
     "grid_pattern": test_grid_pattern,
     "present_scale": test_present_scale,
     "hle_abi": test_hle_abi,
@@ -6271,6 +6343,7 @@ TESTS = {
     "user32_menu": test_user32_menu,
     "registry_hle": test_registry_hle,
     "msvcr80_heap": test_msvcr80_heap,
+    "guest_heap": test_guest_heap,
     "msvcr80_math": test_msvcr80_math,
     "msvcr80_file": test_msvcr80_file,
     "msvcr80_stdio": test_msvcr80_stdio,

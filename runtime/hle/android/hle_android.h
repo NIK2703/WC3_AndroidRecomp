@@ -127,6 +127,7 @@ int hle_android_guest_committed(uint32_t addr, uint32_t size);
 /* Guest-heap helpers shared with the boot harness. */
 uint32_t hle_guest_alloc(uint32_t size);
 void     hle_guest_free(uint32_t addr);
+uint32_t hle_guest_size(uint32_t addr);
 uint32_t hle_guest_strdup(const char *s);
 uint32_t hle_guest_strdup_w(const uint16_t *s);
 
@@ -310,6 +311,11 @@ void hle_android_post_message(uint32_t hwnd, uint32_t msg, uint32_t wp,
  * registers its mixer tick here; it runs on the waiting guest thread with no
  * HLE lock held.  Passing NULL clears it. */
 void hle_android_set_message_wait_tick(void (*fn)(CPU *c));
+
+/* Companion hook: milliseconds until the next timer the calling guest thread
+ * owns is due (0 = due now, UINT32_MAX = none).  The pump uses it as its wait
+ * slice so a 50 ms mixer timer is not re-checked every 10 ms. */
+void hle_android_set_message_wait_slice(uint32_t (*fn)(CPU *c));
 
 /* Translate a guest path into an absolute POSIX path.  The lookup applies the
  * same Z:/backslash/cwd rules as every file import and resolves the leaf case

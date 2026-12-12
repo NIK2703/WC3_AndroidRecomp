@@ -49,6 +49,7 @@
 #include "pe.h"
 #include "platform.h"
 #include "platform_android.h"
+#include "thread_affinity.h"
 #include "wc3_crash.h"
 #include "wc3_debug.h"
 #include "wc3_log_tee.h"
@@ -351,14 +352,31 @@ static void capture_process_cpu_mask(void)
         &g_process_cpu_mask_valid, 1, memory_order_release);
 }
 
-static void apply_process_cpu_mask(void)
+static unsigned long long captured_process_cpu_mask(void)
 {
     if (!atomic_load_explicit(
             &g_process_cpu_mask_valid, memory_order_acquire))
-        return;
-    unsigned long long mask = atomic_load_explicit(
+        return 0;
+    return atomic_load_explicit(
         &g_process_cpu_mask, memory_order_acquire);
-    (void)set_thread_cpu_mask(mask);
+}
+
+/* Product affinity policy: children never start on the main core.  When the
+ * policy is off (no WC3_MAIN_CPU, a one-core cpuset, or the debug `off`
+ * variant) keep the as-built behaviour and restore the process cpuset. */
+static void apply_child_cpu_mask(void)
+{
+    unsigned long long mask = wc3_affinity_child();
+    if (!mask) mask = captured_process_cpu_mask();
+    if (mask) (void)set_thread_cpu_mask(mask);
+}
+
+/* P2: background host threads (overlay cache, audio tap, audio supervisor)
+ * run on the slow class.  slow() is 0 when the policy or the class is absent,
+ * so this is a no-op in the two-core case and in the `off`/`child` variants. */
+static void apply_slow_cpu_mask(void)
+{
+    (void)wc3_affinity_apply_current(wc3_affinity_slow());
 }
 
 typedef struct Wc3ThreadStart {
@@ -372,7 +390,7 @@ static void *wc3_thread_start(void *opaque)
     void *(*entry)(void *) = start->entry;
     void *arg = start->arg;
     free(start);
-    apply_process_cpu_mask();
+    apply_child_cpu_mask();
     return entry(arg);
 }
 
@@ -403,15 +421,28 @@ int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
 }
 
 /* The product core table passes the best selected core in WC3_MAIN_CPU.
+ * Parse it once for both the pin and the affinity policy.  -1 means absent
+ * or malformed; the pin logs the malformed case, init just disables. */
+static int read_main_cpu_env(void)
+{
+    const char *value = getenv("WC3_MAIN_CPU");
+    if (!value || !value[0]) return -1;
+
+    char *end = NULL;
+    long cpu = strtol(value, &end, 10);
+    if (!end || *end != '\0' || cpu < 0 || cpu >= 64) return -1;
+    return (int)cpu;
+}
+
+/* The product core table passes the best selected core in WC3_MAIN_CPU.
  * Pin the guest main thread before it starts booting the game. */
 static void pin_game_main_thread(void)
 {
     const char *value = getenv("WC3_MAIN_CPU");
     if (!value || !value[0]) return;
 
-    char *end = NULL;
-    long cpu = strtol(value, &end, 10);
-    if (!end || *end != '\0' || cpu < 0 || cpu >= 64) {
+    int cpu = read_main_cpu_env();
+    if (cpu < 0) {
         CPU_LOGE("WC3_MAIN_CPU='%s' ignored", value);
         return;
     }
@@ -429,18 +460,18 @@ static void pin_game_main_thread(void)
             &g_process_cpu_mask, memory_order_acquire);
     }
     if (allowed && !(allowed & set)) {
-        CPU_LOGE("WC3_MAIN_CPU=%ld is outside the process cpuset", cpu);
+        CPU_LOGE("WC3_MAIN_CPU=%d is outside the process cpuset", cpu);
         return;
     }
 #if defined(__NR_sched_setaffinity)
     if (!set_thread_cpu_mask(set))
-        CPU_LOGE("game main thread affinity cpu %ld failed: %s", cpu,
+        CPU_LOGE("game main thread affinity cpu %d failed: %s", cpu,
                  strerror(errno));
     else
-        CPU_LOG("game main thread pinned to cpu %ld", cpu);
+        CPU_LOG("game main thread pinned to cpu %d", cpu);
 #else
     (void)set;
-    CPU_LOGE("game main thread affinity unavailable; cpu %ld ignored", cpu);
+    CPU_LOGE("game main thread affinity unavailable; cpu %d ignored", cpu);
 #endif
 }
 
@@ -994,6 +1025,7 @@ static void *cache_worker_main(void *arg)
 {
     (void)arg;
     WC3_TRACE_THREAD_NAME("wc3-cache");
+    apply_slow_cpu_mask();
 
     for (;;) {
         pthread_mutex_lock(&g_cache_lock);
@@ -2924,6 +2956,10 @@ static void *boot_thread(void *arg)
     /* This is the guest main thread: wc3_app_boot_start() runs the game here.
      * Keep it on the most performant selected core for the whole session. */
     pin_game_main_thread();
+    /* Register this tid before the supervisor's first scan: the scan must
+     * never move the main thread off its core, even for an instant. */
+    wc3_affinity_set_main_tid((int)syscall(__NR_gettid));
+    wc3_affinity_start_supervisor();
     ANativeWindow *window = NULL;
     uint32_t width = 0;
     uint32_t height = 0;
@@ -3745,8 +3781,13 @@ static int load_image(const char *dir, const char *name, uint32_t base)
 JNIEXPORT void android_main(struct android_app *app)
 {
     /* Capture the unrestricted process cpuset before any thread is pinned.
-     * __wrap_pthread_create() restores it in every child thread. */
+     * __wrap_pthread_create() falls back to it when the product affinity
+     * policy is off. */
     capture_process_cpu_mask();
+    /* Fix the MAIN/FAST/SLOW masks before the first pthread_create: the
+     * trampoline reads them from any thread, and the supervisor inherits the
+     * policy this call publishes. */
+    wc3_affinity_init(captured_process_cpu_mask(), read_main_cpu_env());
     WC3_TRACE_THREAD_NAME("wc3-ui");
     WC3_TRACE_SCOPE("wc3.android_main");
     /* A direct ADB launch never calls nativeApplyLaunchSettings; the tee must

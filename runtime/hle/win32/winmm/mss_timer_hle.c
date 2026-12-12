@@ -36,6 +36,21 @@ typedef struct {
     wc3_lifted_fn callback_fn;
 } MssTimer;
 
+/* A NULL-callback SetTimer creates a WM_TIMER channel.  This seam has no
+ * window-queue producer for WM_TIMER, so such a timer never fires and must
+ * not take one of the mixer's 32 slots.  It still has to be bookkeeping-real:
+ * Win32 returns nonzero from KillTimer for a timer SetTimer accepted, and a
+ * guest that checks that return would otherwise see a lie.  The id set below
+ * holds exactly the existence of those channels. */
+#define MSS_MSGONLY_MAX 16u
+
+typedef struct {
+    int used;
+    uint32_t hwnd, id, owner_gid;
+} MssMsgOnly;
+
+static MssMsgOnly g_msg_only[MSS_MSGONLY_MAX];
+
 static MssTimer g_timers[MSS_TIMER_MAX];
 static uint32_t g_timer_next_id = 0xA000u;
 static const Wc3Platform *g_platform;
@@ -258,6 +273,56 @@ static void h_mss_wait_many(CPU *c)
 
 /* ---- USER32 timer table ---------------------------------------------- */
 
+/* Callers hold mss_lock().  Timers are keyed by (owner gid, hwnd, id), the
+ * same key KillTimer uses. */
+static void msg_only_add(uint32_t gid, uint32_t hwnd, uint32_t id)
+{
+    for (unsigned i = 0; i < MSS_MSGONLY_MAX; i++) {
+        MssMsgOnly *m = &g_msg_only[i];
+        if (m->used && m->owner_gid == gid && m->hwnd == hwnd &&
+            m->id == id)
+            return;
+    }
+    for (unsigned i = 0; i < MSS_MSGONLY_MAX; i++) {
+        MssMsgOnly *m = &g_msg_only[i];
+        if (!m->used) {
+            m->used = 1;
+            m->owner_gid = gid;
+            m->hwnd = hwnd;
+            m->id = id;
+            return;
+        }
+    }
+    /* No free entry: the id still works for the guest, but a later KillTimer
+     * cannot report success.  The table is only for replacement bookkeeping;
+     * no timer behaviour depends on it. */
+}
+
+static void msg_only_remove(uint32_t gid, uint32_t hwnd, uint32_t id)
+{
+    for (unsigned i = 0; i < MSS_MSGONLY_MAX; i++) {
+        MssMsgOnly *m = &g_msg_only[i];
+        if (m->used && m->owner_gid == gid && m->hwnd == hwnd &&
+            m->id == id)
+            m->used = 0;
+    }
+}
+
+static int msg_only_kill(uint32_t gid, uint32_t hwnd, uint32_t id)
+{
+    int found = 0;
+    for (unsigned i = 0; i < MSS_MSGONLY_MAX; i++) {
+        MssMsgOnly *m = &g_msg_only[i];
+        if (!m->used || m->owner_gid != gid) continue;
+        if (id && m->id != id) continue;
+        if (hwnd && m->hwnd != hwnd) continue;
+        m->used = 0;
+        found = 1;
+        if (id) break;
+    }
+    return found;
+}
+
 static void h_mss_set_timer(CPU *c)
 {
     uint32_t hwnd = wc3_legacy_arg32(c, 0);
@@ -273,9 +338,11 @@ static void h_mss_set_timer(CPU *c)
     /* A NULL callback is a WM_TIMER channel: USER32 posts WM_TIMER to the
      * owner window instead of calling into the guest.  This seam has no
      * window-queue producer for WM_TIMER, so such a timer is accepted but
-     * never fires.  It must not occupy a table slot: game.dll's movie player
-     * re-arms SetTimer(hwnd, 0, 100, NULL) from WM_CREATE, and the Mss32
-     * mixer uses the same fixed table for the only timers that do fire.
+     * never fires.  It must not occupy a slot in the mixer's fixed table:
+     * game.dll's movie player re-arms SetTimer(hwnd, 0, 100, NULL) from
+     * WM_CREATE, and the Mss32 mixer uses that same table for the only
+     * timers that do fire.  It is recorded in the id set instead, so
+     * KillTimer still returns exactly what Win32 returns.
      * A non-zero id that previously held a callback is still replaced, as
      * SetTimer would do on Windows. */
     if (!cb) {
@@ -292,6 +359,7 @@ static void h_mss_set_timer(CPU *c)
             reply = ++g_timer_next_id;
             if (!reply) reply = ++g_timer_next_id;
         }
+        msg_only_add(gid, hwnd, reply);
         mss_unlock();
         c->eax = reply;
         MSS_LOG("timer set (message-only) hwnd=%u id=%u elapse=%u gid=%u",
@@ -339,6 +407,8 @@ static void h_mss_set_timer(CPU *c)
     t->callback = cb;
     t->callback_fn = callback_fn;
     t->due_ms = now + elapse;
+    /* SetTimer with an id that used to be a WM_TIMER channel replaces it. */
+    msg_only_remove(gid, hwnd, t->id);
     mss_unlock();
     c->eax = id;
     MSS_LOG("timer set hwnd=%u id=%u elapse=%u cb=%08X gid=%u",
@@ -361,6 +431,7 @@ static void h_mss_kill_timer(CPU *c)
         found = 1;
         if (id) break;
     }
+    if (!found) found = msg_only_kill(gid, hwnd, id);
     mss_unlock();
     c->eax = found ? 1u : 0u;
     MSS_LOG("timer kill hwnd=%u id=%u gid=%u found=%d",
@@ -377,6 +448,32 @@ static int mss_bind_or_add(const char *name, int argc, void (*impl)(CPU *c))
 static void mss_wait_tick(CPU *c)
 {
     mss_wall_tick(c);
+}
+
+/* Milliseconds until the next timer owned by this thread's gid is due.
+ * 0 = due now, 0xFFFFFFFF = no timer.  The message pump waits for exactly
+ * this long, so a 50 ms mixer timer costs one wakeup instead of five 10 ms
+ * timeouts (and a timer that is already late is serviced immediately). */
+static uint32_t mss_next_due_ms(CPU *c)
+{
+    /* Inside a tick mss_wall_tick() refuses to fire (recursion guard), so
+     * reporting "due now" there would only spin the pump. */
+    if (!c || !g_time || g_in_tick) return 0xFFFFFFFFu;
+
+    const uint32_t now = mss_now_ms();
+    const uint32_t gid = mss_gid(c);
+    uint32_t best = 0xFFFFFFFFu;
+
+    mss_lock();
+    for (unsigned i = 0; i < MSS_TIMER_MAX; i++) {
+        const MssTimer *t = &g_timers[i];
+        if (!t->used || !t->callback || t->owner_gid != gid) continue;
+        const int32_t delta = (int32_t)(t->due_ms - now);
+        if (delta <= 0) { best = 0u; break; }
+        if ((uint32_t)delta < best) best = (uint32_t)delta;
+    }
+    mss_unlock();
+    return best;
 }
 
 int wc3_hle_mss_timer_install(void)
@@ -404,6 +501,7 @@ int wc3_hle_mss_timer_install(void)
      * by a guest thread that may be the one waiting, so keep it ticking from
      * the wait loop instead of only at pump entry. */
     wc3_legacy_set_message_wait_tick(mss_wait_tick);
+    wc3_legacy_set_message_wait_slice(mss_next_due_ms);
     installed = 1;
     MSS_LOG("installed USER32 timer + message/wait pump");
     return 6;

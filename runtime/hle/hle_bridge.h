@@ -162,6 +162,10 @@ void wc3_legacy_post_message(uint32_t hwnd, uint32_t msg, uint32_t wp,
  * clears it.  Called once during registry bootstrap. */
 void wc3_legacy_set_message_wait_tick(void (*fn)(CPU *c));
 
+/* Milliseconds to the next timer this guest thread owns, used as the pump's
+ * wait slice; 0 means a timer is due now, UINT32_MAX means none. */
+void wc3_legacy_set_message_wait_slice(uint32_t (*fn)(CPU *c));
+
 /* Resolve a guest path to an absolute host path for a platform consumer. */
 int wc3_legacy_resolve_path(const char *guest, char *out, size_t cap);
 

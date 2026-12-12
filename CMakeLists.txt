@@ -970,6 +970,7 @@ add_library(wc3_platform STATIC
     "${WC3_ROOT}/runtime/platform/android/grid_android.c"
     "${WC3_ROOT}/runtime/platform/android/net_android.c"
     "${WC3_ROOT}/runtime/platform/android/platform_android.c"
+    "${WC3_ROOT}/runtime/platform/android/thread_affinity.c"
     "${WC3_ROOT}/runtime/platform/android/present_target.c"
     "${WC3_ROOT}/runtime/ipc/direct_touch_event.c"
     "${WC3_ROOT}/runtime/ipc/game_state.c")

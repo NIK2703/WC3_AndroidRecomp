@@ -120,6 +120,15 @@ void hle_guest_free(uint32_t addr)
     wr32g(addr - 8u, 0u);
 }
 
+uint32_t hle_guest_size(uint32_t addr)
+{
+    if (addr < 8u || !g_guest) return 0u;
+    const uint32_t hdr = addr - 8u;
+    const uint32_t off = hdr - HEAP_BASE;
+    if (hdr < HEAP_BASE || off + 8u > g_heap_end) return 0u;
+    return rd32g(hdr);
+}
+
 void hle_call(uint32_t thunk, CPU *c)
 {
     g_last_thunk = thunk;
@@ -213,6 +222,57 @@ void hle_android_mouse_move_delta(int dx, int dy)
 {
     g_mouse_dx = dx;
     g_mouse_dy = dy;
+}
+
+/* The bridge asks the platform for the last cursor rectangle; this test has
+ * no window, so it reports a zeroed 800x600 surface. */
+void hle_android_mouse_position(int *x, int *y, int *w, int *h)
+{
+    if (x) *x = 0;
+    if (y) *y = 0;
+    if (w) *w = 800;
+    if (h) *h = 600;
+}
+
+/* The bridge links without the Android HLE, so every platform seam it calls
+ * has a stub here.  None of these are exercised by this test; they exist to
+ * keep the bridge object linkable. */
+void hle_android_note_cpu(CPU *c)
+{
+    (void)c;
+}
+
+void hle_android_post_message(uint32_t hwnd, uint32_t msg, uint32_t wp,
+                              uint32_t lp)
+{
+    (void)hwnd;
+    (void)msg;
+    (void)wp;
+    (void)lp;
+}
+
+void hle_android_set_message_wait_tick(void (*fn)(CPU *c))
+{
+    (void)fn;
+}
+
+void hle_android_set_message_wait_slice(uint32_t (*fn)(CPU *c))
+{
+    (void)fn;
+}
+
+void hle_android_set_half_resolution(int enabled)
+{
+    (void)enabled;
+}
+
+int hle_android_resolve_path(const char *guest, char *out, size_t cap)
+{
+    if (!guest || !out || !cap) return 0;
+    const size_t n = strlen(guest);
+    if (n >= cap) return 0;
+    memcpy(out, guest, n + 1u);
+    return 1;
 }
 
 void hle_android_guest_mouse_button(int button, int down)

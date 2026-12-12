@@ -26,6 +26,7 @@
 #include "guest_host.h"
 #include "guest_window.h"
 #include "sound_switch.h"
+#include "thread_affinity.h"
 #if WC3_DEBUG && WC3_DEBUG_AUDIO
 #include "audio_tap.h"
 #endif
@@ -1879,6 +1880,10 @@ static void *android_audio_tap_writer(void *arg)
     uint8_t buf[16384];
     unsigned flushes = 0u;
 
+    /* P2: fixture I/O is background work.  slow() is 0 when the policy or
+     * the slow cluster is absent, so this is a no-op on a two-core cpuset. */
+    (void)wc3_affinity_apply_current(wc3_affinity_slow());
+
     for (;;) {
         uint32_t got;
         while ((got = wc3_audio_tap_pop(&tap->ring, buf, sizeof buf)) != 0u) {
@@ -2321,6 +2326,10 @@ static void *audio_supervisor(void *arg)
 {
     AndroidAudioStream *st = (AndroidAudioStream *)arg;
     unsigned failures = 0;
+
+    /* P2: the 100 ms service tick is background work; keep it off both the
+     * main core and the big cluster when a slow one exists. */
+    (void)wc3_affinity_apply_current(wc3_affinity_slow());
 
     for (;;) {
         /* Periodic service tick: xrun growth and the health report must run

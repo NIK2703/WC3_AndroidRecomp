@@ -6,7 +6,7 @@
  *
  *   - HeapReAlloc with HEAP_ZERO_MEMORY zeroes the extended tail;
  *   - HeapReAlloc(..., 0) frees and returns NULL, as on Windows;
- *   - HeapFree/HeapSize reject pointers without a live GBlk header;
+ *   - HeapFree/HeapSize reject pointers without a live guest-heap header;
  *   - GlobalUnlock returns FALSE for fixed blocks, which is what GMEM_FIXED
  *     GlobalAlloc produces here.
  *

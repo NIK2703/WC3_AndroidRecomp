@@ -50,6 +50,7 @@
 #include "hle_input_state.h"
 #include "hle_registry.h"
 #include "cs_table.h"
+#include "guest_heap.h"
 #include "wc3_frame_count.h"
 #include "dyn_x86.h"
 #include "wc3_crash.h"
@@ -594,167 +595,91 @@ static void copy_guest_text(uint32_t a, char *out, size_t capacity)
 }
 
 /* ------------------------------------------------------------------ */
-/* guest heap: first-fit free list inside the HLE arena                */
+/* guest heap: arena ownership here, allocator in guest_heap.c         */
 /* ------------------------------------------------------------------ */
 
 #define HLE_HEAP_BASE GUEST_HLE_HEAP_BASE
 #define HLE_HEAP_SIZE GUEST_HLE_HEAP_SIZE
 
-typedef struct { uint32_t size; uint32_t next; } GBlk;   /* size = payload */
-static uint32_t g_heap_free;      /* head of free list (block header addr) */
-static int      g_heap_ready;
-static uint32_t g_heap_used, g_heap_peak;
-
-/* The guest runs real worker threads (Storm's read-ahead, the engine's own),
- * and they allocate: the first run that reached Direct3D had a worker inside
- * free() walking a free list the main thread was concurrently splitting, and
- * died on a null dereference.  One lock around the whole allocator. */
-static pthread_mutex_t g_heap_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static uint32_t align8(uint32_t v) { return (v + 7u) & ~7u; }
+static int g_heap_ready;
 
 static void heap_init(void)
 {
+    static const Wc3GuestHeapPort port = { guest_ok };
+
     if (g_heap_ready) return;
     if (!guest_map(HLE_HEAP_BASE, HLE_HEAP_SIZE)) {
         fprintf(stderr, "[hle] cannot map the HLE heap\n");
         abort();
     }
-    GBlk *b = (GBlk *)(uintptr_t)guest_host_ptr(HLE_HEAP_BASE);
-    b->size = HLE_HEAP_SIZE - sizeof(GBlk);
-    b->next = 0;
-    g_heap_free = HLE_HEAP_BASE;
+    if (wc3_guest_heap_init(HLE_HEAP_BASE, HLE_HEAP_SIZE, &port) != 0) {
+        fprintf(stderr, "[hle] cannot initialise the HLE heap\n");
+        abort();
+    }
     g_heap_ready = 1;
 }
 
 #if WC3_DEBUG && WC3_DEBUG_MEMORY
 /* The guest's malloc/free are HLE (msvcr80/heap/heap_hle.c), so every game
- * allocation lands in the first-fit list below.  One allocation costs as many
- * list steps as the scan walks, and one free costs the insert walk, so the
- * only number that says whether fragmentation has turned the allocator into
- * O(n) is steps per call.  Counted every call; the depth probe is O(n) and is
- * taken once per 256 presented frames, never on the allocation path. */
-static unsigned long long g_hp_alloc, g_hp_free;
-static unsigned long long g_hp_alloc_steps, g_hp_free_steps;
+ * allocation lands in the HLE heap.  guest_heap.c counts the steps each call
+ * spends in its bins; the depth probe is O(1) (the free-block count) and is
+ * sampled once per 256 presented frames, never on the allocation path. */
 static unsigned long long g_hp_frames;
 static unsigned long long g_hp_last_alloc, g_hp_last_free;
 static unsigned long long g_hp_last_alloc_steps, g_hp_last_free_steps;
 static unsigned long long g_hp_last_frames;
 
-static unsigned hp_free_depth(void)
-{
-    unsigned n = 0;
-    pthread_mutex_lock(&g_heap_lock);
-    for (uint32_t cur = g_heap_free; cur;
-         cur = ((GBlk *)(uintptr_t)guest_host_ptr(cur))->next)
-        n++;
-    pthread_mutex_unlock(&g_heap_lock);
-    return n;
-}
-
 static void hp_report(void)
 {
-    const unsigned long long da = g_hp_alloc - g_hp_last_alloc;
-    const unsigned long long df = g_hp_free - g_hp_last_free;
-    const unsigned long long das = g_hp_alloc_steps - g_hp_last_alloc_steps;
-    const unsigned long long dfs = g_hp_free_steps - g_hp_last_free_steps;
+    const unsigned long long alloc = wc3_guest_heap_alloc_calls();
+    const unsigned long long free_calls = wc3_guest_heap_free_calls();
+    const unsigned long long alloc_steps = wc3_guest_heap_alloc_steps();
+    const unsigned long long free_steps = wc3_guest_heap_free_steps();
+
+    const unsigned long long da = alloc - g_hp_last_alloc;
+    const unsigned long long df = free_calls - g_hp_last_free;
+    const unsigned long long das = alloc_steps - g_hp_last_alloc_steps;
+    const unsigned long long dfs = free_steps - g_hp_last_free_steps;
     const unsigned long long dts = g_hp_frames - g_hp_last_frames;
 
-    g_hp_last_alloc = g_hp_alloc;
-    g_hp_last_free = g_hp_free;
-    g_hp_last_alloc_steps = g_hp_alloc_steps;
-    g_hp_last_free_steps = g_hp_free_steps;
+    g_hp_last_alloc = alloc;
+    g_hp_last_free = free_calls;
+    g_hp_last_alloc_steps = alloc_steps;
+    g_hp_last_free_steps = free_steps;
     g_hp_last_frames = g_hp_frames;
     fprintf(stderr,
             "[heap] frames=%llu alloc=%llu free=%llu "
             "alloc/frame=%.1f steps/alloc=%.1f steps/free=%.1f "
-            "depth=%u live=%u\n",
+            "depth=%u live=%u freebytes=%u largest=%u\n",
             dts, da, df,
             dts ? (double)da / (double)dts : 0.0,
             da ? (double)das / (double)da : 0.0,
             df ? (double)dfs / (double)df : 0.0,
-            hp_free_depth(), g_heap_used);
+            wc3_guest_heap_depth(), wc3_guest_heap_live(),
+            wc3_guest_heap_free_bytes(), wc3_guest_heap_largest_free());
+    if (!wc3_guest_heap_check())
+        fprintf(stderr, "[heap] INVARIANT VIOLATION\n");
 }
 #endif
 
 uint32_t hle_guest_alloc(uint32_t size)
 {
     if (!g_heap_ready) heap_init();
-    if (size == 0) size = 1;
-    size = align8(size);
-    pthread_mutex_lock(&g_heap_lock);
-#if WC3_DEBUG && WC3_DEBUG_MEMORY
-    g_hp_alloc++;
-#endif
-    uint32_t prev = 0;
-    for (uint32_t cur = g_heap_free; cur; ) {
-#if WC3_DEBUG && WC3_DEBUG_MEMORY
-        g_hp_alloc_steps++;
-#endif
-        GBlk *b = (GBlk *)(uintptr_t)guest_host_ptr(cur);
-        if (b->size >= size) {
-            uint32_t rest = b->size - size;
-            if (rest >= sizeof(GBlk) + 32u) {
-                /* split */
-                GBlk *nb = (GBlk *)(uintptr_t)guest_host_ptr(cur + sizeof(GBlk) + size);
-                nb->size = rest - sizeof(GBlk);
-                nb->next = b->next;
-                b->size = size;
-                if (prev) ((GBlk *)(uintptr_t)guest_host_ptr(prev))->next = cur + sizeof(GBlk) + size;
-                else g_heap_free = cur + sizeof(GBlk) + size;
-            } else {
-                if (prev) ((GBlk *)(uintptr_t)guest_host_ptr(prev))->next = b->next;
-                else g_heap_free = b->next;
-            }
-            g_heap_used += b->size;
-            if (g_heap_used > g_heap_peak) g_heap_peak = g_heap_used;
-            pthread_mutex_unlock(&g_heap_lock);
-            return cur + sizeof(GBlk);
-        }
-        prev = cur;
-        cur = b->next;
-    }
-    pthread_mutex_unlock(&g_heap_lock);
-    fprintf(stderr, "[hle] guest heap exhausted (%u bytes live)\n", g_heap_used);
-    return 0;
+    const uint32_t p = wc3_guest_heap_alloc(size);
+    if (!p)
+        fprintf(stderr, "[hle] guest heap exhausted (%u bytes live)\n",
+                wc3_guest_heap_live());
+    return p;
 }
 
 void hle_guest_free(uint32_t addr)
 {
-    if (!addr) return;
-    pthread_mutex_lock(&g_heap_lock);
-#if WC3_DEBUG && WC3_DEBUG_MEMORY
-    g_hp_free++;
-#endif
-    uint32_t hdr = addr - sizeof(GBlk);
-    if (!guest_ok(hdr, sizeof(GBlk))) { pthread_mutex_unlock(&g_heap_lock); return; }
-    GBlk *b = (GBlk *)(uintptr_t)guest_host_ptr(hdr);
-    if (b->size > HLE_HEAP_SIZE) { pthread_mutex_unlock(&g_heap_lock); return; }
-    g_heap_used -= b->size;
-    /* insert sorted and coalesce with both neighbours */
-    uint32_t prev = 0, cur = g_heap_free;
-    while (cur && cur < hdr) {
-#if WC3_DEBUG && WC3_DEBUG_MEMORY
-        g_hp_free_steps++;
-#endif
-        prev = cur; cur = ((GBlk *)(uintptr_t)guest_host_ptr(cur))->next;
-    }
-    b->next = cur;
-    if (prev) ((GBlk *)(uintptr_t)guest_host_ptr(prev))->next = hdr;
-    else g_heap_free = hdr;
-    if (cur && hdr + sizeof(GBlk) + b->size == cur) {
-        GBlk *nb = (GBlk *)(uintptr_t)guest_host_ptr(cur);
-        b->size += sizeof(GBlk) + nb->size;
-        b->next = nb->next;
-    }
-    if (prev) {
-        GBlk *pb = (GBlk *)(uintptr_t)guest_host_ptr(prev);
-        if (prev + sizeof(GBlk) + pb->size == hdr) {
-            pb->size += sizeof(GBlk) + b->size;
-            pb->next = b->next;
-        }
-    }
-    pthread_mutex_unlock(&g_heap_lock);
+    wc3_guest_heap_free(addr);
+}
+
+uint32_t hle_guest_size(uint32_t addr)
+{
+    return wc3_guest_heap_size(addr);
 }
 
 static uint32_t hle_alloc0(uint32_t n)
@@ -829,7 +754,8 @@ static unsigned g_va_live_n;
 
 /* Both tables are shared by every guest thread that imports VirtualAlloc, and
  * hle_call() runs the handler on the calling thread with no serialization.
- * The heap allocator has g_heap_lock for exactly this reason; the VA tables
+ * The heap allocator serializes every call inside guest_heap.c for exactly
+ * this reason; the VA tables
  * did not, so two concurrent allocations could pick the same empty slot in
  * va_live_add().  The loser's block stayed mapped but untracked, the next
  * MEM_COMMIT inside it was rejected as "not reserved", VirtualAlloc returned
@@ -7727,6 +7653,27 @@ static UMsg g_uq[UMSG_MAX];
 static int g_uq_head, g_uq_count;
 static pthread_mutex_t g_uq_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_uq_cond = PTHREAD_COND_INITIALIZER;
+/* The pump waits on CLOCK_MONOTONIC: a wall-clock step must not turn the
+ * idle wait into a spin (step back) or into a long sleep (step forward).
+ * pthread_condattr_setclock is not available on every host, so a failed call
+ * keeps the default clock and the wait falls back to CLOCK_REALTIME. */
+static pthread_once_t g_uq_once = PTHREAD_ONCE_INIT;
+static int g_uq_monotonic;
+
+static void uq_init_cond(void)
+{
+    pthread_condattr_t attr;
+
+    if (pthread_condattr_init(&attr) != 0) return;
+    g_uq_monotonic = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0;
+    pthread_cond_init(&g_uq_cond, &attr);
+    pthread_condattr_destroy(&attr);
+}
+
+static void uq_cond_ready(void)
+{
+    pthread_once(&g_uq_once, uq_init_cond);
+}
 /* Monotonic user-input epoch.  It advances in the same g_uq_lock critical
  * section that queues a command-starting input, so a deferred click that
  * checks it under the same lock has a strict order against that input.
@@ -7740,10 +7687,19 @@ static uint32_t g_key_down_bits[8];
  * from the same guest thread, so the wait loop calls this hook between slices;
  * the winmm module installs it. */
 static void (*g_msg_wait_tick)(CPU *c);
+/* Milliseconds until the next timer this thread owns is due (0 = due now,
+ * UINT32_MAX = none).  Mss32 installs it so the pump sleeps until the 50 ms
+ * mixer tick instead of re-checking every 10 ms. */
+static uint32_t (*g_msg_wait_slice)(CPU *c);
 
 void hle_android_set_message_wait_tick(void (*fn)(CPU *c))
 {
     g_msg_wait_tick = fn;
+}
+
+void hle_android_set_message_wait_slice(uint32_t (*fn)(CPU *c))
+{
+    g_msg_wait_slice = fn;
 }
 
 /* Remove one queued message by ring index.  The caller holds g_uq_lock. */
@@ -7803,6 +7759,7 @@ enum {
 static int u_msg_push_locked(uint32_t hwnd, uint32_t msg, uint32_t wp,
                              uint32_t lp)
 {
+    uq_cond_ready();
     int32_t x = (int16_t)(lp & 0xFFFF);
     int32_t y = (int16_t)((lp >> 16) & 0xFFFF);
     int dropped = 0;
@@ -8361,6 +8318,7 @@ void wc3_android_request_settings_save(void)
  * an extra ten milliseconds of latency, not a lost event. */
 void wc3_android_request_direct_touch(void)
 {
+    uq_cond_ready();
     pthread_mutex_lock(&g_uq_lock);
     pthread_cond_broadcast(&g_uq_cond);
     pthread_mutex_unlock(&g_uq_lock);
@@ -8416,6 +8374,7 @@ static void u_get_message(CPU *c)
 {
     uint32_t out = arg32(c, 0);
     uint32_t hwnd = arg32(c, 1), lo = arg32(c, 2), hi = arg32(c, 3);
+    uq_cond_ready();
 #if WC3_DEBUG && WC3_DEBUG_INPUT
     g_pump_get_calls++;
 #endif
@@ -8435,17 +8394,27 @@ static void u_get_message(CPU *c)
             /* Real GetMessage blocks until a message arrives.  The movie
              * window's own pump depends on that: a zero return means WM_QUIT,
              * and returning it for an empty queue made the pump exit before
-             * the graph had played a frame.  The timeout is only the idle
-             * tick for the Mss32 mixer; host input and the movie completion
-             * wake the wait immediately through g_uq_cond. */
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_nsec += 10 * 1000 * 1000;
-            if (ts.tv_nsec >= 1000000000L) {
-                ts.tv_sec++;
-                ts.tv_nsec -= 1000000000L;
+             * the graph had played a frame.  Host input and the movie
+             * completion wake the wait immediately through g_uq_cond.
+             *
+             * The slice is the time to the next timer this thread owns (the
+             * Mss32 mixer ticks every 50 ms), capped at 100 ms as a liveness
+             * net for services that have no timer.  A timer that is already
+             * due ticks at once instead of sleeping. */
+            uint32_t slice = g_msg_wait_slice ? g_msg_wait_slice(c) : 100u;
+            if (slice != 0u) {
+                struct timespec ts;
+                if (slice > 100u) slice = 100u;
+                clock_gettime(g_uq_monotonic ? CLOCK_MONOTONIC
+                                             : CLOCK_REALTIME, &ts);
+                ts.tv_sec += (time_t)(slice / 1000u);
+                ts.tv_nsec += (long)(slice % 1000u) * 1000000L;
+                if (ts.tv_nsec >= 1000000000L) {
+                    ts.tv_sec++;
+                    ts.tv_nsec -= 1000000000L;
+                }
+                pthread_cond_timedwait(&g_uq_cond, &g_uq_lock, &ts);
             }
-            pthread_cond_timedwait(&g_uq_cond, &g_uq_lock, &ts);
         }
         pthread_mutex_unlock(&g_uq_lock);
 
@@ -10262,9 +10231,90 @@ void hle_android_set_half_resolution(int enabled)
 
 int hle_android_half_resolution(void) { return g_half_resolution; }
 
+#if WC3_DEBUG && WC3_DEBUG_PERF
+/* P0.1: frame-time histogram.  Present is the one frame boundary shared by
+ * the device and swapchain paths, so the probe sits beside the existing
+ * present counter.  Buckets are 0.1 ms; a pause longer than 1 s drops the
+ * partial window, so a level load cannot stretch p99 or FPS.  One line every
+ * 512 frames.  Release has neither the state nor the call (BV-5.1). */
+#define HLE_PERF_BUCKETS 1000u
+#define HLE_PERF_WINDOW  512u
+
+static unsigned long long g_perf_last_ns;
+static unsigned long long g_perf_window_ns;
+static unsigned long long g_perf_hist[HLE_PERF_BUCKETS];
+static unsigned long long g_perf_frames;
+
+static unsigned long long perf_now_ns(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (unsigned long long)now.tv_sec * 1000000000ull +
+           (unsigned long long)now.tv_nsec;
+}
+
+static unsigned perf_bucket(unsigned long long total, unsigned pct)
+{
+    unsigned long long want = (total * pct + 99ull) / 100ull;
+    unsigned long long seen = 0ull;
+
+    if (!want) want = 1ull;
+    for (unsigned i = 0; i < HLE_PERF_BUCKETS; ++i) {
+        seen += g_perf_hist[i];
+        if (seen >= want) return i;
+    }
+    return HLE_PERF_BUCKETS - 1u;
+}
+
+static void perf_dump(unsigned long long now_ns)
+{
+    unsigned long long elapsed = now_ns - g_perf_window_ns;
+    unsigned p50 = perf_bucket(g_perf_frames, 50);
+    unsigned p95 = perf_bucket(g_perf_frames, 95);
+    unsigned p99 = perf_bucket(g_perf_frames, 99);
+    unsigned last = HLE_PERF_BUCKETS - 1u;
+
+    while (last > 0 && g_perf_hist[last] == 0) --last;
+    fprintf(stderr,
+            "[perf] frames=%llu fps=%.2f p50=%.1f p95=%.1f p99=%.1f "
+            "max=%.1f\n",
+            g_perf_frames,
+            elapsed ? (double)g_perf_frames * 1e9 / (double)elapsed : 0.0,
+            (double)p50 * 0.1, (double)p95 * 0.1, (double)p99 * 0.1,
+            (double)last * 0.1);
+
+    memset(g_perf_hist, 0, sizeof g_perf_hist);
+    g_perf_frames = 0;
+    g_perf_window_ns = now_ns;
+}
+
+static void perf_note_present(void)
+{
+    unsigned long long now = perf_now_ns();
+
+    if (g_perf_last_ns && now - g_perf_last_ns < 1000000000ull) {
+        unsigned long long dt = now - g_perf_last_ns;
+        unsigned idx = (unsigned)(dt / 100000ull);
+
+        if (idx >= HLE_PERF_BUCKETS) idx = HLE_PERF_BUCKETS - 1u;
+        if (g_perf_frames == 0) g_perf_window_ns = g_perf_last_ns;
+        ++g_perf_hist[idx];
+        if (++g_perf_frames >= HLE_PERF_WINDOW) perf_dump(now);
+    } else {
+        /* Pause: drop the partial window instead of counting the gap. */
+        memset(g_perf_hist, 0, sizeof g_perf_hist);
+        g_perf_frames = 0;
+    }
+    g_perf_last_ns = now;
+}
+#endif
+
 void hle_android_note_present(void)
 {
     g_guest_presented = 1;
+#if WC3_DEBUG && WC3_DEBUG_PERF
+    perf_note_present();
+#endif
 #if WC3_DEBUG && WC3_DEBUG_INPUT
     ++g_present_frames;
 #endif
@@ -12369,11 +12419,14 @@ void hle_android_report(void)
         o += (size_t)snprintf(g_report + o, sizeof g_report - o, __VA_ARGS__); } while (0)
     OUT("\n===== android hle report =====\n");
     OUT("imports bound: %u   guest heap live=%u peak=%u\n",
-        g_hle_count, g_heap_used, g_heap_peak);
+        g_hle_count, wc3_guest_heap_live(), wc3_guest_heap_peak());
 #if WC3_DEBUG && WC3_DEBUG_MEMORY
     OUT("guest heap calls: alloc=%llu free=%llu steps/alloc=%.1f\n",
-        g_hp_alloc, g_hp_free,
-        g_hp_alloc ? (double)g_hp_alloc_steps / (double)g_hp_alloc : 0.0);
+        wc3_guest_heap_alloc_calls(), wc3_guest_heap_free_calls(),
+        wc3_guest_heap_alloc_calls()
+            ? (double)wc3_guest_heap_alloc_steps() /
+                  (double)wc3_guest_heap_alloc_calls()
+            : 0.0);
 #endif
     OUT("last calls (oldest first):\n");
     for (unsigned i = 0; i < g_ring_len; i++) {
