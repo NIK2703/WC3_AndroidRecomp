@@ -53,19 +53,24 @@ static void legacy_call_direct(uint32_t slot, uint32_t thunk, CPU *c)
 void wc3_legacy_hle_call(uint32_t thunk, CPU *c)
 {
 #if !WC3_DEBUG
-    if (thunk >= GUEST_HLE_BASE) {
+    if (c && thunk >= GUEST_HLE_BASE) {
         uint32_t off = thunk - GUEST_HLE_BASE;
         if ((off % HLE_STRIDE) == 0u) {
             uint32_t slot = off / HLE_STRIDE;
-            if (slot < g_hle_count && c) {
-                if (wc3_hle_fast_call_slot(slot, thunk, c)) return;
-                if (g_hle[slot].fn) {
-                    legacy_call_direct(slot, thunk, c);
-                    return;
-                }
+            /* The fast table is the authority for module-overridden slots and
+             * also covers slots above g_hle_count, so it is consulted once,
+             * before the as-built table.  This branch used to stop at
+             * slot < g_hle_count and then run the fast lookup a second time
+             * at the tail, recomputing the same slot and reloading the same
+             * two tables for a guaranteed miss. */
+            if (wc3_hle_fast_call_slot(slot, thunk, c)) return;
+            if (slot < g_hle_count && g_hle[slot].fn) {
+                legacy_call_direct(slot, thunk, c);
+                return;
             }
         }
     }
+    hle_call(thunk, c);
 #else
     /* Debug keeps the as-built path, including its per-call ring, trace and
      * missing-import/stack diagnostics.  The CPU note is Android-only: the
@@ -75,10 +80,7 @@ void wc3_legacy_hle_call(uint32_t thunk, CPU *c)
 #endif
     if (wc3_hle_fast_call(thunk, c)) return;
     hle_call(thunk, c);
-    return;
 #endif
-    if (wc3_hle_fast_call(thunk, c)) return;
-    hle_call(thunk, c);
 }
 
 void wc3_legacy_note_cpu(CPU *c)
