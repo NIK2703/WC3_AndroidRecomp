@@ -70,6 +70,77 @@ static uint32_t mss_now_ms(void)
     return 0u;
 }
 
+/* A timer armed with a NULL callback is a WM_TIMER channel: there is no
+ * WM_TIMER producer on this seam, so it can never fire and must not take a
+ * slot in g_timers that the Mss32 mixer needs.  Windows still lets the guest
+ * kill it, and KillTimer answers TRUE for an id SetTimer handed out, so the
+ * ids we issued are remembered separately.  The registry is fixed-size and
+ * evicts round-robin: a guest that leaks message-only timers leaked them on
+ * Windows too, and returning 0 from SetTimer would be a worse divergence than
+ * an unkillable id that never fires anyway.  Callers hold g_lock. */
+#define MSS_MSG_TIMER_MAX 16u
+
+typedef struct {
+    int used;
+    uint32_t owner_gid, hwnd, id;
+} MssMsgTimer;
+
+static MssMsgTimer g_msg_timers[MSS_MSG_TIMER_MAX];
+static unsigned g_msg_victim;
+
+static void msg_timer_forget(uint32_t gid, uint32_t hwnd, uint32_t id)
+{
+    for (unsigned i = 0; i < MSS_MSG_TIMER_MAX; i++) {
+        MssMsgTimer *m = &g_msg_timers[i];
+        if (!m->used || m->owner_gid != gid) continue;
+        if (id && m->id != id) continue;
+        if (hwnd && m->hwnd != hwnd) continue;
+        m->used = 0;
+    }
+}
+
+static uint32_t msg_timer_remember(uint32_t gid, uint32_t hwnd, uint32_t id)
+{
+    MssMsgTimer *slot = NULL;
+    for (unsigned i = 0; i < MSS_MSG_TIMER_MAX && !slot; i++) {
+        if (!g_msg_timers[i].used) slot = &g_msg_timers[i];
+    }
+    if (!slot) {
+        /* The caller logs the evicted id: losing it is a visible divergence
+         * (KillTimer will answer FALSE for a timer SetTimer handed out). */
+        slot = &g_msg_timers[g_msg_victim % MSS_MSG_TIMER_MAX];
+        g_msg_victim++;
+        uint32_t evicted = slot->id;
+        slot->used = 1;
+        slot->owner_gid = gid;
+        slot->hwnd = hwnd;
+        slot->id = id;
+        return evicted;
+    }
+    slot->used = 1;
+    slot->owner_gid = gid;
+    slot->hwnd = hwnd;
+    slot->id = id;
+    return 0;
+}
+
+/* KillTimer(hwnd, id); id == 0 keeps this seam's older "kill every timer of
+ * the window" reading.  Returns 1 when something was removed. */
+static int msg_timer_kill(uint32_t gid, uint32_t hwnd, uint32_t id)
+{
+    int found = 0;
+    for (unsigned i = 0; i < MSS_MSG_TIMER_MAX; i++) {
+        MssMsgTimer *m = &g_msg_timers[i];
+        if (!m->used || m->owner_gid != gid) continue;
+        if (id && m->id != id) continue;
+        if (hwnd && m->hwnd != hwnd) continue;
+        m->used = 0;
+        found = 1;
+        if (id) break;
+    }
+    return found;
+}
+
 #if WC3_DEBUG && WC3_DEBUG_AUDIO
 /* Mss32.dll is corpus_fixed at 0x35100000; only the mixer-callback probe
  * needs these bounds. */
@@ -275,7 +346,9 @@ static void h_mss_set_timer(CPU *c)
      * window-queue producer for WM_TIMER, so such a timer is accepted but
      * never fires.  It must not occupy a table slot: game.dll's movie player
      * re-arms SetTimer(hwnd, 0, 100, NULL) from WM_CREATE, and the Mss32
-     * mixer uses the same fixed table for the only timers that do fire.
+     * mixer uses the same fixed table for the only timers that do fire.  The
+     * issued id is still remembered in g_msg_timers, because Windows lets the
+     * guest kill this timer and KillTimer has to answer TRUE for it.
      * A non-zero id that previously held a callback is still replaced, as
      * SetTimer would do on Windows. */
     if (!cb) {
@@ -292,7 +365,13 @@ static void h_mss_set_timer(CPU *c)
             reply = ++g_timer_next_id;
             if (!reply) reply = ++g_timer_next_id;
         }
+        /* Re-arming an id restarts the timer on Windows; the same here. */
+        msg_timer_forget(gid, hwnd, reply);
+        uint32_t evicted = msg_timer_remember(gid, hwnd, reply);
         mss_unlock();
+        if (evicted)
+            MSS_LOG("message-only timer table full: id=%u evicted by id=%u",
+                    evicted, reply);
         c->eax = reply;
         MSS_LOG("timer set (message-only) hwnd=%u id=%u elapse=%u gid=%u",
                 hwnd, reply, elapse, gid);
@@ -339,6 +418,9 @@ static void h_mss_set_timer(CPU *c)
     t->callback = cb;
     t->callback_fn = callback_fn;
     t->due_ms = now + elapse;
+    /* The same id now belongs to a firing timer, so it must not also answer
+     * as a message-only one. */
+    msg_timer_forget(gid, hwnd, t->id);
     mss_unlock();
     c->eax = id;
     MSS_LOG("timer set hwnd=%u id=%u elapse=%u cb=%08X gid=%u",
@@ -352,6 +434,9 @@ static void h_mss_kill_timer(CPU *c)
     uint32_t gid = mss_gid(c);
     int found = 0;
     mss_lock();
+    /* Message-only timers never enter g_timers but were still issued, so
+     * KillTimer has to look in both registries. */
+    found = msg_timer_kill(gid, hwnd, id);
     for (unsigned i = 0; i < MSS_TIMER_MAX; i++) {
         MssTimer *t = &g_timers[i];
         if (!t->used || t->owner_gid != gid) continue;

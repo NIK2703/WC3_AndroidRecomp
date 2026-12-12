@@ -60,12 +60,19 @@ REQUIRED_LIFTER = (
     "x87_fst_reg(c,",
 )
 
+# The C emitter keeps the x87 stack in L2 virtual registers (`VS_*` macros in
+# runtime/cpu/cpu.h) since fd89dd1, so a register-form `fst`/`fstp` is a
+# tag-preserving copy inside the virtual stack and no longer calls the
+# x87_fst_reg() helper.  Memory stores still go through the native codecs
+# (x87_st_f32/f64/f80), which is why the BCD/control words below stay
+# required.  The Python reference lifter is unfrozen and still emits the
+# helper call, hence the two different tuples.
 REQUIRED_LIFTER_C = (
     "x87_fldcw(c,",
     "x87_ld_bcd(c,",
     "x87_st_bcd(c,",
     "x87_fprem1",
-    "x87_fst_reg(c,",
+    "VS_FST_REG(st, x87_tag,",
 )
 
 

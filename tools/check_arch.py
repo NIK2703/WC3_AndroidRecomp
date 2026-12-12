@@ -23,8 +23,14 @@ HOST_LOCK_RE = re.compile(
 )
 SPINLOCK_RE = re.compile(
     r"\b(?:while|for)\s*\([^;{}]*(?:__sync_lock_test_and_set|"
-    r"_InterlockedCompareExchange|atomic_flag_test_and_set)"
+    r"atomic_flag_test_and_set)"
+    r"|pthread_spin_(?:lock|trylock)"
 )
+# `_InterlockedCompareExchange` is deliberately not in SPINLOCK_RE: a CAS retry
+# loop is the required shape of `atomic_cmpxchg32` (AGENTS: lock-RMW must lower
+# to atomic_*), so matching it would flag the sanctioned implementation.  A
+# genuine spinlock acquires with test-and-set, which stays forbidden; the
+# `--concurrency` call-graph check still flags a lock held across dispatch.
 ATOMIC_RE = re.compile(r"\b(?:__atomic_|__sync_|_Interlocked|std::atomic)\w*")
 DISPATCH_RE = re.compile(r"\b(?:dispatch|dispatch_jmp|hle_call)\s*\(")
 
@@ -82,7 +88,20 @@ PLATFORM_PREFIX = "runtime/platform/"
 # is debug-only, never calls dispatch() and never waits on a guest object.
 # Allow that one explicit owner; do not turn the whole diagnostic tree into an
 # implicit lock zone.
-OWNED_DIAG_LOCK_FILES = ("runtime/diag/wc3_lock_trace.c",)
+OWNED_DIAG_LOCK_FILES = (
+    "runtime/diag/wc3_lock_trace.c",
+    # Debug-only mirror of logcat lines into the boot log (installed with
+    # -Wl,--wrap=__android_log_print).  The mutex protects its own line
+    # buffer; the critical section copies a formattable line and writes it to
+    # the already-open boot log, never dispatches and never waits on a guest
+    # object.  Release compiles no-op stubs.
+    "runtime/diag/wc3_log_tee.c",
+    # Debug-only Vulkan boundary tracer (WC3_DEBUG && WC3_DEBUG_DXVK_DEBUG).
+    # The mutex protects its swapchain/instance bookkeeping table; it sits in
+    # front of the real Vulkan entry points, so it cannot call into the guest.
+    # Release compiles only pass-through stubs.
+    "runtime/gfx/android/dxvk_trace.cpp",
+)
 
 # NetApi is a required platform boundary (ADR-031): LAN is in scope and the
 # winsock HLE owns the guest-visible socket semantics.

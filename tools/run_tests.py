@@ -182,6 +182,10 @@ def gcc() -> str | None:
     return shutil.which("gcc") or shutil.which("clang")
 
 
+def cxx() -> str | None:
+    return shutil.which("g++") or shutil.which("clang++")
+
+
 LIFT_TOOLS = Path(os.environ.get("WC3_LIFT_TOOLS",
                                  ROOT / "build" / "lift-tools"))
 
@@ -286,7 +290,14 @@ def test_cpu_selftest() -> int:
               "-o", str(obj)])
     if rc != 0:
         return rc
-    rc = run([cc, str(obj), "-lm", "-o", str(exe)])
+    gh = BUILD / "cpu_selftest_guest_host.o"
+    rc = run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+              *include, "-c",
+              str(ROOT / "runtime" / "cpu" / "guest_host.c"),
+              "-o", str(gh)])
+    if rc != 0:
+        return rc
+    rc = run([cc, str(obj), str(gh), "-lm", "-o", str(exe)])
     if rc != 0:
         return rc
     return run([str(exe)])
@@ -387,7 +398,11 @@ def test_pass5_build_guards() -> int:
         problems.append("CMake still exposes the SoftFloat context option")
     if "wc3_softfloat" in legacy:
         problems.append("Wc3LegacyBoot.cmake still references wc3_softfloat")
-    if "no_softfloat_symbols" not in cmake:
+    if "no_softfloat_symbols" not in cmake and not (
+            (ROOT / "cmake" / "CheckNoSoftFloat.cmake").is_file() and
+            "no_softfloat_symbols" in
+            (ROOT / "cmake" / "CheckNoSoftFloat.cmake").read_text(
+                encoding="utf-8", errors="replace")):
         problems.append("CMake is missing the post-link no_softfloat gate")
     if "SoftFloat was removed from the product" not in legacy:
         problems.append("Wc3LegacyBoot.cmake does not reject the legacy corpus")
@@ -406,7 +421,7 @@ def test_pass5_build_guards() -> int:
         '"-DWC3_NATIVE_TLS=$nativeTlsValue"',
         "$hostHardeningValue = if ($NoHostHardening) { 'OFF' } else { 'ON' }",
         '"-DWC3_HOST_HARDENING=$hostHardeningValue"',
-        'Write-Host "[app] debug $($Variant -eq \'debug\')"',
+        'Write-Host "[app] debug $isDebug"',
     ):
         if needle not in build_app:
             problems.append(f"build_app.ps1 missing {needle}")
@@ -683,6 +698,7 @@ def test_dxvk_probe_cache() -> int:
     exe = BUILD / "dxvk_probe_cache_test.exe"
     rc = run([
         cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+        "-I" + str(ROOT / "runtime" / "diag"),
         str(ROOT / "runtime" / "gfx" / "dxvk_probe_cache.c"),
         str(ROOT / "tests" / "dxvk_probe_cache_test.c"),
         str(ROOT / "tests" / "dxvk_probe_cache_real_stub.c"),
@@ -828,10 +844,23 @@ def test_posix_shim() -> int:
     if not (shim / "windows.h").is_file():
         print("posix shim: unavailable (shim header missing)")
         return 2
+    # liftcore.c includes the generated state-hook table.  The real tool build
+    # generates it (build_tools.sh) before compiling, so the syntax check has
+    # to generate it too instead of failing on a missing include.
+    gen = BUILD / "lift-tools"
+    gen.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "tools" / "lift" / "gen_state_hooks.py"),
+         "--out", str(gen / "state_hooks_gen.h")],
+        capture_output=True, text=True)
+    if proc.returncode != 0:
+        print("posix shim: unavailable (state hooks generator failed): " +
+              proc.stderr.strip()[:200])
+        return 2
     files = sorted(csrc.glob("*.c")) + sorted(local.glob("*.c"))
     common = [cc, "-fsyntax-only", "-std=c11", "-Wall", "-Wextra",
               "-DWC3_FORCE_POSIX", "-I", str(shim), "-I", str(local),
-              "-I", str(csrc), "-I", str(inc)]
+              "-I", str(csrc), "-I", str(gen), "-I", str(inc)]
     failed: list[str] = []
     warnings = 0
     for src in files:
@@ -986,6 +1015,8 @@ def test_platform_headless() -> int:
         str(headless / "headless_services.c"),
         str(headless / "headless_init.c"),
         str(ROOT / "runtime" / "guest" / "guest_memory.c"),
+        # guest_ptr() lives in a header; the base itself is one TU.
+        str(ROOT / "runtime" / "cpu" / "guest_host.c"),
         str(ROOT / "tests" / "platform_headless_test.c"),
         "-pthread",
     ]
@@ -1017,6 +1048,8 @@ def test_guest_memory() -> int:
     rc = run([
         cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
         *include,
+        # guest_ptr() lives in a header; the base itself is one TU.
+        str(ROOT / "runtime" / "cpu" / "guest_host.c"),
         str(ROOT / "tests" / "guest_memory_test.c"),
         "-pthread",
         "-o", str(exe),
@@ -1037,6 +1070,7 @@ def test_hle_guest_mem() -> int:
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
         "-I" + str(ROOT / "runtime" / "hle" / "android"),
+        "-I" + str(ROOT / "runtime" / "platform"),
         "-I" + str(ROOT / "runtime" / "diag"),
     ]
     exe = BUILD / "hle_guest_mem_test.exe"
@@ -1044,6 +1078,8 @@ def test_hle_guest_mem() -> int:
         cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
         *include,
         str(ROOT / "tests" / "hle_guest_mem_test.c"),
+        # guest_ptr() lives in a header; the base itself is one TU.
+        str(ROOT / "runtime" / "cpu" / "guest_host.c"),
         "-o", str(exe),
     ])
     if rc != 0:
@@ -1176,6 +1212,8 @@ def test_dsound_hle() -> int:
         "-Werror",
         *include,
         str(ROOT / "runtime" / "hle" / "win32" / "dsound" / "dsound_hle.c"),
+        # guest_ptr() lives in a header; the base itself is one TU.
+        str(ROOT / "runtime" / "cpu" / "guest_host.c"),
         str(ROOT / "tests" / "dsound_hle_test.c"),
     ]
     for name, debug in (("dsound_hle_test_debug.exe", 1),
@@ -1249,6 +1287,8 @@ def test_ws2_32_hle() -> int:
         "-Werror",
         *include,
         str(ROOT / "runtime" / "hle" / "win32" / "ws2_32" / "ws2_32_hle.c"),
+        # guest_ptr() lives in a header; the base itself is one TU.
+        str(ROOT / "runtime" / "cpu" / "guest_host.c"),
         str(ROOT / "tests" / "ws2_32_hle_test.c"),
         "-pthread",
     ]
@@ -1317,7 +1357,141 @@ def test_difftest() -> int:
     return run([sys.executable, str(ROOT / "tools" / "difftest.py"), "self-test"])
 
 
+def test_aa_halo() -> int:
+    """P8 gate self-test: the halo comparison must fail on a leak."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "analysis" / "aa_halo_check.py"),
+                "--self-test"])
+
+
+def test_aa_strings() -> int:
+    """Every log text the P7 gate greps for must exist in the sources."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "analysis" / "check_aa_log_strings.py")])
+
+
+def test_aa_ubo() -> int:
+    """UBO slot/binding/offset and push-constant size vs the shaders."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "analysis" / "check_aa_ubo.py")])
+
+
+def test_aa_blobs() -> int:
+    """Header SPIR-V blobs vs the .spv next to each shader (and a recompile)."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "analysis" / "check_aa_blobs.py")])
+
+
+def test_aa_methods() -> int:
+    """Key -> method/arity contract against runtime/hle/android/d3d9_tables.h."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "analysis" / "check_layer_aa_methods.py")])
+
+
+def test_aa_keys() -> int:
+    """Layer-AA fast path and handler must list the same device keys."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "analysis" / "check_layer_aa_keys.py")])
+
+
+def test_aa_mask() -> int:
+    """Shader-side layer mask: kernel taps, threshold, early-out, 3 weights."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "analysis" / "check_aa_mask.py")])
+
+
+def test_aa_state() -> int:
+    """Shadow, restore, GetRenderState and defaults cover the same state set."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "analysis" / "check_aa_state.py")])
+
+
+def test_aa_maskflow() -> int:
+    """The alpha mask never outlives the image it was written into."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "analysis" / "check_aa_maskflow.py")])
+
+
+def test_aa_modes() -> int:
+    """One AA mode string from the Kotlin list to the shaders and back."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "analysis" / "check_aa_modes.py")])
+
+
+def test_aa_present_compile() -> int:
+    """Target-exact syntax check of the layer-AA present side (NDK clang)."""
+    rc = run([sys.executable,
+              str(ROOT / "tools" / "analysis" / "check_aa_present_compile.py")])
+    # 2 = NDK not installed on this host; the file compiles or it does not, and
+    # the gate reports `unavailable` rather than a pass (V1.2).
+    return rc
+
+
+def test_aa_p7() -> int:
+    """P7 gate self-test: the layer-mask check must fail on each violation."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "analysis" / "analyze_gfx_layers.py"),
+                "--self-test"])
+
+
+def test_aa_protocol() -> int:
+    """Execute the layer mask protocol on a fake D3D9 device (T0).
+
+    Two builds.  WC3_DEBUG=0 is the product variant: the 14 scenarios that
+    pin the mask state machine.  WC3_DEBUG=1/WC3_DEBUG_GRAPHICS=1 is the debug
+    variant: the same 14 plus `stats`, which pins the counters
+    tools/analysis/analyze_gfx_layers.py reads to decide the P7 verdict.
+    Nothing else in the tree compiles layer_aa.cpp with WC3_DEBUG=1, so
+    without the second build a broken debug-only branch (or a wrong counter,
+    which silently changes that verdict) would only surface on a device.
+    """
+    cx = cxx()
+    if not cx:
+        print("layer AA protocol: unavailable (no host C++ compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    include = [
+        "-I" + str(ROOT / "runtime" / "hle" / "d3d9"),
+        "-I" + str(ROOT / "runtime" / "hle" / "android"),
+        "-I" + str(ROOT / "runtime" / "diag"),
+        "-I" + str(ROOT / "runtime" / "cpu"),
+        "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "third_party" / "dxvk" / "shim"),
+        "-I" + str(ROOT / "third_party" / "dxvk" / "3.1.1" / "include"
+                   / "native" / "directx"),
+    ]
+    base = [cx, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+            # The stubs below d3d9.h intentionally ignore their arguments.
+            "-Wno-unused-parameter", "-DNDEBUG", "-D_WIN32_WINNT=0xa00",
+            *include,
+            str(ROOT / "tests" / "layer_aa_protocol_test.cpp"),
+            str(ROOT / "runtime" / "hle" / "d3d9" / "layer_aa.cpp")]
+    # One process per scenario: the mode and the `lost` latch are per module.
+    scenarios = ("layer", "reseed", "carrier", "drop", "surface",
+                 "surface-first", "nosize", "phase", "off", "apply",
+                 "swapchain", "front", "unfixable", "masklost")
+    variants = (
+        ("layer_aa_protocol", ["-DWC3_DEBUG=0"], scenarios),
+        ("layer_aa_protocol_dbg",
+         ["-DWC3_DEBUG=1", "-DWC3_DEBUG_GRAPHICS=1"], scenarios + ("stats",)),
+    )
+    for name, defines, list_ in variants:
+        exe = BUILD / (name + (".exe" if os.name == "nt" else ""))
+        rc = run(base + defines + ["-o", str(exe)])
+        if rc != 0:
+            return rc
+        for scenario in list_:
+            rc = run([str(exe), scenario])
+            if rc != 0:
+                print(f"layer AA protocol ({name}): scenario "
+                      f"'{scenario}' failed")
+                return rc
+    return 0
+
+
 def test_dispatch() -> int:
+    """Dispatch coverage: every lifter thunk target has a generated entry."""
     cc = gcc()
     if not cc:
         print("dispatch: unavailable (no host C compiler)")
@@ -1491,23 +1665,25 @@ def test_save_list_display_pass() -> int:
 
 
 def test_required_save_fixes() -> int:
-    """V10/T2-save: both save fixes stay wired into every product build.
+    """V10/T2-save: the save fixes stay wired into the product corpus.
 
     This is a source contract, not a behavioral proof: T2 remains the
-    behavioral gate.  It exists because the default legacy corpus bypassed the
+    behavioral gate.  It exists because the default corpus once bypassed the
     save-list LiftPass entirely and an ordinary rebuild shipped without it.
+
+    The product now links the source-built relifted corpus (ADR-025/027), so
+    the save-list pass runs inside that lift.  Wc3LegacyCorpusFixes.cmake
+    belongs to the retired prebuilt-object corpus path: nothing includes it,
+    Wc3LegacyBoot.cmake empties WC3_CORPUS_OBJECTS, and wiring it back without
+    a decision would silently reintroduce prebuilt chunks.  The negative check
+    below pins that.
     """
     required = {
         ROOT / "cmake" / "Wc3LegacyBoot.cmake": [
-            "Wc3LegacyCorpusFixes.cmake",
-            "game_extra_0012",
+            "Wc3ReliftedCorpus.cmake",
+            "set(WC3_CORPUS_OBJECTS)",
             "h_ov_offset",
             "pwrite(",
-        ],
-        ROOT / "cmake" / "Wc3LegacyCorpusFixes.cmake": [
-            "--expect-sites",
-            "13",
-            "--marker",
         ],
         ROOT / "cmake" / "Wc3ReliftedCorpus.cmake": [
             "WC3_SAVE_LIST_DISPLAY_EXE",
@@ -1537,6 +1713,12 @@ def test_required_save_fixes() -> int:
             if needle not in text:
                 print(f"required_save_fixes: {path.name} lacks {needle!r}")
                 failed = True
+    boot = (ROOT / "cmake" / "Wc3LegacyBoot.cmake").read_text(
+        encoding="utf-8", errors="replace")
+    if "Wc3LegacyCorpusFixes.cmake" in boot:
+        print("required_save_fixes: Wc3LegacyBoot.cmake wires the retired "
+              "prebuilt-object corpus module Wc3LegacyCorpusFixes.cmake")
+        failed = True
     return 1 if failed else 0
 
 
@@ -1552,6 +1734,8 @@ def test_w3l_compat() -> int:
         cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "compat"),
+        # guest_ptr() lives in a header; the base itself is one TU.
+        str(ROOT / "runtime" / "cpu" / "guest_host.c"),
         str(ROOT / "tests" / "w3l_compat_test.c"),
         str(ROOT / "runtime" / "compat" / "w3l_compat.c"),
         "-o", str(exe),
@@ -1611,26 +1795,59 @@ def test_audit_tls() -> int:
 
 
 def test_corpus_flag_policy() -> int:
-    """O-61: the relifted corpus is built at -O2 with -g0 last."""
+    """O-61: the relifted corpus is built optimized, with -g0 last.
+
+    The level is configurable: CMakeLists.txt derives
+    WC3_CORPUS_COMPILE_OPTIONS from WC3_CORPUS_OPT_LEVEL (which falls back to
+    WC3_OPT_LEVEL) and validates it to O2/O3, because the optimized release
+    profile is allowed to build the corpus at -O3.  The gate therefore checks
+    the two invariants that still hold in every configuration — the target
+    orders the optimization level before -g0, and the level is validated so
+    -O0/-O1 cannot reach the corpus — instead of requiring the literal -O2 in
+    the target block.
+    """
     source = (ROOT / "cmake" / "Wc3ReliftedCorpus.cmake").read_text(
         encoding="utf-8", errors="replace")
     block_start = source.find("target_compile_options(wc3_corpus_relifted")
     block_end = source.find(")", block_start)
     block = source[block_start:block_end] if block_start >= 0 else ""
-    if "-O2" not in block or "-g0" not in block:
-        print("corpus_flag_policy: -O2/-g0 missing from corpus flags",
+    level_var = "${WC3_CORPUS_COMPILE_OPTIONS}"
+    configured = level_var in block
+    opt_pos = block.find(level_var) if configured else block.find("-O2")
+    if opt_pos < 0:
+        print("corpus_flag_policy: corpus target has no optimization level",
               file=sys.stderr)
         return 1
-    if block.find("-O2") > block.find("-g0"):
-        print("corpus_flag_policy: -g0 is not after -O2 in the block",
+    debug_pos = block.find("-g0")
+    if debug_pos < 0:
+        print("corpus_flag_policy: -g0 missing from corpus flags",
               file=sys.stderr)
         return 1
+    if opt_pos > debug_pos:
+        print("corpus_flag_policy: -g0 is not after the optimization level",
+              file=sys.stderr)
+        return 1
+    if configured:
+        cmake_lists = (ROOT / "CMakeLists.txt").read_text(
+            encoding="utf-8", errors="replace")
+        if 'set(WC3_CORPUS_COMPILE_OPTIONS "-${WC3_CORPUS_OPT_LEVEL_EFFECTIVE}")' \
+                not in cmake_lists:
+            print("corpus_flag_policy: corpus level is not taken from "
+                  "WC3_CORPUS_OPT_LEVEL_EFFECTIVE", file=sys.stderr)
+            return 1
+        if 'if(NOT _wc3_corpus_opt_upper MATCHES "^O[23]$")' not in cmake_lists:
+            print("corpus_flag_policy: WC3_CORPUS_OPT_LEVEL is not validated "
+                  "to O2/O3", file=sys.stderr)
+            return 1
 
     build_ninja = (ROOT / "build" / "android_app" / "debug" / "cmake" /
                    "build.ninja")
     if not build_ninja.is_file():
         print("corpus_flag_policy: source policy OK (no build.ninja)")
         return 0
+    # The debug variant must stay at -O2 (docs/BUILD_VARIANTS.md); a release
+    # profile may legitimately be -O3.  Only -O0/-O1 are always a failure.
+    debug_variant = "debug" in build_ninja.parts
     text = build_ninja.read_text(encoding="utf-8", errors="replace")
     marker = "CMakeFiles/wc3_corpus_relifted.dir/"
     checked = 0
@@ -1647,9 +1864,11 @@ def test_corpus_flag_policy() -> int:
                 return 1
             optimizations = [flag for flag in flags
                              if re.fullmatch(r"-O[0-3sg]", flag)]
-            if not optimizations or optimizations[-1] != "-O2":
+            allowed = ("-O2",) if debug_variant else ("-O2", "-O3")
+            if not optimizations or optimizations[-1] not in allowed:
                 print(f"corpus_flag_policy: last -O flag is "
-                      f"{optimizations[-1] if optimizations else 'missing'}",
+                      f"{optimizations[-1] if optimizations else 'missing'}"
+                      f" (allowed: {', '.join(allowed)})",
                       file=sys.stderr)
                 return 1
             debug_flags = [flag for flag in flags
@@ -1665,7 +1884,8 @@ def test_corpus_flag_policy() -> int:
         print("corpus_flag_policy: build.ninja has no corpus object flags",
               file=sys.stderr)
         return 1
-    print(f"corpus_flag_policy: {checked} corpus object(s) use -O2 -g0")
+    print(f"corpus_flag_policy: {checked} corpus object(s) use "
+          f"{optimizations[-1]} -g0")
     return 0
 
 
@@ -2124,6 +2344,8 @@ def test_module_registry() -> int:
         str(ROOT / "runtime" / "guest" / "guest_modules.c"),
         str(ROOT / "runtime" / "guest" / "pe.c"),
         str(ROOT / "runtime" / "guest" / "guest_memory.c"),
+        # guest_ptr() lives in a header; the base itself is one TU.
+        str(ROOT / "runtime" / "cpu" / "guest_host.c"),
         str(ROOT / "tests" / "module_registry_test.c"),
     ]
     for name, debug in (("module_registry_test_debug.exe", 1),
@@ -2169,6 +2391,8 @@ def test_corpus_binding() -> int:
         str(ROOT / "runtime" / "guest" / "guest_modules.c"),
         str(ROOT / "runtime" / "guest" / "pe.c"),
         str(ROOT / "runtime" / "guest" / "guest_memory.c"),
+        # guest_ptr() lives in a header; the base itself is one TU.
+        str(ROOT / "runtime" / "cpu" / "guest_host.c"),
         str(ROOT / "tests" / "corpus_binding_test.c"),
     ]
     for name, debug in (("corpus_binding_test_debug.exe", 1),
@@ -3062,6 +3286,8 @@ def test_msvcr80_file() -> int:
         "-Werror",
         *include,
         str(ROOT / "runtime" / "hle" / "msvcr80" / "file" / "file_hle.c"),
+        # guest_ptr() lives in a header; the base itself is one TU.
+        str(ROOT / "runtime" / "cpu" / "guest_host.c"),
         str(ROOT / "tests" / "msvcr80_file_test.c"),
         "-pthread",
     ]
@@ -3103,6 +3329,8 @@ def test_msvcr80_stdio() -> int:
         *include,
         str(ROOT / "runtime" / "hle" / "msvcr80" / "file" / "file_hle.c"),
         str(ROOT / "runtime" / "hle" / "msvcr80" / "stdio" / "stdio_hle.c"),
+        # guest_ptr() lives in a header; the base itself is one TU.
+        str(ROOT / "runtime" / "cpu" / "guest_host.c"),
         str(ROOT / "tests" / "msvcr80_stdio_test.c"),
         "-pthread",
     ]
@@ -3327,6 +3555,8 @@ def test_hle_bridge() -> int:
         str(ROOT / "runtime" / "hle" / "hle_bridge.c"),
         str(ROOT / "runtime" / "hle" / "abi" / "hle_abi.c"),
         str(ROOT / "runtime" / "guest" / "guest_memory.c"),
+        # guest_ptr() lives in a header; the base itself is one TU.
+        str(ROOT / "runtime" / "cpu" / "guest_host.c"),
         str(ROOT / "tests" / "hle_bridge_test.c"),
     ]
     for name, debug in (("hle_bridge_test_debug.exe", 1),
@@ -6190,6 +6420,19 @@ TESTS = {
     "release_hygiene": test_release_hygiene,
     "null_gfx": test_null_gfx,
     "difftest": test_difftest,
+    "aa_halo": test_aa_halo,
+    "aa_p7": test_aa_p7,
+    "aa_protocol": test_aa_protocol,
+    "aa_keys": test_aa_keys,
+    "aa_methods": test_aa_methods,
+    "aa_blobs": test_aa_blobs,
+    "aa_ubo": test_aa_ubo,
+    "aa_strings": test_aa_strings,
+    "aa_mask": test_aa_mask,
+    "aa_state": test_aa_state,
+    "aa_maskflow": test_aa_maskflow,
+    "aa_modes": test_aa_modes,
+    "aa_present_compile": test_aa_present_compile,
 }
 
 T0_TESTS = list(TESTS)

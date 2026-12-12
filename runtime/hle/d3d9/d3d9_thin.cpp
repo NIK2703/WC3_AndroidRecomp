@@ -40,6 +40,7 @@
 
 #include "d3d9_thin.h"
 #include "d3d9_thin_iids.h"
+#include "layer_aa.h"
 #include "hle_android_mouse_private.h"
 #include "platform.h"
 
@@ -178,6 +179,13 @@ static void thin_account(uint16_t key)
 /* ------------------------------------------------------------------ */
 
 #if WC3_DEBUG && WC3_DEBUG_GRAPHICS
+/* Layer probe: the sequence of per-draw state signatures in one frame.
+ * Each entry is a run of consecutive draws that share the same signature, so
+ * a frame reads as "3D block, 2D block, 3D block" without one log line per
+ * draw.  This is only data collection for the AA layer split; nothing here
+ * changes what the bridge does. */
+#define THIN_LAYER_RUNS 128u
+
 struct ThinGfxTrace {
     int      on;
     unsigned frame;
@@ -186,6 +194,30 @@ struct ThinGfxTrace {
     int      depth_bound;
     unsigned clear_flags;
     unsigned rs_changes;
+    /* layer probe */
+    unsigned rs_light;      /* D3DRS_LIGHTING (137) */
+    unsigned fvf;           /* last SetFVF argument */
+    unsigned vdecl;         /* 1 while a vertex declaration is bound */
+    unsigned proj3d;        /* last projection matrix is perspective */
+    unsigned proj_changes;
+    unsigned rt_changes;
+    unsigned nruns;
+    unsigned truncated;
+    unsigned short run_sig[THIN_LAYER_RUNS];
+    unsigned run_len[THIN_LAYER_RUNS];
+    unsigned snap_world, snap_portrait, snap_vis;
+    /* distinct FVF codes and viewport/scissor rects seen in one frame */
+    unsigned nfvf;
+    unsigned fvf_seen[8];
+    unsigned nvp;
+    unsigned vp[4][4];
+    unsigned nsc;
+    unsigned sc[4][4];
+    /* distinct projection matrices seen in one frame, in first-use order */
+    unsigned nproj;
+    uint32_t proj_hash[8];
+    unsigned cur_proj;
+    unsigned cur_vp;
 };
 
 /* Field order above; defaults are the D3D9 device defaults (ZENABLE on,
@@ -207,6 +239,10 @@ static int thin_gfx_on(void)
     return v;
 }
 
+static float thin_layer_f32(uint32_t bits);
+static void thin_layer_dump(ThinGfxTrace *t);
+static void thin_layer_state(ThinGfxTrace *t);
+
 static void thin_gfx_event(CPU *c, uint16_t key)
 {
     ThinGfxTrace *t = &g_gfx;
@@ -220,6 +256,7 @@ static void thin_gfx_event(CPU *c, uint16_t key)
         case 23: if (val == t->rs_zf)      return; t->rs_zf = val; break;
         case 27: if (val == t->rs_alpha)   return; t->rs_alpha = val; break;
         case 22: if (val == t->rs_cull)    return; t->rs_cull = val; break;
+        case 137: if (val == t->rs_light)  return; t->rs_light = val; break;
         default: return;
         }
         t->rs_changes++;
@@ -240,13 +277,129 @@ static void thin_gfx_event(CPU *c, uint16_t key)
         t->clear_flags = thin_arg(c, 3);
         THIN_LOG("GFX clear f=%u flags=%04X", t->frame, t->clear_flags);
         return;
-    case 0x0151: case 0x0152: case 0x0153: case 0x0154:
+    case 0x012c: { /* SetTransform(state, matrix) */
+        if (thin_arg(c, 1) != 3u) return;   /* D3DTS_PROJECTION */
+        uint32_t mp = thin_arg(c, 2);
+        if (!mp || !hle_android_guest_ok(mp, 64u)) return;
+        /* D3DMATRIX is row-major; m[3][2] is +0x38 and is zero for an
+         * orthographic projection, non-zero for a perspective one. */
+        float m32 = thin_layer_f32(rd32g(mp + 0x38u));
+        unsigned persp = (m32 != 0.0f) ? 1u : 0u;
+        uint32_t h = 2166136261u;
+        for (unsigned i = 0; i < 16u; i++) {
+            h ^= rd32g(mp + i * 4u);
+            h *= 16777619u;
+        }
+        unsigned idx = 8u;
+        for (unsigned i = 0; i < t->nproj; i++)
+            if (t->proj_hash[i] == h) { idx = i; break; }
+        if (idx == 8u) {
+            if (t->nproj < 8u) {
+                idx = t->nproj;
+                t->proj_hash[t->nproj++] = h;
+                THIN_LOG("GFXPROJ f=%u i=%u d=%u persp=%u m32=%.4f "
+                         "m00=%.4f m11=%.4f",
+                         t->frame, idx, t->draws, persp, m32,
+                         thin_layer_f32(rd32g(mp)), thin_layer_f32(rd32g(mp + 20u)));
+            } else {
+                idx = 7u;
+            }
+        }
+        t->proj_changes++;
+        if (persp != t->proj3d || t->proj_changes <= 4u)
+            THIN_LOG("GFX proj f=%u persp=%u m32=%.6f",
+                     t->frame, persp, m32);
+        t->proj3d = persp;
+        t->cur_proj = idx;
+        return;
+    }
+    case 0x0125: /* SetRenderTarget */
+        t->rt_changes++;
+        return;
+    case 0x0159: /* SetFVF */
+        t->fvf = thin_arg(c, 1);
+        t->vdecl = 0;
+        { unsigned i; for (i = 0; i < t->nfvf; i++) if (t->fvf_seen[i] == t->fvf) break;
+          if (i == t->nfvf && t->nfvf < 8u) t->fvf_seen[t->nfvf++] = t->fvf; }
+        return;
+    case 0x015c: { /* SetVertexShader: FVF code or shader handle */
+        unsigned v = thin_arg(c, 1);
+        if (v && v < 0x10000u) {
+            t->fvf = v;
+            t->vdecl = 0;
+            { unsigned i; for (i = 0; i < t->nfvf; i++) if (t->fvf_seen[i] == v) break;
+              if (i == t->nfvf && t->nfvf < 8u) t->fvf_seen[t->nfvf++] = v; }
+        } else {
+            t->vdecl = v ? 1u : 0u;
+            if (t->nfvf < 8u) t->fvf_seen[t->nfvf++] = 0x10000u | (v & 0xFFFFu);
+        }
+        return;
+    }
+    case 0x0157: /* SetVertexDeclaration */
+        t->vdecl = thin_arg(c, 1) ? 1u : 0u;
+        if (t->nfvf < 8u) t->fvf_seen[t->nfvf++] = 0x10000u;
+        return;
+    case 0x012f: { /* SetViewport(D3DVIEWPORT9 *) */
+        uint32_t p = thin_arg(c, 1);
+        if (!p || !hle_android_guest_ok(p, 24u)) return;
+        unsigned x = rd32g(p), y = rd32g(p + 4u);
+        unsigned w = rd32g(p + 8u), h = rd32g(p + 12u);
+        for (unsigned i = 0; i < t->nvp; i++)
+            if (t->vp[i][0] == x && t->vp[i][1] == y &&
+                t->vp[i][2] == w && t->vp[i][3] == h) {
+                t->cur_vp = i;
+                return;
+            }
+        t->cur_vp = (t->nvp < 4u) ? t->nvp : 3u;
+        if (t->nvp < 4u) {
+            t->vp[t->nvp][0] = x; t->vp[t->nvp][1] = y;
+            t->vp[t->nvp][2] = w; t->vp[t->nvp][3] = h;
+            t->nvp++;
+        }
+        return;
+    }
+    case 0x014b: { /* SetScissorRect(RECT *) */
+        uint32_t p = thin_arg(c, 1);
+        if (!p || !hle_android_guest_ok(p, 16u)) return;
+        unsigned l = rd32g(p), tp = rd32g(p + 4u);
+        unsigned r = rd32g(p + 8u), b = rd32g(p + 12u);
+        for (unsigned i = 0; i < t->nsc; i++)
+            if (t->sc[i][0] == l && t->sc[i][1] == tp &&
+                t->sc[i][2] == r && t->sc[i][3] == b) return;
+        if (t->nsc < 4u) {
+            t->sc[t->nsc][0] = l; t->sc[t->nsc][1] = tp;
+            t->sc[t->nsc][2] = r; t->sc[t->nsc][3] = b;
+            t->nsc++;
+        }
+        return;
+    }
+    case 0x0151: case 0x0152: case 0x0153: case 0x0154: {
         t->draws++;
         if (t->rs_zw == 1) t->zw1++; else t->zw0++;
         if (t->rs_zf == 4) t->zf_less++;
         else if (t->rs_zf == 8) t->zf_always++;
         if (!t->depth_bound) t->nodepth++;
+
+        unsigned sig = 0;
+        if (t->vdecl) sig |= 1u;
+        if ((t->fvf & 0x00Eu) == 0x004u) sig |= 2u;   /* D3DFVF_XYZRHW */
+        if (t->rs_light) sig |= 4u;
+        if (t->rs_zenable) sig |= 8u;
+        if (t->rs_zw) sig |= 16u;
+        if (t->proj3d) sig |= 32u;
+        if (t->rs_alpha) sig |= 64u;
+        unsigned esig = sig | ((t->cur_vp & 3u) << 8) | ((t->cur_proj & 7u) << 12);
+        if (t->nruns && t->run_sig[t->nruns - 1u] == (unsigned short)esig) {
+            t->run_len[t->nruns - 1u]++;
+        } else if (t->nruns < THIN_LAYER_RUNS) {
+            t->run_sig[t->nruns] = (unsigned short)esig;
+            t->run_len[t->nruns] = 1;
+            t->nruns++;
+        } else {
+            t->truncated++;
+        }
         return;
+    }
     case 0x0111: /* Present: close the frame just drawn */
         if (t->frame < 1500u || (t->frame % 60u) == 0u) {
             THIN_LOG("GFX f=%u draws=%u zw1=%u zw0=%u zless=%u zalways=%u "
@@ -255,10 +408,22 @@ static void thin_gfx_event(CPU *c, uint16_t key)
                      t->zf_always, t->nodepth, t->rs_changes, t->rs_zenable,
                      t->clear_flags, t->depth_bound);
         }
+        if (t->frame < 400u || (t->frame % 60u) == 0u)
+            thin_layer_dump(t);
+        thin_layer_state(t);
         t->frame++;
         t->draws = t->zw1 = t->zw0 = t->zf_less = t->zf_always = 0;
         t->nodepth = 0;
         t->rs_changes = 0;
+        t->nruns = 0;
+        t->truncated = 0;
+        t->proj_changes = 0;
+        t->rt_changes = 0;
+        t->nfvf = 0;
+        t->nvp = 0;
+        t->nsc = 0;
+        t->nproj = 0;
+        t->cur_proj = 0;
         return;
     default:
         return;
@@ -314,6 +479,141 @@ static PP32 g_pp;
 static int g_device_retired;
 #if WC3_DEBUG && WC3_DEBUG_GRAPHICS
 static unsigned g_presents;
+
+/* ---- AA layer probe -------------------------------------------------
+ *
+ * Two questions this answers, and nothing else:
+ *   1. Is there a per-draw state signature that separates the 3D scene
+ *      (world, menu background, portraits) from the 2D UI?
+ *   2. Is the engine's own layer state readable on the render thread at
+ *      Present, when the frame is complete?
+ *
+ * The signature bits are: 0 vertex declaration bound, 1 FVF position is
+ * XYZRHW (pre-transformed screen-space), 2 lighting, 3 z-test, 4 z-write,
+ * 5 the last projection set was perspective.  Consecutive draws with the
+ * same signature collapse into one run, so a frame reads as a short
+ * sequence instead of thousands of lines.
+ * -------------------------------------------------------------------- */
+
+static float thin_layer_f32(uint32_t bits)
+{
+    float f;
+    memcpy(&f, &bits, sizeof f);
+    return f;
+}
+
+static void thin_layer_dump(ThinGfxTrace *t)
+{
+    char line[1400];
+    int off = 0;
+    line[0] = 0;
+    for (unsigned i = 0; i < t->nruns && i < 64u; i++) {
+        int n = snprintf(line + off, sizeof line - (size_t)off,
+                         " %04X:%u", t->run_sig[i], t->run_len[i]);
+        if (n <= 0 || (size_t)n >= sizeof line - (size_t)off) break;
+        off += n;
+    }
+    THIN_LOG("GFXCLS f=%u d=%u proj=%u rt=%u runs=%u%s%s",
+             t->frame, t->draws, t->proj_changes, t->rt_changes,
+             t->nruns, t->truncated ? " +" : "", line);
+
+    off = 0;
+    line[0] = 0;
+    for (unsigned i = 0; i < t->nfvf && i < 8u; i++) {
+        int n = snprintf(line + off, sizeof line - (size_t)off,
+                         " %04X", t->fvf_seen[i]);
+        if (n <= 0 || (size_t)n >= sizeof line - (size_t)off) break;
+        off += n;
+    }
+    THIN_LOG("GFXFVF f=%u n=%u%s", t->frame, t->nfvf, line);
+
+    off = 0;
+    line[0] = 0;
+    for (unsigned i = 0; i < t->nvp && i < 4u; i++) {
+        int n = snprintf(line + off, sizeof line - (size_t)off,
+                         " vp=%u,%u,%ux%u", t->vp[i][0], t->vp[i][1],
+                         t->vp[i][2], t->vp[i][3]);
+        if (n <= 0 || (size_t)n >= sizeof line - (size_t)off) break;
+        off += n;
+    }
+    for (unsigned i = 0; i < t->nsc && i < 4u; i++) {
+        int n = snprintf(line + off, sizeof line - (size_t)off,
+                         " sc=%u,%u,%u,%u", t->sc[i][0], t->sc[i][1],
+                         t->sc[i][2], t->sc[i][3]);
+        if (n <= 0 || (size_t)n >= sizeof line - (size_t)off) break;
+        off += n;
+    }
+    THIN_LOG("GFXRECT f=%u%s", t->frame, line);
+}
+
+/* Publish the engine view of the three AA targets.  The rect is reported in
+ * top-left surface fractions, the same space the touch snapshots use, so it
+ * can be compared with a screenshot without another conversion. */
+static void thin_layer_state(ThinGfxTrace *t)
+{
+    uint32_t ui = rd32g(0x6FD6A8B8u);
+    unsigned world = 0, portrait = 0, vis = 0, off = 0, have_rect = 0;
+    float l = 0.0f, tp = 0.0f, r = 0.0f, b = 0.0f;
+
+    if (!ui || !hle_android_guest_ok(ui, 0x420u)) {
+        if (t->snap_world || t->snap_portrait)
+            THIN_LOG("GFXUI f=%u ui=%08X (gone)", t->frame, ui);
+        t->snap_world = t->snap_portrait = t->snap_vis = 0;
+        return;
+    }
+    world = rd32g(ui + 0x3BCu);
+    portrait = rd32g(ui + 0x3F4u);
+    if (world && hle_android_guest_ok(world + 0x44u, 16u)) {
+        unsigned w = g_pp.BackBufferWidth ? g_pp.BackBufferWidth : 800u;
+        unsigned h = g_pp.BackBufferHeight ? g_pp.BackBufferHeight : 600u;
+        float wt = thin_layer_f32(rd32g(world + 0x44u));
+        float wl = thin_layer_f32(rd32g(world + 0x48u));
+        float wb = thin_layer_f32(rd32g(world + 0x4Cu));
+        float wr = thin_layer_f32(rd32g(world + 0x50u));
+        if (wr > 1.5f || wb > 1.5f) {
+            wl /= (float)w; wr /= (float)w;
+            wt /= (float)h; wb /= (float)h;
+        }
+        if (wr > wl && wb > wt)
+            THIN_LOG("GFXUI f=%u wrect=%.3f,%.3f,%.3f,%.3f",
+                     t->frame, wl, 1.0f - wb, wr, 1.0f - wt);
+    }
+    if (portrait && hle_android_guest_ok(portrait, 0x300u)) {
+        uint32_t frame = portrait + 0xB4u;
+        vis = rd32g(portrait + 0x54u) != 0;
+        off = rd32g(portrait + 0x260u) != 0;
+        if (hle_android_guest_ok(frame + 0x44u, 16u)) {
+            float ft = thin_layer_f32(rd32g(frame + 0x44u));
+            float fl = thin_layer_f32(rd32g(frame + 0x48u));
+            float fb = thin_layer_f32(rd32g(frame + 0x4Cu));
+            float fr = thin_layer_f32(rd32g(frame + 0x50u));
+            unsigned w = g_pp.BackBufferWidth ? g_pp.BackBufferWidth : 800u;
+            unsigned h = g_pp.BackBufferHeight ? g_pp.BackBufferHeight : 600u;
+            if (fr > 1.5f || fb > 1.5f) {
+                fl /= (float)w; fr /= (float)w;
+                ft /= (float)h; fb /= (float)h;
+            }
+            if (fr > fl && fb > ft) {
+                l = fl; r = fr;
+                tp = 1.0f - fb; b = 1.0f - ft;
+                have_rect = 1;
+            }
+        }
+    }
+    if (world == t->snap_world && portrait == t->snap_portrait &&
+        vis == t->snap_vis && (t->frame % 60u) != 0u)
+        return;
+    t->snap_world = world;
+    t->snap_portrait = portrait;
+    t->snap_vis = vis;
+    if (have_rect)
+        THIN_LOG("GFXUI f=%u ui=%08X world=%08X portrait=%08X vis=%u off=%u "
+                 "rect=%.3f,%.3f,%.3f,%.3f",
+                 t->frame, ui, world, portrait, vis, off, l, tp, r, b);
+    else
+        THIN_LOG("GFXUI f=%u ui=%08X world=%08X portrait=%08X vis=%u off=%u "
+                 "rect=-", t->frame, ui, world, portrait, vis, off);
+}
 #endif
 
 static void rec_pool_init(void)
@@ -982,6 +1282,38 @@ static void thin_build_pp(D3DPRESENT_PARAMETERS *pp, int w, int h, int windowed,
                                      : D3DPRESENT_INTERVAL_IMMEDIATE;
 }
 
+/* The layer-AA mask lives in the alpha channel of the back buffer, and DXVK's
+ * present blit samples that channel through the texture's format mapping.
+ * X8R8G8B8 maps to alpha = ONE (d3d9_format.cpp), which erases the mask before
+ * the present pass can read it; A8R8G8B8 maps to identity and carries it
+ * through.  The guest's own present parameters are untouched - GetPresentParameters
+ * keeps returning g_pp - and the X8 colour result is restored exactly by the
+ * destination-alpha blend-factor rewrite in layer_aa.cpp, so this changes
+ * neither what the guest asked for nor what it sees on screen.  Only the layer
+ * modes take this path; off/fxaa/smaa/msaa keep the guest's format. */
+static void thin_layer_aa_format(D3DPRESENT_PARAMETERS *pp)
+{
+    if (!pp) return;
+    if (!layer_aa_mode_wanted()) {
+        layer_aa_note_backbuffer(0);
+        return;
+    }
+    if (pp->BackBufferFormat == D3DFMT_X8R8G8B8) {
+        pp->BackBufferFormat = D3DFMT_A8R8G8B8;
+        layer_aa_note_backbuffer(1);
+#if WC3_DEBUG && WC3_DEBUG_GRAPHICS
+        THIN_LOG("AA layer: back buffer X8R8G8B8 -> A8R8G8B8 (mask carrier)");
+#endif
+        return;
+    }
+    /* A8R8G8B8 already has an identity alpha channel, so the mask survives the
+     * present blit unchanged.  Every other format either loses alpha in DXVK's
+     * mapping (X1R5G5B5 and friends read as 1) or has no room for an exact 0/1
+     * mask; the mode turns itself off instead of filtering with a mask that
+     * never arrives. */
+    layer_aa_note_backbuffer(pp->BackBufferFormat == D3DFMT_A8R8G8B8);
+}
+
 /* MSAA is a D3D9 presentation mode, not a post-process: forcing it on the
  * back buffer and auto-depth-stencil lets DXVK render and resolve the real
  * multisampled target.  The launcher exposes msaa2/msaa4 through WC3_AA_MODE;
@@ -1435,7 +1767,9 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (g_dev) {
             D3DPRESENT_PARAMETERS pp;
             thin_build_pp(&pp, w, h, windowed, vsync, bb_fmt, depth_fmt);
+            thin_layer_aa_format(&pp);
             thin_apply_forced_msaa(&pp);
+            layer_aa_drop_device();
             thin_detach_all();
             HRESULT hr;
             try {
@@ -1454,9 +1788,13 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
                 g_device_retired = 0;
                 uint32_t g = thin_device_wrapper();
                 if (!g) {
+                    layer_aa_drop_device();
                     c->eax = E_OUTOFMEMORY;
                     return;
                 }
+                /* Bind after the wrapper exists: a failed wrapper releases the
+                 * CreateDevice reference and clears g_dev. */
+                layer_aa_bind_device(g_dev, w, h);
                 wr32g(out, g);
                 thin_log_real_caps();
                 hle_android_after_d3d9(c);
@@ -1465,6 +1803,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
             }
             THIN_LOG("CreateDevice reset failed hr=%08lX; recreating",
                      (unsigned long)hr);
+            layer_aa_drop_device();
             g_dev->Release();
             g_dev = NULL;
             g_device_retired = 0;
@@ -1478,6 +1817,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
         }
         D3DPRESENT_PARAMETERS pp;
         thin_build_pp(&pp, w, h, windowed, vsync, bb_fmt, depth_fmt);
+        thin_layer_aa_format(&pp);
         thin_apply_forced_msaa(&pp);
         THIN_LOG("CreateDevice: window=%p hwnd=%p", wc3_android_window(),
                  (void *)pp.hDeviceWindow);
@@ -1515,9 +1855,13 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
         g_device_retired = 0;
         uint32_t g = thin_device_wrapper();
         if (!g) {
+            layer_aa_drop_device();
             c->eax = E_OUTOFMEMORY;
             return;
         }
+        /* Bind after the wrapper exists: a failed wrapper releases the
+         * CreateDevice reference and clears g_dev. */
+        layer_aa_bind_device(g_dev, w, h);
         wr32g(out, g);
         THIN_LOG("CreateDevice -> guest=%08X", g);
         thin_log_real_caps();
@@ -1622,7 +1966,9 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
         hle_android_request_display_mode((uint32_t)w, (uint32_t)h);
         D3DPRESENT_PARAMETERS pp;
         thin_build_pp(&pp, w, h, windowed, vsync, bfmt, dfmt);
+        thin_layer_aa_format(&pp);
         thin_apply_forced_msaa(&pp);
+        layer_aa_drop_device();
         thin_detach_all();
         thin_count(THIN_STAT_RESET);
         HRESULT hr;
@@ -1639,6 +1985,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
             hr = E_FAIL;
         }
         THIN_LOG("Reset %dx%d -> %08lX", w, h, (unsigned long)hr);
+        if (SUCCEEDED(hr)) layer_aa_bind_device(g_dev, w, h);
         c->eax = (uint32_t)hr;
         return;
     }
@@ -1862,6 +2209,10 @@ static void thin_entry(CPU *c)
     case 0x0111: /* IDirect3DDevice9::Present */
     case 0x0303: /* IDirect3DSwapChain9::Present */
         if (thin_video_gate()) {
+            /* A movie owns the screen, so nothing is submitted.  The layer
+             * mask still has to end its frame here, or the guest's render
+             * state would stay under the mask takeover for the whole clip. */
+            if (layer_aa_interesting(s->key)) (void)layer_aa_call(c, s->key);
             thin_video_pace();
             c->eax = D3D_OK;
             return;
@@ -1878,6 +2229,12 @@ static void thin_entry(CPU *c)
         break;
     }
 
+    /* Layer AA mask protocol.  Runs after the video gate so a movie never
+     * touches the guest's render state, and before dispatch so the arguments
+     * this module rewrites are the ones the bridge forwards. */
+    int aa_answered = 0;
+    if (layer_aa_interesting(s->key)) aa_answered = layer_aa_call(c, s->key);
+
 #if WC3_DEBUG && WC3_DEBUG_GRAPHICS
     static int trace = -1;
     if (trace < 0) {
@@ -1890,8 +2247,30 @@ static void thin_entry(CPU *c)
                  (unsigned long)GetCurrentThreadId());
     }
 #endif
-    if (s->hw) thin_hw_call(c, s, o);
-    else       thin_gen_call(c, s, o);
+#if WC3_DEBUG && WC3_DEBUG_GRAPHICS
+    /* The layer modes render into an A8R8G8B8 back buffer internally (the mask
+     * carrier).  A guest that inspects the back buffer's surface description
+     * would see that format, so the log records every surface GetDesc and its
+     * format: the device run then shows whether the substitution is observable
+     * at all, instead of assuming it is not. */
+    const bool desc_call = (s->key == 0x070c);
+    const uint32_t desc_ptr = desc_call ? thin_arg(c, 1) : 0;
+#endif
+    /* A call the mask protocol answered itself never reaches the device. */
+    if (!aa_answered) {
+        if (s->hw) thin_hw_call(c, s, o);
+        else       thin_gen_call(c, s, o);
+    }
+#if WC3_DEBUG && WC3_DEBUG_GRAPHICS
+    static unsigned desc_logged;
+    if (desc_call && c->eax == 0 && desc_ptr &&
+        desc_logged < 64u && hle_android_guest_ok(desc_ptr, 32)) {
+        desc_logged++;
+        THIN_LOG("GFXDESC f=%u fmt=%u usage=%08X %ux%u",
+                 g_gfx.frame, rd32g(desc_ptr), rd32g(desc_ptr + 8u),
+                 rd32g(desc_ptr + 24u), rd32g(desc_ptr + 28u));
+    }
+#endif
 }
 
 static void thin_build_vtables(void)

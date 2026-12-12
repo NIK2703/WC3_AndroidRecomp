@@ -7,10 +7,25 @@
  * The input is the finished frame, not the 3D layer: the present pass copies
  * DXVK's swap-chain image after the 3D scene and the 2D UI are both drawn and
  * runs this filter once per presented frame.  The file name still says "depth"
- * from the retired in-frame variant; no depth buffer is read. */
+ * from the retired in-frame variant; no depth buffer is read.
+ *
+ * layerMask: WC3_AA_MODE=layer-fxaa / layer-smaa restricts this filter to the
+ * three 3D layers.  The bridge (runtime/hle/d3d9/layer_aa.cpp) keeps the alpha
+ * channel of the guest backbuffer as "1 = only 3D layers touched this pixel,
+ * 0 = a non-layer element touched it".  With layerMask set, the filter runs
+ * only when its whole 3x3 kernel is layer, so no non-layer colour can enter
+ * the kernel and no non-layer pixel is ever written.  The output tap is at
+ * most one source texel from the centre (uv += pixelStep * finalBlend,
+ * finalBlend <= 1, pixelStep = one texel), so the 3x3 kernel bounds every
+ * texel whose colour reaches the output.  The edge-length search reads
+ * further (EDGE_STEPS + EDGE_GUESS, up to ~20 texels) but only decides the
+ * blend amount, never the colour.
+ * Plain fxaa/smaa modes leave layerMask at 0 and the filter is bit-identical
+ * to the previous revision. */
 layout(set = 0, binding = 0) uniform sampler2D tDiffuse;
 layout(set = 0, binding = 1) uniform Params {
     vec2 invRes;
+    float layerMask;   /* 0 = fullscreen (plain fxaa), 1 = 3D layers only */
 } u;
 /* Destination texels per source texel.  (1,1) on the ordinary path; the fused
  * present path renders at the screen target extent and passes the integer
@@ -47,34 +62,63 @@ layout(location = 0) out vec4 outColor;
 
 		}
 
-		float SampleLuminance( sampler2D tex2D, vec2 texSize, vec2 uv, float uOffset, float vOffset ) {
-
-			uv += texSize * vec2(uOffset, vOffset);
-			return SampleLuminance(tex2D, uv);
-
-		}
-
 		struct LuminanceData {
 
 			float m, n, e, s, w;
 			float ne, nw, se, sw;
 			float highest, lowest, contrast;
+			/* Smallest alpha of the nine taps.  1 means every tap belongs
+			 * to a 3D layer; 0 means a non-layer element is inside the
+			 * kernel.  Collected from the taps that FXAA already fetches,
+			 * so the mask costs no additional texture reads.  The test
+			 * below uses 0.75, not 0.5: the presented image carries the
+			 * mask in a 2-bit alpha channel (A2B10G10R10), and a pixel
+			 * that is only partly covered has to count as non-layer,
+			 * which is the safe direction.  Exact 0 and 1 pass either
+			 * threshold, so nothing changes on the ordinary path. */
+			float mask;
 
 		};
+
+		float LuminanceOf( vec4 c ) {
+
+			return dot( c.rgb, vec3( 0.3, 0.59, 0.11 ) );
+
+		}
 
 		LuminanceData SampleLuminanceNeighborhood( sampler2D tex2D, vec2 texSize, vec2 uv ) {
 
 			LuminanceData l;
-			l.m = SampleLuminance( tex2D, uv );
-			l.n = SampleLuminance( tex2D, texSize, uv,  0.0,  1.0 );
-			l.e = SampleLuminance( tex2D, texSize, uv,  1.0,  0.0 );
-			l.s = SampleLuminance( tex2D, texSize, uv,  0.0, -1.0 );
-			l.w = SampleLuminance( tex2D, texSize, uv, -1.0,  0.0 );
+			vec4 c;
 
-			l.ne = SampleLuminance( tex2D, texSize, uv,  1.0,  1.0 );
-			l.nw = SampleLuminance( tex2D, texSize, uv, -1.0,  1.0 );
-			l.se = SampleLuminance( tex2D, texSize, uv,  1.0, -1.0 );
-			l.sw = SampleLuminance( tex2D, texSize, uv, -1.0, -1.0 );
+			c = Sample( tex2D, uv + texSize * vec2( 0.0, 0.0 ) );
+			l.m = LuminanceOf( c );
+			l.mask = c.a;
+			c = Sample( tex2D, uv + texSize * vec2( 0.0, 1.0 ) );
+			l.n = LuminanceOf( c );
+			l.mask = min( l.mask, c.a );
+			c = Sample( tex2D, uv + texSize * vec2( 1.0, 0.0 ) );
+			l.e = LuminanceOf( c );
+			l.mask = min( l.mask, c.a );
+			c = Sample( tex2D, uv + texSize * vec2( 0.0, -1.0 ) );
+			l.s = LuminanceOf( c );
+			l.mask = min( l.mask, c.a );
+			c = Sample( tex2D, uv + texSize * vec2( -1.0, 0.0 ) );
+			l.w = LuminanceOf( c );
+			l.mask = min( l.mask, c.a );
+
+			c = Sample( tex2D, uv + texSize * vec2( 1.0, 1.0 ) );
+			l.ne = LuminanceOf( c );
+			l.mask = min( l.mask, c.a );
+			c = Sample( tex2D, uv + texSize * vec2( -1.0, 1.0 ) );
+			l.nw = LuminanceOf( c );
+			l.mask = min( l.mask, c.a );
+			c = Sample( tex2D, uv + texSize * vec2( 1.0, -1.0 ) );
+			l.se = LuminanceOf( c );
+			l.mask = min( l.mask, c.a );
+			c = Sample( tex2D, uv + texSize * vec2( -1.0, -1.0 ) );
+			l.sw = LuminanceOf( c );
+			l.mask = min( l.mask, c.a );
 
 			l.highest = max( max( max( max( l.n, l.e ), l.s ), l.w ), l.m );
 			l.lowest = min( min( min( min( l.n, l.e ), l.s ), l.w ), l.m );
@@ -243,7 +287,8 @@ layout(location = 0) out vec4 outColor;
 		vec4 ApplyFXAA( sampler2D  tex2D, vec2 texSize, vec2 uv ) {
 
 			LuminanceData luminance = SampleLuminanceNeighborhood( tex2D, texSize, uv );
-			if ( ShouldSkipPixel( luminance ) ) {
+			if ( ( u.layerMask > 0.5 && luminance.mask < 0.75 ) ||
+			     ShouldSkipPixel( luminance ) ) {
 
 				return Sample( tex2D, uv );
 

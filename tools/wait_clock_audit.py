@@ -151,8 +151,12 @@ def audit() -> dict[str, object]:
     legacy = {
         "h_wait_many": {
             "line": wait_many[0] + 1 if wait_many else None,
+            # The deadline clock is read through hle_now_ms() after the
+            # rename of wave_now_ms(); both helpers are clock_gettime(
+            # CLOCK_MONOTONIC), so either spelling means "monotonic deadline".
             "deadline_clock": ("monotonic"
-                               if "wave_now_ms()" in wait_many_text else None),
+                               if re.search(r"\b(?:hle_now_ms|wave_now_ms)\(\)",
+                                            wait_many_text) else None),
             "poll_usleep_us": usleep_us(wait_many_text),
             "condvar": "pthread_cond_timedwait" in wait_many_text,
         },

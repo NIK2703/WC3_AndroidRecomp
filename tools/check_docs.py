@@ -181,9 +181,18 @@ def check_stable_ids(errors: list[str], warnings: list[str]) -> None:
 def check_links(doc: Path, errors: list[str], warnings: list[str]) -> None:
     text = doc.read_text(encoding="utf-8")
     for lineno, line in enumerate(text.splitlines(), 1):
+        # Markdown inside an inline code span is literal text: docs quote
+        # `WC3_DIRECT_CALL[_CLEAN](guard, c)` and `[...](L_...)` as examples,
+        # and neither is a link.
+        line = re.sub(r"`+[^`]*`+", "", line)
         for match in LINK_RE.finditer(line):
             target = match.group(1).strip()
             if not target or is_external(target):
+                continue
+            # An unescaped space ends a markdown link destination, so prose
+            # like `WC3_DIRECT_CALL[_CLEAN](guard, c)` is a code span, not a
+            # link.  `<...>` destinations are skipped just below.
+            if any(ch.isspace() for ch in target):
                 continue
             if "<" in target or ">" in target or "*" in target:
                 continue

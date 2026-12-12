@@ -45,6 +45,26 @@ static uint8_t g_string[STRING_SIZE];
 static uint8_t g_locale[LOCALE_SIZE];
 static int g_failures;
 
+/* The crash log is a product sink.  This test only checks that _wassert
+ * terminates with CRT exit code 3, so the emitter stays silent here; linking
+ * the real one would drag the Android log sink into a host test. */
+void wc3_crash_note_assert(const char *expression, const char *file,
+                           unsigned line)
+{
+    (void)expression;
+    (void)file;
+    (void)line;
+}
+
+void wc3_crash_emit(const char *reason, unsigned code, const char *detail,
+                    int signal_context)
+{
+    (void)reason;
+    (void)code;
+    (void)detail;
+    (void)signal_context;
+}
+
 int wc3_legacy_hle_add(const char *dll, const char *name, int argc,
                        int cdecl_abi, void (*impl)(CPU *c))
 {

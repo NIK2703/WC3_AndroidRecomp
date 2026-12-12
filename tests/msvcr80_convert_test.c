@@ -187,7 +187,7 @@ static uint32_t read_u32(uint32_t addr)
 
 static double pop_x87(CPU *c)
 {
-    return fpop(c).v.d;
+    return fpop(c);
 }
 
 static double call_atof(const char *text)

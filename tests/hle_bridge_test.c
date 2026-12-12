@@ -166,6 +166,48 @@ int hle_android_half_resolution(void)
     return 0;
 }
 
+/* Host-shell hooks the bridge forwards to.  T0 has no Android frontend, so
+ * they keep no state: the bridge test only checks that the forwarding seam is
+ * reached, not what the platform does with it. */
+void hle_android_note_cpu(CPU *c)
+{
+    (void)c;
+}
+
+void hle_android_post_message(uint32_t hwnd, uint32_t msg, uint32_t wp,
+                              uint32_t lp)
+{
+    (void)hwnd;
+    (void)msg;
+    (void)wp;
+    (void)lp;
+}
+
+void hle_android_set_message_wait_tick(void (*fn)(CPU *c))
+{
+    (void)fn;
+}
+
+int hle_android_resolve_path(const char *guest, char *out, size_t cap)
+{
+    if (!guest || !out || cap == 0) return -1;
+    snprintf(out, cap, "%s", guest);
+    return 0;
+}
+
+void hle_android_set_half_resolution(int enabled)
+{
+    (void)enabled;
+}
+
+void hle_android_mouse_position(int *x, int *y, int *w, int *h)
+{
+    if (x) *x = 0;
+    if (y) *y = 0;
+    if (w) *w = 0;
+    if (h) *h = 0;
+}
+
 int hle_android_request_display_mode(uint32_t width, uint32_t height)
 {
     return hle_android_select_display_mode(width, height);

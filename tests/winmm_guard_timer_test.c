@@ -114,6 +114,11 @@ int wc3_legacy_hle_chain(const char *dll, const char *name,
     return -1;
 }
 
+void wc3_legacy_set_message_wait_tick(void (*fn)(CPU *c))
+{
+    (void)fn; /* the timer test drives SetTimer directly, no message pump */
+}
+
 void wc3_legacy_set_last_error(CPU *c, uint32_t code)
 {
     (void)c;
@@ -247,6 +252,12 @@ static void test_timer(void)
     memset(g_args, 0, sizeof g_args);
     g_args[1] = id;
     check(call_row(kill) == 1u, "KillTimer did not find the timer");
+
+    /* Windows answers FALSE for a timer that is already gone, so the id must
+     * not linger in the message-only registry. */
+    memset(g_args, 0, sizeof g_args);
+    g_args[1] = id;
+    check(call_row(kill) == 0u, "KillTimer found the same timer twice");
 }
 
 int main(void)

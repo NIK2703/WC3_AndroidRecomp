@@ -8,14 +8,17 @@ extern "C" {
 #endif
 
 /*
- * Fullscreen FXAA/SMAA post-process.
+ * Layer-masked FXAA/SMAA post-process.
  *
  * WC3 renders the 3D scene and the 2D UI into DXVK's internal backbuffer, then
  * DXVK blits that image to the guest swap chain.  The present pass calls
  * wc3_aa_apply_present() once per presented frame, immediately before scaling
- * that image to the screen.  The input is the finished frame, so the
- * filter is fullscreen, includes the 2D UI, and needs no 3D/2D boundary
- * detection or in-frame render-scope tracking.
+ * that image to the screen.  The input is the finished frame, but the filter
+ * only writes pixels whose alpha says "only the 3D layers touched this pixel":
+ * the D3D9 bridge (runtime/hle/d3d9/layer_aa.cpp) keeps that coverage mask in
+ * the alpha channel, so the 2D UI, fonts, panels, tooltips, cursor and
+ * floating text are never filtered and never gain a halo.  A frame whose mask
+ * is not being written is left untouched.
  *
  * AA is off by default (WC3_AA_MODE=off).  Any failure at preparation or
  * recording leaves the ordinary exact path active.
@@ -74,10 +77,21 @@ VkImage wc3_aa_apply_present(VkCommandBuffer cmd, VkImage srcImage,
                              uint64_t slotKey, int sampleSource,
                              VkImageLayout *srcEndLayout);
 
-/* 1 when fullscreen FXAA/SMAA is requested and has not failed.  MSAA modes
- * report 0 here: multisampling is forced through the D3D9 present parameters,
- * not through this post-process. */
+/* 1 when the layer-masked FXAA/SMAA post-process is requested and has not
+ * failed.  MSAA modes report 0 here: multisampling is forced through the D3D9
+ * present parameters, not through this post-process. */
 int wc3_aa_present_wanted(void);
+
+/* The layer modes (layer-fxaa / layer-smaa) need the D3D9 bridge to write a
+ * coverage mask into the guest frame's alpha channel.  The bridge calls this
+ * with 1 once it has a device it will build the mask on, and with 0 when that
+ * stops (back buffer format cannot carry the mask, a state block rewrote the
+ * device state, the device was dropped).  The filter reads it every frame and
+ * leaves the image untouched while it is 0: without it, a run in which the
+ * bridge writes no mask would filter the guest's Clear colour as if every
+ * pixel belonged to a 3D layer, UI included.  Safe to call before attach and
+ * from any thread; it is a single relaxed flag. */
+void wc3_aa_note_mask_armed(int armed);
 
 /* 1 when the current guest chain can be sampled directly, so
  * wc3_aa_apply_present() will not copy the frame first.  Reported separately
@@ -131,6 +145,13 @@ void wc3_aa_set_memory_properties(
 /* Permanently disable AA for this process.  The ordinary exact path then
  * remains active. */
 void wc3_aa_disable(void);
+
+/* The same disarm, for a caller that knows no frame is in flight (the D3D9
+ * bridge calls it from CreateDevice/Reset when the back buffer cannot carry
+ * the layer mask).  Unlike wc3_aa_disable() this waits for the device to go
+ * idle and frees the objects the filter had prepared, so it must not be used
+ * from inside the present path. */
+void wc3_aa_disable_idle(void);
 
 #ifdef __cplusplus
 }

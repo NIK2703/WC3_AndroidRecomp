@@ -121,6 +121,11 @@ int wc3_legacy_current_display_mode(uint32_t *width, uint32_t *height)
     return 1;
 }
 
+int wc3_legacy_half_resolution(void)
+{
+    return 0; /* T0 renders at the full resolution */
+}
+
 int display_mode_supported(uint32_t width, uint32_t height)
 {
     return (width == 960u && height == 540u) ||

@@ -10,6 +10,40 @@
  */
 #include "../runtime/hle/android/guest_mem.c"
 
+/* The guest window is a platform seam.  This test runs in identity mode: the
+ * window is inactive, so every reserve/commit/release reports "not mine" and
+ * the implementation falls back to the historical mmap path. */
+int wc3_guest_window_init(void)
+{
+    return 0;
+}
+
+int wc3_guest_window_active(void)
+{
+    return 0;
+}
+
+int wc3_guest_window_map(uint32_t gva, uint32_t size)
+{
+    (void)gva;
+    (void)size;
+    return -1;
+}
+
+int wc3_guest_window_commit(uint32_t gva, uint32_t size)
+{
+    (void)gva;
+    (void)size;
+    return -1;
+}
+
+int wc3_guest_window_release(uint32_t gva, uint32_t size)
+{
+    (void)gva;
+    (void)size;
+    return -1;
+}
+
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>

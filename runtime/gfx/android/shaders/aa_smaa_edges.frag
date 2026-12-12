@@ -2,14 +2,31 @@
 /* SMAA edge detection on the colour of the finished frame.
  *
  * The present pass runs this once per presented frame, on the swap-chain image
- * after the 3D scene and the 2D UI are both drawn.  There is no depth, stencil
- * or per-object mask: the filter sees exactly the pixels that would otherwise
- * be presented, which is what makes it a post-process and not a 3D-only pass. */
+ * after the 3D scene and the 2D UI are both drawn.
+ *
+ * layerMask: WC3_AA_MODE=layer-smaa restricts the filter to the three 3D
+ * layers.  runtime/hle/d3d9/layer_aa.cpp keeps the alpha channel of the guest
+ * backbuffer as "1 = only 3D layers touched this pixel, 0 = a non-layer
+ * element touched it".  With layerMask set, the edges of a pixel whose 3x3
+ * kernel contains any non-layer pixel are suppressed, so the weights pass
+ * exports nothing for it.
+ *
+ * The blend pass reads weights from the pixel itself and from its right and
+ * top neighbours, so the centre kernel alone has to be enough: it is, because
+ * a non-zero weight exported by a neighbour exists only when that neighbour's
+ * own 3x3 is clean, and the neighbour's kernel contains the pixel that reads
+ * it.  A pixel can therefore only be blended towards a clean neighbour, both
+ * are then layer pixels, and the colour taps are at most one texel from the
+ * centre (blending offsets are the normalised areas, each <= 1).  No
+ * non-layer pixel is ever written and no non-layer colour ever enters.  Plain
+ * smaa leaves layerMask at 0 and the pass is bit-identical to the previous
+ * revision. */
 #define SMAA_EDGES_COLOR 1
 
 layout(set = 0, binding = 0) uniform sampler2D uColorTexture;
 layout(set = 0, binding = 1) uniform Params {
     vec2 invRes;
+    float layerMask;   /* 0 = fullscreen (plain smaa), 1 = 3D layers only */
 } u;
 layout(location = 0) out vec4 outColor;
 
@@ -262,6 +279,22 @@ void main() {
       #endif
     );
   #endif
+
+  if (u.layerMask > 0.5) {
+    /* Suppress the edge when any pixel in its 3x3 kernel is not part of a 3D
+     * layer, so the weight this pixel exports can only describe layer
+     * colours.  The threshold is 0.75 because the mask travels in a 2-bit
+     * alpha channel (A2B10G10R10): a partly covered pixel must count as
+     * non-layer, and exact 0/1 behave the same as with 0.5. */
+    float mask = 1.0;
+    for (int i = -1; i <= 1; i++) {
+      for (int j = -1; j <= 1; j++) {
+        mask = min(mask, texture(uColorTexture,
+                                 vTexCoord0 + u.invRes * vec2(i, j)).a);
+      }
+    }
+    if (mask < 0.75) color.xy = vec2(0.0);
+  }
 
   outColor = color;
 }
