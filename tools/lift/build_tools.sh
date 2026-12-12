@@ -135,6 +135,7 @@ build_target devirtualize.exe "" "$local/devirtualize.c"
 build_target gen_boot_dispatch.exe "" "$local/gen_boot_dispatch.c"
 build_target save_list_display.exe "" "$local/save_list_display.c $local/sha256.c"
 build_target dead_flags.exe  "" "$local/dead_flags.c $local/sha256.c"
+build_target af_prune.exe    "" "$local/af_prune.c $local/sha256.c"
 build_target xmm_local.exe   "" "$local/xmm_local.c"
 build_target xmm_lane.exe    "" "$local/xmm_lane.c"
 build_target leaf_call.exe   "" "$local/leaf_call.c"
@@ -173,7 +174,7 @@ for f in "$bin"/*.exe; do
 done
 
 if [ "$smoke" = 1 ]; then
-    for t in guest_base gpr_local ebp_host gpr_host parallel_raycast dxvk_isolate_archive_elf flag_read_audit audit_tls dxvk_android_probe jobpool; do
+    for t in guest_base gpr_local ebp_host gpr_host parallel_raycast dxvk_isolate_archive_elf flag_read_audit audit_tls dxvk_android_probe jobpool af_prune; do
         echo "smoke: $t"
         "$bin/$t.exe" --self-test
     done

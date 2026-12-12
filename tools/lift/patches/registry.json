@@ -21,7 +21,7 @@
       "enabled": false
     },
     {
-      "manifest": "dead_flags.json",
+      "manifest": "af_prune.json",
       "enabled": false
     },
     {
@@ -85,14 +85,14 @@
       "return_address_elide_index",
       "devirtualize",
       "return_address_elide",
-      "dead_flags",
       "xmm_local",
       "xmm_lane",
       "w3l_compat",
       "selection",
       "leaf_call",
       "x87_fpsr",
-      "parallel_raycast"
+      "parallel_raycast",
+      "af_prune"
     ],
     "raw": [
       "atomiccheck",
@@ -100,14 +100,14 @@
       "return_address_elide_index",
       "devirtualize",
       "return_address_elide",
-      "dead_flags",
       "xmm_local",
       "xmm_lane",
       "w3l_compat",
       "selection",
       "leaf_call",
       "x87_fpsr",
-      "parallel_raycast"
+      "parallel_raycast",
+      "af_prune"
     ]
   }
 }

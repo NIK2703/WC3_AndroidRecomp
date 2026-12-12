@@ -74,8 +74,8 @@ find_program(WC3_SAVE_LIST_DISPLAY_EXE
     HINTS "${WC3_ROOT}/build/lift-tools"
     NO_DEFAULT_PATH)
 
-find_program(WC3_DEAD_FLAGS_EXE
-    NAMES dead_flags dead_flags.exe
+find_program(WC3_AF_PRUNE_EXE
+    NAMES af_prune af_prune.exe
     HINTS "${WC3_ROOT}/build/lift-tools"
     NO_DEFAULT_PATH)
 
@@ -623,45 +623,6 @@ foreach(_mi RANGE 0 ${_wc3_last_mod})
             wc3_run_jobpool("${_ra_jobs}" "return_address_elide ${_name}/${_kind}")
             set(_chunks "${_ra_chunks}")
         endif()
-        if(WC3_DEAD_FLAGS_P0_2)
-            # P0-2 runs after P0-1 when both are enabled, so its input is the
-            # direct-call form.  It is a straight-line, per-flag kill analysis;
-            # control flow and calls are barriers (see the pass header).  The
-            # compiled pass is byte-identical to the Python reference on the
-            # full corpus; Python stays as the change-set contract.
-            if(NOT WC3_DEAD_FLAGS_EXE)
-                message(FATAL_ERROR
-                    "dead_flags.exe missing; run tools/lift/build_tools.ps1 "
-                    "before configuring")
-            endif()
-            set(_dead_dir
-                "${CMAKE_CURRENT_BINARY_DIR}/dead_flags/${_name}/${_kind}")
-            file(MAKE_DIRECTORY "${_dead_dir}")
-            set(_dead_jobs
-                "${CMAKE_CURRENT_BINARY_DIR}/jobs/${_name}_${_kind}_dead_flags.txt")
-            set(_dead_job_text "")
-            set(_dead_chunks)
-            foreach(_chunk IN LISTS _chunks)
-                get_filename_component(_chunk_name "${_chunk}" NAME)
-                set(_dead_out "${_dead_dir}/${_chunk_name}")
-                set(_dead_json "${_dead_out}.json")
-                if(NOT EXISTS "${_dead_out}" OR
-                   NOT EXISTS "${_dead_json}" OR
-                   "${_chunk}" IS_NEWER_THAN "${_dead_out}" OR
-                   "${WC3_DEAD_FLAGS_EXE}" IS_NEWER_THAN "${_dead_out}")
-                    string(APPEND _dead_job_text
-                        "8\n${WC3_DEAD_FLAGS_EXE}\n"
-                        "--lift\n${_chunk}\n"
-                        "--out\n${_dead_out}\n"
-                        "--json\n${_dead_json}\n"
-                        "--quiet\n")
-                endif()
-                list(APPEND _dead_chunks "${_dead_out}")
-            endforeach()
-            file(WRITE "${_dead_jobs}" "${_dead_job_text}")
-            wc3_run_jobpool("${_dead_jobs}" "dead_flags ${_name}/${_kind}")
-            set(_chunks "${_dead_chunks}")
-        endif()
         # D3b first increment: a label-free leaf function without a guest
         # call can keep its XMM values in a local XMM[8] and write them back
         # only before an exit.  Host helpers are allowed; they must not read
@@ -901,9 +862,9 @@ if(WC3_PATCH_PIPELINE)
         wc3_require_fresh_pass("${WC3_DEVIRTUALIZE_EXE}"
             "${WC3_ROOT}/tools/lift/csrc_local/devirtualize.c")
     endif()
-    if(WC3_DEAD_FLAGS_P0_2)
-        wc3_require_fresh_pass("${WC3_DEAD_FLAGS_EXE}"
-            "${WC3_ROOT}/tools/lift/csrc_local/dead_flags.c")
+    if(WC3_AF_PRUNE)
+        wc3_require_fresh_pass("${WC3_AF_PRUNE_EXE}"
+            "${WC3_ROOT}/tools/lift/csrc_local/af_prune.c")
     endif()
     if(WC3_W3L_COMPAT)
         wc3_require_fresh_pass("${WC3_W3L_PASS}"
@@ -926,9 +887,6 @@ if(WC3_PATCH_PIPELINE)
     endif()
     if(WC3_DEVIRTUALIZE_P0_1)
         list(APPEND _patch_stage_args --patch devirtualize)
-    endif()
-    if(WC3_DEAD_FLAGS_P0_2)
-        list(APPEND _patch_stage_args --patch dead_flags)
     endif()
     list(APPEND _patch_stage_args --patch xmm_local --patch xmm_lane)
     if(WC3_W3L_COMPAT)
@@ -965,6 +923,13 @@ if(WC3_PATCH_PIPELINE)
     endif()
     if(WC3_GPR_HOST)
         list(APPEND _patch_stage_args --patch gpr_host)
+    endif()
+    # AF pruning must see the same generated C the template stages match on:
+    # selection/leaf_call/parallel_raycast test for full `flags_*(...)` calls
+    # and for masks that still contain AF, so the rewrite runs last.  Running
+    # it earlier made selection reject its own site (game 0x6F28D667).
+    if(WC3_AF_PRUNE)
+        list(APPEND _patch_stage_args --patch af_prune)
     endif()
     set(_patch_param_args)
     file(SHA256 "${WC3_ROOT}/tools/lift/patch_pipeline.py" _patch_pipeline_sha)

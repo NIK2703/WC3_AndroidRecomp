@@ -135,9 +135,19 @@ endif()
 # callee is known to the same corpus.  The pass is self-tested and keeps the
 # HLE/hash path for every unresolved target.
 set(WC3_DEVIRTUALIZE_P0_1 ON)
-# P0-2: conservative, straight-line dead-flag elimination.  Control flow and
-# calls are barriers; the pass never removes a flag across either.
-set(WC3_DEAD_FLAGS_P0_2 ON)
+# P0-2 (post-lift dead-flag elimination) was removed: the lifter already emits
+# no flag stores that nothing reads (flagless liveness in flag_live_written),
+# so the pass measured 0 changed functions on all 202 409 functions of the
+# 1.27b corpus (0 dead writes, 0 masked writes).  Keeping a no-op stage only
+# lengthened configure; the detector source stays in csrc_local for reuse.
+# CP-1b: AF materialisation is dropped by the lifter itself (liftcore.c,
+# af_visible + flag_mask_visible), so the corpus is born AF-free and the
+# af_prune stage is a verifier: it runs with --verify and asserts
+# totals.changed_functions == 0.  A non-zero count means the emitter lost the
+# rule.  The 9 functions that pack EFlags (12 pushfd sites) stay byte-identical.
+# PF is never pruned: dyn_cc() in runtime/cpu/dyn_x86.c reads c->pf for
+# jp/jnp in runtime-generated guest code.
+set(WC3_AF_PRUNE ON)
 # P0-6: elide only the return-address store before a direct call whose callee
 # proves it never reads the entry [esp] slot.  The callee's return sequence and
 # the esp slot are unchanged.

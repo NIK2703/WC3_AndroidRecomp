@@ -1322,7 +1322,12 @@ static const char *const TRACE_ORDER_APPLY_ELIDED =
 #define VA_ORDER_GROUP_FULL 0x6F67DDF1u
 
 static const char *const INSERT_ORDER_GROUP_FULL[] = {
-    "    flags_sub_mask(c, c->eax, wc3_sel_cap(), 4, 0x1Cu); /* selection group-full threshold */"
+    /* The guest only reads the ZF/SF/PF part of this comparison (the boolean
+     * is forwarded to 0x6F528110), so the mask must match what the emitter
+     * derives from liveness at 0x6F67DDF1: 0x0Cu, without AF.  A hardcoded
+     * 0x1Cu made AF visible in two functions that never pack EFlags, which
+     * af_prune --verify rejects (CP-1b turned it into a verifier). */
+    "    flags_sub_mask(c, c->eax, wc3_sel_cap(), 4, 0x0Cu); /* selection group-full threshold */"
 };
 
 /*
@@ -1470,10 +1475,21 @@ static const char *const FILL_CODE[13] = {
     "push32(c, c->edx);",
     "c->ecx = (uint32_t)((c->edx + c->edx*2));",
     "c->ecx = add32(c->ecx, c->ecx, 4);",
-    "c->eax = flags_sub(c, c->eax, c->ecx, 4);",
+    "c->eax = flags_sub_mask(c, c->eax, c->ecx, 4, 0x2Fu);",
     "c->ecx = rd32((c->ebp + 0xFFFFFFE0u));",
     "push32(c, c->eax);",
     "push32(c, 0x6F3C7E99u); dispatch(c, 0x6F3DA470u);"
+};
+
+/* The block is flag-free except for its comparison line, whose spelling the
+ * emitter chooses from the liveness result (CP-1b): a function that never
+ * packs EFlags gets `flags_sub_mask(..., 0x2Fu)`, one that does keeps the
+ * full-mask `flags_sub(...)`.  The alternate entry lets the same template run
+ * on a corpus lifted before that rule moved into the emitter. */
+static const char *const FILL_CODE_ALT[13] = {
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+    "c->eax = flags_sub(c, c->eax, c->ecx, 4);",
+    NULL, NULL, NULL
 };
 
 static const uint32_t FILL_VA[13] = {
@@ -1944,6 +1960,8 @@ static int handle_fill_block(Buf *out, const char **pp, const char *end,
         uint32_t v = 0;
         int match = code_equals(q, qe, FILL_CODE[i]);
 
+        if (!match && FILL_CODE_ALT[i])
+            match = code_equals(q, qe, FILL_CODE_ALT[i]);
         if (!match && i == 12)
             match = code_equals(q, qe, FILL_CALL_DIRECT);
         if (!parse_va(q, qe, &v) || v != FILL_VA[i] || !match) {
@@ -2837,11 +2855,14 @@ static int process_buffer(const char *data, size_t n, const char *profile,
                     return -1;
                 break;
             case VA_CAP_SYNC_ADD:
+                /* Substitute the operand only: the emitter picks the helper
+                 * (`flags_sub` vs `flags_sub_mask`, which carries a visible
+                 * flag mask), so naming the helper here would tie the site to
+                 * one liveness result.  "0xCu, 4" is the value/width pair and
+                 * is unique on the line. */
                 if (handle_subst(out, p, le,
-                                 "flags_sub(c, rd32((c->ebx + 0x00000010u)), "
-                                 "0xCu, 4);",
-                                 "flags_sub(c, rd32((c->ebx + 0x00000010u)), "
-                                 "wc3_sel_cap(), 4);",
+                                 "0xCu, 4",
+                                 "wc3_sel_cap(), 4",
                                  NULL, NULL,
                                  K_CAP_SYNC_ADD, va, line, counts, sites,
                                  &handled, err, errsz) != 0)
@@ -2849,8 +2870,8 @@ static int process_buffer(const char *data, size_t n, const char *profile,
                 break;
             case VA_CAP_NET_RECV:
                 if (handle_subst(out, p, le,
-                                 "flags_sub(c, c->eax, 0xCu, 4);",
-                                 "flags_sub(c, c->eax, wc3_sel_cap(), 4);",
+                                 "c->eax, 0xCu, 4",
+                                 "c->eax, wc3_sel_cap(), 4",
                                  NULL, NULL,
                                  K_CAP_NET_RECV, va, line, counts, sites,
                                  &handled, err, errsz) != 0)
@@ -2887,8 +2908,8 @@ static int process_buffer(const char *data, size_t n, const char *profile,
             case VA_CAP_GROUP_STORE_A:
             case VA_CAP_GROUP_STORE_B:
                 if (handle_subst(out, p, le,
-                                 "flags_sub(c, c->esi, 0xCu, 4);",
-                                 "flags_sub(c, c->esi, wc3_sel_cap(), 4);",
+                                 "c->esi, 0xCu, 4",
+                                 "c->esi, wc3_sel_cap(), 4",
                                  NULL, NULL,
                                  K_CAP_GROUP_STORE, va, line, counts, sites,
                                  &handled, err, errsz) != 0)
@@ -2896,8 +2917,8 @@ static int process_buffer(const char *data, size_t n, const char *profile,
                 break;
             case VA_CAP_GROUP_STORE_C:
                 if (handle_subst(out, p, le,
-                                 "flags_sub_mask(c, c->eax, 0xCu, 4, 0x13u);",
-                                 "flags_sub_mask(c, c->eax, wc3_sel_cap(), 4, 0x13u);",
+                                 "c->eax, 0xCu, 4",
+                                 "c->eax, wc3_sel_cap(), 4",
                                  NULL, NULL,
                                  K_CAP_GROUP_STORE, va, line, counts, sites,
                                  &handled, err, errsz) != 0)
@@ -3070,11 +3091,12 @@ static int process_buffer(const char *data, size_t n, const char *profile,
                     return -1;
                 break;
             case VA_ORDER_MSG10_FRAME:
+                /* Operand-only substitution: the emitter may emit the frame
+                 * adjustment as pure `sub32` (AF was the only visible flag) or
+                 * keep the masked helper. */
                 if (handle_subst(out, p, le,
-                                 "c->esp = flags_sub_mask(c, c->esp, "
-                                 "0x17Cu, 4, 0x10u);",
-                                 "c->esp = flags_sub_mask(c, c->esp, "
-                                 "0x48Cu, 4, 0x10u);",
+                                 "0x17Cu, 4",
+                                 "0x48Cu, 4",
                                  "sub esp, 0x17c */",
                                  "sub esp, 0x48c */",
                                  K_LAYOUT, va, line, counts, sites,
@@ -3093,9 +3115,13 @@ static int process_buffer(const char *data, size_t n, const char *profile,
                 break;
             case VA_TRACE_EVT2:
                 next = p;
+                /* AF is not observable in this function, so the emitter
+                 * materialises no flags at all and the frame adjustment is
+                 * plain arithmetic.  The masked form is accepted for a corpus
+                 * relifted before that rule moved into the emitter. */
                 if (handle_insert(out, &next, end,
+                                  "c->esp = sub32(c->esp, 0xCu, 4);",
                                   "c->esp = flags_sub_mask(c, c->esp, 0xCu, 4, 0x10u);",
-                                  NULL,
                                   "selection evt2 trace",
                                   INSERT_TRACE_EVT2, 4,
                                   K_TRACE_EVT2, va, line, counts, sites,
@@ -3283,8 +3309,8 @@ static int process_buffer(const char *data, size_t n, const char *profile,
                 break;
             case VA_FORMATION_SINGLE:
                 if (handle_subst(out, p, le,
-                                 "flags_sub(c, c->edi, 0x1u, 4);",
-                                 "flags_sub(c, rd32((c->ecx)), 0x1u, 4);",
+                                 "c->edi, 0x1u, 4",
+                                 "rd32((c->ecx)), 0x1u, 4",
                                  "cmp edi, 1 */", "cmp group count, 1 */",
                                  K_FORMATION_SINGLE, va, line, counts, sites,
                                  &handled, err, errsz) != 0)
@@ -3541,9 +3567,12 @@ static int process_buffer(const char *data, size_t n, const char *profile,
                 break;
             case VA_ORDER_GROUP_FULL:
                 next = p;
+                /* The emitter masks AF out of this comparison, so the exact
+                 * mask argument depends on the liveness result.  Both forms
+                 * are accepted; the insertion itself is unchanged. */
                 if (handle_insert(out, &next, end,
+                                  "flags_sub_mask(c, c->eax, 0xCu, 4, 0x0Cu);",
                                   "flags_sub_mask(c, c->eax, 0xCu, 4, 0x1Cu);",
-                                  NULL,
                                   "selection group-full threshold",
                                   INSERT_ORDER_GROUP_FULL, 1,
                                   K_ORDER_GROUP_FULL, va, line, counts, sites,
@@ -4196,7 +4225,7 @@ static const char SELF_FIXTURE[] =
 "    push32(c, c->edx);                                           /* 6F3C7E88: push edx */\n"
 "    c->ecx = (uint32_t)((c->edx + c->edx*2));                    /* 6F3C7E89: lea ecx, [edx + edx*2] */\n"
 "    c->ecx = add32(c->ecx, c->ecx, 4);                           /* 6F3C7E8C: add ecx, ecx */\n"
-"    c->eax = flags_sub(c, c->eax, c->ecx, 4);                    /* 6F3C7E8E: sub eax, ecx */\n"
+"    c->eax = flags_sub_mask(c, c->eax, c->ecx, 4, 0x2Fu);        /* 6F3C7E8E: sub eax, ecx */\n"
 "    c->ecx = rd32((c->ebp + 0xFFFFFFE0u));                       /* 6F3C7E90: mov ecx, dword ptr [ebp - 0x20] */\n"
 "    push32(c, c->eax);                                           /* 6F3C7E93: push eax */\n"
 "    push32(c, 0x6F3C7E99u); dispatch(c, 0x6F3DA470u);            /* 6F3C7E94: call 0x6f3da470 */\n"
@@ -4209,7 +4238,7 @@ static const char SELF_FIXTURE[] =
 "    push32(c, c->edx);                                           /* 6F3C7E88: push edx */\n"
 "    c->ecx = (uint32_t)((c->edx + c->edx*2));                    /* 6F3C7E89: lea ecx, [edx + edx*2] */\n"
 "    c->ecx = add32(c->ecx, c->ecx, 4);                           /* 6F3C7E8C: add ecx, ecx */\n"
-"    c->eax = flags_sub(c, c->eax, c->ecx, 4);                    /* 6F3C7E8E: sub eax, ecx */\n"
+"    c->eax = flags_sub_mask(c, c->eax, c->ecx, 4, 0x2Fu);        /* 6F3C7E8E: sub eax, ecx */\n"
 "    c->ecx = rd32((c->ebp + 0xFFFFFFE0u));                       /* 6F3C7E90: mov ecx, dword ptr [ebp - 0x20] */\n"
 "    push32(c, c->eax);                                           /* 6F3C7E93: push eax */\n"
 "    push32(c, 0x6F3C7E99u); WC3_DIRECT_CALL(L_6F3DA470, c);            /* 6F3C7E94: call 0x6f3da470 */\n"
@@ -4224,8 +4253,8 @@ static const char SELF_FIXTURE[] =
 "    c->edx = 0xCu;                                               /* 6F391AD2: mov edx, 0xc */\n"
 "    c->edx = 0xCu;                                               /* 6F391AD2: mov edx, 0xc */\n"
 "    c->edx = 0xCu;                                               /* 6F391AD2: mov edx, 0xc */\n"
-"    flags_sub(c, rd32((c->ebx + 0x00000010u)), 0xCu, 4);         /* 6F28D667: cmp dword ptr [ebx + 0x10], 0xc */\n"
-"    flags_sub(c, c->eax, 0xCu, 4);                               /* 6F6BC82A: cmp eax, 0xc */\n"
+"    flags_sub_mask(c, rd32((c->ebx + 0x00000010u)), 0xCu, 4, 0x2Fu); /* 6F28D667: cmp dword ptr [ebx + 0x10], 0xc */\n"
+"    flags_sub_mask(c, c->eax, 0xCu, 4, 0x2Fu);                   /* 6F6BC82A: cmp eax, 0xc */\n"
 "    c->edx = 0xCu;                                               /* 6F6BCAC9: mov edx, 0xc */\n"
 "    c->edx = 0xCu;                                               /* 6F6BCAC9: mov edx, 0xc */\n"
 "    c->edx = 0xCu;                                               /* 6F6BCAC9: mov edx, 0xc */\n"
@@ -4259,12 +4288,12 @@ static const char SELF_FIXTURE[] =
 "    c->esi = (uint32_t)((c->edi + c->eax*4));                    /* 6F6BAA00: lea esi, [edi + eax*4] */\n"
 "    wr32((c->edi + c->ecx*4 + 0x00000048u), c->eax);             /* 6F6BAA73: mov dword ptr [edi + ecx*4 + 0x48], eax */\n"
 "    wr32((c->edi + c->ecx*4 + 0x00000048u), c->eax);             /* 6F6BAA73: mov dword ptr [edi + ecx*4 + 0x48], eax */\n"
-"    c->esp = flags_sub_mask(c, c->esp, 0xCu, 4, 0x10u);          /* 6F146D33: sub esp, 0xc */\n"
+"    c->esp = sub32(c->esp, 0xCu, 4);                             /* 6F146D33: sub esp, 0xc */\n"
 "    c->ecx = rd32((c->eax));                                     /* 6F04D9E7: mov ecx, dword ptr [eax] */\n"
 "    c->edi = c->eax;                                             /* 6F04D9F3: mov edi, eax */\n"
-"    flags_sub(c, c->esi, 0xCu, 4);                               /* 6F293020: cmp esi, 0xc */\n"
-"    flags_sub(c, c->esi, 0xCu, 4);                               /* 6F293080: cmp esi, 0xc */\n"
-"    flags_sub_mask(c, c->eax, 0xCu, 4, 0x13u);                   /* 6F6B915A: cmp eax, 0xc */\n"
+"    flags_sub_mask(c, c->esi, 0xCu, 4, 0x2Fu);                   /* 6F293020: cmp esi, 0xc */\n"
+"    flags_sub_mask(c, c->esi, 0xCu, 4, 0x2Fu);                   /* 6F293080: cmp esi, 0xc */\n"
+"    flags_sub_mask(c, c->eax, 0xCu, 4, 0x03u);                   /* 6F6B915A: cmp eax, 0xc */\n"
 "    c->edx = 0xCu;                                               /* 6F6BC1AF: mov edx, 0xc */\n"
 "    wr32((c->ebp + 0xFFFFFFD8u), 0xCu);                          /* 6F6BC1BC: mov dword ptr [ebp - 0x28], 0xc */\n"
 "    c->ecx = 0xCu;                                               /* 6F396916: mov ecx, 0xc */\n"
@@ -4277,7 +4306,7 @@ static const char SELF_FIXTURE[] =
 "    wr32((c->edi + 0x00000050u), c->eax);                        /* 6F6BB731: mov dword ptr [edi + 0x50], eax */\n"
 "    wr32((c->edi + 0x00000050u), c->eax);                        /* 6F6BB90C: mov dword ptr [edi + 0x50], eax */\n"
 "    wr32((c->esi + 0x0000002Cu), c->eax);                        /* 6F6BBFCC: mov dword ptr [esi + 0x2c], eax */\n"
-"    flags_sub_mask(c, c->eax, 0xCu, 4, 0x1Cu);                   /* 6F67DDF1: cmp eax, 0xc */\n"
+"    flags_sub_mask(c, c->eax, 0xCu, 4, 0x0Cu);                   /* 6F67DDF1: cmp eax, 0xc */\n"
 "    c->edx = rd32((c->ebp + 0x00000008u));                       /* 6F1CBFB3: mov edx, dword ptr [ebp + 8] */\n"
 "    c->edi = (uint32_t)(pop32(c));                               /* 6F1CBE99: pop edi */\n"
 "    push32(c, 0x6F6B93F3u); WC3_DIRECT_CALL(L_6F04CDD0, c);      /* 6F6B93EE: call 0x6f04cdd0 */\n"

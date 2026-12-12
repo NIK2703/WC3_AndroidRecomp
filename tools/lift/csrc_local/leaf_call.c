@@ -522,6 +522,11 @@ static int body_is_ret_leaf(const char *s)
  *   if (!c->zf) { WC3_DIRECT_TAIL(L_fail, c); return; }
  *   c->esp += 4; return;
  *
+ * The emitter materialises only the flags a lifted function reads, so the
+ * same comparison also appears as `flags_sub_mask(..., 4, <visible mask>)`
+ * when AF is not observable.  Both spellings carry the same operands; the
+ * visible mask is accepted and ignored here because the guard only reads ZF.
+ *
  * The call site form is `push32(ret); WC3_DIRECT_CALL[_CLEAN](L_guard, c);`.
  * Only this exact body is eligible for the shared guard helper: a different
  * register, extra instruction, or a non-tail failure path stays on the generic
@@ -529,11 +534,19 @@ static int body_is_ret_leaf(const char *s)
 static int parse_gs_cookie_guard(const char *s, uint32_t *cookie,
                                  uint32_t *fail)
 {
+    static const char guard_tail[] =
+        "if(!c->zf){WC3_DIRECT_TAIL(L_%8x,c);return;}"
+        "c->esp+=4;return;}%n";
+    static const char guard_head[] =
+        "{flags_sub(c,c->ecx,rd32((GVA(0x%8x))),4);";
+    static const char guard_head_mask[] =
+        "{flags_sub_mask(c,c->ecx,rd32((GVA(0x%8x))),4,0x%2xu);";
+    char pattern[256];
     size_t n = strlen(s);
     char *compact = (char *)xmalloc(n + 1u);
     size_t i;
     size_t j = 0;
-    unsigned ck = 0, fl = 0;
+    unsigned ck = 0, fl = 0, mask = 0;
     int used = 0;
     int r;
     for (i = 0; i < n; i++) {
@@ -541,13 +554,17 @@ static int parse_gs_cookie_guard(const char *s, uint32_t *cookie,
         if (!isspace(c)) compact[j++] = (char)c;
     }
     compact[j] = 0;
-    r = sscanf(compact,
-               "{flags_sub(c,c->ecx,rd32((GVA(0x%8x))),4);"
-               "if(!c->zf){WC3_DIRECT_TAIL(L_%8x,c);return;}"
-               "c->esp+=4;return;}%n",
-               &ck, &fl, &used);
+    snprintf(pattern, sizeof pattern, "%s%s", guard_head, guard_tail);
+    r = sscanf(compact, pattern, &ck, &fl, &used);
+    if (r != 2 || used != (int)j) {
+        snprintf(pattern, sizeof pattern, "%s%s", guard_head_mask, guard_tail);
+        r = sscanf(compact, pattern, &ck, &mask, &fl, &used);
+        if (r != 3 || used != (int)j) {
+            free(compact);
+            return 0;
+        }
+    }
     free(compact);
-    if (r != 2 || used != (int)j) return 0;
     *cookie = (uint32_t)ck;
     *fail = (uint32_t)fl;
     return 1;

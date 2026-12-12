@@ -352,6 +352,19 @@ static uint8_t flag_kind_writes(LfFlagKind kind)
     }
 }
 
+/* AF is not architecturally readable except through LAHF and the EFlags pack
+ * in PUSHFD/PUSHF.  The liveness treats every call and tail boundary as
+ * "every flag may be read", so leaving AF in those masks materialises an
+ * AF-only field that no lifted function can observe.  A function that never
+ * packs EFlags therefore masks AF out of every helper it emits; the nine
+ * corpus functions that do pack keep the full helper.  This is the same rule
+ * the af_prune text pass applies, moved into the emitter. */
+static uint8_t flag_mask_visible(Lifter *L, uint8_t mask)
+{
+    if (!L->af_visible) mask &= (uint8_t)~LF_FLAG_AF;
+    return mask;
+}
+
 static const char *flag_mask_helper_name(LfFlagKind kind)
 {
     switch (kind) {
@@ -683,6 +696,7 @@ static Emit lf_fused_start(Lifter *L, cs_insn *p, const LfFlagFuse *f)
                 uint8_t mm = 0;
                 if (f->mat_taken) mm |= f->mat_taken_mask;
                 if (f->mat_fall) mm |= f->mat_fall_mask;
+                mm = flag_mask_visible(L, mm);
                 mat = flag_mat_call((LfFlagKind)f->kind, f->size,
                                     f->producer_addr, mm);
             }
@@ -861,7 +875,7 @@ static Emit lf_fused_end(Lifter *L, const LfFlagFuse *f,
 
     if (f->mat_taken) mat_mask |= f->mat_taken_mask;
     if (f->mat_fall) mat_mask |= f->mat_fall_mask;
-    mat_mask &= flag_kind_writes((LfFlagKind)f->kind);
+    mat_mask &= flag_mask_visible(L, flag_kind_writes((LfFlagKind)f->kind));
 
     if (f->kind == LF_FLAG_FP_CMP) {
         if (f->mat_taken || f->mat_fall)
@@ -949,11 +963,45 @@ static int flag_live_any(Lifter *L, uint8_t mask)
  * is kept. */
 static uint8_t flag_live_written(Lifter *L, LfFlagKind kind)
 {
-    uint8_t writes = flag_kind_writes(kind);
+    uint8_t writes = flag_mask_visible(L, flag_kind_writes(kind));
     if (!L->flagless || !L->flag_live_out || L->flag_current_index < 0)
         return writes;
     return (uint8_t)(L->flag_live_out[L->flag_current_index] & writes);
 }
+
+int lf_af_mask_selftest(void)
+{
+    Lifter L;
+    uint8_t live;
+
+    memset(&L, 0, sizeof L);
+    /* Outside the flagless path the mask is the producer's write set.  A
+     * function without a pack must not materialise AF. */
+    if (flag_live_written(&L, LF_FLAG_ADD) != 0x2Fu) return 1;
+    if (flag_live_written(&L, LF_FLAG_SUB) != 0x2Fu) return 2;
+    if (flag_live_written(&L, LF_FLAG_INC) != 0x2Eu) return 3;
+    if (flag_live_written(&L, LF_FLAG_DEC) != 0x2Eu) return 4;
+    /* Logic producers never write AF, so the mask is unchanged. */
+    if (flag_live_written(&L, LF_FLAG_TEST) != 0x2Fu) return 5;
+
+    /* A function that packs EFlags keeps the full helper. */
+    L.af_visible = 1;
+    if (flag_live_written(&L, LF_FLAG_ADD) != 0x3Fu) return 6;
+    if (flag_live_written(&L, LF_FLAG_INC) != 0x3Eu) return 7;
+    L.af_visible = 0;
+
+    /* AF-only liveness: the helper disappears entirely and the emitter keeps
+     * pure arithmetic.  In a packing function the same liveness keeps it. */
+    live = LF_FLAG_AF;
+    L.flagless = 1;
+    L.flag_live_out = &live;
+    L.flag_current_index = 0;
+    if (flag_live_written(&L, LF_FLAG_ADD) != 0u) return 8;
+    L.af_visible = 1;
+    if (flag_live_written(&L, LF_FLAG_ADD) != LF_FLAG_AF) return 9;
+    return 0;
+}
+
 
 Emit lf_translate(Lifter *L, cs_insn *insn, const uint32_t *labels, int nlabels)
 {
@@ -1248,7 +1296,7 @@ Emit lf_translate(Lifter *L, cs_insn *insn, const uint32_t *labels, int nlabels)
         fmask = flag_live_written(L, LF_FLAG_CMP);
         /* A memory cmp/test is a guest load.  If all flags are dead, keep the
          * full helper as the load fence; a partial mask is still exact. */
-        if (fmask == 0) fmask = flag_kind_writes(LF_FLAG_CMP);
+        if (fmask == 0) fmask = flag_mask_visible(L, flag_kind_writes(LF_FLAG_CMP));
         fn = flag_helper_for_mask(LF_FLAG_CMP, fmask);
         marg = flag_mask_arg(LF_FLAG_CMP, fmask);
         lf_push(&e, lf_afmt("%s(c, %s, %s, %d%s);", fn,
@@ -1264,7 +1312,7 @@ Emit lf_translate(Lifter *L, cs_insn *insn, const uint32_t *labels, int nlabels)
         uint8_t fmask;
         if (flag_dead(L, insn, &kind, &ksz)) return e;
         fmask = flag_live_written(L, LF_FLAG_TEST);
-        if (fmask == 0) fmask = flag_kind_writes(LF_FLAG_TEST);
+        if (fmask == 0) fmask = flag_mask_visible(L, flag_kind_writes(LF_FLAG_TEST));
         fn = flag_helper_for_mask(LF_FLAG_TEST, fmask);
         marg = flag_mask_arg(LF_FLAG_TEST, fmask);
         lf_push(&e, lf_afmt("%s(c, %s & %s, %d%s);", fn,
@@ -1732,7 +1780,8 @@ Emit lf_translate(Lifter *L, cs_insn *insn, const uint32_t *labels, int nlabels)
                 /* REP reads ZF on every iteration; a plain SCAS still performs
                  * the guest load, so never pass a zero mask here. */
                 if (rep) fmask |= LF_FLAG_ZF;
-                if (fmask == 0) fmask = LF_FLAG_ALL;
+                if (fmask == 0)
+                    fmask = flag_mask_visible(L, LF_FLAG_ALL);
                 fn = flag_helper_for_mask(LF_FLAG_CMP, fmask);
                 marg = flag_mask_arg(LF_FLAG_CMP, fmask);
                 char *cmp = lf_afmt("%s(c, %s, %s(c->edi), %d%s); c->edi += %d;",
@@ -1749,7 +1798,8 @@ Emit lf_translate(Lifter *L, cs_insn *insn, const uint32_t *labels, int nlabels)
                 const char *fn;
                 char *marg;
                 if (rep) fmask |= LF_FLAG_ZF;
-                if (fmask == 0) fmask = LF_FLAG_ALL;
+                if (fmask == 0)
+                    fmask = flag_mask_visible(L, LF_FLAG_ALL);
                 fn = flag_helper_for_mask(LF_FLAG_CMP, fmask);
                 marg = flag_mask_arg(LF_FLAG_CMP, fmask);
                 char *cmp = lf_afmt("%s(c, %s(c->esi), %s(c->edi), %d%s); c->esi += %d; c->edi += %d;",
@@ -4670,6 +4720,35 @@ char *lf_lift_function(Lifter *L, uint32_t start, uint32_t size)
     L->flag_role = flag_role;
     L->flag_fuse = flag_fuse;
     L->flag_live_out = flag_live_out;
+
+    /* AF is observable only where the function itself packs EFlags or reads
+     * the field.  Deciding it once per function keeps the mask rule exact
+     * without a post-lift text pass.  The two readers in the emitter are:
+     *   - eflags_pack() on pushfd/pushf;
+     *   - the unfused LAHF form, SET8H(... c->af << 4 ...).  A LAHF that
+     *     closes an SSE compare fusion is emitted as sse_compare_lahf(),
+     *     which computes AH from the condition and never reads CPU.af; the
+     *     fused form is the only LAHF shape in the 1.27b corpus.
+     * DAA/DAS/AAA/AAS are deliberately absent: they emit RECOMP_TODO today and
+     * read nothing.  Whoever implements them must read c->af and add them
+     * here, otherwise this rule would hide a live AF.
+     * Keep this set equal to af_prune's keep rule (eflags_pack or c->af):
+     * tools/lift/csrc_local/af_prune.c. */
+    L->af_visible = 0;
+    for (i = 0; i < n; i++) {
+        const char *fm = ins[i].insn.mnemonic;
+        if (!strcmp(fm, "lahf")) {
+            if (L->flag_role && L->flag_role[i] == 2 &&
+                L->flag_fuse && L->flag_fuse[i].kind == LF_FLAG_FP_CMP)
+                continue;
+            L->af_visible = 1;
+            break;
+        }
+        if (!strcmp(fm, "pushfd") || !strcmp(fm, "pushf")) {
+            L->af_visible = 1;
+            break;
+        }
+    }
 
     /* ---- emit ---- */
     out_cap = 4096 + (size_t)n * 200;

@@ -107,6 +107,7 @@ $targets = @(
     @{ out = 'gen_boot_dispatch.exe'; src = @('gen_boot_dispatch.c'); dir = $csrcLocal },
     @{ out = 'save_list_display.exe'; src = @('save_list_display.c', 'sha256.c'); dir = $csrcLocal },
     @{ out = 'dead_flags.exe'; src = @('dead_flags.c', 'sha256.c'); dir = $csrcLocal },
+    @{ out = 'af_prune.exe'; src = @('af_prune.c', 'sha256.c'); dir = $csrcLocal },
     @{ out = 'xmm_local.exe'; src = @('xmm_local.c'); dir = $csrcLocal },
     @{ out = 'xmm_lane.exe'; src = @('xmm_lane.c'); dir = $csrcLocal },
     @{ out = 'leaf_call.exe'; src = @('leaf_call.c'); dir = $csrcLocal },
@@ -421,6 +422,12 @@ void L_00401000(CPU *c)
     if ($LASTEXITCODE -ne 0 -or -not ($dfOut -match 'self-test: OK')) {
         $dfOut | ForEach-Object { Write-Host $_ }
         throw 'dead_flags self-test failed'
+    }
+    $ap = Join-Path $bin 'af_prune.exe'
+    $apOut = & $ap --self-test 2>&1
+    if ($LASTEXITCODE -ne 0 -or -not ($apOut -match 'self-test: ok')) {
+        $apOut | ForEach-Object { Write-Host $_ }
+        throw 'af_prune self-test failed'
     }
     $xm = Join-Path $bin 'xmm_local.exe'
     $xmOut = & $xm --self-test 2>&1

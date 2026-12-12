@@ -77,6 +77,7 @@ typedef struct {
     size_t func_n;
     int flag_fusion;            /* fused compare/test + branch, always on */
     int flagless;               /* write flagless ALU form when flags are dead */
+    int af_visible;             /* this function packs EFlags: AF is observable */
     int gpr_cache;              /* rejected prototype; always 0 */
     const void *flag_ins;       /* InsnCopy array of the current extent */
     int flag_current_index;     /* index of the instruction being translated */
@@ -96,6 +97,9 @@ typedef struct {
 /* --- scratch strings (freed wholesale once per instruction) --- */
 void   lf_arena_reset(void);
 char  *lf_afmt(const char *fmt, ...);
+
+/* Host self-test for the AF-visibility mask rule.  Returns 0 on success. */
+int lf_af_mask_selftest(void);
 
 /* A.29 self-test used by lift32 --self-test-cond. */
 int    lf_cond_fold_selftest(void);

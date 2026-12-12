@@ -390,6 +390,7 @@ add_library(wc3_hle_android STATIC
     "${WC3_ROOT}/runtime/hle/android/pe32.c"
     "${WC3_ROOT}/runtime/hle/android/guest_image.c"
     "${WC3_ROOT}/runtime/hle/android/guest_mem.c"
+    "${WC3_ROOT}/runtime/hle/android/cs_table.c"
     "${WC3_ROOT}/runtime/hle/android/hle_cursor127.c"
     "${WC3_ROOT}/runtime/hle/android/hle_widescreen127.c"
     "${WC3_ROOT}/runtime/hle/android/parallel_raycast.c")

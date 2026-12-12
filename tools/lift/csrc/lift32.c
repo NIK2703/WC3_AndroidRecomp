@@ -224,6 +224,10 @@ int main(int argc, char **argv)
             fprintf(stderr, "lift32: flag-plan self-test FAIL\n");
             return 1;
         }
+        if (lf_af_mask_selftest() != 0) {
+            fprintf(stderr, "lift32: AF mask self-test FAIL\n");
+            return 1;
+        }
         puts("lift32: flag-plan self-test OK");
         return 0;
     }

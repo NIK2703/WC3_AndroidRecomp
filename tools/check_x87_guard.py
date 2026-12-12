@@ -16,7 +16,6 @@ ROOT = Path(__file__).resolve().parents[1]
 CPU = ROOT / "runtime" / "cpu"
 X87 = CPU / "x87.h"
 CPU_H = CPU / "cpu.h"
-LIFTER = ROOT / "tools" / "lift" / "lifter32.py"
 LIFTER_C = ROOT / "tools" / "lift" / "csrc" / "liftemit.c"
 
 FORBIDDEN = (
@@ -52,20 +51,12 @@ REQUIRED_X87 = (
     "x87_f80_to_d",
 )
 
-REQUIRED_LIFTER = (
-    "x87_fldcw(c,",
-    "x87_ld_bcd(c,",
-    "x87_st_bcd(c,",
-    "x87_fprem1",
-    "x87_fst_reg(c,",
-)
-
 REQUIRED_LIFTER_C = (
     "x87_fldcw(c,",
     "x87_ld_bcd(c,",
     "x87_st_bcd(c,",
     "x87_fprem1",
-    "x87_fst_reg(c,",
+    "VS_FST_REG(st,",
 )
 
 
@@ -98,7 +89,6 @@ def main() -> int:
     problems = scan_sources()
     problems += require(CPU_H, REQUIRED_CPU)
     problems += require(X87, REQUIRED_X87)
-    problems += require(LIFTER, REQUIRED_LIFTER)
     problems += require(LIFTER_C, REQUIRED_LIFTER_C)
 
     # The old per-op SoftFloat publication path must not come back.

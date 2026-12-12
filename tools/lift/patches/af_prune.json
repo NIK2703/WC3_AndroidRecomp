@@ -1,0 +1,48 @@
+{
+  "schema": 2,
+  "id": "af_prune",
+  "rev": 1,
+  "description": "Verify that the lifter emits AF-free flag masks (CP-1b, tools/lift/csrc/liftcore.c af_visible/flag_mask_visible). A non-zero changed_functions means the emitter lost the rule.",
+  "engine": "af_prune",
+  "kind": "transform",
+  "mode": "per_chunk",
+  "scope": "all",
+  "order": 90,
+  "after": [
+    "gpr_host"
+  ],
+  "command": {
+    "args": [
+      "--lift",
+      "{in}",
+      "--out",
+      "{out}",
+      "--json",
+      "{report}",
+      "--quiet",
+      "--verify"
+    ]
+  },
+  "assertions": [
+    {
+      "kind": "field_equals",
+      "path": "pass",
+      "equals": "af_prune"
+    },
+    {
+      "kind": "field_equals",
+      "path": "totals.errors",
+      "equals": 0
+    },
+    {
+      "kind": "field_equals",
+      "path": "totals.skipped_shape",
+      "equals": 0
+    },
+    {
+      "kind": "field_equals",
+      "path": "totals.changed_functions",
+      "equals": 0
+    }
+  ]
+}
