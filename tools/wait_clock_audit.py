@@ -2,11 +2,15 @@
 """Source-only audit of guest wait clocks (O-66).
 
 ``runtime/hle/android/hle_android.c`` is as-built target code.  Its
-``h_wait_many()`` loop polls with ``usleep(1000)`` and ``h_wait_mutex()``
-builds its deadline from ``CLOCK_REALTIME``.  The Android platform boundary
-already uses monotonic clocks for its own waits.  This tool records that split
-so the M5 cutover cannot silently keep the wall-clock wait or replace the
-completion -> timer -> completion delivery order with a plain condvar.
+``h_wait_many()`` loop polls with ``usleep``: 1 ms for the first passes, then
+4 ms while a finite guest timeout is pending.  It takes its deadline from
+``hle_now_ms()`` (``CLOCK_MONOTONIC``).  ``h_wait_mutex()`` builds its deadline
+through ``hle_wait_deadline(mono, ...)``, which is monotonic when the platform
+supports a monotonic condvar and realtime as the fallback.  The Android
+platform boundary already uses monotonic clocks for its own waits.  This tool
+records that shape so the M5 cutover cannot silently keep a wall-clock deadline
+or replace the completion -> timer -> completion delivery order with a plain
+condvar.
 
 The audit is report-only unless ``--strict`` is supplied.  Strict mode checks
 that the expected shape is still present; a change means the as-built source
@@ -32,8 +36,15 @@ PLATFORM = ROOT / "runtime" / "platform" / "android" / "platform_android.c"
 
 
 def find_function(lines: list[str], signature: str) -> tuple[int, int] | None:
-    """Return the inclusive line span of a C function body."""
-    start = next((i for i, line in enumerate(lines) if signature in line), None)
+    """Return the inclusive line span of a C function definition.
+
+    A forward declaration matches the signature too but has no body, so the
+    scan starts at the first matching line that does not end with a semicolon.
+    """
+    start = next(
+        (i for i, line in enumerate(lines)
+         if signature in line and not line.rstrip().endswith(";")),
+        None)
     if start is None:
         return None
 
@@ -126,9 +137,23 @@ def first_line(lines: list[str], span: tuple[int, int] | None,
     return None
 
 
-def usleep_us(text: str) -> int | None:
-    match = re.search(r"\busleep\((\d+)\)", text)
-    return int(match.group(1)) if match else None
+def usleep_bounds(text: str) -> tuple[int, int] | None:
+    """Return (min, max) of the constant ``usleep`` intervals in ``text``.
+
+    A literal ``usleep(1000)`` yields (1000, 1000); a bounded backoff such as
+    ``usleep(passes < 4u ? 1000 : 4000)`` yields (1000, 4000).  A non-constant
+    interval is reported as absent because the audit cannot bound it.
+    """
+    values: list[int] = []
+    for arg in re.findall(r"\busleep\(([^()]*)\)", text):
+        ternary = re.findall(r"\?\s*(\d+)\s*:\s*(\d+)", arg)
+        if ternary:
+            values.extend(int(v) for pair in ternary for v in pair)
+        elif arg.strip().isdigit():
+            values.append(int(arg.strip()))
+    if not values:
+        return None
+    return min(values), max(values)
 
 
 def audit() -> dict[str, object]:
@@ -140,28 +165,41 @@ def audit() -> dict[str, object]:
 
     wait_mutex = find_function(asbuilt_lines, "static void h_wait_mutex(")
     wait_many = find_function(asbuilt_lines, "static void h_wait_many(")
+    wait_deadline = find_function(asbuilt_lines, "static void hle_wait_deadline(")
+    now_ms = find_function(asbuilt_lines, "static uint32_t hle_now_ms(")
     poll_pause = find_function(platform_lines, "static void android_poll_pause(")
     cond_init = find_function(platform_lines, "static int android_sync_cond_init(")
 
     wait_mutex_text = span_text(asbuilt_lines, wait_mutex)
     wait_many_text = span_text(asbuilt_lines, wait_many)
+    wait_deadline_text = span_text(asbuilt_lines, wait_deadline)
+    now_ms_text = span_text(asbuilt_lines, now_ms)
     poll_pause_text = span_text(platform_lines, poll_pause)
     cond_init_text = span_text(platform_lines, cond_init)
 
+    poll = usleep_bounds(wait_many_text)
     legacy = {
         "h_wait_many": {
             "line": wait_many[0] + 1 if wait_many else None,
             "deadline_clock": ("monotonic"
-                               if "wave_now_ms()" in wait_many_text else None),
-            "poll_usleep_us": usleep_us(wait_many_text),
+                               if "hle_now_ms()" in wait_many_text else None),
+            "now_ms_clock": ("monotonic"
+                             if "CLOCK_MONOTONIC" in now_ms_text else None),
+            "poll_usleep_us_min": poll[0] if poll else None,
+            "poll_usleep_us_max": poll[1] if poll else None,
             "condvar": "pthread_cond_timedwait" in wait_many_text,
         },
         "h_wait_mutex": {
             "line": wait_mutex[0] + 1 if wait_mutex else None,
-            "deadline_clock": ("realtime"
-                               if "CLOCK_REALTIME" in wait_mutex_text else None),
+            "deadline_helper": ("hle_wait_deadline("
+                                if "hle_wait_deadline(" in wait_mutex_text
+                                else None),
+            "deadline_clock": ("monotonic|realtime"
+                               if ("CLOCK_MONOTONIC" in wait_deadline_text
+                                   and "CLOCK_REALTIME" in wait_deadline_text)
+                               else None),
             "condvar": "pthread_cond_timedwait" in wait_mutex_text,
-            "realtime_line": first_line(asbuilt_lines, wait_mutex,
+            "realtime_line": first_line(asbuilt_lines, wait_deadline,
                                         "CLOCK_REALTIME"),
         },
     }
@@ -182,12 +220,16 @@ def audit() -> dict[str, object]:
 
     checks = {
         "h_wait_many_present": wait_many is not None,
-        "h_wait_many_polls_1ms": legacy["h_wait_many"]["poll_usleep_us"] == 1000,
-        "h_wait_many_uses_monotonic":
-            legacy["h_wait_many"]["deadline_clock"] == "monotonic",
+        "h_wait_many_still_polls": poll is not None,
+        "h_wait_many_poll_max_us_le_5ms": bool(poll) and poll[1] <= 5000,
+        "h_wait_many_deadline_monotonic":
+            (legacy["h_wait_many"]["deadline_clock"] == "monotonic"
+             and legacy["h_wait_many"]["now_ms_clock"] == "monotonic"),
         "h_wait_mutex_present": wait_mutex is not None,
-        "h_wait_mutex_uses_realtime":
-            legacy["h_wait_mutex"]["deadline_clock"] == "realtime",
+        "h_wait_mutex_deadline_helper":
+            legacy["h_wait_mutex"]["deadline_helper"] is not None,
+        "h_wait_mutex_monotonic_with_realtime_fallback":
+            legacy["h_wait_mutex"]["deadline_clock"] == "monotonic|realtime",
         "platform_poll_uses_monotonic":
             platform["android_poll_pause"]["clock"] == "monotonic",
         "platform_sync_cond_uses_monotonic":
@@ -196,21 +238,28 @@ def audit() -> dict[str, object]:
     return {
         "schema": "wc3.wait_clock_audit.v1",
         "finding": "O-66",
-        "status": "blocked-m5",
+        "status": "poll-open",
         "reason": (
-            "h_wait_many()/h_wait_mutex() live in runtime/hle/android/.  Changing "
-            "the poll to a monotonic "
-            "condvar would also change the completion -> timer -> completion "
-            "delivery order; A-12.4 rejected a separate guest thread for the "
-            "same reason."
+            "h_wait_many()/h_wait_mutex() live in runtime/hle/android/.  "
+            "h_wait_many() polls (1 ms, widening to 4 ms only for a finite "
+            "guest timeout) and takes its deadline from hle_now_ms() "
+            "(CLOCK_MONOTONIC); h_wait_mutex() builds its deadline through "
+            "hle_wait_deadline(mono, ...) with a realtime fallback.  Replacing "
+            "the poll with a condvar would also change the completion -> timer "
+            "-> completion delivery order; A-12.4 rejected a separate guest "
+            "thread for the same reason."
         ),
         "legacy": legacy,
         "platform": platform,
         "checks": checks,
         "action": (
-            "Keep the polling shape until M5.  At cutover preserve the "
-            "completion/timer order, use a monotonic deadline, measure "
-            "wakeups/second and idle CPU (PM-12/T2), and record an ADR for E3."
+            "Keep the polling shape: it is rechecked every pass, so a widened "
+            "interval cannot lose a wakeup.  A full condvar wait still needs a "
+            "shared generation for the whole handle set, a test that no wakeup "
+            "is lost, and an ADR for E3; it is not justified by the current "
+            "device numbers.  Any change must keep the completion/timer order "
+            "and the monotonic deadline, and must measure wakeups/second and "
+            "idle CPU (PM-12/T2)."
         ),
     }
 
@@ -222,7 +271,7 @@ def print_report(report: dict[str, object]) -> None:
     many = legacy["h_wait_many"]  # type: ignore[index]
     mutex = legacy["h_wait_mutex"]  # type: ignore[index]
     print(f"  legacy h_wait_many  line {many['line']}: "
-          f"poll={many['poll_usleep_us']} us, "
+          f"poll={many['poll_usleep_us_min']}..{many['poll_usleep_us_max']} us, "
           f"deadline={many['deadline_clock']}, condvar={many['condvar']}")
     print(f"  legacy h_wait_mutex line {mutex['line']}: "
           f"deadline={mutex['deadline_clock']}, condvar={mutex['condvar']}")
@@ -246,8 +295,15 @@ def run_self_test() -> int:
     if span != (0, 4):
         print("wait clock self-test: function span failed")
         return 1
-    if usleep_us(span_text(sample, span)) != 1000:
+    if usleep_bounds(span_text(sample, span)) != (1000, 1000):
         print("wait clock self-test: usleep parse failed")
+        return 1
+    if usleep_bounds("usleep(passes < 4u || !deadline ? 1000 : 4000)") != (
+            1000, 4000):
+        print("wait clock self-test: bounded backoff parse failed")
+        return 1
+    if usleep_bounds("usleep(slice_us)") is not None:
+        print("wait clock self-test: variable usleep accepted")
         return 1
     if find_function(sample, "static void missing(") is not None:
         print("wait clock self-test: missing function accepted")
