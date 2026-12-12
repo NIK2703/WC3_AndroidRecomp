@@ -3228,7 +3228,113 @@ typedef struct {
 } GEvent;
 
 static GEvent g_events[EV_MAX];
-static pthread_mutex_t g_ev_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* One lock per object slot, hashed into SYNC_SHARDS buckets.  A single global
+ * lock serialises every event and mutex HLE access in the process, and the
+ * guest runs up to GUEST_THREAD_MAX threads that touch disjoint objects.  The
+ * lifetime protocol is unchanged -- create, ref, unref and destroy all run
+ * under the bucket lock that owns the slot -- so a slot can never be
+ * reinitialised while another thread holds a reference.  That is also why the
+ * refcount stays plain: a lock-free take can read used==1, lose the CPU, and
+ * then increment a slot ev_new has already reused (ABA), so removing the lock
+ * would have to tag handles with a generation, not just use atomics. */
+#define SYNC_SHARDS 16u
+_Static_assert((SYNC_SHARDS & (SYNC_SHARDS - 1u)) == 0u,
+               "shard index masks with SYNC_SHARDS - 1");
+static pthread_mutex_t g_ev_locks[SYNC_SHARDS];
+static pthread_mutex_t g_mutex_locks[SYNC_SHARDS];
+static pthread_once_t g_sync_shards_once = PTHREAD_ONCE_INIT;
+
+static void sync_shards_init(void)
+{
+    for (uint32_t i = 0; i < SYNC_SHARDS; i++) {
+        pthread_mutex_init(&g_ev_locks[i], NULL);
+        pthread_mutex_init(&g_mutex_locks[i], NULL);
+    }
+}
+
+static pthread_mutex_t *sync_shard(pthread_mutex_t *locks, uint32_t i)
+{
+    return &locks[i & (SYNC_SHARDS - 1u)];
+}
+
+/* Only the create paths need this.  Every other entry point first observes a
+ * published slot (used == 1), and publishing happens after this call, so the
+ * bucket lock it is about to take is already initialised. */
+static void sync_shards_ready(void)
+{
+    pthread_once(&g_sync_shards_once, sync_shards_init);
+}
+
+#if WC3_DEBUG && WC3_DEBUG_HLE_SYNC
+/* M5: contention on the sync-object bucket locks.  P3 replaced the two global
+ * locks with 16 buckets per table, so this counter now measures the residual
+ * contention and confirms (or refutes) the sharding choice; it no longer gates
+ * P3.  The block is absent from release and from the default debug tag set.
+ * Build with WC3_DEBUG_TAGS=HLE_SYNC and set WC3_SYNC_M5=1 to print a window
+ * every 8192 acquisitions. */
+static unsigned long long g_m5_ev_locks;
+static unsigned long long g_m5_ev_contended;
+static unsigned long long g_m5_mutex_locks;
+static unsigned long long g_m5_mutex_contended;
+static int g_m5_ready;
+static int g_m5_on;
+
+static void m5_state(void)
+{
+    if (__atomic_load_n(&g_m5_ready, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&g_m5_on, getenv("WC3_SYNC_M5") != NULL,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&g_m5_ready, 1, __ATOMIC_RELEASE);
+}
+
+static void m5_dump(void)
+{
+    unsigned long long ev =
+        __atomic_load_n(&g_m5_ev_locks, __ATOMIC_RELAXED);
+    unsigned long long evc =
+        __atomic_load_n(&g_m5_ev_contended, __ATOMIC_RELAXED);
+    unsigned long long mx =
+        __atomic_load_n(&g_m5_mutex_locks, __ATOMIC_RELAXED);
+    unsigned long long mxc =
+        __atomic_load_n(&g_m5_mutex_contended, __ATOMIC_RELAXED);
+    double ev_pct = ev ? 100.0 * (double)evc / (double)ev : 0.0;
+    double mx_pct = mx ? 100.0 * (double)mxc / (double)mx : 0.0;
+
+    fprintf(stderr, "[hle-sync] m5 ev_lock=%llu ev_contended=%llu (%.2f%%) "
+                    "mutex_lock=%llu mutex_contended=%llu (%.2f%%)\n",
+            ev, evc, ev_pct, mx, mxc, mx_pct);
+}
+
+static void m5_lock(pthread_mutex_t *m, unsigned long long *locks,
+                    unsigned long long *contended)
+{
+    int was_contended = 0;
+
+    m5_state();
+    if (!__atomic_load_n(&g_m5_on, __ATOMIC_RELAXED)) {
+        pthread_mutex_lock(m);
+        return;
+    }
+    if (pthread_mutex_trylock(m) != 0) {
+        was_contended = 1;
+        pthread_mutex_lock(m);
+    }
+    if (was_contended) __atomic_fetch_add(contended, 1ull, __ATOMIC_RELAXED);
+    unsigned long long n =
+        __atomic_add_fetch(locks, 1ull, __ATOMIC_RELAXED);
+    if ((n & 8191ull) == 0ull) m5_dump();
+}
+
+#define M5_EV_LOCK(lk) \
+    m5_lock((lk), &g_m5_ev_locks, &g_m5_ev_contended)
+#define M5_MUTEX_LOCK(lk) \
+    m5_lock((lk), &g_m5_mutex_locks, &g_m5_mutex_contended)
+#else
+#define M5_EV_LOCK(lk) pthread_mutex_lock(lk)
+#define M5_MUTEX_LOCK(lk) pthread_mutex_lock(lk)
+#endif
+
 #if WC3_DEBUG
 static int g_wait_no_block;      /* WC3_WAIT_NOBLOCK=1: never block (debug only) */
 static unsigned g_wait_many_log;
@@ -3240,20 +3346,26 @@ static unsigned g_wait_many_timeouts;
 
 static uint32_t ev_new(int manual, int initial)
 {
-    pthread_mutex_lock(&g_ev_lock);
+    sync_shards_ready();
     for (int i = 0; i < EV_MAX; i++) {
-        if (g_events[i].used) continue;
+        if (__atomic_load_n(&g_events[i].used, __ATOMIC_ACQUIRE)) continue;
+        pthread_mutex_t *lk = sync_shard(g_ev_locks, (uint32_t)i);
+        M5_EV_LOCK(lk);
         GEvent *e = &g_events[i];
-        memset(e, 0, sizeof *e);
+        if (__atomic_load_n(&e->used, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_unlock(lk);
+            continue;           /* another creator claimed this slot */
+        }
         pthread_mutex_init(&e->m, NULL);
         e->mono = hle_wait_cond_init(&e->cv) > 0;
-        e->used = 1;
         e->manual = manual;
         e->signalled = initial ? 1 : 0;
-        pthread_mutex_unlock(&g_ev_lock);
+        e->closing = 0;
+        e->refs = 0;
+        __atomic_store_n(&e->used, 1, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(lk);
         return SYNC_MID + (uint32_t)i * 4u;
     }
-    pthread_mutex_unlock(&g_ev_lock);
     fprintf(stderr, "[hle] event table exhausted (max %d)\n", EV_MAX);
     return gh_new_sync();
 }
@@ -3264,7 +3376,9 @@ static GEvent *ev_get(uint32_t h)
 {
     if (h < SYNC_MID || h >= SYNC_END) return NULL;
     uint32_t i = (h - SYNC_MID) / 4u;
-    if (i >= EV_MAX || !g_events[i].used) return NULL;
+    if (i >= EV_MAX ||
+        !__atomic_load_n(&g_events[i].used, __ATOMIC_ACQUIRE))
+        return NULL;
     return &g_events[i];
 }
 #endif
@@ -3281,26 +3395,37 @@ static GEvent *ev_ref(uint32_t h)
     if (h < SYNC_MID || h >= SYNC_END) return NULL;
     uint32_t i = (h - SYNC_MID) / 4u;
     if (i >= EV_MAX) return NULL;
-    pthread_mutex_lock(&g_ev_lock);
+    /* Unlocked publication check: it names a slot whose bucket lock was
+     * initialised before ev_new published it, so the lock below is valid even
+     * before the first event exists. */
+    if (!__atomic_load_n(&g_events[i].used, __ATOMIC_ACQUIRE)) return NULL;
+    pthread_mutex_t *lk = sync_shard(g_ev_locks, i);
+    M5_EV_LOCK(lk);
     GEvent *e = &g_events[i];
-    if (!e->used) {
-        pthread_mutex_unlock(&g_ev_lock);
+    if (!__atomic_load_n(&e->used, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(lk);
         return NULL;
     }
     e->refs++;
-    pthread_mutex_unlock(&g_ev_lock);
+    pthread_mutex_unlock(lk);
     return e;
 }
 
 static void ev_unref(GEvent *e)
 {
-    pthread_mutex_lock(&g_ev_lock);
+    pthread_mutex_t *lk = sync_shard(g_ev_locks, (uint32_t)(e - g_events));
+    M5_EV_LOCK(lk);
     if (--e->refs == 0 && e->closing) {
         pthread_mutex_destroy(&e->m);
         pthread_cond_destroy(&e->cv);
-        memset(e, 0, sizeof *e);
+        e->manual = 0;
+        e->signalled = 0;
+        e->closing = 0;
+        e->mono = 0;
+        e->refs = 0;
+        __atomic_store_n(&e->used, 0, __ATOMIC_RELEASE);
     }
-    pthread_mutex_unlock(&g_ev_lock);
+    pthread_mutex_unlock(lk);
 }
 
 #if WC3_DEBUG && WC3_DEBUG_HLE
@@ -3352,7 +3477,6 @@ typedef struct {
 } GMutex;
 
 static GMutex g_mutexes[MUTEX_MAX];
-static pthread_mutex_t g_mutex_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #if WC3_DEBUG && WC3_DEBUG_HLE_SYNC
 /* Only the WC3_SYNC_TRACE probe classifies a handle by its object table. */
@@ -3360,7 +3484,9 @@ static GMutex *mutex_get(uint32_t h)
 {
     if (h < MUTEX_BASE || h >= MUTEX_END) return NULL;
     uint32_t i = (h - MUTEX_BASE) / 4u;
-    if (i >= MUTEX_MAX || !g_mutexes[i].used) return NULL;
+    if (i >= MUTEX_MAX ||
+        !__atomic_load_n(&g_mutexes[i].used, __ATOMIC_ACQUIRE))
+        return NULL;
     return &g_mutexes[i];
 }
 #endif
@@ -3372,26 +3498,35 @@ static GMutex *mutex_ref(uint32_t h)
     if (h < MUTEX_BASE || h >= MUTEX_END) return NULL;
     uint32_t i = (h - MUTEX_BASE) / 4u;
     if (i >= MUTEX_MAX) return NULL;
-    pthread_mutex_lock(&g_mutex_lock);
+    if (!__atomic_load_n(&g_mutexes[i].used, __ATOMIC_ACQUIRE)) return NULL;
+    pthread_mutex_t *lk = sync_shard(g_mutex_locks, i);
+    M5_MUTEX_LOCK(lk);
     GMutex *mx = &g_mutexes[i];
-    if (!mx->used) {
-        pthread_mutex_unlock(&g_mutex_lock);
+    if (!__atomic_load_n(&mx->used, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(lk);
         return NULL;
     }
     mx->refs++;
-    pthread_mutex_unlock(&g_mutex_lock);
+    pthread_mutex_unlock(lk);
     return mx;
 }
 
 static void mutex_unref(GMutex *mx)
 {
-    pthread_mutex_lock(&g_mutex_lock);
+    pthread_mutex_t *lk =
+        sync_shard(g_mutex_locks, (uint32_t)(mx - g_mutexes));
+    M5_MUTEX_LOCK(lk);
     if (--mx->refs == 0 && mx->closing) {
         pthread_mutex_destroy(&mx->m);
         pthread_cond_destroy(&mx->cv);
-        memset(mx, 0, sizeof *mx);
+        mx->owner_valid = 0;
+        mx->count = 0;
+        mx->closing = 0;
+        mx->mono = 0;
+        mx->refs = 0;
+        __atomic_store_n(&mx->used, 0, __ATOMIC_RELEASE);
     }
-    pthread_mutex_unlock(&g_mutex_lock);
+    pthread_mutex_unlock(lk);
 }
 
 #if WC3_DEBUG && WC3_DEBUG_HLE_SYNC
@@ -3471,23 +3606,31 @@ static void sync_trace_wait1(uint32_t h, int32_t ms, uint32_t ra, uint32_t resul
 
 static uint32_t mutex_new(int initial_owner)
 {
-    pthread_mutex_lock(&g_mutex_lock);
+    sync_shards_ready();
     for (uint32_t i = 0; i < MUTEX_MAX; i++) {
-        if (g_mutexes[i].used) continue;
+        if (__atomic_load_n(&g_mutexes[i].used, __ATOMIC_ACQUIRE)) continue;
+        pthread_mutex_t *lk = sync_shard(g_mutex_locks, i);
+        M5_MUTEX_LOCK(lk);
         GMutex *mx = &g_mutexes[i];
-        memset(mx, 0, sizeof *mx);
+        if (__atomic_load_n(&mx->used, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_unlock(lk);
+            continue;           /* another creator claimed this slot */
+        }
         pthread_mutex_init(&mx->m, NULL);
         mx->mono = hle_wait_cond_init(&mx->cv) > 0;
-        mx->used = 1;
+        mx->closing = 0;
+        mx->refs = 0;
+        mx->count = 0;
+        mx->owner_valid = 0;
         if (initial_owner) {
             mx->owner = pthread_self();
             mx->owner_valid = 1;
             mx->count = 1;
         }
-        pthread_mutex_unlock(&g_mutex_lock);
+        __atomic_store_n(&mx->used, 1, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(lk);
         return MUTEX_BASE + i * 4u;
     }
-    pthread_mutex_unlock(&g_mutex_lock);
     fprintf(stderr, "[hle] mutex table exhausted (max %u)\n", MUTEX_MAX);
     return GH_INVALID;
 }
@@ -3949,6 +4092,10 @@ static void h_wait_many(CPU *c)
     if (!no_block && ms > 0)
         deadline = (uint64_t)hle_now_ms() + (uint32_t)ms;
 
+    /* Completed poll passes; the first few poll at 1 ms, later ones widen to
+     * 4 ms (see the sleep at the bottom of the loop). */
+    uint32_t passes = 0;
+
     for (;;) {
         if (!wait_all) {
             for (uint32_t i = 0; i < n; i++) {
@@ -4001,9 +4148,22 @@ static void h_wait_many(CPU *c)
 
         /* The service triple runs at the top of the next iteration, before
          * the wait is rechecked.  Running it here as well is redundant: it
-         * adds up to three extra passes per 1 ms sleep without changing the
-         * completion -> timer -> completion order. */
-        usleep(1000);
+         * adds up to three extra passes per sleep without changing the
+         * completion -> timer -> completion order.
+         *
+         * The first passes stay at 1 ms so a signal that lands with the frame
+         * is seen immediately.  A wait with a finite guest timeout then polls
+         * at 4 ms: Mss32 asks for 250 ms and the save path for up to ~570 ms,
+         * which otherwise costs hundreds of wakeups per call, and 4 ms is
+         * still below Win32's own 15.6 ms timer resolution, so the guest
+         * cannot observe it any more than it observes 1 ms.  An INFINITE wait
+         * keeps 1 ms: there the guest asked for no deadline, and widening
+         * would add latency to the signalling edge itself, not just to a
+         * timeout the guest already requested.  The loop rechecks every
+         * object and the deadline after each sleep, so this changes only the
+         * sampling interval, never the result. */
+        usleep(passes < 4u || !deadline ? 1000 : 4000);
+        passes++;
     }
 }
 static void h_dup_handle(CPU *c)
