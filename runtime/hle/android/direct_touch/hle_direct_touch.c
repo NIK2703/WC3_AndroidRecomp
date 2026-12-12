@@ -1601,26 +1601,36 @@ static void dt_trace_context_failure(void)
 static unsigned long long dt_c6_pumps, dt_c6_snaps, dt_c6_idle;
 static unsigned long long dt_c6_last_pumps, dt_c6_last_snaps;
 static unsigned long long dt_c6_last_idle, dt_c6_last_frames;
+static unsigned long long dt_c6_last_get, dt_c6_last_peek;
 
 static void dt_c6_dump(void)
 {
     unsigned long long frames = wc3_present_frames();
+    unsigned long long get_calls = 0, peek_calls = 0;
+    wc3_pump_counts(&get_calls, &peek_calls);
     unsigned long long dp = dt_c6_pumps - dt_c6_last_pumps;
     unsigned long long ds = dt_c6_snaps - dt_c6_last_snaps;
     unsigned long long di = dt_c6_idle - dt_c6_last_idle;
     unsigned long long df = frames - dt_c6_last_frames;
+    unsigned long long dg = get_calls - dt_c6_last_get;
+    unsigned long long dk = peek_calls - dt_c6_last_peek;
 
     dt_c6_last_pumps = dt_c6_pumps;
     dt_c6_last_snaps = dt_c6_snaps;
     dt_c6_last_idle = dt_c6_idle;
     dt_c6_last_frames = frames;
+    dt_c6_last_get = get_calls;
+    dt_c6_last_peek = peek_calls;
     fprintf(stderr,
             "[direct-touch] cp6 pumps=%llu snaps=%llu idle=%llu frames=%llu "
-            "pumps/frame=%.2f snaps/frame=%.2f idle/frame=%.2f\n",
+            "pumps/frame=%.2f snaps/frame=%.2f idle/frame=%.2f "
+            "get/frame=%.2f peek/frame=%.2f\n",
             dp, ds, di, df,
             df ? (double)dp / (double)df : 0.0,
             df ? (double)ds / (double)df : 0.0,
-            df ? (double)di / (double)df : 0.0);
+            df ? (double)di / (double)df : 0.0,
+            df ? (double)dg / (double)df : 0.0,
+            df ? (double)dk / (double)df : 0.0);
 }
 #else
 #define dt_c6_dump() ((void)0)

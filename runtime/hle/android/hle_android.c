@@ -626,14 +626,70 @@ static void heap_init(void)
     g_heap_ready = 1;
 }
 
+#if WC3_DEBUG && WC3_DEBUG_MEMORY
+/* The guest's malloc/free are HLE (msvcr80/heap/heap_hle.c), so every game
+ * allocation lands in the first-fit list below.  One allocation costs as many
+ * list steps as the scan walks, and one free costs the insert walk, so the
+ * only number that says whether fragmentation has turned the allocator into
+ * O(n) is steps per call.  Counted every call; the depth probe is O(n) and is
+ * taken once per 256 presented frames, never on the allocation path. */
+static unsigned long long g_hp_alloc, g_hp_free;
+static unsigned long long g_hp_alloc_steps, g_hp_free_steps;
+static unsigned long long g_hp_frames;
+static unsigned long long g_hp_last_alloc, g_hp_last_free;
+static unsigned long long g_hp_last_alloc_steps, g_hp_last_free_steps;
+static unsigned long long g_hp_last_frames;
+
+static unsigned hp_free_depth(void)
+{
+    unsigned n = 0;
+    pthread_mutex_lock(&g_heap_lock);
+    for (uint32_t cur = g_heap_free; cur;
+         cur = ((GBlk *)(uintptr_t)guest_host_ptr(cur))->next)
+        n++;
+    pthread_mutex_unlock(&g_heap_lock);
+    return n;
+}
+
+static void hp_report(void)
+{
+    const unsigned long long da = g_hp_alloc - g_hp_last_alloc;
+    const unsigned long long df = g_hp_free - g_hp_last_free;
+    const unsigned long long das = g_hp_alloc_steps - g_hp_last_alloc_steps;
+    const unsigned long long dfs = g_hp_free_steps - g_hp_last_free_steps;
+    const unsigned long long dts = g_hp_frames - g_hp_last_frames;
+
+    g_hp_last_alloc = g_hp_alloc;
+    g_hp_last_free = g_hp_free;
+    g_hp_last_alloc_steps = g_hp_alloc_steps;
+    g_hp_last_free_steps = g_hp_free_steps;
+    g_hp_last_frames = g_hp_frames;
+    fprintf(stderr,
+            "[heap] frames=%llu alloc=%llu free=%llu "
+            "alloc/frame=%.1f steps/alloc=%.1f steps/free=%.1f "
+            "depth=%u live=%u\n",
+            dts, da, df,
+            dts ? (double)da / (double)dts : 0.0,
+            da ? (double)das / (double)da : 0.0,
+            df ? (double)dfs / (double)df : 0.0,
+            hp_free_depth(), g_heap_used);
+}
+#endif
+
 uint32_t hle_guest_alloc(uint32_t size)
 {
     if (!g_heap_ready) heap_init();
     if (size == 0) size = 1;
     size = align8(size);
     pthread_mutex_lock(&g_heap_lock);
+#if WC3_DEBUG && WC3_DEBUG_MEMORY
+    g_hp_alloc++;
+#endif
     uint32_t prev = 0;
     for (uint32_t cur = g_heap_free; cur; ) {
+#if WC3_DEBUG && WC3_DEBUG_MEMORY
+        g_hp_alloc_steps++;
+#endif
         GBlk *b = (GBlk *)(uintptr_t)guest_host_ptr(cur);
         if (b->size >= size) {
             uint32_t rest = b->size - size;
@@ -666,6 +722,9 @@ void hle_guest_free(uint32_t addr)
 {
     if (!addr) return;
     pthread_mutex_lock(&g_heap_lock);
+#if WC3_DEBUG && WC3_DEBUG_MEMORY
+    g_hp_free++;
+#endif
     uint32_t hdr = addr - sizeof(GBlk);
     if (!guest_ok(hdr, sizeof(GBlk))) { pthread_mutex_unlock(&g_heap_lock); return; }
     GBlk *b = (GBlk *)(uintptr_t)guest_host_ptr(hdr);
@@ -673,7 +732,12 @@ void hle_guest_free(uint32_t addr)
     g_heap_used -= b->size;
     /* insert sorted and coalesce with both neighbours */
     uint32_t prev = 0, cur = g_heap_free;
-    while (cur && cur < hdr) { prev = cur; cur = ((GBlk *)(uintptr_t)guest_host_ptr(cur))->next; }
+    while (cur && cur < hdr) {
+#if WC3_DEBUG && WC3_DEBUG_MEMORY
+        g_hp_free_steps++;
+#endif
+        prev = cur; cur = ((GBlk *)(uintptr_t)guest_host_ptr(cur))->next;
+    }
     b->next = cur;
     if (prev) ((GBlk *)(uintptr_t)guest_host_ptr(prev))->next = hdr;
     else g_heap_free = hdr;
@@ -8234,10 +8298,21 @@ static int  keyboard_field_contains(uint32_t field, int x, int y);
 static int  keyboard_field_valid(uint32_t field);
 static void keyboard_show_field(uint32_t field);
 
+#if WC3_DEBUG && WC3_DEBUG_INPUT
+/* CP-6 reports one pump per frame, but the two pump entry points differ in
+ * exactly the way that can cap a frame: u_get_message() waits on the queue
+ * with a timeout when it is empty, u_peek_message() returns at once.  Counted
+ * apart so the wait is visible instead of hidden in the combined number. */
+static unsigned long long g_pump_get_calls, g_pump_peek_calls;
+#endif
+
 static void u_get_message(CPU *c)
 {
     uint32_t out = arg32(c, 0);
     uint32_t hwnd = arg32(c, 1), lo = arg32(c, 2), hi = arg32(c, 3);
+#if WC3_DEBUG && WC3_DEBUG_INPUT
+    g_pump_get_calls++;
+#endif
     WC3_TRACE_SCOPE("wc3.msg.get");
     if (!out) { c->eax = 0xFFFFFFFFu; return; }
 
@@ -8297,6 +8372,9 @@ static void u_peek_message(CPU *c)
     uint32_t out = arg32(c, 0);
     uint32_t hwnd = arg32(c, 1), lo = arg32(c, 2), hi = arg32(c, 3);
     int remove = (arg32(c, 4) & 1) != 0;             /* PM_REMOVE */
+#if WC3_DEBUG && WC3_DEBUG_INPUT
+    g_pump_peek_calls++;
+#endif
     WC3_TRACE_SCOPE("wc3.msg.peek");
     service_settings_save(c);
     wc3_hle_direct_touch_service(c, g_win_w, g_win_h);
@@ -10084,6 +10162,11 @@ void hle_android_note_present(void)
 #if WC3_DEBUG && WC3_DEBUG_INPUT
     ++g_present_frames;
 #endif
+#if WC3_DEBUG && WC3_DEBUG_MEMORY
+    /* Sampling on the frame boundary is what makes the heap numbers
+     * comparable with the frame counters the other CP probes print. */
+    if ((++g_hp_frames & 255ull) == 0ull) hp_report();
+#endif
 }
 int hle_android_guest_presented(void) { return g_guest_presented; }
 
@@ -10093,6 +10176,13 @@ int hle_android_guest_presented(void) { return g_guest_presented; }
  * hle_android_note_present).  Release has neither the counter nor the
  * accessor. */
 unsigned long long wc3_present_frames(void) { return g_present_frames; }
+
+void wc3_pump_counts(unsigned long long *get_calls,
+                     unsigned long long *peek_calls)
+{
+    if (get_calls) *get_calls = g_pump_get_calls;
+    if (peek_calls) *peek_calls = g_pump_peek_calls;
+}
 #endif
 
 void hle_android_set_grid_disabled_callback(hle_android_grid_disabled_fn fn)
@@ -12174,6 +12264,11 @@ void hle_android_report(void)
     OUT("\n===== android hle report =====\n");
     OUT("imports bound: %u   guest heap live=%u peak=%u\n",
         g_hle_count, g_heap_used, g_heap_peak);
+#if WC3_DEBUG && WC3_DEBUG_MEMORY
+    OUT("guest heap calls: alloc=%llu free=%llu steps/alloc=%.1f\n",
+        g_hp_alloc, g_hp_free,
+        g_hp_alloc ? (double)g_hp_alloc_steps / (double)g_hp_alloc : 0.0);
+#endif
     OUT("last calls (oldest first):\n");
     for (unsigned i = 0; i < g_ring_len; i++) {
         unsigned p = (g_ring_pos + HLE_RING - g_ring_len + i) % HLE_RING;
