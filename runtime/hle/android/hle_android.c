@@ -41,6 +41,7 @@
 #include <unwind.h>
 #include <wchar.h>
 #include <pthread.h>
+#include <sched.h>
 
 #include "host.h"
 #include "hle_android.h"
@@ -3218,6 +3219,55 @@ static void h_get_process_heaps(CPU *c)
     c->eax = 1;
 }
 
+/* ---- wait clocks ---------------------------------------------------- */
+/*
+ * Every HLE wait object used to be created with the default condvar clock,
+ * CLOCK_REALTIME.  Android steps the wall clock on its own (network time), and
+ * a step makes a bounded wait end early or run past its deadline; Win32 waits
+ * are relative timers, so the guest can observe either.  Create the condvars
+ * on CLOCK_MONOTONIC where the C library supports it, remember which clock
+ * each object got, and build every deadline from that same clock.  The flag
+ * keeps a host without pthread_condattr_setclock() on the old path instead of
+ * arming a deadline in the wrong clock.
+ *
+ * This also retires the 10 ms re-arm in the event wait.  Those slices existed
+ * only to bound the damage of a wall-clock step; with a monotonic deadline the
+ * wait is armed once and woken by the broadcast that SetEvent already does.
+ */
+static int hle_wait_cond_init(pthread_cond_t *cv)
+{
+    pthread_condattr_t attr;
+    int mono = 0;
+
+    if (pthread_condattr_init(&attr) != 0) {
+        if (pthread_cond_init(cv, NULL) != 0) return -1;
+        return 0;
+    }
+#if defined(__ANDROID__) || defined(__linux__)
+    if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0) mono = 1;
+#endif
+    if (pthread_cond_init(cv, &attr) != 0) {
+        pthread_condattr_destroy(&attr);
+        if (pthread_cond_init(cv, NULL) != 0) return -1;
+        return 0;
+    }
+    pthread_condattr_destroy(&attr);
+    return mono;
+}
+
+/* Absolute deadline for a relative millisecond timeout, in the clock the
+ * condvar was created with. */
+static void hle_wait_deadline(int mono, uint32_t ms, struct timespec *ts)
+{
+    clock_gettime(mono ? CLOCK_MONOTONIC : CLOCK_REALTIME, ts);
+    ts->tv_sec  += (time_t)(ms / 1000u);
+    ts->tv_nsec += (long)(ms % 1000u) * 1000000L;
+    if (ts->tv_nsec >= 1000000000L) {
+        ts->tv_sec++;
+        ts->tv_nsec -= 1000000000L;
+    }
+}
+
 /* ---- sync ----------------------------------------------------------- */
 /*
  * The guest really runs worker threads (CreateThread -> pthread_create), so
@@ -3246,6 +3296,7 @@ typedef struct {
     int signalled;
     int closing;    /* CloseHandle seen: wake every waiter, never reuse early */
     int refs;       /* live HLE accesses; destroy only when closing && refs == 0 */
+    int mono;       /* condvar clock: 1 = CLOCK_MONOTONIC, 0 = CLOCK_REALTIME */
     pthread_mutex_t m;
     pthread_cond_t  cv;
 } GEvent;
@@ -3269,7 +3320,7 @@ static uint32_t ev_new(int manual, int initial)
         GEvent *e = &g_events[i];
         memset(e, 0, sizeof *e);
         pthread_mutex_init(&e->m, NULL);
-        pthread_cond_init(&e->cv, NULL);
+        e->mono = hle_wait_cond_init(&e->cv) > 0;
         e->used = 1;
         e->manual = manual;
         e->signalled = initial ? 1 : 0;
@@ -3369,6 +3420,7 @@ typedef struct {
     int count;
     int closing;    /* CloseHandle seen: wake every waiter, never reuse early */
     int refs;       /* live HLE accesses; destroy only when closing && refs == 0 */
+    int mono;       /* condvar clock: 1 = CLOCK_MONOTONIC, 0 = CLOCK_REALTIME */
     pthread_mutex_t m;
     pthread_cond_t cv;
 } GMutex;
@@ -3499,7 +3551,7 @@ static uint32_t mutex_new(int initial_owner)
         GMutex *mx = &g_mutexes[i];
         memset(mx, 0, sizeof *mx);
         pthread_mutex_init(&mx->m, NULL);
-        pthread_cond_init(&mx->cv, NULL);
+        mx->mono = hle_wait_cond_init(&mx->cv) > 0;
         mx->used = 1;
         if (initial_owner) {
             mx->owner = pthread_self();
@@ -3650,13 +3702,7 @@ static void h_wait_mutex(CPU *c, GMutex *mx, int32_t ms, uint32_t ra)
     if (ms < 0 || ms > WAIT_CAP_MS) ms = WAIT_CAP_MS;
 
     struct timespec end;
-    clock_gettime(CLOCK_REALTIME, &end);
-    end.tv_sec  += ms / 1000;
-    end.tv_nsec += (long)(ms % 1000) * 1000000L;
-    if (end.tv_nsec >= 1000000000L) {
-        end.tv_sec++;
-        end.tv_nsec -= 1000000000L;
-    }
+    hle_wait_deadline(mx->mono, (uint32_t)ms, &end);
 
     pthread_mutex_lock(&mx->m);
     while (mx->owner_valid && !pthread_equal(mx->owner, self)) {
@@ -3755,10 +3801,9 @@ static void h_wait_one(CPU *c)
 #endif
     if (ms < 0 || ms > WAIT_CAP_MS) ms = WAIT_CAP_MS;
 
-    struct timespec start;
-    clock_gettime(CLOCK_MONOTONIC, &start);
-    uint64_t end_ms = (uint64_t)start.tv_sec * 1000u +
-                      (uint64_t)start.tv_nsec / 1000000u + (uint32_t)ms;
+    struct timespec deadline;
+    hle_wait_deadline(e->mono, (uint32_t)ms, &deadline);
+    uint64_t end_ms = (uint64_t)hle_now_ms() + (uint32_t)ms;
 
     int sig = 0;
     int closed = 0;
@@ -3767,22 +3812,21 @@ static void h_wait_one(CPU *c)
         if (e->closing) { closed = 1; break; }
         if (e->signalled) break;
 
-        struct timespec now, slice;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        uint64_t now_ms = (uint64_t)now.tv_sec * 1000u +
-                          (uint64_t)now.tv_nsec / 1000000u;
-        if (now_ms >= end_ms) break;
-
-        uint64_t left = end_ms - now_ms;
-        if (left > 10u) left = 10u;
-        clock_gettime(CLOCK_REALTIME, &slice);
-        slice.tv_sec  += (time_t)(left / 1000u);
-        slice.tv_nsec += (long)(left % 1000u) * 1000000L;
-        if (slice.tv_nsec >= 1000000000L) {
-            slice.tv_sec++;
-            slice.tv_nsec -= 1000000000L;
+        struct timespec slice;
+        if (e->mono) {
+            slice = deadline;
+        } else {
+            /* Realtime condvar: re-arm in 10 ms slices so a stepped wall clock
+             * cannot stretch the wait.  Platforms with
+             * pthread_condattr_setclock() never take this branch. */
+            uint64_t now_ms = hle_now_ms();
+            if (now_ms >= end_ms) break;
+            uint64_t left = end_ms - now_ms;
+            if (left > 10u) left = 10u;
+            hle_wait_deadline(0, (uint32_t)left, &slice);
         }
         int rc = pthread_cond_timedwait(&e->cv, &e->m, &slice);
+        if (rc == ETIMEDOUT && e->mono) break;   /* the absolute deadline */
         if (e->closing) { closed = 1; break; }
         if (e->signalled) break;
     }
@@ -4091,6 +4135,25 @@ static void h_create_semaphore(CPU *c)
 #endif
     c->eax = h;
 }
+/* Windows Sleep() runs the full interval and is not interrupted by signals.
+ * usleep() takes 32 bits of microseconds, so any Sleep above ~71 minutes
+ * wrapped and slept an arbitrary shorter interval; sleep from a timespec that
+ * cannot wrap instead.  Sleep(0) is a different call: Windows yields the rest
+ * of the slice to an equal-priority ready thread, while usleep(0) returns
+ * without yielding.  kernel32's SleepEx already yields on zero
+ * (win32/kernel32/process/process_hle.c); the two paths answer the same guest
+ * behaviour and must agree. */
+static void hle_sleep_ms(uint32_t ms)
+{
+    struct timespec req, rem;
+    req.tv_sec  = (time_t)(ms / 1000u);
+    req.tv_nsec = (long)(ms % 1000u) * 1000000L;
+    while (nanosleep(&req, &rem) != 0) {
+        if (errno != EINTR) return;   /* Sleep has no failure return value */
+        req = rem;
+    }
+}
+
 static void h_sleep(CPU *c)
 {
     uint32_t ms = arg32(c, 0);
@@ -4111,7 +4174,18 @@ static void h_sleep(CPU *c)
                     g_sleep_calls, g_sleep_zero_calls, SLEEP_TID);
     }
 #endif
-    usleep((useconds_t)(ms * 1000u));
+    if (ms == 0) {
+        /* Sleep(0): give the rest of the slice to another ready thread. */
+        sched_yield();
+        return;
+    }
+    if (ms == 0xFFFFFFFFu) {
+        /* INFINITE: with no APC queue this can only end when the process is
+         * torn down.  Chunk it like SleepEx so no single timestep spans
+         * centuries. */
+        for (;;) hle_sleep_ms(3600u * 1000u);
+    }
+    hle_sleep_ms(ms);
 }
 
 static uint32_t hle_now_ms(void)
@@ -5203,6 +5277,7 @@ typedef struct {
     int closing;
     int refs;
     uint32_t handle;
+    int mono;       /* condvar clock: 1 = CLOCK_MONOTONIC, 0 = CLOCK_REALTIME */
     pthread_mutex_t m;
     pthread_cond_t cv;
     IocpItem q[IOCP_Q];
@@ -5368,7 +5443,7 @@ static void h_create_iocp(CPU *c)
     }
     if (!p->initialized) {
         pthread_mutex_init(&p->m, NULL);
-        pthread_cond_init(&p->cv, NULL);
+        p->mono = hle_wait_cond_init(&p->cv) > 0;
         p->initialized = 1;
     } else {
         /* The old handle was closed and no waiter holds a reference. */
@@ -5445,10 +5520,7 @@ static void h_get_queued(CPU *c)
             pthread_cond_wait(&p->cv, &p->m);
         } else {
             struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_sec += (time_t)(ms / 1000u);
-            ts.tv_nsec += (long)(ms % 1000u) * 1000000L;
-            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+            hle_wait_deadline(p->mono, ms, &ts);
             if (pthread_cond_timedwait(&p->cv, &p->m, &ts) == ETIMEDOUT && p->n == 0) {
                 pthread_mutex_unlock(&p->m);
                 iocp_put(p);
@@ -6315,19 +6387,53 @@ static int guest_thread_is_done(struct GThread *t)
 
 /* WaitForSingleObject on a thread handle.  The handle is signalled when the
  * guest thread returns, so this must actually wait instead of reporting every
- * unknown handle as WAIT_OBJECT_0.  INFINITE is capped like the other waits. */
+ * unknown handle as WAIT_OBJECT_0.  INFINITE is capped like the other waits.
+ *
+ * The wait used to poll the flag with usleep(1000), which is up to
+ * WAIT_CAP_MS worth of syscalls per wait and reports completion up to 1 ms
+ * late.  One condition variable broadcast by the exiting thread under the same
+ * lock the waiter holds while re-checking wakes it exactly; exits are rare, so
+ * a single global wake is cheaper than per-thread plumbing. */
+static pthread_mutex_t g_thread_wait_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_thread_wait_cv;
+static pthread_once_t  g_thread_wait_once = PTHREAD_ONCE_INIT;
+static int             g_thread_wait_mono;
+
+static void thread_wait_init(void)
+{
+    g_thread_wait_mono = hle_wait_cond_init(&g_thread_wait_cv) > 0;
+}
+
+/* Publish the exit and wake every waiter while holding the same lock, so a
+ * waiter that already checked the flag cannot miss the transition. */
+static void guest_thread_signal_exit(struct GThread *t)
+{
+    pthread_once(&g_thread_wait_once, thread_wait_init);
+    pthread_mutex_lock(&g_thread_wait_lock);
+    __atomic_store_n(&t->running, 0, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&g_thread_wait_cv);
+    pthread_mutex_unlock(&g_thread_wait_lock);
+}
+
 static int guest_thread_wait(struct GThread *t, int32_t ms)
 {
     if (!t) return 1;
     if (ms < 0 || ms > WAIT_CAP_MS) ms = WAIT_CAP_MS;
     if (guest_thread_is_done(t)) return 1;
     if (ms == 0) return 0;
-    uint32_t start = hle_now_ms();
-    for (;;) {
-        if (guest_thread_is_done(t)) return 1;
-        if ((uint32_t)(hle_now_ms() - start) >= (uint32_t)ms) return 0;
-        usleep(1000);
+
+    pthread_once(&g_thread_wait_once, thread_wait_init);
+    struct timespec deadline;
+    hle_wait_deadline(g_thread_wait_mono, (uint32_t)ms, &deadline);
+    pthread_mutex_lock(&g_thread_wait_lock);
+    while (!guest_thread_is_done(t)) {
+        if (pthread_cond_timedwait(&g_thread_wait_cv, &g_thread_wait_lock,
+                                   &deadline) == ETIMEDOUT)
+            break;
     }
+    int done = guest_thread_is_done(t);
+    pthread_mutex_unlock(&g_thread_wait_lock);
+    return done;
 }
 
 static void teb_init_local(CPU *c, uint32_t teb, uint32_t stack_base,
@@ -6550,7 +6656,7 @@ static void *guest_thread_proc(void *p)
     push32(&c, 0x7EFFFFF0u);
     dispatch(&c, t->start);
     t->exit_code = c.eax;
-    __atomic_store_n(&t->running, 0, __ATOMIC_RELEASE);
+    guest_thread_signal_exit(t);
 #if WC3_DEBUG && WC3_DEBUG_HLE
     t->cpu = NULL;
 #endif
