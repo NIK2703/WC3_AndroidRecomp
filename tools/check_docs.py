@@ -178,10 +178,24 @@ def check_stable_ids(errors: list[str], warnings: list[str]) -> None:
                     )
 
 
+def mask_code_spans(line: str) -> str:
+    """Blank out inline code spans so code is not read as Markdown.
+
+    A link is not a link inside `code`.  Without this, an emitted call such as
+    `WC3_DIRECT_CALL[_CLEAN](guard, c)` looks like a link with the target
+    "guard, c" and fails the gate.  The replacement keeps the line length, so
+    a reported column/line still points at the original text.
+    """
+    def blank(match: "re.Match[str]") -> str:
+        return " " * len(match.group(0))
+
+    return re.sub(r"(`+)(.+?)\1", blank, line)
+
+
 def check_links(doc: Path, errors: list[str], warnings: list[str]) -> None:
     text = doc.read_text(encoding="utf-8")
     for lineno, line in enumerate(text.splitlines(), 1):
-        for match in LINK_RE.finditer(line):
+        for match in LINK_RE.finditer(mask_code_spans(line)):
             target = match.group(1).strip()
             if not target or is_external(target):
                 continue

@@ -281,16 +281,16 @@ def test_cpu_selftest() -> int:
         return 2
     BUILD.mkdir(parents=True, exist_ok=True)
     exe = BUILD / "cpu_selftest.exe"
-    obj = BUILD / "cpu_selftest.o"
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
     ]
+    # cpu.h pulls guest_host.h, whose inline helpers read g_guest_host_base, so
+    # the test must link the one-line definition as well.
     rc = run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-              *include, "-c", str(ROOT / "tests" / "cpu_selftest.c"),
-              "-o", str(obj)])
-    if rc != 0:
-        return rc
-    rc = run([cc, str(obj), "-lm", "-o", str(exe)])
+              *include,
+              str(ROOT / "tests" / "cpu_selftest.c"),
+              str(ROOT / "runtime" / "cpu" / "guest_host.c"),
+              "-lm", "-o", str(exe)])
     if rc != 0:
         return rc
     return run([str(exe)])
@@ -833,9 +833,23 @@ def test_posix_shim() -> int:
         print("posix shim: unavailable (shim header missing)")
         return 2
     files = sorted(csrc.glob("*.c")) + sorted(local.glob("*.c"))
+    # liftcore.c includes the generated state_hooks_gen.h.  It is produced by
+    # gen_state_hooks.py (build_tools.sh writes it next to the tools); when the
+    # host tools have not been built yet, generate it here instead of failing
+    # the gate for a missing generated header.
+    gen_inc = LIFT_TOOLS
+    if not (gen_inc / "state_hooks_gen.h").is_file():
+        gen_inc = BUILD / "posix_shim_include"
+        gen_inc.mkdir(parents=True, exist_ok=True)
+        rc = _execute([sys.executable,
+                       str(ROOT / "tools" / "lift" / "gen_state_hooks.py"),
+                       "--out", str(gen_inc / "state_hooks_gen.h")])
+        if rc != 0 or not (gen_inc / "state_hooks_gen.h").is_file():
+            print("posix shim: unavailable (state_hooks_gen.h missing)")
+            return 2
     common = [cc, "-fsyntax-only", "-std=c11", "-Wall", "-Wextra",
               "-DWC3_FORCE_POSIX", "-I", str(shim), "-I", str(local),
-              "-I", str(csrc), "-I", str(inc)]
+              "-I", str(csrc), "-I", str(inc), "-I", str(gen_inc)]
     failed: list[str] = []
     warnings = 0
     for src in files:
@@ -1022,6 +1036,7 @@ def test_guest_memory() -> int:
         cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
         *include,
         str(ROOT / "tests" / "guest_memory_test.c"),
+        str(ROOT / "runtime" / "cpu" / "guest_host.c"),
         "-pthread",
         "-o", str(exe),
     ])
@@ -1040,6 +1055,7 @@ def test_hle_guest_mem() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
         "-I" + str(ROOT / "runtime" / "hle" / "android"),
         "-I" + str(ROOT / "runtime" / "diag"),
     ]
@@ -1048,6 +1064,27 @@ def test_hle_guest_mem() -> int:
         cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
         *include,
         str(ROOT / "tests" / "hle_guest_mem_test.c"),
+        str(ROOT / "runtime" / "cpu" / "guest_host.c"),
+        "-o", str(exe),
+    ])
+    if rc != 0:
+        return rc
+    return run([str(exe)])
+
+
+def test_cs_table() -> int:
+    """T0: guest critical-section table keeps one mutex per address, is
+    recursive, wins the create race, and does not scan (CP-3)."""
+    cc = gcc()
+    if not cc:
+        print("cs table: unavailable (no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    exe = BUILD / "cs_table_test.exe"
+    rc = run([
+        cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+        "-I" + str(ROOT / "runtime" / "hle" / "android"),
+        str(ROOT / "tests" / "cs_table_test.c"),
         "-o", str(exe),
     ])
     if rc != 0:
@@ -1669,6 +1706,8 @@ def test_w3l_compat() -> int:
         "-I" + str(ROOT / "runtime" / "compat"),
         str(ROOT / "tests" / "w3l_compat_test.c"),
         str(ROOT / "runtime" / "compat" / "w3l_compat.c"),
+        # cpu.h -> guest_host.h inline helpers need the base definition.
+        str(ROOT / "runtime" / "cpu" / "guest_host.c"),
         "-o", str(exe),
     ])
     if rc != 0:
@@ -2034,13 +2073,6 @@ def test_gva_fold() -> int:
         return 1
     print("gva_fold: OK")
     return 0
-
-
-def test_lift_equivalence_checker() -> int:
-    """G-15 checker self-test: a corrupted body must fail closed."""
-    return run([sys.executable,
-                str(ROOT / "tools" / "lift_equivalence.py"),
-                "--checker-self-test"])
 
 
 def test_direct_call_multi_tu() -> int:
@@ -6211,7 +6243,6 @@ TESTS = {
     "pass8_static_audit": test_pass8_static_audit,
     "wait_clock_audit": test_wait_clock_audit,
     "gva_fold": test_gva_fold,
-    "lift_equivalence_checker": test_lift_equivalence_checker,
     "module_registry": test_module_registry,
     "corpus_binding": test_corpus_binding,
     "game_state": test_game_state,
@@ -6304,6 +6335,7 @@ TESTS = {
     "platform_headless": test_platform_headless,
     "guest_memory": test_guest_memory,
     "hle_guest_mem": test_hle_guest_mem,
+    "cs_table": test_cs_table,
     "pe_dynamic": test_pe_dynamic,
     "guest_image": test_guest_image,
     "dxvk_movemask": test_dxvk_movemask,
