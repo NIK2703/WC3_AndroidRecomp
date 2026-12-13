@@ -329,8 +329,10 @@ int wc3_legacy_guest_ok(uint32_t addr, uint32_t size)
 {
     /* A-1: the target validator is the only owner of the static page map and
      * the dynamic range log.  Every producer publishes there, so there is no
-     * second HLE table to fall back to. */
-    return wc3_guest_ok(addr, size);
+     * second HLE table to fall back to.  W2: the frozen-name wrapper inlines
+     * the static-arena hit, so the many import sites that come through here do
+     * not pay a second host call for the common case. */
+    return wc3_guest_ok_fast(addr, size);
 }
 
 uint8_t wc3_legacy_rd8g(uint32_t addr)
@@ -457,8 +459,10 @@ void wc3_legacy_guest_copy(uint32_t dst, uint32_t src, uint32_t size)
      * directly instead of through the frozen-name wrapper removes two
      * call frames per copy: the boot/menu run made 62.9M copies and the
      * wrapper's own 1-block body ran 125.8M times for them (0.94% of all
-     * blocks).  The validator, its order and its result are unchanged. */
-    if (!size || !wc3_guest_ok(dst, size) || !wc3_guest_ok(src, size))
+     * blocks).  The validator, its order and its result are unchanged.
+     * W2: the inline form decides the static-arena hit here and defers
+     * everything else to the same function. */
+    if (!size || !wc3_guest_ok_fast(dst, size) || !wc3_guest_ok_fast(src, size))
         return;
     memcpy((void *)(uintptr_t)guest_host_ptr(dst), (const void *)(uintptr_t)guest_host_ptr(src), size);
 #endif
@@ -466,21 +470,24 @@ void wc3_legacy_guest_copy(uint32_t dst, uint32_t src, uint32_t size)
 
 void wc3_legacy_guest_move(uint32_t dst, uint32_t src, uint32_t size)
 {
-    if (!size || !wc3_legacy_guest_ok(dst, size) ||
-        !wc3_legacy_guest_ok(src, size))
+    /* Same shape as the copy path: the wrapper is a one-block body, so calling
+     * it from inside this file added a host call frame per move without
+     * changing the validator.  h_qsort() moves every block through here. */
+    if (!size || !wc3_guest_ok_fast(dst, size) ||
+        !wc3_guest_ok_fast(src, size))
         return;
     memmove((void *)(uintptr_t)guest_host_ptr(dst), (const void *)(uintptr_t)guest_host_ptr(src), size);
 }
 
 void wc3_legacy_guest_fill(uint32_t dst, uint8_t value, uint32_t size)
 {
-    if (!size || !wc3_legacy_guest_ok(dst, size)) return;
+    if (!size || !wc3_guest_ok_fast(dst, size)) return;
     memset((void *)(uintptr_t)guest_host_ptr(dst), (int)value, size);
 }
 
 void wc3_legacy_guest_zero(uint32_t dst, uint32_t size)
 {
-    if (!size || !wc3_legacy_guest_ok(dst, size)) return;
+    if (!size || !wc3_guest_ok_fast(dst, size)) return;
     memset((void *)(uintptr_t)guest_host_ptr(dst), 0, size);
 }
 

@@ -526,6 +526,20 @@ endif()
 option(WC3_NOINLINE_FULL_FLAGS
     "Outline full-mask flag helpers in the generated corpus" ON)
 
+# W9 / P-23 (docs/research/CP0_PROFILE_PERF_2026-12-13.md §11.4): lazy PF.
+# With the switch ON, CPU.pf keeps the low byte of the last result and every
+# reader converts with parity8() (runtime/cpu/cpu.h), which removes parity8()
+# from ~154k static flag sites.  That is only correct for a corpus whose
+# generated C reads PF through WC3_PF(c): cmake/Wc3ReliftedCorpus.cmake runs
+# tools/analysis/check_lazy_pf_corpus.py over the actual corpus and refuses the
+# build otherwise.  The gain is unmeasured (PM-19), so the switch is its own
+# build and never mixed into a profile that is attributed to another change.
+option(WC3_LAZY_PF
+    "P-23: store the result byte in CPU.pf, convert in WC3_PF(c)" OFF)
+if(WC3_LAZY_PF)
+    add_compile_definitions(WC3_LAZY_PF=1)
+endif()
+
 set(WC3_CORPUS_COMPILE_OPTIONS "-${WC3_CORPUS_OPT_LEVEL_EFFECTIVE}")
 if(WC3_NOINLINE_FULL_FLAGS)
     list(APPEND WC3_CORPUS_COMPILE_OPTIONS -DWC3_NOINLINE_FULL_FLAGS=1)
@@ -675,7 +689,7 @@ set(WC3_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
 # a third applicationId: the exact baseline is WC3_W3L_COMPAT=OFF, and the
 # compat code and corpus edits exist only when it is ON.  The profile edits
 # generated C through the compiled w3l_compat LiftPass; no source file under
-# build/corpus-full is modified in place.  See docs/W3L_COMPAT.md.
+# build/corpus-full is modified in place.  See docs/research/W3L_COMPAT.md.
 if(WC3_RELIFTED_CORPUS_ROOT AND WC3_BUILD_APP AND WC3_WITH_ASBUILT_HLE)
     set(WC3_W3L_COMPAT_DEFAULT ON)
 else()
@@ -1003,6 +1017,7 @@ set(WC3_INCLUDES
 add_library(wc3_platform STATIC
     "${WC3_ROOT}/runtime/cpu/guest_host.c"
     "${WC3_ROOT}/runtime/diag/wc3_crash.c"
+    "${WC3_ROOT}/runtime/diag/wc3_perf_counters.c"
     "${WC3_ROOT}/runtime/platform/platform.c"
     "${WC3_ROOT}/runtime/platform/android/asset_snapshot.c"
     "${WC3_ROOT}/runtime/platform/android/guest_window_android.c"

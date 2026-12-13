@@ -57,6 +57,7 @@
 #include <stdlib.h>
 
 #include "wc3_debug.h"
+#include "wc3_perf_counters.h"
 
 #if WC3_DEBUG && WC3_DEBUG_HLE
 /* Temporary hang watchdog hook; see wc3_watch_dispatch() in hle_android.c. */
@@ -242,6 +243,11 @@ static void dispatch_common(CPU *c, uint32_t target, int tail,
                                           &lt_gid);
 #endif
     c->disp_depth++;
+#if WC3_DEBUG && WC3_DEBUG_PERF
+    /* W0: chain length per dispatch_common() entry.  `iterations - 1` tail
+     * targets were drained inline; four and above fold into CHAIN3P. */
+    unsigned iterations = 0;
+#endif
     for (;;) {
         c->disp_pending_valid = 0;
         if (have_fn) {
@@ -259,6 +265,7 @@ static void dispatch_common(CPU *c, uint32_t target, int tail,
             if (target >= GUEST_HLE_BASE &&
                 target < GUEST_HLE_BASE + WC3_LEGACY_HLE_MAX *
                                           WC3_LEGACY_HLE_STRIDE) {
+                WC3_PC(WC3_PC_DISP_HLE);
                 wc3_legacy_hle_call(target, c);
             } else {
                 void (*fn)(CPU *) = find_lifted(target);
@@ -267,15 +274,21 @@ static void dispatch_common(CPU *c, uint32_t target, int tail,
                      * guest page that has no lifted C body.  Only ranges
                      * registered by VirtualAlloc with an execute protection
                      * reach this path; everything else remains fatal. */
-                    if (wc3_dyn_x86_contains(target))
+                    if (wc3_dyn_x86_contains(target)) {
+                        WC3_PC(WC3_PC_DISP_DYN);
                         wc3_dyn_x86_run(c, target);
-                    else
+                    } else {
                         dispatch_unknown(c, target, tail || chained);
+                    }
                 } else {
+                    WC3_PC(WC3_PC_DISP_LIFTED);
                     fn(c);
                 }
             }
         }
+#if WC3_DEBUG && WC3_DEBUG_PERF
+        iterations++;
+#endif
         if (!c->disp_pending_valid)
             break;
         chained = 1;
@@ -286,6 +299,12 @@ static void dispatch_common(CPU *c, uint32_t target, int tail,
             target = (uint32_t)c->disp_pending_target;
         }
     }
+#if WC3_DEBUG && WC3_DEBUG_PERF
+    wc3_pc_bump(iterations >= 4u
+                    ? (unsigned)WC3_PC_DISP_CHAIN3P
+                    : (unsigned)WC3_PC_DISP_CHAIN0 + (iterations - 1u),
+                1ull);
+#endif
     c->disp_depth--;
 #if WC3_DEBUG && WC3_DEBUG_HLE
     if (lt_tracked)
@@ -302,6 +321,7 @@ void dispatch(CPU *c, uint32_t target)
 void dispatch_jmp(CPU *c, uint32_t target)
 {
     if (c->disp_depth > 0) {
+        WC3_PC(WC3_PC_DISP_PENDING);
         c->disp_pending_valid = 1u;
         c->disp_pending_kind = WC3_DISP_PENDING_VA;
         c->disp_pending_target = target;

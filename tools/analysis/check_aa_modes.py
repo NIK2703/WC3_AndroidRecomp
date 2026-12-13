@@ -36,7 +36,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 CONTRACT = ROOT / "apps/android_gameactivity/app/src/main/java/wc3/recomp/launch/LaunchContract.kt"
 ACTIVITY = ROOT / "apps/android_gameactivity/app/src/main/java/wc3/recomp/LaunchSettingsActivity.kt"
 JAVA = ROOT / "apps/android_gameactivity/app/src/main/java/wc3/recomp/Wc3GameActivity.java"
-SHELL = ROOT / "apps/android_gameactivity/src/main/cpp/host_shell.c"
+SHELL = (ROOT / "apps/android_gameactivity/src/main/cpp/host_shell.c",
+         ROOT / "apps/android_gameactivity/src/main/cpp/host_shell_cpu.h",
+         ROOT / "apps/android_gameactivity/src/main/cpp/host_shell_overlay.h")
 BRIDGE = ROOT / "runtime/hle/d3d9/layer_aa.cpp"
 PRESENT = ROOT / "runtime/gfx/android/present_aa.cpp"
 
@@ -340,9 +342,13 @@ def analyse(texts):
 
 
 def read(path):
-    if not path.is_file():
-        return ""
-    return strip_comments(path.read_text(encoding="utf-8", errors="replace"))
+    parts = path if isinstance(path, (tuple, list)) else (path,)
+    texts = []
+    for part in parts:
+        if part.is_file():
+            texts.append(strip_comments(part.read_text(encoding="utf-8",
+                                                       errors="replace")))
+    return "\n".join(texts)
 
 
 def self_test():
@@ -422,7 +428,9 @@ def main(argv):
     for path, text in zip((CONTRACT, ACTIVITY, JAVA, SHELL, BRIDGE, PRESENT),
                           texts):
         if not text:
-            print("  FAIL %s: missing" % path.relative_to(ROOT))
+            name = (path.relative_to(ROOT) if isinstance(path, pathlib.Path)
+                    else ", ".join(str(p.relative_to(ROOT)) for p in path))
+            print("  FAIL %s: missing" % name)
             return 1
     fails = analyse(texts)
     for f in fails:

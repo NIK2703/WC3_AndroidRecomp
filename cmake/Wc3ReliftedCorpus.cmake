@@ -19,6 +19,32 @@ if(NOT DEFINED WC3_FLAGS_FAST_PF_AF_DEFINE)
     set(WC3_FLAGS_FAST_PF_AF_DEFINE 0)
 endif()
 
+# W9/P-23: WC3_LAZY_PF stores the result byte in CPU.pf and converts on read.
+# That is a semantic pair with the generated C, so the switch is only allowed
+# when the corpus itself reads PF through WC3_PF(c).  The scan is textual and
+# covers the whole corpus (~1-2 s); it runs before the split/compile so an
+# unrelifted corpus cannot reach the compiler in this mode.
+if(WC3_LAZY_PF)
+    find_program(WC3_LAZY_PF_PYTHON NAMES python3 python)
+    if(NOT WC3_LAZY_PF_PYTHON)
+        message(FATAL_ERROR
+            "WC3_LAZY_PF=ON needs python3 (or python) on PATH to verify the "
+            "corpus")
+    endif()
+    execute_process(
+        COMMAND "${WC3_LAZY_PF_PYTHON}"
+                "${WC3_ROOT}/tools/analysis/check_lazy_pf_corpus.py"
+                --corpus "${WC3_RELIFTED_ROOT_ABS}"
+        RESULT_VARIABLE _wc3_lazy_pf_rc)
+    if(NOT _wc3_lazy_pf_rc EQUAL 0)
+        message(FATAL_ERROR
+            "WC3_LAZY_PF=ON rejected the corpus at ${WC3_RELIFTED_ROOT_ABS}: "
+            "generated C reads CPU.pf directly, so the parity bit would be "
+            "lost.  Relift with the WC3_PF(c) emitter or configure with "
+            "-DWC3_LAZY_PF=OFF.")
+    endif()
+endif()
+
 find_program(WC3_SPLITCORPUS_EXE
     NAMES splitcorpus splitcorpus.exe
     HINTS "${WC3_ROOT}/build/lift-tools"

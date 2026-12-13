@@ -17,6 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = ROOT / "config" / "build_upstream.json"
+SPLITS = ROOT / "tools" / "lift" / "upstream_splits.json"
 
 
 def sha256(path: Path) -> str:
@@ -25,6 +26,44 @@ def sha256(path: Path) -> str:
         for block in iter(lambda: fh.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def load_splits() -> dict[str, tuple[str, ...]]:
+    """Read R4 splits that reconstruct a pinned file byte-for-byte.
+
+    The pin in config/build_upstream.json stays unchanged.  A split is a pure
+    physical layout: the parts concatenate to the pinned bytes, and the
+    umbrella is exactly the generated include list.
+    """
+    if not SPLITS.is_file():
+        return {}
+    data = json.loads(SPLITS.read_text(encoding="utf-8"))
+    if data.get("schema") != 1:
+        raise ValueError("tools/lift/upstream_splits.json schema must be 1")
+    splits = data.get("splits")
+    if not isinstance(splits, dict):
+        raise ValueError("tools/lift/upstream_splits.json splits must be an object")
+    out: dict[str, tuple[str, ...]] = {}
+    for name, spec in splits.items():
+        if not isinstance(name, str) or not isinstance(spec, dict):
+            raise ValueError("invalid split entry")
+        parts = spec.get("parts")
+        if not isinstance(parts, list) or not parts:
+            raise ValueError(f"split {name} has no parts")
+        clean: list[str] = []
+        for part in parts:
+            if (not isinstance(part, str) or not part
+                    or Path(part).name != part):
+                raise ValueError(f"split {name} has an unsafe part {part!r}")
+            clean.append(part)
+        if name in clean:
+            raise ValueError(f"split {name} includes itself")
+        out[name] = tuple(clean)
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -44,6 +83,12 @@ def main(argv: list[str] | None = None) -> int:
         print("upstream: FAIL revision is empty", file=sys.stderr)
         return 1
 
+    try:
+        splits = load_splits()
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"upstream: FAIL {exc}", file=sys.stderr)
+        return 1
+
     errors: list[str] = []
     checked = 0
     for component in data.get("components", []):
@@ -52,6 +97,41 @@ def main(argv: list[str] | None = None) -> int:
             path = base / entry["name"]
             if not path.is_file():
                 errors.append(f"missing {path.relative_to(ROOT).as_posix()}")
+                continue
+            parts = splits.get(entry["name"])
+            if parts is not None:
+                chunks: list[bytes] = []
+                missing = False
+                for part in parts:
+                    part_path = base / part
+                    if not part_path.is_file():
+                        errors.append(
+                            f"missing {part_path.relative_to(ROOT).as_posix()}")
+                        missing = True
+                        break
+                    chunks.append(part_path.read_bytes())
+                if missing:
+                    continue
+                blob = b"".join(chunks)
+                if len(blob) != entry["bytes"]:
+                    errors.append(
+                        f"size mismatch {path.relative_to(ROOT).as_posix()} "
+                        "(split parts)")
+                    continue
+                if sha256_bytes(blob) != entry["sha256"]:
+                    errors.append(
+                        f"sha256 mismatch {path.relative_to(ROOT).as_posix()} "
+                        "(split parts)")
+                    continue
+                expected = "".join(
+                    f'#include "{part}"\n' for part in parts
+                ).encode("utf-8")
+                if path.read_bytes().replace(b"\r\n", b"\n") != expected:
+                    errors.append(
+                        f"split umbrella mismatch "
+                        f"{path.relative_to(ROOT).as_posix()}")
+                    continue
+                checked += 1
                 continue
             if path.stat().st_size != entry["bytes"]:
                 errors.append(f"size mismatch {path.relative_to(ROOT).as_posix()}")

@@ -424,15 +424,17 @@ int main(void)
     const uint8_t *center = frame + (size_t)12 * 32 * 4 + 12u * 4u;
     CHECK(center[0] == 255 && center[1] == 0 && center[2] == 0,
           "cached fill colour");
-    CHECK(center[3] == 102, "default overlay opacity truncates to 102");
+    /* Product default overlay opacity is 0.3f (overlay.c), and
+     * getEffectiveAlphaInt() truncates: (uint8_t)(0.3f * 255.0f) == 76. */
+    CHECK(center[3] == 76, "default overlay opacity truncates to 76");
     CHECK(all_transparent(frame, 11, 32, 32 * 4),
           "left of the layer stays transparent");
 
     overlay.alpha_mode = WC3_OVERLAY_ALPHA_PREMULTIPLIED;
     overlay_render(&overlay, frame, 32 * 4);
     center = frame + (size_t)12 * 32 * 4 + 12u * 4u;
-    CHECK(center[0] == 102 && center[1] == 0 && center[2] == 0 &&
-              center[3] == 102,
+    CHECK(center[0] == 76 && center[1] == 0 && center[2] == 0 &&
+              center[3] == 76,
           "premultiplied SurfaceView output");
 
     /* A cache built for a different surface size must be ignored. */

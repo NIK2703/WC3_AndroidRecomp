@@ -236,7 +236,11 @@ for m in \
 done
 
 # The product link deliberately has no DT_NEEDED libvulkan.so.
-if "$readelf" -d "$jni_so" | grep -q 'NEEDED.*libvulkan\.so'; then
+# The dynamic section is read whole: `readelf -d | grep -q` would let grep exit
+# on the first match, readelf would then die of SIGPIPE, and `pipefail` would
+# report 141 -- the check would silently pass on the case it exists to catch.
+dynamic="$("$readelf" -d "$jni_so" 2>/dev/null || true)"
+if grep -q 'NEEDED.*libvulkan\.so' <<<"$dynamic"; then
     echo '[apk] product .so has DT_NEEDED libvulkan.so; ADR-036 requires the hidden shim' >&2
     exit 1
 fi

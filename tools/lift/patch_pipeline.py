@@ -6,7 +6,6 @@ documented in `tools/lift/patches/README.md`.  This module only implements the
 generic execution model; patch names live in registry manifests.
 """
 from __future__ import annotations
-
 import argparse
 import hashlib
 import heapq
@@ -22,7 +21,6 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = 2
 DEFAULT_REGISTRY = ROOT / "tools" / "lift" / "patches" / "registry.json"
@@ -30,17 +28,12 @@ FUNC_RE = re.compile(rb"^void (L_[0-9A-Fa-f]+)\(CPU \*restrict c\)", re.M)
 CHUNK_RE = re.compile(r"^([A-Za-z0-9]+)_(seed|closed)_\d+\.c$")
 HEX_RE = re.compile(r"^[0-9A-Fa-f]+$")
 PATH_TOKEN_RE = re.compile(r"([A-Za-z0-9_]+)|\[(\d+)\]")
-
-
 def _rmtree(path: Path) -> None:
     """Remove a generated tree, clearing read-only bits if necessary."""
     def _retry(function, name, _excinfo):
         os.chmod(name, 0o700)
         function(name)
-
     shutil.rmtree(path, onerror=_retry)
-
-
 def _prune_stale_siblings(path: Path) -> None:
     """Delete older ``.stale-*`` copies of a generated output tree.
 
@@ -65,8 +58,6 @@ def _prune_stale_siblings(path: Path) -> None:
                 f"patch_pipeline: warning: could not remove {candidate}: {exc}",
                 file=sys.stderr,
             )
-
-
 def retire_dir(path: Path, *, keep: bool = False) -> None:
     """Replace a previous build output with a clean directory.
 
@@ -94,8 +85,7 @@ def retire_dir(path: Path, *, keep: bool = False) -> None:
     try:
         _rmtree(path)
     except OSError as exc:
-        # A locked or read-only file must not turn a recoverable configure into
-        # a hard failure.  Fall back to a rename, but keep only one copy.
+        # A locked or read-only file must not turn a recoverable configure into a hard failure.  Fall back to a rename, but keep only one copy.
         print(
             f"patch_pipeline: warning: could not delete {path}: {exc}; "
             "retiring it instead",
@@ -108,28 +98,22 @@ def retire_dir(path: Path, *, keep: bool = False) -> None:
             suffix += 1
             candidate = path.with_name(f"{path.name}.stale-{stamp}-{suffix}")
         path.rename(candidate)
-
 class PipelineError(RuntimeError):
     """A fail-closed pipeline condition."""
-
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
         for block in iter(lambda: fh.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
-
 def canonical_bytes(value: Any) -> bytes:
     return json.dumps(
         value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
-
 def canonical_sha256(value: Any) -> str:
     return sha256_bytes(canonical_bytes(value))
-
 def norm_func(value: Any) -> str:
     if isinstance(value, int):
         text = f"{value:X}"
@@ -142,20 +126,17 @@ def norm_func(value: Any) -> str:
     if not text or not HEX_RE.fullmatch(text):
         raise PipelineError(f"invalid function VA/name: {value!r}")
     return "L_" + text.upper()
-
 def infer_module_kind(rel: str) -> tuple[str, str]:
     match = CHUNK_RE.match(Path(rel).name)
     if match:
         return match.group(1), match.group(2)
     return Path(rel).parent.name, ""
-
 @dataclass(frozen=True)
 class IndexEntry:
     module: str
     kind: str
     func: str
     chunk: str
-
 @dataclass(frozen=True)
 class Target:
     func: str
@@ -164,7 +145,6 @@ class Target:
     module: str | None
     kind: str | None
     why: str
-
 @dataclass(frozen=True)
 class Patch:
     id: str
@@ -188,12 +168,10 @@ class Patch:
     manifest_path: Path
     manifest_sha256: str
     enabled: bool
-
 @dataclass(frozen=True)
 class ResolvedTarget:
     target: Target
     entry: IndexEntry
-
 @dataclass(frozen=True)
 class ResolvedChunk:
     patch: Patch
@@ -201,19 +179,16 @@ class ResolvedChunk:
     targets: tuple[ResolvedTarget, ...]
     sites: int
     first: bool
-
 @dataclass(frozen=True)
 class Scope:
     sites: int
     chunk_count: int
     targets: tuple[ResolvedTarget, ...]
-
 @dataclass(frozen=True)
 class StageWork:
     patch: Patch
     chunks: tuple[ResolvedChunk, ...]
     scope: Scope
-
 class WorkTree:
     """Private copy-on-write view of the corpus.
 
@@ -221,7 +196,6 @@ class WorkTree:
     separate output path, then `replace()` atomically swaps the work link, so
     the base inode is never modified.
     """
-
     def __init__(self, root: Path, base: Path, chunks: list[str]) -> None:
         self.root = root
         self.base = base
@@ -237,19 +211,16 @@ class WorkTree:
             except (OSError, AttributeError):
                 shutil.copyfile(src, dest)
             self.paths[chunk] = dest
-
     def path(self, chunk: str) -> Path:
         try:
             return self.paths[chunk]
         except KeyError as exc:
             raise PipelineError(f"work tree has no chunk: {chunk}") from exc
-
     def replace(self, chunk: str, src: Path) -> None:
         dest = self.path(chunk)
         tmp = dest.with_name(dest.name + ".tmp")
         shutil.copyfile(src, tmp)
         os.replace(tmp, dest)
-
 def build_index(base: Path) -> dict[tuple[str, str, str], IndexEntry]:
     if not base.is_dir():
         raise PipelineError(f"base directory does not exist: {base}")
@@ -275,10 +246,8 @@ def build_index(base: Path) -> dict[tuple[str, str, str], IndexEntry]:
     if not entries:
         raise PipelineError(f"no lifted functions found under {base}")
     return entries
-
 def index_chunks(entries: dict[tuple[str, str, str], IndexEntry]) -> list[str]:
     return sorted({entry.chunk for entry in entries.values()})
-
 def write_index(
     entries: dict[tuple[str, str, str], IndexEntry], out: Path
 ) -> None:
@@ -290,7 +259,6 @@ def write_index(
             f"{entry.func}\t{entry.module}\t{entry.kind}\t{entry.chunk}\n"
         )
     out.write_text("".join(lines), encoding="utf-8")
-
 def read_index(path: Path) -> dict[tuple[str, str, str], IndexEntry]:
     if not path.is_file():
         raise PipelineError(f"chunk index does not exist: {path}")
@@ -320,7 +288,6 @@ def read_index(path: Path) -> dict[tuple[str, str, str], IndexEntry]:
     if not entries:
         raise PipelineError(f"chunk index is empty: {path}")
     return entries
-
 def _as_int(value: Any, what: str) -> int:
     if isinstance(value, bool):
         raise PipelineError(f"{what} must be an integer")
@@ -328,7 +295,6 @@ def _as_int(value: Any, what: str) -> int:
         return int(value)
     except (TypeError, ValueError) as exc:
         raise PipelineError(f"{what} must be an integer, got {value!r}") from exc
-
 def _str_list(value: Any, what: str) -> tuple[str, ...]:
     if value is None:
         return ()
@@ -337,12 +303,10 @@ def _str_list(value: Any, what: str) -> tuple[str, ...]:
     ):
         raise PipelineError(f"{what} must be a list of strings")
     return tuple(value)
-
 def _bool(value: Any, what: str) -> bool:
     if not isinstance(value, bool):
         raise PipelineError(f"{what} must be a boolean")
     return value
-
 def _patch_object(
     item: dict[str, Any],
     path: Path,
@@ -454,7 +418,6 @@ def _patch_object(
     stage_params = {
         str(key): str(value) for key, value in stage_params_raw.items()
     }
-
     targets_raw = item.get("targets", [])
     if not isinstance(targets_raw, list):
         raise PipelineError(f"{path}: {patch_id}: targets must be a list")
@@ -508,7 +471,6 @@ def _patch_object(
             f"{path}: {patch_id}: all scope cannot carry targets; "
             "use assertions for expected counts"
         )
-
     expect_sites = item.get("expect_sites")
     if expect_sites is not None and not isinstance(expect_sites, (int, dict)):
         raise PipelineError(
@@ -588,7 +550,6 @@ def _patch_object(
         manifest_sha256=digest,
         enabled=enabled,
     )
-
 def _load_json(path: Path) -> tuple[dict[str, Any], bytes]:
     if not path.is_file():
         raise PipelineError(f"manifest does not exist: {path}")
@@ -600,7 +561,6 @@ def _load_json(path: Path) -> tuple[dict[str, Any], bytes]:
     if not isinstance(data, dict):
         raise PipelineError(f"{path}: expected a JSON object")
     return data, raw
-
 def load_manifest_files(paths: list[Path]) -> list[Patch]:
     patches: list[Patch] = []
     seen: set[str] = set()
@@ -621,7 +581,6 @@ def load_manifest_files(paths: list[Path]) -> list[Patch]:
             seen.add(patch.id)
             patches.append(patch)
     return patches
-
 def load_registry(path: Path) -> tuple[list[Patch], str, dict[str, Any]]:
     data, raw = _load_json(path)
     if data.get("schema") != SCHEMA:
@@ -683,7 +642,6 @@ def load_registry(path: Path) -> tuple[list[Patch], str, dict[str, Any]]:
             seen.add(patch.id)
             patches.append(patch)
     return patches, sha256_bytes(raw), data
-
 def select_patches(
     patches: list[Patch],
     ids: list[str],
@@ -742,7 +700,6 @@ def select_patches(
         )
         raise PipelineError(f"stage dependency cycle: {cycle}")
     return ordered, sorted(set(external))
-
 def parse_params(items: list[str]) -> dict[str, str]:
     params: dict[str, str] = {}
     for item in items:
@@ -753,10 +710,8 @@ def parse_params(items: list[str]) -> dict[str, str]:
             raise PipelineError(f"--param has an empty key: {item!r}")
         params[key] = value
     return params
-
 def stage_params(patch: Patch, params: dict[str, str]) -> dict[str, str]:
     return {**patch.params, **params}
-
 def pipeline_patch_ids(
     registry_data: dict[str, Any], name: str
 ) -> list[str]:
@@ -769,7 +724,6 @@ def pipeline_patch_ids(
     ):
         raise PipelineError(f"pipeline {name}: expected a list of stage ids")
     return list(ids)
-
 def lookup_entry(
     index: dict[tuple[str, str, str], IndexEntry],
     patch: Patch,
@@ -804,7 +758,6 @@ def lookup_entry(
             f"{locations}; add module/kind to the target"
         )
     return matches[0]
-
 def _check_expect_sites(
     patch: Patch, expected: Any, total: int, profile: str
 ) -> None:
@@ -825,7 +778,6 @@ def _check_expect_sites(
             f"stage {patch.id}: {total} target site(s), "
             f"expect_sites is {expected}"
         )
-
 def resolve_plan(
     patches: list[Patch],
     index: dict[tuple[str, str, str], IndexEntry],
@@ -926,7 +878,6 @@ def resolve_plan(
             )
         )
     return plan, all_chunks
-
 def engine_executable(
     engine_dir: Path, name: str
 ) -> tuple[list[str], Path]:
@@ -942,7 +893,6 @@ def engine_executable(
         f"engine '{name}' not found in {engine_dir}; "
         "run tools/lift/build_tools.sh or .ps1 first"
     )
-
 def substitute(value: str, context: dict[str, str], what: str) -> str:
     try:
         return value.format_map(context)
@@ -950,7 +900,6 @@ def substitute(value: str, context: dict[str, str], what: str) -> str:
         raise PipelineError(
             f"{what}: unknown placeholder {{{exc.args[0]}}}"
         ) from exc
-
 def run_engine(
     cmd: list[str], label: str
 ) -> subprocess.CompletedProcess[str]:
@@ -976,7 +925,6 @@ def run_engine(
             f"stderr:\n{result.stderr}"
         )
     return result
-
 def json_path(data: Any, path: str) -> Any:
     if not path or path in (".", "/"):
         return data
@@ -1007,7 +955,6 @@ def json_path(data: Any, path: str) -> Any:
     if pos != len(path) and path[pos:].strip("."):
         raise PipelineError(f"invalid report path: {path!r}")
     return current
-
 def _compare_values(actual: Any, expected: Any) -> bool:
     if isinstance(expected, bool):
         return bool(actual) == expected
@@ -1017,7 +964,6 @@ def _compare_values(actual: Any, expected: Any) -> bool:
         except (TypeError, ValueError):
             return False
     return str(actual) == str(expected)
-
 def _expected(
     assertion: dict[str, Any],
     params: dict[str, str],
@@ -1039,7 +985,6 @@ def _expected(
     raise PipelineError(
         f"assertion {assertion.get('kind')!r} has no expected value"
     )
-
 def _assert_field(
     data: Any,
     assertion: dict[str, Any],
@@ -1055,7 +1000,6 @@ def _assert_field(
         raise PipelineError(
             f"report field {path!r}: got {actual!r}, expected {expected!r}"
         )
-
 def _status_coverage(
     data: Any,
     assertion: dict[str, Any],
@@ -1111,7 +1055,6 @@ def _status_coverage(
                 f"{func} has {seen.get(func, 0)} applied site(s), "
                 f"expected {count}"
             )
-
 def verify_assertions(
     patch: Patch,
     report: Path,
@@ -1225,7 +1168,6 @@ def verify_assertions(
             raise PipelineError(
                 f"stage {patch.id}: unknown assertion {kind!r}"
             )
-
 def run_coverage(
     patch: Patch,
     reports: list[Path],
@@ -1256,7 +1198,6 @@ def run_coverage(
         args.append("--quiet")
     run_engine(engine + args, f"coverage {patch.id}")
     return "ok"
-
 def check_markers(
     patches: list[Patch], texts: dict[str, bytes]
 ) -> None:
@@ -1296,7 +1237,6 @@ def check_markers(
                         f"stage {patch.id}: marker symbol is defined "
                         f"{definitions} time(s), expected exactly once"
                     )
-
 def compare_expected(
     expected_dir: Path,
     chunk_ids: list[str],
@@ -1338,7 +1278,6 @@ def compare_expected(
             )
         matched += 1
     return matched
-
 def _context(
     params: dict[str, str],
     *,
@@ -1377,7 +1316,6 @@ def _context(
     if out_dir is not None:
         context["out_dir"] = str(out_dir)
     return context
-
 def _write_inputs(path: Path, chunks: tuple[ResolvedChunk, ...],
                   work: WorkTree) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1385,7 +1323,6 @@ def _write_inputs(path: Path, chunks: tuple[ResolvedChunk, ...],
         "".join(str(work.path(chunk.chunk)) + "\n" for chunk in chunks),
         encoding="utf-8",
     )
-
 def _run_per_chunk(
     stage: StageWork,
     *,
@@ -1451,7 +1388,6 @@ def _run_per_chunk(
         work.replace(chunk.chunk, output_path)
         reports.append(report)
     return reports
-
 def _run_batch(
     stage: StageWork,
     *,
@@ -1467,10 +1403,8 @@ def _run_batch(
 ) -> list[Path]:
     patch = stage.patch
     params = stage_params(patch, params)
-    # The global clean helper is mandatory in the standard build.  A
-    # standalone `apply` that omits clean_helper_out must still get one:
-    # otherwise the generated chunks carry `extern` prototypes for hidden
-    # helper symbols that no translation unit defines.  CMake passes an
+    # The global clean helper is mandatory in the standard build.  A standalone `apply` that omits clean_helper_out must still get one:
+    # otherwise the generated chunks carry `extern` prototypes for hidden helper symbols that no translation unit defines.  CMake passes an
     # explicit path and is unaffected.
     if (patch.id == "leaf_call"
             and params.get("clean_helper", "0") == "1"
@@ -1478,8 +1412,7 @@ def _run_batch(
             and not params.get("clean_helper_out")):
         params["clean_helper_out"] = str(overlay / "wc3_clean_helpers.c")
     # P-6 hot list is optional: a standalone `apply` that does not know about
-    # it must still substitute the placeholder, and an empty value makes
-    # leaf_call ignore the option instead of dying on an unknown file.
+    # it must still substitute the placeholder, and an empty value makes leaf_call ignore the option instead of dying on an unknown file.
     params.setdefault("clean_hot", "")
     stage_dir = work_root / "stages" / patch.id
     inputs_file = stage_dir / "inputs.txt"
@@ -1528,7 +1461,6 @@ def _run_batch(
             )
         work.replace(chunk.chunk, candidate)
     return [report]
-
 def _run_once(
     stage: StageWork,
     *,
@@ -1633,7 +1565,6 @@ def reusable_overlay(out: Path, *, base: Path, index_path: Path,
         if sha256_file(base / item["chunk"]) != item.get("base_sha256"):
             return None
     return data
-
 def apply_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     base = Path(args.base).resolve()
     index_path = Path(args.index).resolve()
@@ -1669,7 +1600,6 @@ def apply_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     params = parse_params(args.param)
     index = read_index(index_path)
     plan, all_chunks = resolve_plan(selected, index, params)
-
     engine_paths: dict[str, Path] = {}
     patchset_payload = {
         "schema": SCHEMA,
@@ -1694,7 +1624,6 @@ def apply_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         engine_paths[patch.id] = engine_path
         patchset_payload["engines"][patch.id] = sha256_file(engine_path)
     patchset_sha256 = canonical_sha256(patchset_payload)
-
     if out.exists():
         if not out.is_dir():
             raise PipelineError(f"output path is not a directory: {out}")
@@ -1726,14 +1655,12 @@ def apply_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     report_dir.mkdir(parents=True, exist_ok=True)
     (work_root / "state").mkdir(parents=True, exist_ok=True)
     work = WorkTree(work_root, base, all_chunks)
-
     reports_by_patch: dict[str, list[Path]] = defaultdict(list)
     coverage: dict[str, str] = {}
     touched: dict[str, list[str]] = defaultdict(list)
     base_hashes: dict[str, str] = {}
     for chunk in all_chunks:
         base_hashes[chunk] = sha256_file(base / chunk)
-
     for stage in plan:
         patch = stage.patch
         if patch.kind == "transform":
@@ -1787,7 +1714,6 @@ def apply_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         )
         if status is not None:
             coverage[patch.id] = status
-
     texts: dict[str, bytes] = {}
     chunk_meta: list[dict[str, Any]] = []
     out_layout = "flat" if args.flat else "preserve"
@@ -1812,7 +1738,6 @@ def apply_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         expected_matches = compare_expected(
             Path(args.expected_dir).resolve(), all_chunks, texts
         )
-
     overlay_payload = {
         "schema": SCHEMA,
         "mode": "detached",
@@ -1907,7 +1832,6 @@ def apply_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     if not args.keep_work:
         retire_dir(work_root, keep=False)
     return overlay_payload
-
 def cmd_index(args: argparse.Namespace) -> int:
     base = Path(args.base).resolve()
     entries = build_index(base)
@@ -1918,7 +1842,6 @@ def cmd_index(args: argparse.Namespace) -> int:
         f"{chunks} chunk(s) -> {args.out}"
     )
     return 0
-
 def cmd_apply(args: argparse.Namespace) -> int:
     overlay = apply_pipeline(args)
     print(
@@ -1935,7 +1858,6 @@ def cmd_apply(args: argparse.Namespace) -> int:
             "match the expected stage"
         )
     return 0
-
 def _load_for_introspection(args: argparse.Namespace) -> list[Patch]:
     if args.manifest:
         return load_manifest_files(
@@ -1944,7 +1866,6 @@ def _load_for_introspection(args: argparse.Namespace) -> list[Patch]:
     registry_path = Path(args.registry or DEFAULT_REGISTRY).resolve()
     patches, _, _ = load_registry(registry_path)
     return patches
-
 def cmd_list(args: argparse.Namespace) -> int:
     patches = _load_for_introspection(args)
     for patch in patches:
@@ -1968,7 +1889,6 @@ def cmd_list(args: argparse.Namespace) -> int:
             else:
                 print(f"  reserved: {item}")
     return 0
-
 def cmd_graph(args: argparse.Namespace) -> int:
     patches = _load_for_introspection(args)
     by_id = {patch.id: patch for patch in patches}
@@ -1983,7 +1903,6 @@ def cmd_graph(args: argparse.Namespace) -> int:
                 print(f'  "{dep}" -> "{patch.id}";')
     print("}")
     return 0
-
 def cmd_check(args: argparse.Namespace) -> int:
     if args.manifest:
         patches = load_manifest_files(
@@ -2017,12 +1936,9 @@ def cmd_check(args: argparse.Namespace) -> int:
             f"sites={stage.scope.sites}"
         )
     return 0
-
 def cmd_self_test(_args: argparse.Namespace) -> int:
     from patch_pipeline_selftest import run
-
     return run()
-
 def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--registry")
     parser.add_argument("--manifest", action="append", default=[])
@@ -2031,19 +1947,16 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--all", action="store_true")
     parser.add_argument("--include-disabled", action="store_true")
     parser.add_argument("--param", action="append", default=[])
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="patch_pipeline.py",
         description="General build-time patch pipeline for the lifted corpus.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
-
     index = sub.add_parser("index", help="scan chunks and write a function index")
     index.add_argument("--base", required=True)
     index.add_argument("--out", required=True)
     index.set_defaults(func=cmd_index)
-
     apply = sub.add_parser("apply", help="apply the selected stages")
     apply.add_argument("--base", required=True)
     apply.add_argument("--index", required=True)
@@ -2060,26 +1973,21 @@ def build_parser() -> argparse.ArgumentParser:
     apply.add_argument("--flat", action="store_true")
     apply.add_argument("--quiet", action="store_true")
     apply.set_defaults(func=cmd_apply)
-
     check = sub.add_parser("check", help="resolve stages without running them")
     check.add_argument("--index", required=True)
     _add_common(check)
     check.set_defaults(func=cmd_check)
-
     listing = sub.add_parser("list", help="list registry stages")
     listing.add_argument("--registry")
     listing.add_argument("--manifest", action="append", default=[])
     listing.set_defaults(func=cmd_list)
-
     graph = sub.add_parser("graph", help="print the stage dependency graph")
     graph.add_argument("--registry")
     graph.add_argument("--manifest", action="append", default=[])
     graph.set_defaults(func=cmd_graph)
-
     test = sub.add_parser("self-test", help="run the synthetic pipeline test")
     test.set_defaults(func=cmd_self_test)
     return parser
-
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -2088,6 +1996,5 @@ def main(argv: list[str] | None = None) -> int:
     except PipelineError as exc:
         print(f"patch_pipeline: error: {exc}", file=sys.stderr)
         return 2
-
 if __name__ == "__main__":
     raise SystemExit(main())

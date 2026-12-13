@@ -194,6 +194,7 @@ target_include_directories(wc3_hle_bridge PRIVATE
     "${WC3_ROOT}/runtime/hle"
     "${WC3_ROOT}/runtime/hle/abi"
     "${WC3_ROOT}/runtime/hle/android"
+    "${WC3_ROOT}/runtime/diag"
     "${WC3_ROOT}/runtime/cpu"
     "${WC3_ROOT}/runtime/guest"
     "${WC3_ROOT}/runtime/platform")
@@ -441,6 +442,7 @@ add_library(wc3_hle_d3d9 OBJECT
     "${WC3_ROOT}/runtime/hle/d3d9/d3d9_thin.cpp"
     "${WC3_ROOT}/runtime/hle/d3d9/d3d9_thin_lock.cpp"
     "${WC3_ROOT}/runtime/hle/d3d9/d3d9_thin_gen.cpp"
+    "${WC3_ROOT}/runtime/hle/d3d9/d3d9_thin_gen_hw.cpp"
     "${WC3_ROOT}/runtime/hle/d3d9/layer_aa.cpp")
 target_include_directories(wc3_hle_d3d9 PRIVATE
     "${WC3_ROOT}/runtime/hle/d3d9"
@@ -482,12 +484,28 @@ set_target_properties(wc3_hle_d3d9 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # Target-owned shim.  The system Vulkan loader is the default; a user-installed
 # ADPkg driver is opened by vulkan_driver_android.c through libadrenotools and
 # only its vkGetInstanceProcAddr is handed to the two DXVK copies.
+find_program(WC3_PYTHON3 NAMES python3 python py)
+if(NOT WC3_PYTHON3)
+    message(FATAL_ERROR "python3 is required to generate the AA lookup tables")
+endif()
+set(_wc3_aa_luts_c "${CMAKE_CURRENT_BINARY_DIR}/generated/aa_shaders_luts.c")
+add_custom_command(
+    OUTPUT "${_wc3_aa_luts_c}"
+    COMMAND "${WC3_PYTHON3}" "${WC3_ROOT}/tools/gen_aa_shaders.py"
+            --luts-c "${_wc3_aa_luts_c}"
+    DEPENDS
+        "${WC3_ROOT}/tools/gen_aa_shaders.py"
+        "${WC3_ROOT}/runtime/gfx/android/shaders/smaa_area_rgba.bin"
+        "${WC3_ROOT}/runtime/gfx/android/shaders/smaa_search_rgba.bin"
+    COMMENT "Generating AA SMAA lookup-table source"
+    VERBATIM)
 add_library(wc3_dxvk_entry STATIC
     "${WC3_ROOT}/runtime/gfx/android/dxvk_entry.cpp"
     "${WC3_ROOT}/runtime/gfx/android/dxvk_trace.cpp"
     "${WC3_ROOT}/runtime/gfx/android/present_aa.cpp"
     "${WC3_ROOT}/runtime/gfx/android/present_grid.cpp"
-    "${WC3_ROOT}/runtime/gfx/android/present_pass.cpp")
+    "${WC3_ROOT}/runtime/gfx/android/present_pass.cpp"
+    "${_wc3_aa_luts_c}")
 target_include_directories(wc3_dxvk_entry PRIVATE
     "${WC3_ROOT}/runtime/platform"
     "${WC3_ROOT}/runtime/platform/android"
@@ -624,6 +642,14 @@ if(NOT EXISTS "${_wc3_hle_source}")
     message(FATAL_ERROR "as-built HLE source missing: ${_wc3_hle_source}")
 endif()
 file(READ "${_wc3_hle_source}" _wc3_hle_text)
+# The source is split into same-translation-unit parts to satisfy R4.  The
+# guard reads the whole translation unit, not only the include list.
+file(GLOB _wc3_hle_parts
+     "${WC3_ROOT}/runtime/hle/android/hle_android_part*.h")
+foreach(_wc3_hle_part ${_wc3_hle_parts})
+    file(READ "${_wc3_hle_part}" _wc3_hle_part_text)
+    string(APPEND _wc3_hle_text "\n${_wc3_hle_part_text}")
+endforeach()
 foreach(_need
         "h_ov_offset"
         "pwrite("

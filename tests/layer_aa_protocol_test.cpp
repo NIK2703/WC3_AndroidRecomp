@@ -118,6 +118,12 @@ void *thin_unwrap(uint32_t guest)
     return (void *)(uintptr_t)guest;
 }
 
+/* cpu.h reaches guest memory through guest_host_ptr() = g_guest_host_base + va.
+ * This fixture maps [MEM_BASE, MEM_BASE+MEM_SIZE) onto one calloc block, so the
+ * base is the block address minus MEM_BASE and is set in main(); a translation
+ * unit per fixture is unnecessary. */
+uintptr_t g_guest_host_base = 0;
+
 uintptr_t thin_gptr(CPU *c, unsigned n, size_t size)
 {
     uint32_t a = thin_arg(c, n);
@@ -1792,6 +1798,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "layer_aa_protocol: out of memory\n");
         return 2;
     }
+    g_guest_host_base = (uintptr_t)g_mem - MEM_BASE;
 
     if (strcmp(g_scenario, "layer") == 0)          scenario_layer();
     else if (strcmp(g_scenario, "reseed") == 0)    scenario_reseed();

@@ -286,6 +286,25 @@ enum {
     THIN_STAT_UNLOCK,
     THIN_STAT_DRAW,
     THIN_STAT_CAPS,
+    /* W0/W6: the guest's Set* stream.  The `SAME` counter counts a call whose
+     * arguments equal the previous call of the same kind, i.e. a call that
+     * cannot change what the frame looks like.  `SAME/SET` is the ratio that
+     * decides whether shadowing state in the bridge (skip the redundant call)
+     * is worth its bookkeeping.  Release builds carry none of it. */
+    THIN_STAT_SET_RS,
+    THIN_STAT_SET_RS_SAME,
+    THIN_STAT_SET_SS,
+    THIN_STAT_SET_SS_SAME,
+    THIN_STAT_SET_TEX,
+    THIN_STAT_SET_TEX_SAME,
+    THIN_STAT_SET_STREAM,
+    THIN_STAT_SET_STREAM_SAME,
+    THIN_STAT_SET_INDEX,
+    THIN_STAT_SET_INDEX_SAME,
+    THIN_STAT_SET_VS,
+    THIN_STAT_SET_VS_SAME,
+    THIN_STAT_SET_PS,
+    THIN_STAT_SET_PS_SAME,
     THIN_STAT_MAX,
 };
 #if WC3_DEBUG && WC3_DEBUG_GRAPHICS

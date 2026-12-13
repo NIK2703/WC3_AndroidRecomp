@@ -271,7 +271,7 @@ CONST_SPECS = [
     ("runtime/platform/audio_mixer.h", r"#define\s+WC3_MIX_CHUNK\s+(\S+)"),
     ("apps/android_gameactivity/src/main/cpp/host_shell.c", r"#define\s+OVERLAY_SNAPSHOTS\s+(\S+)"),
     ("runtime/platform/android/controls/controls.c", r"g_timer_interval_ms\s*=\s*(\d+)"),
-    ("runtime/hle/android/hle_android.c", r"#define\s+WAIT_CAP_MS\s+(\S+)"),
+    ("runtime/hle/android/hle_android_part02.h", r"#define\s+WAIT_CAP_MS\s+(\S+)"),
     ("cmake/Wc3ReliftedCorpus.cmake", r"splitcorpus[^\n]*"),
 ]
 

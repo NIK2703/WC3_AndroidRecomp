@@ -9,6 +9,7 @@
  */
 #include "headless_internal.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <time.h>

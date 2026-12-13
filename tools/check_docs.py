@@ -34,6 +34,7 @@ NORMATIVE = (
     ROOT / "docs" / "GRAPHICS_DECISION.md",
     ROOT / "docs" / "HLE_MODULES.md",
     ROOT / "docs" / "BUILD_PIPELINE.md",
+    ROOT / "docs" / "BUILD_PIPELINE_RELEASE.md",
     ROOT / "docs" / "BUILD_VARIANTS.md",
     ROOT / "docs" / "THREAD_AUDIT.md",
     ROOT / "docs" / "DXVK_THREADS.md",

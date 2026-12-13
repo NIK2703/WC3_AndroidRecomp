@@ -343,6 +343,125 @@ static void test_hint_covers_full_table(void)
     }
 }
 
+/* W2: the inline static-arena fast path must answer exactly what the
+ * canonical validator answers, on every shape the validator distinguishes:
+ * arena interiors, exact ends, seams, the overlap page, dynamic-only ranges,
+ * zero size, unmapped holes and wrap-around.  A disagreement here is a
+ * fail-open/fail-closed bug, not a performance question. */
+static void expect_fast_matches(uint32_t base, uint32_t size)
+{
+    const int canonical = wc3_guest_ok(base, size);
+    const int fast = wc3_guest_ok_fast(base, size);
+    if (canonical != fast) {
+        fprintf(stderr,
+                "FAIL fast path(0x%08X, 0x%X): canonical %d, fast %d\n", base,
+                size, canonical, fast);
+        failures++;
+    }
+    /* The fast path defers to wc3_guest_ok_scan() with the static test already
+     * made, so that entry point must be indistinguishable from the canonical
+     * one whenever the static test declines. */
+    if (wc3_guest_ok_static(base, size) != 1) {
+        const int scan = wc3_guest_ok_scan(base, size);
+        if (scan != canonical) {
+            fprintf(stderr,
+                    "FAIL scan path(0x%08X, 0x%X): canonical %d, scan %d\n",
+                    base, size, canonical, scan);
+            failures++;
+        }
+    }
+}
+
+static void test_static_fast_path_equivalence(void)
+{
+    reset_ranges();
+    /* One dynamic-only range, plus one that touches a static arena seam. */
+    wc3_guest_range_add(0x24000000u, 0x2000u);
+
+    /* Cold: the page map is not published, so every fast call must defer to the
+     * canonical function.  This is the boot ordering (the first guest access
+     * builds the map). */
+    __atomic_store_n(&wc3_guest_page_map_ready, 0, __ATOMIC_RELEASE);
+    /* The decision helper itself must not build the map: only the canonical
+     * function may.  Otherwise a cold call could observe a half-built map. */
+    if (wc3_guest_ok_static(GUEST_IMAGE_GAME, 0x1000u) != -1) {
+        fprintf(stderr, "FAIL the cold fast path did not defer\n");
+        failures++;
+    }
+    if (__atomic_load_n(&wc3_guest_page_map_ready, __ATOMIC_ACQUIRE)) {
+        fprintf(stderr, "FAIL the cold fast path built the map by itself\n");
+        failures++;
+    }
+    if (wc3_guest_ok_fast(GUEST_IMAGE_GAME, 0x1000u) != 1) {
+        fprintf(stderr, "FAIL the cold fast path did not fall back to 1\n");
+        failures++;
+    }
+    if (!__atomic_load_n(&wc3_guest_page_map_ready, __ATOMIC_ACQUIRE)) {
+        fprintf(stderr, "FAIL the fast path did not build the page map\n");
+        failures++;
+    }
+    expect_fast_matches(GUEST_IMAGE_GAME + 0x01000000u, 0x0u);
+
+    /* Warm: every arena, its last byte, the byte past its end, and the
+     * historical size == 0 contract at that boundary. */
+    for (unsigned i = 0; i < wc3_guest_arena_count; i++) {
+        const uint32_t lo = wc3_guest_arenas[i].lo;
+        const uint64_t hi = wc3_guest_arenas[i].hi;
+        if (lo == 0u || hi <= lo || hi > UINT64_C(0xFFFFFFFF)) continue;
+        expect_fast_matches(lo, (uint32_t)(hi - lo));
+        expect_fast_matches(lo, 1u);
+        expect_fast_matches((uint32_t)hi - 1u, 1u);
+        expect_fast_matches((uint32_t)hi, 1u);
+        expect_fast_matches((uint32_t)hi, 0u);
+    }
+
+    static const struct {
+        uint32_t base;
+        uint32_t size;
+    } cases[] = {
+        {GUEST_IMAGE_GAME, 0x1000u},                       /* static hit */
+        {GUEST_IMAGE_GAME, 0x01000000u},                   /* whole image */
+        {GUEST_IMAGE_GAME + 0x00FFF000u, 0x2000u},         /* over the end */
+        {GUEST_HLE_BASE, 0x1000u},                         /* overlap page */
+        {GUEST_HEAP_BASE + GUEST_HEAP_SIZE - 0x1000u, 0x2000u}, /* seam */
+        {GUEST_HEAP_BASE + GUEST_HEAP_SIZE, 0x0u},         /* hi contract */
+        {GUEST_STACK_BASE, 0x1000u},
+        {GUEST_TEB_BASE, 0x1000u},
+        {GUEST_THREAD_TEB_BASE, 0x1000u},
+        {GUEST_IMAGE_VER, 1u},
+        {GUEST_IMAGE_MSSFAST, 0x00020000u},                /* exact arena */
+        {GUEST_IMAGE_MSSFAST, 0x00020001u},                /* one byte over */
+        {0x24000000u, 0x1000u},                            /* dynamic only */
+        {0x24000000u, 0x2000u},                            /* dynamic whole */
+        {0x24000000u, 0x2001u},                            /* dynamic over */
+        {0x20000000u, 0x1000u},                            /* unmapped hole */
+        {0xFFFFFFF0u, 0x20u},                              /* wraps */
+        {0u, 0u},
+        {0u, 1u},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
+        expect_fast_matches(cases[i].base, cases[i].size);
+
+    /* The fast path must actually decide the common cases itself; otherwise the
+     * equivalence above would hold trivially by always falling back. */
+    if (wc3_guest_ok_static(GUEST_IMAGE_GAME, 0x1000u) != 1) {
+        fprintf(stderr, "FAIL the game image is not served by the fast path\n");
+        failures++;
+    }
+    if (wc3_guest_ok_static(GUEST_HLE_BASE, 0x1000u) != -1) {
+        fprintf(stderr, "FAIL the overlap page must defer to the validator\n");
+        failures++;
+    }
+    if (wc3_guest_ok_static(GUEST_IMAGE_GAME + 0x00FFF000u, 0x2000u) != -1) {
+        fprintf(stderr, "FAIL a range over an arena end must defer\n");
+        failures++;
+    }
+    if (wc3_guest_ok_static(GUEST_IMAGE_GAME, 0u) != -1) {
+        fprintf(stderr, "FAIL size == 0 must defer to the validator\n");
+        failures++;
+    }
+}
+
 int main(void)
 {
     test_aligned_merge_and_split();
@@ -353,6 +472,7 @@ int main(void)
     test_slot_reuse_after_removal();
     test_hint_covers_full_table();
     test_static_layout_and_seams();
+    test_static_fast_path_equivalence();
 
     if (failures != 0) {
         fprintf(stderr, "guest memory: %d failure(s)\n", failures);

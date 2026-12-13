@@ -68,7 +68,7 @@
   прочитан в upstream `LICENSE` (git blob `a8f664a7…`). Source pin добавлен
   в `third_party/libadrenotools/VENDOR_COMMIT`, архивы собираются
   `tools/android/build_adrenotools.sh`; остаётся attribution в NOTICE APK.
-  Проект использования — `docs/DRIVER_PACKAGES.md` (ADR-036
+  Проект использования — `docs/research/DRIVER_PACKAGES.md` (ADR-036
   `proposed`).
 * DXVK 1.10.3/3.1.1/low-latency и `dxvk_win32` перенесены 2026-11-10
   (low-latency — 2026-11-15); патчи и ревизии —

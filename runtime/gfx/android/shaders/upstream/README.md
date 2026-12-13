@@ -16,8 +16,9 @@ provenance only and are not compiled.
   <https://github.com/dmnsgn/shaders-smaa>
 
 The SMAA area/search reference textures were taken from the same package's
-`textures.js` (reference PNGs from `iryoku/smaa`), decoded to raw RGBA and
-embedded by `aa_shaders.h`.  They are AA lookup tables, not game assets.
+`textures.js` (reference PNGs from `iryoku/smaa`), decoded to raw RGBA in
+`smaa_*.bin` and embedded by the build.  They are AA lookup tables, not game
+assets.
 
 Local adaptations (only these, the algorithms are upstream):
 

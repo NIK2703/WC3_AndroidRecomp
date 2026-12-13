@@ -771,6 +771,12 @@ $configure += '-DWC3_PATCH_PIPELINE=ON'
 # Codegen optimizations adopted on 2026-11-21 by explicit user request.
 # -CMakeArgs, appended below, can still override any of them for A/B.
 $configure += '-DWC3_OUTLINE_CLEAN_DRAIN=ON'
+# W9/P-23 lazy PF (2026-12-14).  CPU.pf keeps the result byte and WC3_PF(c)
+# converts, which drops parity8() from ~154k static flag sites.  The gate in
+# cmake/Wc3ReliftedCorpus.cmake refuses a corpus whose generated C reads CPU.pf
+# directly, so this cannot silently lose the parity bit.  The gain is
+# unmeasured (PM-19); pass -CMakeArgs "-DWC3_LAZY_PF=OFF" for an A/B.
+$configure += '-DWC3_LAZY_PF=ON'
 $configure += '-DWC3_LEAF_GS_COOKIE=ON'
 $configure += '-DWC3_GUEST_BASE_LOCAL=ON'
 # C-lift codegen adopted on 2026-12-11 by explicit user request: function-scope

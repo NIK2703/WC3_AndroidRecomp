@@ -127,6 +127,14 @@ int display_mode_supported(uint32_t width, uint32_t height)
            (width == 1280u && height == 720u);
 }
 
+/* Half-resolution grid mode is off in this fixture.  The registry seeding is
+ * then driven by the launch overrides, which is what the test asserts; the
+ * half-mode branch has its own product-path coverage. */
+int wc3_legacy_half_resolution(void)
+{
+    return 0;
+}
+
 static uint32_t guest(uint32_t offset)
 {
     return GUEST_BASE + offset;

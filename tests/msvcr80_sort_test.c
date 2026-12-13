@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "cpu.h"
+#include "direct_call.h"
 #include "hle_bridge.h"
 #include "sort_hle.h"
 
@@ -21,6 +22,7 @@
 #define SCRATCH_ADDR (GUEST_BASE + 0x4000u)
 #define STACK_TOP (GUEST_BASE + 0x8000u)
 #define CMP_VA 0x12345678u
+#define CMP_FALLBACK_VA 0x12345679u
 
 typedef struct Row {
     const char *dll;
@@ -34,7 +36,11 @@ static uint32_t g_args[8];
 static uint8_t g_mem[GUEST_SIZE];
 static int g_failures;
 static unsigned g_dispatch_count;
+static unsigned g_resolved_count;
+static unsigned g_fallback_count;
 static unsigned g_free_count;
+static unsigned g_copy_count;
+static unsigned g_move_count;
 static unsigned g_bad_frame;
 static uint32_t g_scratch_next = SCRATCH_ADDR;
 
@@ -88,18 +94,22 @@ void wc3_legacy_guest_free(uint32_t addr)
 
 void wc3_legacy_guest_copy(uint32_t dst, uint32_t src, uint32_t size)
 {
+    g_copy_count++;
     void *d = guest_ptr(dst, size);
     const void *s = guest_ptr(src, size);
     if (d && s) memmove(d, s, size);
 }
 
-void dispatch(CPU *c, uint32_t target)
+void wc3_legacy_guest_move(uint32_t dst, uint32_t src, uint32_t size)
 {
-    if (target != CMP_VA) {
-        g_bad_frame++;
-        c->eax = 0;
-        return;
-    }
+    g_move_count++;
+    void *d = guest_ptr(dst, size);
+    const void *s = guest_ptr(src, size);
+    if (d && s) memmove(d, s, size);
+}
+
+static void fake_compare_body(CPU *c)
+{
     if (wc3_legacy_rd32g(c->esp) != 0x7EFFFFF1u) g_bad_frame++;
     const uint32_t first = wc3_legacy_rd32g(c->esp + 4u);
     const uint32_t second = wc3_legacy_rd32g(c->esp + 8u);
@@ -113,6 +123,37 @@ void dispatch(CPU *c, uint32_t target)
     const int32_t b = (int32_t)wc3_legacy_rd32g(second);
     c->eax = (uint32_t)((a > b) - (a < b));
     g_dispatch_count++;
+}
+
+void dispatch(CPU *c, uint32_t target)
+{
+    if (target != CMP_VA && target != CMP_FALLBACK_VA) {
+        g_bad_frame++;
+        c->eax = 0;
+        return;
+    }
+    g_fallback_count++;
+    fake_compare_body(c);
+}
+
+static void fake_compare(CPU *c)
+{
+    g_resolved_count++;
+    fake_compare_body(c);
+}
+
+wc3_lifted_fn wc3_dispatch_resolve(uint32_t target)
+{
+    return target == CMP_VA ? fake_compare : NULL;
+}
+
+void wc3_dispatch_resolved(CPU *c, wc3_lifted_fn fn)
+{
+    if (!fn) {
+        g_bad_frame++;
+        return;
+    }
+    fn(c);
 }
 
 int wc3_legacy_hle_override(const char *dll, const char *name,
@@ -183,6 +224,8 @@ int main(void)
     {
         const int32_t input[] = { 5, 1, 4, 2, 3 };
         int32_t output[5];
+        const unsigned copies_before = g_copy_count;
+        const unsigned moves_before = g_move_count;
         put_bytes(ARRAY_ADDR, input, sizeof input);
         check(call_qsort(ARRAY_ADDR, 5, 4, CMP_VA) == 0u, "qsort int");
         get_bytes(ARRAY_ADDR, output, sizeof output);
@@ -190,8 +233,31 @@ int main(void)
         check(memcmp(output, expected, sizeof expected) == 0,
               "qsort int order");
         check(g_dispatch_count == 9u, "qsort int comparisons");
+        check(g_resolved_count == 9u, "qsort int resolved comparator");
         check(g_bad_frame == 0u, "qsort int frame");
+        check(g_copy_count == copies_before,
+              "qsort int uses direct word moves");
+        check(g_move_count == moves_before,
+              "qsort int short shifts stay in the word loop");
         check(g_free_count == 1u, "qsort int scratch release");
+    }
+
+    {
+        /* A comparator that is not a lifted function (for example an HLE
+         * thunk) must fall back to dispatch() with the same result. */
+        const uint32_t before = g_dispatch_count;
+        const uint32_t before_fallback = g_fallback_count;
+        const int32_t input[] = { 2, 1 };
+        int32_t output[2];
+        put_bytes(ARRAY_ADDR, input, sizeof input);
+        check(call_qsort(ARRAY_ADDR, 2, 4, CMP_FALLBACK_VA) == 0u,
+              "qsort fallback");
+        get_bytes(ARRAY_ADDR, output, sizeof output);
+        check(output[0] == 1 && output[1] == 2, "qsort fallback order");
+        check(g_dispatch_count == before + 1u, "qsort fallback comparisons");
+        check(g_fallback_count == before_fallback + 1u,
+              "qsort fallback uses dispatch");
+        check(g_bad_frame == 0u, "qsort fallback frame");
     }
 
     {
@@ -205,6 +271,8 @@ int main(void)
             { 2, 0x22 },
         };
         Item output[3];
+        const unsigned copies_before = g_copy_count;
+        const unsigned moves_before = g_move_count;
         put_bytes(ARRAY_ADDR, input, sizeof input);
         check(call_qsort(ARRAY_ADDR, 3, sizeof(Item), CMP_VA) == 0u,
               "qsort record");
@@ -215,7 +283,11 @@ int main(void)
               "qsort record second");
         check(output[2].key == 3 && output[2].payload == 0x33,
               "qsort record third");
-        check(g_free_count == 2u, "qsort record scratch release");
+        check(g_copy_count > copies_before,
+              "qsort record copies the scratch element");
+        check(g_move_count > moves_before,
+              "qsort record shifts with one block move");
+        check(g_free_count == 3u, "qsort record scratch release");
     }
 
     {
@@ -225,6 +297,8 @@ int main(void)
         } BigItem;
         BigItem input[2];
         BigItem output[2];
+        const unsigned copies_before = g_copy_count;
+        const unsigned moves_before = g_move_count;
         memset(input, 0, sizeof input);
         input[0].key = 2;
         input[0].payload[0] = 0x22;
@@ -242,7 +316,11 @@ int main(void)
         check(output[1].key == 2 && output[1].payload[0] == 0x22 &&
                   output[1].payload[547] == 0x02,
               "qsort wide record second");
-        check(g_free_count == 3u, "qsort wide record scratch release");
+        check(g_copy_count > copies_before,
+              "qsort wide record copies the scratch element");
+        check(g_move_count > moves_before,
+              "qsort wide record shifts with one block move");
+        check(g_free_count == 4u, "qsort wide record scratch release");
     }
 
     {
@@ -252,7 +330,7 @@ int main(void)
         check(call_qsort(ARRAY_ADDR, 1, 4, CMP_VA) == 0u, "qsort count one");
         check(call_qsort(ARRAY_ADDR, 0, 4, CMP_VA) == 0u, "qsort count zero");
         check(g_dispatch_count == before, "qsort short arrays do not compare");
-        check(g_free_count == 3u, "qsort short arrays do not allocate");
+        check(g_free_count == 4u, "qsort short arrays do not allocate");
     }
 
     {
@@ -269,6 +347,56 @@ int main(void)
         check(g_dispatch_count == before, "qsort rejected calls do not compare");
         check(g_free_count == before_free,
               "qsort rejected calls do not allocate");
+    }
+
+    {
+        /* width == 4 with shifts longer than the word-loop threshold must
+         * take the single overlapping block move. */
+        enum { N = 64 };
+        int32_t input[N];
+        int32_t output[N];
+        const unsigned moves_before = g_move_count;
+        for (unsigned i = 0; i < N; i++)
+            input[i] = (int32_t)(N - i);
+        put_bytes(ARRAY_ADDR, input, sizeof input);
+        check(call_qsort(ARRAY_ADDR, N, sizeof(int32_t), CMP_VA) == 0u,
+              "qsort long int");
+        get_bytes(ARRAY_ADDR, output, sizeof output);
+        unsigned bad = 0;
+        for (unsigned i = 0; i < N; i++)
+            if (output[i] != (int32_t)(i + 1u)) bad++;
+        check(bad == 0, "qsort long int order");
+        check(g_move_count > moves_before,
+              "qsort long int shifts with one block move");
+    }
+
+    {
+        /* A block move must preserve the input order of equal keys, exactly
+         * like the old shift-as-you-go loop. */
+        typedef struct Item {
+            int32_t key;
+            int32_t payload;
+        } Item;
+        const Item input[] = {
+            { 3, 0x33 },
+            { 1, 0x11a },
+            { 2, 0x22 },
+            { 1, 0x11b },
+        };
+        Item output[4];
+        const unsigned moves_before = g_move_count;
+        put_bytes(ARRAY_ADDR, input, sizeof input);
+        check(call_qsort(ARRAY_ADDR, 4, sizeof(Item), CMP_VA) == 0u,
+              "qsort duplicate keys");
+        get_bytes(ARRAY_ADDR, output, sizeof output);
+        check(output[0].key == 1 && output[0].payload == 0x11a &&
+                  output[1].key == 1 && output[1].payload == 0x11b,
+              "qsort duplicate keys keep input order");
+        check(output[2].key == 2 && output[2].payload == 0x22 &&
+                  output[3].key == 3 && output[3].payload == 0x33,
+              "qsort duplicate keys order");
+        check(g_move_count > moves_before,
+              "qsort duplicate keys shift with one block move");
     }
 
     if (g_failures) {

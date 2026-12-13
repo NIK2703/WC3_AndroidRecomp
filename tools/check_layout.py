@@ -82,15 +82,35 @@ def align_ok(base: int, align: int) -> bool:
 
 class Checker:
     def __init__(self, macros: dict[str, int], manifest: dict,
-                 require_corpus: bool = False) -> None:
+                 require_corpus: bool = False,
+                 source_root: Path | None = None) -> None:
         self.macros = macros
         self.manifest = manifest
         self.require_corpus = require_corpus
+        self.source_root = source_root
         self.errors: list[str] = []
         self.warnings: list[str] = []
         self.regions: dict[str, tuple[int, int]] = {}
         self.reserved: list[tuple[str, tuple[int, int]]] = []
         self.hle: tuple[int, int] = (0, 0)
+
+    def resolve_source(self, source: str) -> Path:
+        """Map a Windows manifest path to a local corpus root.
+
+        The manifest is frozen with the canonical E:\\Games\\Warcraft III
+        paths.  A Termux/Android checkout keeps the same licensed bytes in a
+        different directory; --source-root only moves where the bytes are
+        read.  The sha256 check below still proves they are the same files.
+        """
+        path = Path(source)
+        if path.exists() or self.source_root is None:
+            return path
+        normalized = source.replace("\\", "/")
+        marker = "Warcraft III/"
+        index = normalized.lower().find(marker.lower())
+        relative = (normalized[index + len(marker):]
+                    if index >= 0 else Path(normalized).name)
+        return self.source_root / relative
 
     def error(self, message: str) -> None:
         self.errors.append(message)
@@ -215,7 +235,7 @@ class Checker:
                 self.error(f"image {name}: sha256 is missing or malformed")
             source = item.get("source")
             if isinstance(source, str) and source:
-                source_path = Path(source)
+                source_path = self.resolve_source(source)
                 if not source_path.exists():
                     self.error(f"image {name}: source does not exist: {source}")
                 elif sha256_file(source_path) != sha:
@@ -489,6 +509,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--corpus", default="1.27b")
     parser.add_argument("--require-corpus", action="store_true",
                         help="fail when the corpus manifest has no sha256 yet")
+    parser.add_argument("--source-root", type=Path, default=None,
+                        help="resolve the manifest's Windows corpus paths "
+                             "under this local Warcraft III directory")
     args = parser.parse_args(argv)
     if args.corpus != "1.27b":
         print(f"layout: error: unknown corpus {args.corpus}", file=sys.stderr)
@@ -501,7 +524,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if args.require_corpus:
         manifest.setdefault("corpus_manifest", {})
-    return Checker(macros, manifest, require_corpus=args.require_corpus).run()
+    return Checker(macros, manifest, require_corpus=args.require_corpus,
+                   source_root=args.source_root).run()
 
 
 if __name__ == "__main__":

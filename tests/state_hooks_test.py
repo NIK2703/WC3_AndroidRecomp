@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools" / "lift"))
 
 from capstone import CS_ARCH_X86, CS_MODE_32, Cs  # noqa: E402
+import check_upstream  # noqa: E402
 import state_hooks  # noqa: E402
 import gen_state_hooks  # noqa: E402
 
@@ -104,8 +105,18 @@ def main() -> int:
             print(f"state_hooks: cannot decode {hook.name}")
             return 1
 
-    csrc = (ROOT / "tools" / "lift" / "csrc" / "liftcore.c").read_text(
-        encoding="utf-8")
+    csrc_dir = ROOT / "tools" / "lift" / "csrc"
+    try:
+        parts = check_upstream.load_splits().get("liftcore.c")
+        if parts:
+            csrc = "".join(
+                (csrc_dir / part).read_text(encoding="utf-8")
+                for part in parts)
+        else:
+            csrc = (csrc_dir / "liftcore.c").read_text(encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        print(f"state_hooks: cannot read liftcore source: {exc}")
+        return 1
     for needle in ("lf_state_hook_after(&e, insn);",
                    "wc3_game_state_hook("):
         if needle not in csrc:

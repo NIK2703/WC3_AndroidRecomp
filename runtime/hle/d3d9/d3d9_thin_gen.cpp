@@ -4,6 +4,9 @@
  * marshals the stdcall frame and calls the native DXVK COM object.
  * Method order/argc are asserted against runtime/host/d3d9_tables.h
  * by the generator before this file is written.
+ *
+ * R4: thin_method_hw lives in d3d9_thin_gen_hw.cpp; the unreachable policy
+ * cases are folded into the default arm, which still calls thin_hw_call().
  */
 #include "d3d9_thin.h"
 
@@ -33,18 +36,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
     if (!o || !o->host) { c->eax = D3DERR_INVALIDCALL; return; }
     switch (s->key) {
         /* ---- IDirect3D9 ---- */
-    case 0x0000: {  /* IDirect3D9::QueryInterface */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0001: {  /* IDirect3D9::AddRef */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0002: {  /* IDirect3D9::Release */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
     case 0x0003: {  /* IDirect3D9::RegisterSoftwareDevice */
         IDirect3D9 *__self = static_cast<IDirect3D9 *>(o->host);
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
@@ -52,92 +43,21 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->RegisterSoftwareDevice(reinterpret_cast<void*>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
-    case 0x0004: {  /* IDirect3D9::GetAdapterCount */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0005: {  /* IDirect3D9::GetAdapterIdentifier */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0006: {  /* IDirect3D9::GetAdapterModeCount */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0007: {  /* IDirect3D9::EnumAdapterModes */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0008: {  /* IDirect3D9::GetAdapterDisplayMode */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0009: {  /* IDirect3D9::CheckDeviceType */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x000a: {  /* IDirect3D9::CheckDeviceFormat */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x000b: {  /* IDirect3D9::CheckDeviceMultiSampleType */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x000c: {  /* IDirect3D9::CheckDepthStencilMatch */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x000d: {  /* IDirect3D9::CheckDeviceFormatConversion */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x000e: {  /* IDirect3D9::GetDeviceCaps */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x000f: {  /* IDirect3D9::GetAdapterMonitor */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0010: {  /* IDirect3D9::CreateDevice */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
         /* ---- IDirect3DDevice9 ---- */
-    case 0x0100: {  /* IDirect3DDevice9::QueryInterface */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0101: {  /* IDirect3DDevice9::AddRef */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0102: {  /* IDirect3DDevice9::Release */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
     case 0x0103: {  /* IDirect3DDevice9::TestCooperativeLevel */
         IDirect3DDevice9 *__self = static_cast<IDirect3DDevice9 *>(o->host);
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->TestCooperativeLevel();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
-    }
-    case 0x0104: {  /* IDirect3DDevice9::GetAvailableTextureMem */
-        /* policy */
-        return thin_hw_call(c, s, o);
     }
     case 0x0105: {  /* IDirect3DDevice9::EvictManagedResources */
         IDirect3DDevice9 *__self = static_cast<IDirect3DDevice9 *>(o->host);
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->EvictManagedResources();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0106: {  /* IDirect3DDevice9::GetDirect3D */
@@ -148,27 +68,13 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 1, __out1, 0);
         else thin_drop_out(__out1);
-        (void)__r;
         return;
-    }
-    case 0x0107: {  /* IDirect3DDevice9::GetDeviceCaps */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0108: {  /* IDirect3DDevice9::GetDisplayMode */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0109: {  /* IDirect3DDevice9::GetCreationParameters */
-        /* policy */
-        return thin_hw_call(c, s, o);
     }
     case 0x010a: {  /* IDirect3DDevice9::SetCursorProperties */
         IDirect3DDevice9 *__self = static_cast<IDirect3DDevice9 *>(o->host);
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetCursorProperties(static_cast<UINT>(thin_arg(c, 1)), static_cast<UINT>(thin_arg(c, 2)), static_cast<IDirect3DSurface9*>(thin_unwrap(thin_arg(c, 3))));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x010b: {  /* IDirect3DDevice9::SetCursorPosition */
@@ -184,12 +90,7 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->ShowCursor(static_cast<BOOL>(thin_arg(c, 1)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
-    }
-    case 0x010d: {  /* IDirect3DDevice9::CreateAdditionalSwapChain */
-        /* policy */
-        return thin_hw_call(c, s, o);
     }
     case 0x010e: {  /* IDirect3DDevice9::GetSwapChain */
         IDirect3DDevice9 *__self = static_cast<IDirect3DDevice9 *>(o->host);
@@ -199,20 +100,7 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 2, __out2, 3);
         else thin_drop_out(__out2);
-        (void)__r;
         return;
-    }
-    case 0x010f: {  /* IDirect3DDevice9::GetNumberOfSwapChains */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0110: {  /* IDirect3DDevice9::Reset */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0111: {  /* IDirect3DDevice9::Present */
-        /* policy */
-        return thin_hw_call(c, s, o);
     }
     case 0x0112: {  /* IDirect3DDevice9::GetBackBuffer */
         IDirect3DDevice9 *__self = static_cast<IDirect3DDevice9 *>(o->host);
@@ -222,19 +110,13 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 4, __out4, 7);
         else thin_drop_out(__out4);
-        (void)__r;
         return;
-    }
-    case 0x0113: {  /* IDirect3DDevice9::GetRasterStatus */
-        /* policy */
-        return thin_hw_call(c, s, o);
     }
     case 0x0114: {  /* IDirect3DDevice9::SetDialogBoxMode */
         IDirect3DDevice9 *__self = static_cast<IDirect3DDevice9 *>(o->host);
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetDialogBoxMode(static_cast<BOOL>(thin_arg(c, 1)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0115: {  /* IDirect3DDevice9::SetGammaRamp */
@@ -268,7 +150,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_out_ok(__r)) thin_after_out(c, 7, __out7, 8);
         else thin_drop_out(__out7);
         if (__ph8) thin_out_u32(c, 8, (uint32_t)(uintptr_t)__h8);
-        (void)__r;
         return;
     }
     case 0x0118: {  /* IDirect3DDevice9::CreateVolumeTexture */
@@ -282,7 +163,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_out_ok(__r)) thin_after_out(c, 8, __out8, 9);
         else thin_drop_out(__out8);
         if (__ph9) thin_out_u32(c, 9, (uint32_t)(uintptr_t)__h9);
-        (void)__r;
         return;
     }
     case 0x0119: {  /* IDirect3DDevice9::CreateCubeTexture */
@@ -296,7 +176,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_out_ok(__r)) thin_after_out(c, 6, __out6, 10);
         else thin_drop_out(__out6);
         if (__ph7) thin_out_u32(c, 7, (uint32_t)(uintptr_t)__h7);
-        (void)__r;
         return;
     }
     case 0x011a: {  /* IDirect3DDevice9::CreateVertexBuffer */
@@ -310,7 +189,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_out_ok(__r)) thin_after_out(c, 5, __out5, 5);
         else thin_drop_out(__out5);
         if (__ph6) thin_out_u32(c, 6, (uint32_t)(uintptr_t)__h6);
-        (void)__r;
         return;
     }
     case 0x011b: {  /* IDirect3DDevice9::CreateIndexBuffer */
@@ -324,7 +202,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_out_ok(__r)) thin_after_out(c, 5, __out5, 6);
         else thin_drop_out(__out5);
         if (__ph6) thin_out_u32(c, 6, (uint32_t)(uintptr_t)__h6);
-        (void)__r;
         return;
     }
     case 0x011c: {  /* IDirect3DDevice9::CreateRenderTarget */
@@ -338,7 +215,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_out_ok(__r)) thin_after_out(c, 7, __out7, 7);
         else thin_drop_out(__out7);
         if (__ph8) thin_out_u32(c, 8, (uint32_t)(uintptr_t)__h8);
-        (void)__r;
         return;
     }
     case 0x011d: {  /* IDirect3DDevice9::CreateDepthStencilSurface */
@@ -352,7 +228,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_out_ok(__r)) thin_after_out(c, 7, __out7, 7);
         else thin_drop_out(__out7);
         if (__ph8) thin_out_u32(c, 8, (uint32_t)(uintptr_t)__h8);
-        (void)__r;
         return;
     }
     case 0x011e: {  /* IDirect3DDevice9::UpdateSurface */
@@ -364,7 +239,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 4) && !__p4) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->UpdateSurface(static_cast<IDirect3DSurface9 *>(thin_unwrap(thin_arg(c, 1))), reinterpret_cast<const RECT *>(__p2), static_cast<IDirect3DSurface9 *>(thin_unwrap(thin_arg(c, 3))), reinterpret_cast<const POINT *>(__p4));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x011f: {  /* IDirect3DDevice9::UpdateTexture */
@@ -372,7 +246,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->UpdateTexture(static_cast<IDirect3DBaseTexture9*>(thin_unwrap(thin_arg(c, 1))), static_cast<IDirect3DBaseTexture9*>(thin_unwrap(thin_arg(c, 2))));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0120: {  /* IDirect3DDevice9::GetRenderTargetData */
@@ -380,7 +253,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetRenderTargetData(static_cast<IDirect3DSurface9*>(thin_unwrap(thin_arg(c, 1))), static_cast<IDirect3DSurface9*>(thin_unwrap(thin_arg(c, 2))));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0121: {  /* IDirect3DDevice9::GetFrontBufferData */
@@ -388,7 +260,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetFrontBufferData(static_cast<UINT>(thin_arg(c, 1)), static_cast<IDirect3DSurface9*>(thin_unwrap(thin_arg(c, 2))));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0122: {  /* IDirect3DDevice9::StretchRect */
@@ -400,7 +271,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 4) && !__p4) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->StretchRect(static_cast<IDirect3DSurface9 *>(thin_unwrap(thin_arg(c, 1))), reinterpret_cast<const RECT *>(__p2), static_cast<IDirect3DSurface9 *>(thin_unwrap(thin_arg(c, 3))), reinterpret_cast<const RECT *>(__p4), static_cast<D3DTEXTUREFILTERTYPE>(thin_arg(c, 5)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0123: {  /* IDirect3DDevice9::ColorFill */
@@ -410,7 +280,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->ColorFill(static_cast<IDirect3DSurface9 *>(thin_unwrap(thin_arg(c, 1))), reinterpret_cast<const RECT *>(__p2), static_cast<D3DCOLOR>(thin_arg(c, 3)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0124: {  /* IDirect3DDevice9::CreateOffscreenPlainSurface */
@@ -424,7 +293,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_out_ok(__r)) thin_after_out(c, 5, __out5, 7);
         else thin_drop_out(__out5);
         if (__ph6) thin_out_u32(c, 6, (uint32_t)(uintptr_t)__h6);
-        (void)__r;
         return;
     }
     case 0x0125: {  /* IDirect3DDevice9::SetRenderTarget */
@@ -432,7 +300,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetRenderTarget(static_cast<DWORD>(thin_arg(c, 1)), static_cast<IDirect3DSurface9*>(thin_unwrap(thin_arg(c, 2))));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0126: {  /* IDirect3DDevice9::GetRenderTarget */
@@ -443,7 +310,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 2, __out2, 7);
         else thin_drop_out(__out2);
-        (void)__r;
         return;
     }
     case 0x0127: {  /* IDirect3DDevice9::SetDepthStencilSurface */
@@ -451,7 +317,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetDepthStencilSurface(static_cast<IDirect3DSurface9*>(thin_unwrap(thin_arg(c, 1))));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0128: {  /* IDirect3DDevice9::GetDepthStencilSurface */
@@ -462,7 +327,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 1, __out1, 7);
         else thin_drop_out(__out1);
-        (void)__r;
         return;
     }
     case 0x0129: {  /* IDirect3DDevice9::BeginScene */
@@ -470,7 +334,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->BeginScene();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x012a: {  /* IDirect3DDevice9::EndScene */
@@ -478,7 +341,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->EndScene();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x012b: {  /* IDirect3DDevice9::Clear */
@@ -488,7 +350,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->Clear(static_cast<DWORD>(thin_arg(c, 1)), reinterpret_cast<const D3DRECT *>(__p2), static_cast<DWORD>(thin_arg(c, 3)), static_cast<D3DCOLOR>(thin_arg(c, 4)), static_cast<float>(thin_argf(c, 5)), static_cast<DWORD>(thin_arg(c, 6)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x012c: {  /* IDirect3DDevice9::SetTransform */
@@ -498,7 +359,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetTransform(static_cast<D3DTRANSFORMSTATETYPE>(thin_arg(c, 1)), reinterpret_cast<const D3DMATRIX *>(__p2));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x012d: {  /* IDirect3DDevice9::GetTransform */
@@ -508,7 +368,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetTransform(static_cast<D3DTRANSFORMSTATETYPE>(thin_arg(c, 1)), reinterpret_cast<D3DMATRIX*>(__p2));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x012e: {  /* IDirect3DDevice9::MultiplyTransform */
@@ -518,7 +377,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->MultiplyTransform(static_cast<D3DTRANSFORMSTATETYPE>(thin_arg(c, 1)), reinterpret_cast<const D3DMATRIX *>(__p2));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x012f: {  /* IDirect3DDevice9::SetViewport */
@@ -528,7 +386,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetViewport(reinterpret_cast<const D3DVIEWPORT9 *>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0130: {  /* IDirect3DDevice9::GetViewport */
@@ -538,7 +395,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetViewport(reinterpret_cast<D3DVIEWPORT9*>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0131: {  /* IDirect3DDevice9::SetMaterial */
@@ -548,7 +404,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetMaterial(reinterpret_cast<const D3DMATERIAL9 *>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0132: {  /* IDirect3DDevice9::GetMaterial */
@@ -558,7 +413,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetMaterial(reinterpret_cast<D3DMATERIAL9*>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0133: {  /* IDirect3DDevice9::SetLight */
@@ -568,7 +422,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetLight(static_cast<DWORD>(thin_arg(c, 1)), reinterpret_cast<const D3DLIGHT9 *>(__p2));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0134: {  /* IDirect3DDevice9::GetLight */
@@ -578,7 +431,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetLight(static_cast<DWORD>(thin_arg(c, 1)), reinterpret_cast<D3DLIGHT9*>(__p2));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0135: {  /* IDirect3DDevice9::LightEnable */
@@ -586,7 +438,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->LightEnable(static_cast<DWORD>(thin_arg(c, 1)), static_cast<BOOL>(thin_arg(c, 2)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0136: {  /* IDirect3DDevice9::GetLightEnable */
@@ -596,7 +447,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetLightEnable(static_cast<DWORD>(thin_arg(c, 1)), reinterpret_cast<BOOL*>(__p2));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0137: {  /* IDirect3DDevice9::SetClipPlane */
@@ -606,7 +456,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetClipPlane(static_cast<DWORD>(thin_arg(c, 1)), reinterpret_cast<const float *>(__p2));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0138: {  /* IDirect3DDevice9::GetClipPlane */
@@ -616,7 +465,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetClipPlane(static_cast<DWORD>(thin_arg(c, 1)), reinterpret_cast<float*>(__p2));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0139: {  /* IDirect3DDevice9::SetRenderState */
@@ -624,7 +472,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetRenderState(static_cast<D3DRENDERSTATETYPE>(thin_arg(c, 1)), static_cast<DWORD>(thin_arg(c, 2)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x013a: {  /* IDirect3DDevice9::GetRenderState */
@@ -634,7 +481,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetRenderState(static_cast<D3DRENDERSTATETYPE>(thin_arg(c, 1)), reinterpret_cast<DWORD*>(__p2));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x013b: {  /* IDirect3DDevice9::CreateStateBlock */
@@ -645,7 +491,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 2, __out2, 2);
         else thin_drop_out(__out2);
-        (void)__r;
         return;
     }
     case 0x013c: {  /* IDirect3DDevice9::BeginStateBlock */
@@ -653,7 +498,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->BeginStateBlock();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x013d: {  /* IDirect3DDevice9::EndStateBlock */
@@ -664,7 +508,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 1, __out1, 2);
         else thin_drop_out(__out1);
-        (void)__r;
         return;
     }
     case 0x013e: {  /* IDirect3DDevice9::SetClipStatus */
@@ -674,7 +517,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetClipStatus(reinterpret_cast<const D3DCLIPSTATUS9 *>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x013f: {  /* IDirect3DDevice9::GetClipStatus */
@@ -684,7 +526,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetClipStatus(reinterpret_cast<D3DCLIPSTATUS9*>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0140: {  /* IDirect3DDevice9::GetTexture */
@@ -695,7 +536,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 2, __out2, -1);
         else thin_drop_out(__out2);
-        (void)__r;
         return;
     }
     case 0x0141: {  /* IDirect3DDevice9::SetTexture */
@@ -703,7 +543,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetTexture(static_cast<DWORD>(thin_arg(c, 1)), static_cast<IDirect3DBaseTexture9*>(thin_unwrap(thin_arg(c, 2))));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0142: {  /* IDirect3DDevice9::GetTextureStageState */
@@ -713,7 +552,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 3) && !__p3) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetTextureStageState(static_cast<DWORD>(thin_arg(c, 1)), static_cast<D3DTEXTURESTAGESTATETYPE>(thin_arg(c, 2)), reinterpret_cast<DWORD*>(__p3));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0143: {  /* IDirect3DDevice9::SetTextureStageState */
@@ -721,7 +559,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetTextureStageState(static_cast<DWORD>(thin_arg(c, 1)), static_cast<D3DTEXTURESTAGESTATETYPE>(thin_arg(c, 2)), static_cast<DWORD>(thin_arg(c, 3)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0144: {  /* IDirect3DDevice9::GetSamplerState */
@@ -731,7 +568,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 3) && !__p3) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetSamplerState(static_cast<DWORD>(thin_arg(c, 1)), static_cast<D3DSAMPLERSTATETYPE>(thin_arg(c, 2)), reinterpret_cast<DWORD*>(__p3));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0145: {  /* IDirect3DDevice9::SetSamplerState */
@@ -739,7 +575,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetSamplerState(static_cast<DWORD>(thin_arg(c, 1)), static_cast<D3DSAMPLERSTATETYPE>(thin_arg(c, 2)), static_cast<DWORD>(thin_arg(c, 3)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0146: {  /* IDirect3DDevice9::ValidateDevice */
@@ -749,7 +584,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->ValidateDevice(reinterpret_cast<DWORD*>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0147: {  /* IDirect3DDevice9::SetPaletteEntries */
@@ -759,7 +593,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetPaletteEntries(static_cast<UINT>(thin_arg(c, 1)), reinterpret_cast<const PALETTEENTRY *>(__p2));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0148: {  /* IDirect3DDevice9::GetPaletteEntries */
@@ -769,7 +602,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetPaletteEntries(static_cast<UINT>(thin_arg(c, 1)), reinterpret_cast<PALETTEENTRY*>(__p2));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0149: {  /* IDirect3DDevice9::SetCurrentTexturePalette */
@@ -777,7 +609,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetCurrentTexturePalette(static_cast<UINT>(thin_arg(c, 1)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x014a: {  /* IDirect3DDevice9::GetCurrentTexturePalette */
@@ -787,7 +618,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetCurrentTexturePalette(reinterpret_cast<UINT *>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x014b: {  /* IDirect3DDevice9::SetScissorRect */
@@ -797,7 +627,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetScissorRect(reinterpret_cast<const RECT *>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x014c: {  /* IDirect3DDevice9::GetScissorRect */
@@ -807,7 +636,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetScissorRect(reinterpret_cast<RECT*>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x014d: {  /* IDirect3DDevice9::SetSoftwareVertexProcessing */
@@ -815,7 +643,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetSoftwareVertexProcessing(static_cast<BOOL>(thin_arg(c, 1)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x014e: {  /* IDirect3DDevice9::GetSoftwareVertexProcessing */
@@ -823,7 +650,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetSoftwareVertexProcessing();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x014f: {  /* IDirect3DDevice9::SetNPatchMode */
@@ -831,7 +657,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetNPatchMode(static_cast<float>(thin_argf(c, 1)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0150: {  /* IDirect3DDevice9::GetNPatchMode */
@@ -839,7 +664,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetNPatchMode();
         c->eax = thin_fbits((float)__r);
-        (void)__r;
         return;
     }
     case 0x0151: {  /* IDirect3DDevice9::DrawPrimitive */
@@ -847,7 +671,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->DrawPrimitive(static_cast<D3DPRIMITIVETYPE>(thin_arg(c, 1)), static_cast<UINT>(thin_arg(c, 2)), static_cast<UINT>(thin_arg(c, 3)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0152: {  /* IDirect3DDevice9::DrawIndexedPrimitive */
@@ -855,7 +678,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(thin_arg(c, 1)), static_cast<INT>(thin_arg(c, 2)), static_cast<UINT>(thin_arg(c, 3)), static_cast<UINT>(thin_arg(c, 4)), static_cast<UINT>(thin_arg(c, 5)), static_cast<UINT>(thin_arg(c, 6)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0153: {  /* IDirect3DDevice9::DrawPrimitiveUP */
@@ -865,7 +687,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 3) && !__p3) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->DrawPrimitiveUP(static_cast<D3DPRIMITIVETYPE>(thin_arg(c, 1)), static_cast<UINT>(thin_arg(c, 2)), reinterpret_cast<const void *>(__p3), static_cast<UINT>(thin_arg(c, 4)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0154: {  /* IDirect3DDevice9::DrawIndexedPrimitiveUP */
@@ -877,7 +698,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 7) && !__p7) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->DrawIndexedPrimitiveUP(static_cast<D3DPRIMITIVETYPE>(thin_arg(c, 1)), static_cast<UINT>(thin_arg(c, 2)), static_cast<UINT>(thin_arg(c, 3)), static_cast<UINT>(thin_arg(c, 4)), reinterpret_cast<const void *>(__p5), static_cast<D3DFORMAT>(thin_arg(c, 6)), reinterpret_cast<const void *>(__p7), static_cast<UINT>(thin_arg(c, 8)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0155: {  /* IDirect3DDevice9::ProcessVertices */
@@ -885,7 +705,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->ProcessVertices(static_cast<UINT>(thin_arg(c, 1)), static_cast<UINT>(thin_arg(c, 2)), static_cast<UINT>(thin_arg(c, 3)), static_cast<IDirect3DVertexBuffer9*>(thin_unwrap(thin_arg(c, 4))), static_cast<IDirect3DVertexDeclaration9*>(thin_unwrap(thin_arg(c, 5))), static_cast<DWORD>(thin_arg(c, 6)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0156: {  /* IDirect3DDevice9::CreateVertexDeclaration */
@@ -898,7 +717,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 2, __out2, 13);
         else thin_drop_out(__out2);
-        (void)__r;
         return;
     }
     case 0x0157: {  /* IDirect3DDevice9::SetVertexDeclaration */
@@ -906,7 +724,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetVertexDeclaration(static_cast<IDirect3DVertexDeclaration9*>(thin_unwrap(thin_arg(c, 1))));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0158: {  /* IDirect3DDevice9::GetVertexDeclaration */
@@ -917,7 +734,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 1, __out1, 13);
         else thin_drop_out(__out1);
-        (void)__r;
         return;
     }
     case 0x0159: {  /* IDirect3DDevice9::SetFVF */
@@ -925,7 +741,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetFVF(static_cast<DWORD>(thin_arg(c, 1)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x015a: {  /* IDirect3DDevice9::GetFVF */
@@ -935,7 +750,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetFVF(reinterpret_cast<DWORD*>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x015b: {  /* IDirect3DDevice9::CreateVertexShader */
@@ -948,7 +762,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 2, __out2, 14);
         else thin_drop_out(__out2);
-        (void)__r;
         return;
     }
     case 0x015c: {  /* IDirect3DDevice9::SetVertexShader */
@@ -956,7 +769,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetVertexShader(static_cast<IDirect3DVertexShader9*>(thin_unwrap(thin_arg(c, 1))));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x015d: {  /* IDirect3DDevice9::GetVertexShader */
@@ -967,7 +779,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 1, __out1, 14);
         else thin_drop_out(__out1);
-        (void)__r;
         return;
     }
     case 0x015e: {  /* IDirect3DDevice9::SetVertexShaderConstantF */
@@ -977,7 +788,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetVertexShaderConstantF(static_cast<UINT>(thin_arg(c, 1)), reinterpret_cast<const float *>(__p2), static_cast<UINT>(thin_arg(c, 3)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x015f: {  /* IDirect3DDevice9::GetVertexShaderConstantF */
@@ -987,7 +797,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetVertexShaderConstantF(static_cast<UINT>(thin_arg(c, 1)), reinterpret_cast<float*>(__p2), static_cast<UINT>(thin_arg(c, 3)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0160: {  /* IDirect3DDevice9::SetVertexShaderConstantI */
@@ -997,7 +806,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetVertexShaderConstantI(static_cast<UINT>(thin_arg(c, 1)), reinterpret_cast<const int *>(__p2), static_cast<UINT>(thin_arg(c, 3)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0161: {  /* IDirect3DDevice9::GetVertexShaderConstantI */
@@ -1007,7 +815,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetVertexShaderConstantI(static_cast<UINT>(thin_arg(c, 1)), reinterpret_cast<int*>(__p2), static_cast<UINT>(thin_arg(c, 3)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0162: {  /* IDirect3DDevice9::SetVertexShaderConstantB */
@@ -1017,7 +824,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetVertexShaderConstantB(static_cast<UINT>(thin_arg(c, 1)), reinterpret_cast<const BOOL *>(__p2), static_cast<UINT>(thin_arg(c, 3)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0163: {  /* IDirect3DDevice9::GetVertexShaderConstantB */
@@ -1027,7 +833,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetVertexShaderConstantB(static_cast<UINT>(thin_arg(c, 1)), reinterpret_cast<BOOL*>(__p2), static_cast<UINT>(thin_arg(c, 3)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0164: {  /* IDirect3DDevice9::SetStreamSource */
@@ -1035,7 +840,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetStreamSource(static_cast<UINT>(thin_arg(c, 1)), static_cast<IDirect3DVertexBuffer9*>(thin_unwrap(thin_arg(c, 2))), static_cast<UINT>(thin_arg(c, 3)), static_cast<UINT>(thin_arg(c, 4)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0165: {  /* IDirect3DDevice9::GetStreamSource */
@@ -1050,7 +854,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 2, __out2, 5);
         else thin_drop_out(__out2);
-        (void)__r;
         return;
     }
     case 0x0166: {  /* IDirect3DDevice9::SetStreamSourceFreq */
@@ -1058,7 +861,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetStreamSourceFreq(static_cast<UINT>(thin_arg(c, 1)), static_cast<UINT>(thin_arg(c, 2)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0167: {  /* IDirect3DDevice9::GetStreamSourceFreq */
@@ -1068,7 +870,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetStreamSourceFreq(static_cast<UINT>(thin_arg(c, 1)), reinterpret_cast<UINT*>(__p2));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0168: {  /* IDirect3DDevice9::SetIndices */
@@ -1076,7 +877,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetIndices(static_cast<IDirect3DIndexBuffer9*>(thin_unwrap(thin_arg(c, 1))));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0169: {  /* IDirect3DDevice9::GetIndices */
@@ -1087,7 +887,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 1, __out1, 6);
         else thin_drop_out(__out1);
-        (void)__r;
         return;
     }
     case 0x016a: {  /* IDirect3DDevice9::CreatePixelShader */
@@ -1100,7 +899,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 2, __out2, 15);
         else thin_drop_out(__out2);
-        (void)__r;
         return;
     }
     case 0x016b: {  /* IDirect3DDevice9::SetPixelShader */
@@ -1108,7 +906,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetPixelShader(static_cast<IDirect3DPixelShader9*>(thin_unwrap(thin_arg(c, 1))));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x016c: {  /* IDirect3DDevice9::GetPixelShader */
@@ -1119,7 +916,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 1, __out1, 15);
         else thin_drop_out(__out1);
-        (void)__r;
         return;
     }
     case 0x016d: {  /* IDirect3DDevice9::SetPixelShaderConstantF */
@@ -1129,7 +925,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetPixelShaderConstantF(static_cast<UINT>(thin_arg(c, 1)), reinterpret_cast<const float *>(__p2), static_cast<UINT>(thin_arg(c, 3)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x016e: {  /* IDirect3DDevice9::GetPixelShaderConstantF */
@@ -1139,7 +934,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetPixelShaderConstantF(static_cast<UINT>(thin_arg(c, 1)), reinterpret_cast<float*>(__p2), static_cast<UINT>(thin_arg(c, 3)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x016f: {  /* IDirect3DDevice9::SetPixelShaderConstantI */
@@ -1149,7 +943,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetPixelShaderConstantI(static_cast<UINT>(thin_arg(c, 1)), reinterpret_cast<const int *>(__p2), static_cast<UINT>(thin_arg(c, 3)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0170: {  /* IDirect3DDevice9::GetPixelShaderConstantI */
@@ -1159,7 +952,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetPixelShaderConstantI(static_cast<UINT>(thin_arg(c, 1)), reinterpret_cast<int*>(__p2), static_cast<UINT>(thin_arg(c, 3)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0171: {  /* IDirect3DDevice9::SetPixelShaderConstantB */
@@ -1169,7 +961,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetPixelShaderConstantB(static_cast<UINT>(thin_arg(c, 1)), reinterpret_cast<const BOOL *>(__p2), static_cast<UINT>(thin_arg(c, 3)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0172: {  /* IDirect3DDevice9::GetPixelShaderConstantB */
@@ -1179,7 +970,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetPixelShaderConstantB(static_cast<UINT>(thin_arg(c, 1)), reinterpret_cast<BOOL*>(__p2), static_cast<UINT>(thin_arg(c, 3)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0173: {  /* IDirect3DDevice9::DrawRectPatch */
@@ -1191,7 +981,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 3) && !__p3) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->DrawRectPatch(static_cast<UINT>(thin_arg(c, 1)), reinterpret_cast<const float *>(__p2), reinterpret_cast<const D3DRECTPATCH_INFO *>(__p3));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0174: {  /* IDirect3DDevice9::DrawTriPatch */
@@ -1203,7 +992,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 3) && !__p3) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->DrawTriPatch(static_cast<UINT>(thin_arg(c, 1)), reinterpret_cast<const float *>(__p2), reinterpret_cast<const D3DTRIPATCH_INFO *>(__p3));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0175: {  /* IDirect3DDevice9::DeletePatch */
@@ -1211,7 +999,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->DeletePatch(static_cast<UINT>(thin_arg(c, 1)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0176: {  /* IDirect3DDevice9::CreateQuery */
@@ -1222,22 +1009,9 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 2, __out2, 12);
         else thin_drop_out(__out2);
-        (void)__r;
         return;
     }
         /* ---- IDirect3DStateBlock9 ---- */
-    case 0x0200: {  /* IDirect3DStateBlock9::QueryInterface */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0201: {  /* IDirect3DStateBlock9::AddRef */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0202: {  /* IDirect3DStateBlock9::Release */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
     case 0x0203: {  /* IDirect3DStateBlock9::GetDevice */
         IDirect3DStateBlock9 *__self = static_cast<IDirect3DStateBlock9 *>(o->host);
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
@@ -1246,7 +1020,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 1, __out1, 1);
         else thin_drop_out(__out1);
-        (void)__r;
         return;
     }
     case 0x0204: {  /* IDirect3DStateBlock9::Capture */
@@ -1254,7 +1027,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->Capture();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0205: {  /* IDirect3DStateBlock9::Apply */
@@ -1262,32 +1034,14 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->Apply();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
         /* ---- IDirect3DSwapChain9 ---- */
-    case 0x0300: {  /* IDirect3DSwapChain9::QueryInterface */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0301: {  /* IDirect3DSwapChain9::AddRef */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0302: {  /* IDirect3DSwapChain9::Release */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0303: {  /* IDirect3DSwapChain9::Present */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
     case 0x0304: {  /* IDirect3DSwapChain9::GetFrontBufferData */
         IDirect3DSwapChain9 *__self = static_cast<IDirect3DSwapChain9 *>(o->host);
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetFrontBufferData(static_cast<IDirect3DSurface9 *>(thin_unwrap(thin_arg(c, 1))));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0305: {  /* IDirect3DSwapChain9::GetBackBuffer */
@@ -1298,16 +1052,7 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 3, __out3, 7);
         else thin_drop_out(__out3);
-        (void)__r;
         return;
-    }
-    case 0x0306: {  /* IDirect3DSwapChain9::GetRasterStatus */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0307: {  /* IDirect3DSwapChain9::GetDisplayMode */
-        /* policy */
-        return thin_hw_call(c, s, o);
     }
     case 0x0308: {  /* IDirect3DSwapChain9::GetDevice */
         IDirect3DSwapChain9 *__self = static_cast<IDirect3DSwapChain9 *>(o->host);
@@ -1317,26 +1062,9 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 1, __out1, 1);
         else thin_drop_out(__out1);
-        (void)__r;
         return;
     }
-    case 0x0309: {  /* IDirect3DSwapChain9::GetPresentParameters */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
         /* ---- IDirect3DResource9 ---- */
-    case 0x0400: {  /* IDirect3DResource9::QueryInterface */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0401: {  /* IDirect3DResource9::AddRef */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0402: {  /* IDirect3DResource9::Release */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
     case 0x0403: {  /* IDirect3DResource9::GetDevice */
         IDirect3DResource9 *__self = static_cast<IDirect3DResource9 *>(o->host);
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
@@ -1345,7 +1073,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 1, __out1, 1);
         else thin_drop_out(__out1);
-        (void)__r;
         return;
     }
     case 0x0404: {  /* IDirect3DResource9::SetPrivateData */
@@ -1357,7 +1084,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetPrivateData(*reinterpret_cast<const GUID *>(__p1), reinterpret_cast<const void *>(__p2), static_cast<DWORD>(thin_arg(c, 3)), static_cast<DWORD>(thin_arg(c, 4)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0405: {  /* IDirect3DResource9::GetPrivateData */
@@ -1371,7 +1097,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 3) && !__p3) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetPrivateData(*reinterpret_cast<const GUID *>(__p1), reinterpret_cast<void*>(__p2), reinterpret_cast<DWORD*>(__p3));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0406: {  /* IDirect3DResource9::FreePrivateData */
@@ -1381,7 +1106,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->FreePrivateData(*reinterpret_cast<const GUID *>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0407: {  /* IDirect3DResource9::SetPriority */
@@ -1389,7 +1113,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetPriority(static_cast<DWORD>(thin_arg(c, 1)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0408: {  /* IDirect3DResource9::GetPriority */
@@ -1397,7 +1120,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetPriority();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0409: {  /* IDirect3DResource9::PreLoad */
@@ -1413,22 +1135,9 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetType();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
         /* ---- IDirect3DVertexBuffer9 ---- */
-    case 0x0500: {  /* IDirect3DVertexBuffer9::QueryInterface */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0501: {  /* IDirect3DVertexBuffer9::AddRef */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0502: {  /* IDirect3DVertexBuffer9::Release */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
     case 0x0503: {  /* IDirect3DVertexBuffer9::GetDevice */
         IDirect3DVertexBuffer9 *__self = static_cast<IDirect3DVertexBuffer9 *>(o->host);
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
@@ -1437,7 +1146,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 1, __out1, 1);
         else thin_drop_out(__out1);
-        (void)__r;
         return;
     }
     case 0x0504: {  /* IDirect3DVertexBuffer9::SetPrivateData */
@@ -1449,7 +1157,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetPrivateData(*reinterpret_cast<const GUID *>(__p1), reinterpret_cast<const void *>(__p2), static_cast<DWORD>(thin_arg(c, 3)), static_cast<DWORD>(thin_arg(c, 4)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0505: {  /* IDirect3DVertexBuffer9::GetPrivateData */
@@ -1463,7 +1170,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 3) && !__p3) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetPrivateData(*reinterpret_cast<const GUID *>(__p1), reinterpret_cast<void*>(__p2), reinterpret_cast<DWORD*>(__p3));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0506: {  /* IDirect3DVertexBuffer9::FreePrivateData */
@@ -1473,7 +1179,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->FreePrivateData(*reinterpret_cast<const GUID *>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0507: {  /* IDirect3DVertexBuffer9::SetPriority */
@@ -1481,7 +1186,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetPriority(static_cast<DWORD>(thin_arg(c, 1)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0508: {  /* IDirect3DVertexBuffer9::GetPriority */
@@ -1489,7 +1193,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetPriority();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0509: {  /* IDirect3DVertexBuffer9::PreLoad */
@@ -1505,16 +1208,7 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetType();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
-    }
-    case 0x050b: {  /* IDirect3DVertexBuffer9::Lock */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x050c: {  /* IDirect3DVertexBuffer9::Unlock */
-        /* policy */
-        return thin_hw_call(c, s, o);
     }
     case 0x050d: {  /* IDirect3DVertexBuffer9::GetDesc */
         IDirect3DVertexBuffer9 *__self = static_cast<IDirect3DVertexBuffer9 *>(o->host);
@@ -1523,22 +1217,9 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetDesc(reinterpret_cast<D3DVERTEXBUFFER_DESC*>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
         /* ---- IDirect3DIndexBuffer9 ---- */
-    case 0x0600: {  /* IDirect3DIndexBuffer9::QueryInterface */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0601: {  /* IDirect3DIndexBuffer9::AddRef */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0602: {  /* IDirect3DIndexBuffer9::Release */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
     case 0x0603: {  /* IDirect3DIndexBuffer9::GetDevice */
         IDirect3DIndexBuffer9 *__self = static_cast<IDirect3DIndexBuffer9 *>(o->host);
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
@@ -1547,7 +1228,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 1, __out1, 1);
         else thin_drop_out(__out1);
-        (void)__r;
         return;
     }
     case 0x0604: {  /* IDirect3DIndexBuffer9::SetPrivateData */
@@ -1559,7 +1239,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetPrivateData(*reinterpret_cast<const GUID *>(__p1), reinterpret_cast<const void *>(__p2), static_cast<DWORD>(thin_arg(c, 3)), static_cast<DWORD>(thin_arg(c, 4)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0605: {  /* IDirect3DIndexBuffer9::GetPrivateData */
@@ -1573,7 +1252,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 3) && !__p3) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetPrivateData(*reinterpret_cast<const GUID *>(__p1), reinterpret_cast<void*>(__p2), reinterpret_cast<DWORD*>(__p3));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0606: {  /* IDirect3DIndexBuffer9::FreePrivateData */
@@ -1583,7 +1261,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->FreePrivateData(*reinterpret_cast<const GUID *>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0607: {  /* IDirect3DIndexBuffer9::SetPriority */
@@ -1591,7 +1268,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetPriority(static_cast<DWORD>(thin_arg(c, 1)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0608: {  /* IDirect3DIndexBuffer9::GetPriority */
@@ -1599,7 +1275,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetPriority();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0609: {  /* IDirect3DIndexBuffer9::PreLoad */
@@ -1615,16 +1290,7 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetType();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
-    }
-    case 0x060b: {  /* IDirect3DIndexBuffer9::Lock */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x060c: {  /* IDirect3DIndexBuffer9::Unlock */
-        /* policy */
-        return thin_hw_call(c, s, o);
     }
     case 0x060d: {  /* IDirect3DIndexBuffer9::GetDesc */
         IDirect3DIndexBuffer9 *__self = static_cast<IDirect3DIndexBuffer9 *>(o->host);
@@ -1633,22 +1299,9 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetDesc(reinterpret_cast<D3DINDEXBUFFER_DESC*>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
         /* ---- IDirect3DSurface9 ---- */
-    case 0x0700: {  /* IDirect3DSurface9::QueryInterface */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0701: {  /* IDirect3DSurface9::AddRef */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0702: {  /* IDirect3DSurface9::Release */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
     case 0x0703: {  /* IDirect3DSurface9::GetDevice */
         IDirect3DSurface9 *__self = static_cast<IDirect3DSurface9 *>(o->host);
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
@@ -1657,7 +1310,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 1, __out1, 1);
         else thin_drop_out(__out1);
-        (void)__r;
         return;
     }
     case 0x0704: {  /* IDirect3DSurface9::SetPrivateData */
@@ -1669,7 +1321,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetPrivateData(*reinterpret_cast<const GUID *>(__p1), reinterpret_cast<const void *>(__p2), static_cast<DWORD>(thin_arg(c, 3)), static_cast<DWORD>(thin_arg(c, 4)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0705: {  /* IDirect3DSurface9::GetPrivateData */
@@ -1683,7 +1334,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 3) && !__p3) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetPrivateData(*reinterpret_cast<const GUID *>(__p1), reinterpret_cast<void*>(__p2), reinterpret_cast<DWORD*>(__p3));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0706: {  /* IDirect3DSurface9::FreePrivateData */
@@ -1693,7 +1343,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->FreePrivateData(*reinterpret_cast<const GUID *>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0707: {  /* IDirect3DSurface9::SetPriority */
@@ -1701,7 +1350,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetPriority(static_cast<DWORD>(thin_arg(c, 1)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0708: {  /* IDirect3DSurface9::GetPriority */
@@ -1709,7 +1357,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetPriority();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0709: {  /* IDirect3DSurface9::PreLoad */
@@ -1725,12 +1372,7 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetType();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
-    }
-    case 0x070b: {  /* IDirect3DSurface9::GetContainer */
-        /* policy */
-        return thin_hw_call(c, s, o);
     }
     case 0x070c: {  /* IDirect3DSurface9::GetDesc */
         IDirect3DSurface9 *__self = static_cast<IDirect3DSurface9 *>(o->host);
@@ -1739,38 +1381,9 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetDesc(reinterpret_cast<D3DSURFACE_DESC*>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
-    case 0x070d: {  /* IDirect3DSurface9::LockRect */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x070e: {  /* IDirect3DSurface9::UnlockRect */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x070f: {  /* IDirect3DSurface9::GetDC */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0710: {  /* IDirect3DSurface9::ReleaseDC */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
         /* ---- IDirect3DTexture9 ---- */
-    case 0x0800: {  /* IDirect3DTexture9::QueryInterface */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0801: {  /* IDirect3DTexture9::AddRef */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0802: {  /* IDirect3DTexture9::Release */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
     case 0x0803: {  /* IDirect3DTexture9::GetDevice */
         IDirect3DTexture9 *__self = static_cast<IDirect3DTexture9 *>(o->host);
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
@@ -1779,7 +1392,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 1, __out1, 1);
         else thin_drop_out(__out1);
-        (void)__r;
         return;
     }
     case 0x0804: {  /* IDirect3DTexture9::SetPrivateData */
@@ -1791,7 +1403,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetPrivateData(*reinterpret_cast<const GUID *>(__p1), reinterpret_cast<const void *>(__p2), static_cast<DWORD>(thin_arg(c, 3)), static_cast<DWORD>(thin_arg(c, 4)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0805: {  /* IDirect3DTexture9::GetPrivateData */
@@ -1805,7 +1416,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 3) && !__p3) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetPrivateData(*reinterpret_cast<const GUID *>(__p1), reinterpret_cast<void*>(__p2), reinterpret_cast<DWORD*>(__p3));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0806: {  /* IDirect3DTexture9::FreePrivateData */
@@ -1815,7 +1425,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->FreePrivateData(*reinterpret_cast<const GUID *>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0807: {  /* IDirect3DTexture9::SetPriority */
@@ -1823,7 +1432,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetPriority(static_cast<DWORD>(thin_arg(c, 1)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0808: {  /* IDirect3DTexture9::GetPriority */
@@ -1831,7 +1439,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetPriority();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0809: {  /* IDirect3DTexture9::PreLoad */
@@ -1847,7 +1454,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetType();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x080b: {  /* IDirect3DTexture9::SetLOD */
@@ -1855,7 +1461,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetLOD(static_cast<DWORD>(thin_arg(c, 1)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x080c: {  /* IDirect3DTexture9::GetLOD */
@@ -1863,7 +1468,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetLOD();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x080d: {  /* IDirect3DTexture9::GetLevelCount */
@@ -1871,7 +1475,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetLevelCount();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x080e: {  /* IDirect3DTexture9::SetAutoGenFilterType */
@@ -1879,7 +1482,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetAutoGenFilterType(static_cast<D3DTEXTUREFILTERTYPE>(thin_arg(c, 1)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x080f: {  /* IDirect3DTexture9::GetAutoGenFilterType */
@@ -1887,7 +1489,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetAutoGenFilterType();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0810: {  /* IDirect3DTexture9::GenerateMipSubLevels */
@@ -1905,7 +1506,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetLevelDesc(static_cast<UINT>(thin_arg(c, 1)), reinterpret_cast<D3DSURFACE_DESC*>(__p2));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0812: {  /* IDirect3DTexture9::GetSurfaceLevel */
@@ -1916,16 +1516,7 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 2, __out2, 7);
         else thin_drop_out(__out2);
-        (void)__r;
         return;
-    }
-    case 0x0813: {  /* IDirect3DTexture9::LockRect */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0814: {  /* IDirect3DTexture9::UnlockRect */
-        /* policy */
-        return thin_hw_call(c, s, o);
     }
     case 0x0815: {  /* IDirect3DTexture9::AddDirtyRect */
         IDirect3DTexture9 *__self = static_cast<IDirect3DTexture9 *>(o->host);
@@ -1934,22 +1525,9 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->AddDirtyRect(reinterpret_cast<const RECT *>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
         /* ---- IDirect3DVolumeTexture9 ---- */
-    case 0x0900: {  /* IDirect3DVolumeTexture9::QueryInterface */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0901: {  /* IDirect3DVolumeTexture9::AddRef */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0902: {  /* IDirect3DVolumeTexture9::Release */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
     case 0x0903: {  /* IDirect3DVolumeTexture9::GetDevice */
         IDirect3DVolumeTexture9 *__self = static_cast<IDirect3DVolumeTexture9 *>(o->host);
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
@@ -1958,7 +1536,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 1, __out1, 1);
         else thin_drop_out(__out1);
-        (void)__r;
         return;
     }
     case 0x0904: {  /* IDirect3DVolumeTexture9::SetPrivateData */
@@ -1970,7 +1547,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetPrivateData(*reinterpret_cast<const GUID *>(__p1), reinterpret_cast<const void *>(__p2), static_cast<DWORD>(thin_arg(c, 3)), static_cast<DWORD>(thin_arg(c, 4)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0905: {  /* IDirect3DVolumeTexture9::GetPrivateData */
@@ -1984,7 +1560,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 3) && !__p3) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetPrivateData(*reinterpret_cast<const GUID *>(__p1), reinterpret_cast<void*>(__p2), reinterpret_cast<DWORD*>(__p3));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0906: {  /* IDirect3DVolumeTexture9::FreePrivateData */
@@ -1994,7 +1569,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->FreePrivateData(*reinterpret_cast<const GUID *>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0907: {  /* IDirect3DVolumeTexture9::SetPriority */
@@ -2002,7 +1576,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetPriority(static_cast<DWORD>(thin_arg(c, 1)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0908: {  /* IDirect3DVolumeTexture9::GetPriority */
@@ -2010,7 +1583,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetPriority();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0909: {  /* IDirect3DVolumeTexture9::PreLoad */
@@ -2026,7 +1598,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetType();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x090b: {  /* IDirect3DVolumeTexture9::SetLOD */
@@ -2034,7 +1605,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetLOD(static_cast<DWORD>(thin_arg(c, 1)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x090c: {  /* IDirect3DVolumeTexture9::GetLOD */
@@ -2042,7 +1612,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetLOD();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x090d: {  /* IDirect3DVolumeTexture9::GetLevelCount */
@@ -2050,7 +1619,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetLevelCount();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x090e: {  /* IDirect3DVolumeTexture9::SetAutoGenFilterType */
@@ -2058,7 +1626,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetAutoGenFilterType(static_cast<D3DTEXTUREFILTERTYPE>(thin_arg(c, 1)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x090f: {  /* IDirect3DVolumeTexture9::GetAutoGenFilterType */
@@ -2066,7 +1633,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetAutoGenFilterType();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0910: {  /* IDirect3DVolumeTexture9::GenerateMipSubLevels */
@@ -2084,7 +1650,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetLevelDesc(static_cast<UINT>(thin_arg(c, 1)), reinterpret_cast<D3DVOLUME_DESC *>(__p2));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0912: {  /* IDirect3DVolumeTexture9::GetVolumeLevel */
@@ -2095,16 +1660,7 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 2, __out2, 11);
         else thin_drop_out(__out2);
-        (void)__r;
         return;
-    }
-    case 0x0913: {  /* IDirect3DVolumeTexture9::LockBox */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0914: {  /* IDirect3DVolumeTexture9::UnlockBox */
-        /* policy */
-        return thin_hw_call(c, s, o);
     }
     case 0x0915: {  /* IDirect3DVolumeTexture9::AddDirtyBox */
         IDirect3DVolumeTexture9 *__self = static_cast<IDirect3DVolumeTexture9 *>(o->host);
@@ -2113,22 +1669,9 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->AddDirtyBox(reinterpret_cast<const D3DBOX *>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
         /* ---- IDirect3DCubeTexture9 ---- */
-    case 0x0a00: {  /* IDirect3DCubeTexture9::QueryInterface */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0a01: {  /* IDirect3DCubeTexture9::AddRef */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0a02: {  /* IDirect3DCubeTexture9::Release */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
     case 0x0a03: {  /* IDirect3DCubeTexture9::GetDevice */
         IDirect3DCubeTexture9 *__self = static_cast<IDirect3DCubeTexture9 *>(o->host);
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
@@ -2137,7 +1680,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 1, __out1, 1);
         else thin_drop_out(__out1);
-        (void)__r;
         return;
     }
     case 0x0a04: {  /* IDirect3DCubeTexture9::SetPrivateData */
@@ -2149,7 +1691,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetPrivateData(*reinterpret_cast<const GUID *>(__p1), reinterpret_cast<const void *>(__p2), static_cast<DWORD>(thin_arg(c, 3)), static_cast<DWORD>(thin_arg(c, 4)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0a05: {  /* IDirect3DCubeTexture9::GetPrivateData */
@@ -2163,7 +1704,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 3) && !__p3) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetPrivateData(*reinterpret_cast<const GUID *>(__p1), reinterpret_cast<void*>(__p2), reinterpret_cast<DWORD*>(__p3));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0a06: {  /* IDirect3DCubeTexture9::FreePrivateData */
@@ -2173,7 +1713,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->FreePrivateData(*reinterpret_cast<const GUID *>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0a07: {  /* IDirect3DCubeTexture9::SetPriority */
@@ -2181,7 +1720,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetPriority(static_cast<DWORD>(thin_arg(c, 1)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0a08: {  /* IDirect3DCubeTexture9::GetPriority */
@@ -2189,7 +1727,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetPriority();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0a09: {  /* IDirect3DCubeTexture9::PreLoad */
@@ -2205,7 +1742,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetType();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0a0b: {  /* IDirect3DCubeTexture9::SetLOD */
@@ -2213,7 +1749,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetLOD(static_cast<DWORD>(thin_arg(c, 1)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0a0c: {  /* IDirect3DCubeTexture9::GetLOD */
@@ -2221,7 +1756,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetLOD();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0a0d: {  /* IDirect3DCubeTexture9::GetLevelCount */
@@ -2229,7 +1763,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetLevelCount();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0a0e: {  /* IDirect3DCubeTexture9::SetAutoGenFilterType */
@@ -2237,7 +1770,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetAutoGenFilterType(static_cast<D3DTEXTUREFILTERTYPE>(thin_arg(c, 1)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0a0f: {  /* IDirect3DCubeTexture9::GetAutoGenFilterType */
@@ -2245,7 +1777,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetAutoGenFilterType();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0a10: {  /* IDirect3DCubeTexture9::GenerateMipSubLevels */
@@ -2263,7 +1794,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetLevelDesc(static_cast<UINT>(thin_arg(c, 1)), reinterpret_cast<D3DSURFACE_DESC*>(__p2));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0a12: {  /* IDirect3DCubeTexture9::GetCubeMapSurface */
@@ -2274,16 +1804,7 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 3, __out3, 7);
         else thin_drop_out(__out3);
-        (void)__r;
         return;
-    }
-    case 0x0a13: {  /* IDirect3DCubeTexture9::LockRect */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0a14: {  /* IDirect3DCubeTexture9::UnlockRect */
-        /* policy */
-        return thin_hw_call(c, s, o);
     }
     case 0x0a15: {  /* IDirect3DCubeTexture9::AddDirtyRect */
         IDirect3DCubeTexture9 *__self = static_cast<IDirect3DCubeTexture9 *>(o->host);
@@ -2292,22 +1813,9 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->AddDirtyRect(static_cast<D3DCUBEMAP_FACES>(thin_arg(c, 1)), reinterpret_cast<const RECT *>(__p2));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
         /* ---- IDirect3DVolume9 ---- */
-    case 0x0b00: {  /* IDirect3DVolume9::QueryInterface */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0b01: {  /* IDirect3DVolume9::AddRef */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0b02: {  /* IDirect3DVolume9::Release */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
     case 0x0b03: {  /* IDirect3DVolume9::GetDevice */
         IDirect3DVolume9 *__self = static_cast<IDirect3DVolume9 *>(o->host);
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
@@ -2316,7 +1824,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 1, __out1, 1);
         else thin_drop_out(__out1);
-        (void)__r;
         return;
     }
     case 0x0b04: {  /* IDirect3DVolume9::SetPrivateData */
@@ -2328,7 +1835,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->SetPrivateData(*reinterpret_cast<const GUID *>(__p1), reinterpret_cast<const void *>(__p2), static_cast<DWORD>(thin_arg(c, 3)), static_cast<DWORD>(thin_arg(c, 4)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0b05: {  /* IDirect3DVolume9::GetPrivateData */
@@ -2342,7 +1848,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 3) && !__p3) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetPrivateData(*reinterpret_cast<const GUID *>(__p1), reinterpret_cast<void*>(__p2), reinterpret_cast<DWORD*>(__p3));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0b06: {  /* IDirect3DVolume9::FreePrivateData */
@@ -2352,12 +1857,7 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->FreePrivateData(*reinterpret_cast<const GUID *>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
-    }
-    case 0x0b07: {  /* IDirect3DVolume9::GetContainer */
-        /* policy */
-        return thin_hw_call(c, s, o);
     }
     case 0x0b08: {  /* IDirect3DVolume9::GetDesc */
         IDirect3DVolume9 *__self = static_cast<IDirect3DVolume9 *>(o->host);
@@ -2366,30 +1866,9 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetDesc(reinterpret_cast<D3DVOLUME_DESC*>(__p1));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
-    case 0x0b09: {  /* IDirect3DVolume9::LockBox */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0b0a: {  /* IDirect3DVolume9::UnlockBox */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
         /* ---- IDirect3DQuery9 ---- */
-    case 0x0c00: {  /* IDirect3DQuery9::QueryInterface */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0c01: {  /* IDirect3DQuery9::AddRef */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0c02: {  /* IDirect3DQuery9::Release */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
     case 0x0c03: {  /* IDirect3DQuery9::GetDevice */
         IDirect3DQuery9 *__self = static_cast<IDirect3DQuery9 *>(o->host);
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
@@ -2398,7 +1877,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 1, __out1, 1);
         else thin_drop_out(__out1);
-        (void)__r;
         return;
     }
     case 0x0c04: {  /* IDirect3DQuery9::GetType */
@@ -2406,7 +1884,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetType();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0c05: {  /* IDirect3DQuery9::GetDataSize */
@@ -2414,7 +1891,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetDataSize();
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0c06: {  /* IDirect3DQuery9::Issue */
@@ -2422,7 +1898,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->Issue(static_cast<DWORD>(thin_arg(c, 1)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     case 0x0c07: {  /* IDirect3DQuery9::GetData */
@@ -2432,22 +1907,9 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 1) && !__p1) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetData(reinterpret_cast<void*>(__p1), static_cast<DWORD>(thin_arg(c, 2)), static_cast<DWORD>(thin_arg(c, 3)));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
         /* ---- IDirect3DVertexDeclaration9 ---- */
-    case 0x0d00: {  /* IDirect3DVertexDeclaration9::QueryInterface */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0d01: {  /* IDirect3DVertexDeclaration9::AddRef */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0d02: {  /* IDirect3DVertexDeclaration9::Release */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
     case 0x0d03: {  /* IDirect3DVertexDeclaration9::GetDevice */
         IDirect3DVertexDeclaration9 *__self = static_cast<IDirect3DVertexDeclaration9 *>(o->host);
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
@@ -2456,7 +1918,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 1, __out1, 1);
         else thin_drop_out(__out1);
-        (void)__r;
         return;
     }
     case 0x0d04: {  /* IDirect3DVertexDeclaration9::GetDeclaration */
@@ -2468,22 +1929,9 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetDeclaration(reinterpret_cast<D3DVERTEXELEMENT9*>(__p1), reinterpret_cast<UINT*>(__p2));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
         /* ---- IDirect3DVertexShader9 ---- */
-    case 0x0e00: {  /* IDirect3DVertexShader9::QueryInterface */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0e01: {  /* IDirect3DVertexShader9::AddRef */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0e02: {  /* IDirect3DVertexShader9::Release */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
     case 0x0e03: {  /* IDirect3DVertexShader9::GetDevice */
         IDirect3DVertexShader9 *__self = static_cast<IDirect3DVertexShader9 *>(o->host);
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
@@ -2492,7 +1940,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 1, __out1, 1);
         else thin_drop_out(__out1);
-        (void)__r;
         return;
     }
     case 0x0e04: {  /* IDirect3DVertexShader9::GetFunction */
@@ -2504,22 +1951,9 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetFunction(reinterpret_cast<void*>(__p1), reinterpret_cast<UINT*>(__p2));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
         /* ---- IDirect3DPixelShader9 ---- */
-    case 0x0f00: {  /* IDirect3DPixelShader9::QueryInterface */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0f01: {  /* IDirect3DPixelShader9::AddRef */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
-    case 0x0f02: {  /* IDirect3DPixelShader9::Release */
-        /* policy */
-        return thin_hw_call(c, s, o);
-    }
     case 0x0f03: {  /* IDirect3DPixelShader9::GetDevice */
         IDirect3DPixelShader9 *__self = static_cast<IDirect3DPixelShader9 *>(o->host);
         if (!__self) { c->eax = D3DERR_INVALIDCALL; return; }
@@ -2528,7 +1962,6 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         c->eax = (uint32_t)__r;
         if (thin_out_ok(__r)) thin_after_out(c, 1, __out1, 1);
         else thin_drop_out(__out1);
-        (void)__r;
         return;
     }
     case 0x0f04: {  /* IDirect3DPixelShader9::GetFunction */
@@ -2540,116 +1973,14 @@ void thin_gen_call(CPU *c, const ThinSlot *s, ThinObj *o)
         if (thin_arg(c, 2) && !__p2) { c->eax = D3DERR_INVALIDCALL; return; }
         auto __r = __self->GetFunction(reinterpret_cast<void*>(__p1), reinterpret_cast<UINT*>(__p2));
         c->eax = (uint32_t)__r;
-        (void)__r;
         return;
     }
     default:
+        if (thin_method_hw(s->key))
+            return thin_hw_call(c, s, o);
         c->eax = D3DERR_INVALIDCALL;
         break;
     }
 }
 
 /* 308 methods: 216 generated, 92 handwritten. */
-
-
-/* 1 when this (interface, index) is implemented by thin_hw_call(). */
-int thin_method_hw(unsigned key)
-{
-    switch (key) {
-    case 0x0000:
-    case 0x0001:
-    case 0x0002:
-    case 0x0004:
-    case 0x0005:
-    case 0x0006:
-    case 0x0007:
-    case 0x0008:
-    case 0x0009:
-    case 0x000a:
-    case 0x000b:
-    case 0x000c:
-    case 0x000d:
-    case 0x000e:
-    case 0x000f:
-    case 0x0010:
-    case 0x0100:
-    case 0x0101:
-    case 0x0102:
-    case 0x0104:
-    case 0x0107:
-    case 0x0108:
-    case 0x0109:
-    case 0x010d:
-    case 0x010f:
-    case 0x0110:
-    case 0x0111:
-    case 0x0113:
-    case 0x0200:
-    case 0x0201:
-    case 0x0202:
-    case 0x0300:
-    case 0x0301:
-    case 0x0302:
-    case 0x0303:
-    case 0x0306:
-    case 0x0307:
-    case 0x0309:
-    case 0x0400:
-    case 0x0401:
-    case 0x0402:
-    case 0x0500:
-    case 0x0501:
-    case 0x0502:
-    case 0x050b:
-    case 0x050c:
-    case 0x0600:
-    case 0x0601:
-    case 0x0602:
-    case 0x060b:
-    case 0x060c:
-    case 0x0700:
-    case 0x0701:
-    case 0x0702:
-    case 0x070b:
-    case 0x070d:
-    case 0x070e:
-    case 0x070f:
-    case 0x0710:
-    case 0x0800:
-    case 0x0801:
-    case 0x0802:
-    case 0x0813:
-    case 0x0814:
-    case 0x0900:
-    case 0x0901:
-    case 0x0902:
-    case 0x0913:
-    case 0x0914:
-    case 0x0a00:
-    case 0x0a01:
-    case 0x0a02:
-    case 0x0a13:
-    case 0x0a14:
-    case 0x0b00:
-    case 0x0b01:
-    case 0x0b02:
-    case 0x0b07:
-    case 0x0b09:
-    case 0x0b0a:
-    case 0x0c00:
-    case 0x0c01:
-    case 0x0c02:
-    case 0x0d00:
-    case 0x0d01:
-    case 0x0d02:
-    case 0x0e00:
-    case 0x0e01:
-    case 0x0e02:
-    case 0x0f00:
-    case 0x0f01:
-    case 0x0f02:
-        return 1;
-    default:
-        return 0;
-    }
-}

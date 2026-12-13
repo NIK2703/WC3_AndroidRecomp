@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "corpus": "1.27b",
-  "note": "BP-4.2: pinned read-only upstream for the M5 toolchain migration. Verified by tools/lift/check_upstream.py. Local vendor patches: liftcore.c emits xchg with a memory operand as atomic_xchg32 and lock-prefixed inc/dec/add with a 32-bit memory destination as atomic_xadd32; lift.c uses _Thread_local for dispatcher TLS; liftemit.c emits the native x87 helpers (BCD, environment, FLDCW, FPREM1, FYL2XP1 pop and FST tag copy). liftflags.c/.h are local additions for fusion and flag liveness; liftcore.c/liftflags.c also carry the AF-aware flag masks and the exact call/ret/tail flag-summary model. The closure2 final full-func_map relift lives in tools/lift/csrc_local and is not part of this pin. The pin below covers the patched bytes.",
+  "note": "BP-4.2: pinned read-only upstream for the M5 toolchain migration. Verified by tools/lift/check_upstream.py. Local vendor patches: liftcore.c emits xchg with a memory operand as atomic_xchg32 and lock-prefixed inc/dec/add with a 32-bit memory destination as atomic_xadd32; lift.c uses _Thread_local for dispatcher TLS; liftemit.c emits the native x87 helpers (BCD, environment, FLDCW, FPREM1, FYL2XP1 pop and FST tag copy). liftflags.c/.h are local additions for fusion and flag liveness; liftcore.c/liftflags.c also carry the AF-aware flag masks and the exact call/ret/tail flag-summary model. The closure2 final full-func_map relift lives in tools/lift/csrc_local and is not part of this pin. The pin below covers the patched bytes. liftutil.c routes jp/jnp through WC3_PF(c) so generated text is independent of the lazy-PF mode.",
   "upstream": {
     "path": "E:/projects/warcraft3_recomp",
     "revision": "791bdbaf313520f3fa2e1b49df87ebb354b9b340",
@@ -71,33 +71,33 @@
         },
         {
           "name": "lift.c",
-          "bytes": 25493,
-          "sha256": "213c12a3438ba55ff5ba40513ea05a832f008ffcf9e80dbf95adaf75dcfd7160"
+          "bytes": 25509,
+          "sha256": "9e069dc11402633d88702a34499bb28fcb495f0acad07ef3486851338f450e27"
         },
         {
           "name": "lift32.c",
-          "bytes": 8224,
-          "sha256": "acd4a0a5cc765838d5adffc72af5204805177dd446a3c989b190e0e99de95c07"
+          "bytes": 9398,
+          "sha256": "1102493c30bd512722bc59d9afadc1aee6fd580b79c4343069610722f771e75a"
         },
         {
           "name": "liftcore.c",
-          "bytes": 156364,
-          "sha256": "9bd96de447b92166e27856b59592b5710a00abfa4b8b0c002236fd26ef1d894b"
+          "bytes": 210673,
+          "sha256": "5b1dd92c5f3ac99adab226458b9651c9baaa636e9a9e93378d5e36335ca6aea8"
         },
         {
           "name": "liftemit.c",
-          "bytes": 51043,
-          "sha256": "049c891861c14312e9568022c4dde69d99a552eda3459a8efefeca68e7a12649"
+          "bytes": 50459,
+          "sha256": "299dd4d28f62296276b70748555acb234ef81f0cf5760eb8fbaa778bf81ed1b8"
         },
         {
           "name": "liftflags.c",
-          "bytes": 17472,
-          "sha256": "2cda902a99fc97bce98b0e82ec05bed23aa0dcb32f04827dab1afada4a19d896"
+          "bytes": 23912,
+          "sha256": "e7d81b8d7876cf45f85510b235e147a9e1038a28d67282babf6a5e59a4ac05df"
         },
         {
           "name": "liftutil.c",
-          "bytes": 15032,
-          "sha256": "948f93bd7a7e7fdf351d28239805b37a78c6d4a03a5cc1673e40c69f3f63ee5e"
+          "bytes": 15048,
+          "sha256": "efbd34a507cfcaa89ec51335d1a0c20bf562e97597fa56215204a06c027d0f42"
         },
         {
           "name": "lint.c",
@@ -162,13 +162,13 @@
         },
         {
           "name": "liftcore.h",
-          "bytes": 6169,
-          "sha256": "9b2d99898d42139770edef491f21106221d198933ffcdcf7ae57e296459e39a9"
+          "bytes": 6948,
+          "sha256": "e1d07f5a6daadcf598a645769641154d79721ba24ed207333261b20e8eaacc0d"
         },
         {
           "name": "liftflags.h",
-          "bytes": 4487,
-          "sha256": "f7d67ba7f8a2d5eb5164a8e3f54e61bc6d080f72634d4cf9cbfb61d291ffdd3a"
+          "bytes": 5144,
+          "sha256": "c45136f366da67fd2dae8517962e3bfe7e0a181486eb4d69989f45d9bbf97efe"
         },
         {
           "name": "pe.h",

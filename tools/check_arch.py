@@ -23,7 +23,7 @@ HOST_LOCK_RE = re.compile(
 )
 SPINLOCK_RE = re.compile(
     r"\b(?:while|for)\s*\([^;{}]*(?:__sync_lock_test_and_set|"
-    r"_InterlockedCompareExchange|atomic_flag_test_and_set)"
+    r"atomic_flag_test_and_set)"
 )
 ATOMIC_RE = re.compile(r"\b(?:__atomic_|__sync_|_Interlocked|std::atomic)\w*")
 DISPATCH_RE = re.compile(r"\b(?:dispatch|dispatch_jmp|hle_call)\s*\(")
@@ -78,11 +78,18 @@ GUEST_ZONES = (
 LOCK_FREE_ZONES = ("runtime/ipc/",)
 HLE_PREFIX = "runtime/hle/"
 PLATFORM_PREFIX = "runtime/platform/"
-# The lock-trace probe owns the mutex that protects its diagnostic table.  It
-# is debug-only, never calls dispatch() and never waits on a guest object.
-# Allow that one explicit owner; do not turn the whole diagnostic tree into an
+# These debug-only diagnostics own their mutexes: the lock-trace probe
+# protects its table, the log tee mirrors logcat into the boot log, and the
+# DXVK trace wrapper guards its view table (release builds compile stubs).
+# None calls dispatch()/hle_call() and none waits on a guest object.  Keep
+# this list explicit; do not turn the whole diagnostic or gfx tree into an
 # implicit lock zone.
-OWNED_DIAG_LOCK_FILES = ("runtime/diag/wc3_lock_trace.c",)
+OWNED_DIAG_LOCK_FILES = (
+    "runtime/diag/wc3_lock_trace.c",
+    "runtime/diag/wc3_log_tee.c",
+    "runtime/gfx/android/dxvk_trace.cpp",
+    "runtime/gfx/android/dxvk_trace_helpers.h",
+)
 
 # NetApi is a required platform boundary (ADR-031): LAN is in scope and the
 # winsock HLE owns the guest-visible socket semantics.

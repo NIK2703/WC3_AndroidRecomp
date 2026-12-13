@@ -290,6 +290,30 @@ def selftest():
     return 1 if bad else 0
 
 
+def unit_files(path, depth=0, seen=None):
+    """`path` plus every same-directory header it includes, in include order.
+
+    The pass code is allowed to move into a header (present_aa_passes.h) without
+    changing the contract this gate checks, so the scan has to follow the
+    includes the compiler follows instead of hard-coding one file.
+    """
+    seen = seen if seen is not None else set()
+    key = path.resolve()
+    if key in seen or depth > 4:
+        return []
+    seen.add(key)
+    try:
+        text = path.read_text()
+    except OSError:
+        return []
+    files = [path]
+    for name in re.findall(r'^\s*#\s*include\s+"([^"]+)"', text, re.M):
+        inc = path.parent / name
+        if inc.is_file():
+            files.extend(unit_files(inc, depth + 1, seen))
+    return files
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--self-test", action="store_true")
@@ -307,7 +331,9 @@ def main():
             print("missing %s" % p)
             return 2
         shaders[shader] = p.read_text()
-    text = CPP.read_text()
+    files = unit_files(CPP)
+    text = "\n".join(f.read_text() for f in files)
+    print("aa_ubo: %d translation-unit file(s) scanned" % len(files))
     return 1 if check(text, shaders) | check_push(text, shaders) else 0
 
 

@@ -113,7 +113,7 @@ static inline void wc3_guest_drain(CPU *c)
 }
 
 /* WC3_OUTLINE_CLEAN_DRAIN: measured in §26.9 of
- * docs/CODEGEN_EXPANSION_ANALYSIS_2026-11-20.md.  The inline clean frame
+ * docs/research/CODEGEN_EXPANSION_ANALYSIS_2026-11-20.md.  The inline clean frame
  * spends most of its code on the drain loop; one noinline copy per
  * translation unit cuts the game-chunk instruction count by 14.86% while
  * keeping the direct callee call.  Product builds define it to 1 via

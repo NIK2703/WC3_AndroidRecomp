@@ -736,6 +736,99 @@ static void test_byte_identical_nonconcurrent_render(void)
         test_byte_identical_rate(rates[i]);
 }
 
+/* W8: a chunk in which every allocated voice is stopped contributes nothing
+ * (the per-voice loop skips it on the same `playing` flag), so the block must
+ * be filled with exact zeros and no voice state may advance.  "Zero" is
+ * byte-zero in both output formats, so the shortcut must not change a byte.
+ * A playing voice must still be mixed afterwards: the shortcut decisions are
+ * per chunk, not per render. */
+static void test_idle_chunk_is_silence(void)
+{
+    static const int formats[] = { 1, 0 };
+    /* The block length comes from the device channel count, not from the
+     * stereo mix, so a mono device is the case where a hardcoded stride
+     * would over-write.  Both widths and both device layouts are covered. */
+    static const unsigned devices[] = { 2u, 1u };
+    for (size_t di = 0; di < sizeof devices / sizeof devices[0]; di++)
+    for (size_t fi = 0; fi < sizeof formats / sizeof formats[0]; fi++) {
+        const int float_output = formats[fi];
+        const unsigned out_ch = devices[di];
+        const uint32_t bpf = float_output ? out_ch * 4u : out_ch * 2u;
+        Wc3PcmMixer *mixer = (Wc3PcmMixer *)calloc(1, sizeof *mixer);
+        uint8_t *pcm = NULL;
+        check(mixer != NULL, "idle mixer allocated");
+        if (!mixer) continue;
+        if (wc3_mixer_init(mixer, TEST_RATE, out_ch, float_output) != 0) {
+            check(0, "idle mixer init");
+            free(mixer);
+            continue;
+        }
+        Wc3Voice *voice = new_voice(mixer, &pcm, 0);
+        check(voice != NULL, "idle voice created");
+        if (!voice) {
+            wc3_mixer_deinit(mixer);
+            free(mixer);
+            continue;
+        }
+
+        /* Allocated but stopped: the ring still holds published audio, which
+         * a stopped voice must never leak into the output. */
+        uint8_t src[TEST_BYTES];
+        fill_pattern(src, sizeof src);
+        check(wc3_voice_publish(voice, 0u, src, sizeof src) == sizeof src,
+              "idle voice publish");
+        wc3_voice_control(voice, 0, -1, mixer->rate, 0, 0);
+        check(atomic_load_explicit(&voice->playing, memory_order_acquire) == 0,
+              "idle voice is stopped");
+
+        uint8_t out[TEST_CHUNK * 2u * 4u];
+        for (unsigned chunk = 0; chunk < 3u; chunk++) {
+            memset(out, 0xA5, sizeof out);
+            const uint32_t got = wc3_mixer_render(mixer, out, TEST_CHUNK);
+            int ok = got == TEST_CHUNK * bpf;
+            for (uint32_t i = 0; i < TEST_CHUNK * bpf; i++)
+                if (out[i] != 0) ok = 0;
+            check(ok, "idle chunk is bit-exact silence");
+            for (uint32_t i = TEST_CHUNK * bpf; i < sizeof out; i++)
+                if (out[i] != 0xA5) ok = 0;
+            check(ok, "idle chunk writes only its own block");
+        }
+        check(wc3_mixer_render_users(mixer) == 0u,
+              "idle render leaves no render user");
+        check(atomic_load_explicit(&voice->play_frame,
+                                   memory_order_relaxed) == 0u,
+              "idle render does not advance the cursor");
+
+        /* The shortcut skips the conversion stage, which is where `peak` and
+         * `clipped` are accumulated.  Zero samples could not have moved them,
+         * so the futures must still be at their initial values -- this is the
+         * W8 comment's claim, asserted instead of assumed. */
+        uint32_t active_now = 1u;
+        uint64_t clipped_now = 1u;
+        float peak_now = 1.0f;
+        wc3_mixer_stats(mixer, &active_now, &clipped_now, &peak_now, NULL);
+        check(active_now == 0u && clipped_now == 0u && peak_now == 0.0f,
+              "idle chunks leave peak and clipped untouched");
+
+        /* Starting the voice after the shortcut must mix real samples. */
+        wc3_voice_control(voice, 1, 0, mixer->rate, 0, 0);
+        uint8_t loud[TEST_CHUNK * 2u * 4u];
+        memset(loud, 0, sizeof loud);
+        const uint32_t got = wc3_mixer_render(mixer, loud, TEST_CHUNK);
+        int nonzero = 0;
+        for (uint32_t i = 0; i < TEST_CHUNK * bpf; i++)
+            if (loud[i] != 0) nonzero = 1;
+        check(got == TEST_CHUNK * bpf && nonzero,
+              "a playing voice is still mixed after an idle chunk");
+
+        wc3_mixer_voice_remove(mixer, 1u);
+        wc3_mixer_voice_release(voice);
+        free(pcm);
+        wc3_mixer_deinit(mixer);
+        free(mixer);
+    }
+}
+
 /* The parity test above runs a voice at the mixer's own rate, so step == 1 and
  * only the linear interpolation path executes.  The product primary voice
  * resamples (44.1 kHz source into a 48 kHz device), which is the 16-tap sinc
@@ -996,6 +1089,7 @@ int main(void)
     test_remove_release_lifetime();
     test_byte_identical_nonconcurrent_render();
     test_byte_identical_resampled();
+    test_idle_chunk_is_silence();
     test_threaded_stress();
 
     int failures = atomic_load_explicit(&g_failures, memory_order_relaxed);

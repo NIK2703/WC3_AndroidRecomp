@@ -27,10 +27,12 @@
  * path can each publish thousands of distinct staging ranges; a smaller table
  * would silently drop live ranges and force the shadow copy. */
 #define GUEST_RANGE_MAX 4096u
-#define GUEST_PAGE_SHIFT 12u
+/* The page geometry is published in guest_memory.h because W2's inline fast
+ * path reads the same page map.  One definition, two readers. */
+#define GUEST_PAGE_SHIFT WC3_GUEST_PAGE_SHIFT
 #define GUEST_PAGE_SIZE (1u << GUEST_PAGE_SHIFT)
-#define GUEST_PAGE_COUNT (1u << (32u - GUEST_PAGE_SHIFT))
-#define GUEST_PAGE_OVERLAP 0xFFu
+#define GUEST_PAGE_COUNT WC3_GUEST_PAGE_COUNT
+#define GUEST_PAGE_OVERLAP WC3_GUEST_PAGE_OVERLAP
 /* A large clamp is cheaper as one exact-range compare than as a page walk;
  * this keeps a 64 MiB guest copy from touching 16 K index bytes. */
 #define GUEST_DYN_CLAMP_FAST_MAX (1u << 20)
@@ -39,10 +41,7 @@ static const Wc3Platform *g_platform;
 
 /* Ranges the guest may touch.  This is the same boundary as the old
  * hle_android.c table, expressed from the canonical layout macros. */
-static const struct {
-    uint32_t lo;
-    uint32_t hi;
-} g_arenas[] = {
+const Wc3GuestArena wc3_guest_arenas[] = {
     /* Kept byte-for-byte equivalent to the as-built table in
      * runtime/hle/android/hle_android.c: the WAR3 upper bound is absolute, not
      * GUEST_IMAGE_WAR3 + 0x01000000.  O-07 must not widen the accepted set. */
@@ -74,10 +73,14 @@ static const struct {
  * single arena that owns the page; zero means "not a static arena"; 0xFF means
  * two static arenas overlap on this page (GUEST_HLE_BASE sits inside VA4), so
  * the range must take the exact linear path.  The map is written once before
- * guest startup and read-only afterwards. */
-static uint8_t g_page_arena[GUEST_PAGE_COUNT];
-static int g_page_map_ready;
-_Static_assert(sizeof g_arenas / sizeof g_arenas[0] < GUEST_PAGE_OVERLAP,
+ * guest startup and read-only afterwards.  W2 publishes it (and the arena
+ * table above) through guest_memory.h so the inline fast path reads the same
+ * objects instead of keeping a second copy. */
+uint8_t wc3_guest_page_map[GUEST_PAGE_COUNT];
+const unsigned wc3_guest_arena_count =
+    (unsigned)(sizeof wc3_guest_arenas / sizeof wc3_guest_arenas[0]);
+int wc3_guest_page_map_ready;
+_Static_assert(sizeof wc3_guest_arenas / sizeof wc3_guest_arenas[0] < GUEST_PAGE_OVERLAP,
                "arena id must fit the page map");
 
 /* One hint per 4 KiB page for the dynamic range table.  Zero means "no fully
@@ -394,37 +397,36 @@ static int range_remove(uint32_t base, uint32_t size)
  * branch.  The function still runs at most once per process. */
 static __attribute__((noinline)) void static_page_map_init(void)
 {
-    memset(g_page_arena, 0, sizeof g_page_arena);
-    for (size_t i = 0; i < sizeof g_arenas / sizeof g_arenas[0]; i++) {
-        uint32_t lo = g_arenas[i].lo;
-        uint32_t hi = g_arenas[i].hi;
+    memset(wc3_guest_page_map, 0, sizeof wc3_guest_page_map);
+    for (size_t i = 0; i < sizeof wc3_guest_arenas / sizeof wc3_guest_arenas[0]; i++) {
+        uint32_t lo = wc3_guest_arenas[i].lo;
+        uint32_t hi = wc3_guest_arenas[i].hi;
         if (lo >= hi) continue;
         uint32_t first = lo >> GUEST_PAGE_SHIFT;
         uint32_t last = (hi - 1u) >> GUEST_PAGE_SHIFT;
         uint8_t id = (uint8_t)(i + 1u);
         for (uint32_t p = first; p <= last; p++) {
-            if (g_page_arena[p] == 0u)
-                g_page_arena[p] = id;
-            else if (g_page_arena[p] != id)
-                g_page_arena[p] = GUEST_PAGE_OVERLAP;
+            if (wc3_guest_page_map[p] == 0u)
+                wc3_guest_page_map[p] = id;
+            else if (wc3_guest_page_map[p] != id)
+                wc3_guest_page_map[p] = GUEST_PAGE_OVERLAP;
         }
     }
-    g_page_map_ready = 1;
+    /* Publish after the fill: W2's inline reader loads this with acquire, so it
+     * either takes the canonical function (which builds the map) or sees a
+     * complete map.  The fill is idempotent and runs before guest threads
+     * start (wc3_guest_static_init / wc3_guest_memory_init, and the legacy
+     * boot path), so there is one builder and no lock is needed; a second
+     * *concurrent* builder is not supported -- it would re-enter the leading
+     * memset -- and is not reachable from either init path. */
+    __atomic_store_n(&wc3_guest_page_map_ready, 1, __ATOMIC_RELEASE);
 }
 
-/* O(1) replacement for the static-arena scan.  The page id names the arena
- * that owns the page; the same arena's bounds then decide the whole range.
- * A page shared by two arenas returns false and the caller falls back to the
- * exact linear form, so this cannot widen the accepted set. */
-static int static_page_ok(uint8_t id, uint32_t base, uint32_t size)
-{
-    uint64_t hi = (uint64_t)base + size;
-    if (hi > 0x100000000ull) return 0;
-    if (id == 0u || id == GUEST_PAGE_OVERLAP) return 0;
-    size_t i = (size_t)id - 1u;
-    if (i >= sizeof g_arenas / sizeof g_arenas[0]) return 0;
-    return base >= g_arenas[i].lo && hi <= g_arenas[i].hi;
-}
+/* The O(1) static-arena accept rule lives in guest_memory.h as
+ * wc3_guest_ok_static(), because W2's inline fast path must use exactly the
+ * same condition.  A page shared by two arenas is not decided there, so the
+ * caller falls back to the exact linear form below; this cannot widen the
+ * accepted set. */
 
 /* Exact static check.  A range may cross a seam between two arenas that are
  * both mapped and touch (the heap and the HLE heap, the stack and the worker
@@ -438,8 +440,8 @@ static int static_range_ok(uint32_t base, uint32_t size)
     uint64_t hi = (uint64_t)base + size;
     if (hi > 0x100000000ull) return 0;
     if (size == 0u) {
-        for (size_t i = 0; i < sizeof g_arenas / sizeof g_arenas[0]; i++) {
-            if (base >= g_arenas[i].lo && base <= g_arenas[i].hi) return 1;
+        for (size_t i = 0; i < sizeof wc3_guest_arenas / sizeof wc3_guest_arenas[0]; i++) {
+            if (base >= wc3_guest_arenas[i].lo && base <= wc3_guest_arenas[i].hi) return 1;
         }
         return 0;
     }
@@ -447,9 +449,9 @@ static int static_range_ok(uint32_t base, uint32_t size)
     uint64_t cur = base;
     for (;;) {
         int advanced = 0;
-        for (size_t i = 0; i < sizeof g_arenas / sizeof g_arenas[0]; i++) {
-            if (cur < g_arenas[i].lo || cur >= g_arenas[i].hi) continue;
-            cur = g_arenas[i].hi;
+        for (size_t i = 0; i < sizeof wc3_guest_arenas / sizeof wc3_guest_arenas[0]; i++) {
+            if (cur < wc3_guest_arenas[i].lo || cur >= wc3_guest_arenas[i].hi) continue;
+            cur = wc3_guest_arenas[i].hi;
             advanced = 1;
             if (cur >= hi) return 1;
         }
@@ -466,8 +468,8 @@ int wc3_guest_static_overlap(uint32_t base, uint32_t size)
 {
     uint64_t lo = base, hi = (uint64_t)base + size;
     if (base == 0u || !size || hi > 0x100000000ull) return 1;
-    for (size_t i = 0; i < sizeof g_arenas / sizeof g_arenas[0]; i++) {
-        if (lo < g_arenas[i].hi && g_arenas[i].lo < hi) return 1;
+    for (size_t i = 0; i < sizeof wc3_guest_arenas / sizeof wc3_guest_arenas[0]; i++) {
+        if (lo < wc3_guest_arenas[i].hi && wc3_guest_arenas[i].lo < hi) return 1;
     }
     static const struct { uint32_t lo, hi; } extra[] = {
         {GUEST_THREAD_TEB_BASE,
@@ -583,32 +585,72 @@ uint32_t wc3_guest_range_clamp(uint32_t base, uint32_t size)
     return 0;
 }
 
-int wc3_guest_ok(uint32_t addr, uint32_t size)
+int wc3_guest_ok_scan(uint32_t addr, uint32_t size)
 {
     /* Empty ranges keep the historical static_range_ok contract, which treats
      * addr == arena.hi as inside; the page map marks only pages touched by
      * [lo, hi), so it cannot express that boundary. */
-    if (size == 0u)
-        return static_range_ok(addr, 0u) || wc3_guest_range_ok(addr, 0u);
+    if (size == 0u) {
+        const int sr = static_range_ok(addr, 0u);
+        if (sr) {
+            WC3_PC(WC3_PC_GUEST_OK_SCAN);
+            return 1;
+        }
+        const int rr = wc3_guest_range_ok(addr, 0u);
+        WC3_PC(rr ? WC3_PC_GUEST_OK_RANGE : WC3_PC_GUEST_OK_MISS);
+        return rr;
+    }
 
     /* The legacy boot path owns the mappings and never calls
      * wc3_guest_memory_init(), but the static arena table is immutable.  Build
      * its page map on first use so the shim can take the O(1) path without a
-     * second owner for [0, 4 GiB). */
-    if (!g_page_map_ready) static_page_map_init();
-    const uint8_t id = g_page_arena[addr >> GUEST_PAGE_SHIFT];
+     * second owner for [0, 4 GiB).  Callers that already reached the O(1) test
+     * have built the map as well; the load is one acquire and the init is
+     * idempotent. */
+    if (!__atomic_load_n(&wc3_guest_page_map_ready, __ATOMIC_ACQUIRE))
+        static_page_map_init();
+
+    const uint8_t id = wc3_guest_page_map[addr >> GUEST_PAGE_SHIFT];
 
     /* id == 0 means no static arena overlaps this page, so no arena can
      * contain a range starting here: skip the static scan. */
-    if (id == 0u)
-        return wc3_guest_range_ok(addr, size);
-    if (static_page_ok(id, addr, size)) return 1;
+    if (id == 0u) {
+        const int rr = wc3_guest_range_ok(addr, size);
+        WC3_PC(rr ? WC3_PC_GUEST_OK_RANGE : WC3_PC_GUEST_OK_MISS);
+        return rr;
+    }
     /* A single non-overlap id only says that one arena owns the first page;
      * the request may still cross a mapped seam into the next arena, and an
      * overlapping page has no single owner at all.  Both need the exact
      * static-union check before the dynamic table is consulted. */
-    return static_range_ok(addr, size) ||
-           wc3_guest_range_ok(addr, size);
+    {
+        const int sr = static_range_ok(addr, size);
+        if (sr) {
+            WC3_PC(WC3_PC_GUEST_OK_SCAN);
+            return 1;
+        }
+        const int rr = wc3_guest_range_ok(addr, size);
+        WC3_PC(rr ? WC3_PC_GUEST_OK_RANGE : WC3_PC_GUEST_OK_MISS);
+        return rr;
+    }
+}
+
+int wc3_guest_ok(uint32_t addr, uint32_t size)
+{
+    WC3_PC(WC3_PC_GUEST_OK_CALLS);
+    /* W2: the accept rule and the fast path are one function.  A positive
+     * answer is final; everything else continues in wc3_guest_ok_scan(), which
+     * is this function minus the test just made -- the inline caller that saw
+     * wc3_guest_ok_static() decline lands in exactly the same place. */
+    if (size != 0u) {
+        if (!__atomic_load_n(&wc3_guest_page_map_ready, __ATOMIC_ACQUIRE))
+            static_page_map_init();
+        if (wc3_guest_ok_static(addr, size) > 0) {
+            WC3_PC(WC3_PC_GUEST_OK_STATIC);
+            return 1;
+        }
+    }
+    return wc3_guest_ok_scan(addr, size);
 }
 
 uint32_t wc3_guest_clamp(uint32_t addr, uint32_t size)
@@ -618,20 +660,21 @@ uint32_t wc3_guest_clamp(uint32_t addr, uint32_t size)
      * arena owns this page, so it is also the first containing arena the
      * linear scan below would select.  Zero, overlap, an invalid id, or an
      * address outside the named arena falls through to that exact scan. */
-    if (!g_page_map_ready) static_page_map_init();
-    uint8_t id = g_page_arena[addr >> GUEST_PAGE_SHIFT];
+    if (!__atomic_load_n(&wc3_guest_page_map_ready, __ATOMIC_ACQUIRE))
+        static_page_map_init();
+    uint8_t id = wc3_guest_page_map[addr >> GUEST_PAGE_SHIFT];
     if (id != 0u && id != GUEST_PAGE_OVERLAP) {
         size_t i = (size_t)id - 1u;
-        if (i < sizeof g_arenas / sizeof g_arenas[0] &&
-            addr >= g_arenas[i].lo && addr < g_arenas[i].hi) {
-            uint32_t avail = g_arenas[i].hi - addr;
+        if (i < sizeof wc3_guest_arenas / sizeof wc3_guest_arenas[0] &&
+            addr >= wc3_guest_arenas[i].lo && addr < wc3_guest_arenas[i].hi) {
+            uint32_t avail = wc3_guest_arenas[i].hi - addr;
             return size < avail ? size : avail;
         }
     }
 
-    for (size_t i = 0; i < sizeof g_arenas / sizeof g_arenas[0]; i++) {
-        if (addr < g_arenas[i].lo || addr >= g_arenas[i].hi) continue;
-        uint32_t avail = g_arenas[i].hi - addr;
+    for (size_t i = 0; i < sizeof wc3_guest_arenas / sizeof wc3_guest_arenas[0]; i++) {
+        if (addr < wc3_guest_arenas[i].lo || addr >= wc3_guest_arenas[i].hi) continue;
+        uint32_t avail = wc3_guest_arenas[i].hi - addr;
         return size < avail ? size : avail;
     }
     return wc3_guest_range_clamp(addr, size);
@@ -690,7 +733,8 @@ int wc3_guest_unmap(uint32_t base, uint32_t size)
 
 void wc3_guest_static_init(void)
 {
-    if (!g_page_map_ready) static_page_map_init();
+    if (!__atomic_load_n(&wc3_guest_page_map_ready, __ATOMIC_ACQUIRE))
+        static_page_map_init();
 }
 
 int wc3_guest_memory_init(const Wc3Platform *platform)

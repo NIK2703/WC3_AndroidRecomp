@@ -35,6 +35,16 @@ ASBUILT = ROOT / "runtime" / "hle" / "android" / "hle_android.c"
 PLATFORM = ROOT / "runtime" / "platform" / "android" / "platform_android.c"
 
 
+def read_asbuilt() -> list[str]:
+    """Read the as-built HLE translation unit, including its R4 parts."""
+    text = ASBUILT.read_text(encoding="utf-8", errors="replace")
+    parts = re.findall(r'#include\s+"(hle_android_part[0-9]+\.h)"', text)
+    for name in parts:
+        text += "\n" + (ASBUILT.parent / name).read_text(
+            encoding="utf-8", errors="replace")
+    return text.splitlines()
+
+
 def find_function(lines: list[str], signature: str) -> tuple[int, int] | None:
     """Return the inclusive line span of a C function definition.
 
@@ -159,7 +169,7 @@ def usleep_bounds(text: str) -> tuple[int, int] | None:
 def audit() -> dict[str, object]:
     if not ASBUILT.is_file() or not PLATFORM.is_file():
         raise FileNotFoundError("wait-clock sources are missing")
-    asbuilt_lines = ASBUILT.read_text(encoding="utf-8", errors="replace").splitlines()
+    asbuilt_lines = read_asbuilt()
     platform_lines = PLATFORM.read_text(
         encoding="utf-8", errors="replace").splitlines()
 

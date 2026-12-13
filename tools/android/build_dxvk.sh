@@ -454,7 +454,10 @@ echo '[dxvk] isolating low-latency symbols'
 nm=$(wc3_ndk_tool "$ndk" llvm-nm)
 for a in "$iso1" "$iso3" "$isoll"; do
     [ -f "$a" ] || { echo "[dxvk] archive was not produced: $a" >&2; exit 1; }
-    if "$nm" -u "$a" 2>/dev/null | grep -q '__emutls_get_address'; then
+    # Whole output, not `nm | grep -q`: grep would exit on the first match,
+    # nm would die of SIGPIPE and `pipefail` would turn the hit into a miss.
+    undef="$("$nm" -u "$a" 2>/dev/null || true)"
+    if grep -q '__emutls_get_address' <<<"$undef"; then
         echo "[dxvk] archive still references emulated TLS: $a" >&2
         exit 1
     fi

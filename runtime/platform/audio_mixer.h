@@ -1083,13 +1083,26 @@ static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
         uint32_t n = frames - done;
         if (n > WC3_MIX_CHUNK) n = WC3_MIX_CHUNK;
         float mix[WC3_MIX_CHUNK * 2u];
-        memset(mix, 0, sizeof mix);
+        /* W8: `mixed` stays 0 while every active voice is stopped.  Such a
+         * chunk contributes nothing -- the per-voice loop below would `continue`
+         * on the same `playing` flag and advance no state -- so the mix buffer
+         * stays zero and the conversion stage would write zero bytes for every
+         * sample.  Zero is bit-exact in both output formats (all-zero float
+         * bits, s16 0) and cannot move `peak` or `clipped`, so the block below
+         * writes the same bytes without running the loop.  The flag is set by
+         * the same `playing` read that gates the voice, so this is not an
+         * earlier or wider observation: no state advance, no latency change. */
+        int mixed = 0;
 
         for (unsigned k = 0; k < nactive; k++) {
             Wc3Voice *v = &m->voices[active[k]];
             /* Acquire: Play publishes stale_reset and loop before playing. */
             if (atomic_load_explicit(&v->playing, memory_order_acquire) == 0)
                 continue;
+            if (!mixed) {
+                memset(mix, 0, sizeof mix);
+                mixed = 1;
+            }
 
             uint32_t seek = atomic_load_explicit(&v->seek_serial,
                                                  memory_order_acquire);
@@ -1317,6 +1330,15 @@ static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
                                           ? 4294967295u
                                           : (uint32_t)v->stale_source,
                                       memory_order_relaxed);
+        }
+
+        if (!mixed) {
+            const uint32_t chunk_bpf = float_output ? out_ch * 4u
+                                                    : out_ch * 2u;
+            memset(out + (size_t)done * chunk_bpf, 0,
+                   (size_t)n * chunk_bpf);
+            done += n;
+            continue;
         }
 
         for (uint32_t f = 0; f < n; f++) {

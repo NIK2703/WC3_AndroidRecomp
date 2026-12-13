@@ -18,6 +18,7 @@
 
 #include "cpu.h"
 #include "platform.h"
+#include "wc3_perf_counters.h"   /* W0: no-ops outside a PERF debug build */
 
 #ifdef __cplusplus
 extern "C" {
@@ -54,7 +55,82 @@ void wc3_guest_range_add(uint32_t base, uint32_t size);
 
 /* All-or-nothing and clamp checks, matching the old HLE contract. */
 int wc3_guest_ok(uint32_t addr, uint32_t size);
+/* wc3_guest_ok() without the O(1) single-arena test: for callers that already
+ * ran wc3_guest_ok_static() and saw it decline.  Same accept set. */
+int wc3_guest_ok_scan(uint32_t addr, uint32_t size);
 uint32_t wc3_guest_clamp(uint32_t addr, uint32_t size);
+
+/* W2: static-arena fast path (docs/research/CP0_PROFILE_PERF_2026-12-13.md
+ * §11.4 W2).
+ *
+ * wc3_guest_ok() cost 2.66 % self in the boot/menu profile: it is called once
+ * per legacy memory helper and once per thin-bridge pointer, and the caller
+ * pays a real host call even though the O(1) static page map answers the
+ * common case.  The inline form below decides only that case -- "the whole
+ * range lies inside one immutable static arena" -- and returns -1 for
+ * everything else, which sends the caller to the canonical function.
+ *
+ * It cannot widen the accepted set: the accept condition is the single copy
+ * that wc3_guest_ok() itself uses (static_page_ok was folded into it), on the
+ * same arena table and the same page map.  size == 0 (whose historical
+ * contract accepts base == arena.hi), seams between touching arenas, the
+ * dynamic range table, overflow and the lazy map build all stay in the
+ * out-of-line function.
+ *
+ * A miss continues in wc3_guest_ok_scan(), which is wc3_guest_ok() minus the
+ * static accept test this inline form has already run.  That keeps one copy
+ * of the accept rule and removes the second page-map probe a miss used to
+ * issue; the miss path no longer pays a host call plus a repeated O(1) test.
+ *
+ * Publication is one-way: the fill completes, then the ready flag is stored
+ * with release and read here with acquire.  The table and the map are
+ * immutable after that, so the fast path cannot observe a half-built map. */
+#define WC3_GUEST_PAGE_SHIFT 12u
+#define WC3_GUEST_PAGE_COUNT (1u << (32u - WC3_GUEST_PAGE_SHIFT))
+#define WC3_GUEST_PAGE_OVERLAP 0xFFu
+
+typedef struct Wc3GuestArena {
+    uint32_t lo;
+    uint32_t hi;
+} Wc3GuestArena;
+
+/* One byte per 4 KiB guest page: 0 = no static arena, 1..count = arena id,
+ * WC3_GUEST_PAGE_OVERLAP = two arenas share the page.  Owned by
+ * runtime/guest/guest_memory.c; read-only here. */
+extern const Wc3GuestArena wc3_guest_arenas[];
+extern const unsigned wc3_guest_arena_count;
+extern uint8_t wc3_guest_page_map[WC3_GUEST_PAGE_COUNT];
+extern int wc3_guest_page_map_ready;
+
+/* 1: the whole range is inside one static arena.  -1: not decided here, use
+ * wc3_guest_ok().  Never 0: a rejection needs the dynamic table and the exact
+ * static union, so the fast path always defers it. */
+static inline int wc3_guest_ok_static(uint32_t addr, uint32_t size)
+{
+    if (size == 0u) return -1;
+    if (!__atomic_load_n(&wc3_guest_page_map_ready, __ATOMIC_ACQUIRE))
+        return -1;
+    const uint64_t hi = (uint64_t)addr + (uint64_t)size;
+    if (hi > UINT64_C(0x100000000)) return -1;
+    const uint8_t id = wc3_guest_page_map[addr >> WC3_GUEST_PAGE_SHIFT];
+    if (id == 0u || id == WC3_GUEST_PAGE_OVERLAP) return -1;
+    const unsigned i = (unsigned)id - 1u;
+    if (i >= wc3_guest_arena_count) return -1;
+    const Wc3GuestArena *a = &wc3_guest_arenas[i];
+    if (addr < a->lo || hi > a->hi) return -1;
+    return 1;
+}
+
+static inline int wc3_guest_ok_fast(uint32_t addr, uint32_t size)
+{
+    WC3_PC(WC3_PC_GUEST_FAST_CALLS);
+    const int r = wc3_guest_ok_static(addr, size);
+    if (r > 0) {
+        WC3_PC(WC3_PC_GUEST_FAST_HIT);
+        return 1;
+    }
+    return wc3_guest_ok_scan(addr, size);
+}
 
 /* Exposed for tests and for callers that need the dynamic-range subset. */
 int wc3_guest_range_ok(uint32_t base, uint32_t size);

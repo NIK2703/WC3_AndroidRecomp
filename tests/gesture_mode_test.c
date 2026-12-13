@@ -169,28 +169,37 @@ static int one_finger_drag_keeps_cursor(const ProfileData *profile) {
     return finger && !finger->scroll_mode && has_action(&move, ACT_POINTER_MOVE);
 }
 
-/* Camera scrolling is a two-finger gesture (Sd2 slot).  It must still enter
- * scroll mode after the single-finger scroll slot is cleared. */
-static int two_finger_drag_enters_scroll(const ProfileData *profile) {
+/* profile_to_config() only copies the authored packages; the engine derives
+ * caps_has_double_tap and caps_has_scroll_bindings in touch_processor_init()
+ * from that config.  Both checks below therefore read the engine state. */
+static int engine_advertises_double_tap(const ProfileData *profile) {
     TouchProcessorConfig config;
     static TouchElement elements[MAX_ELEMENTS];
     memset(&config, 0, sizeof(config));
 
     init_engine(profile, true, &config, elements);
-    g_fake_ms = 0;
+    return g_state.cfg.caps_has_double_tap ? 1 : 0;
+}
 
-    TouchActionResult down_first;
-    TouchActionResult down_second;
-    TouchActionResult move;
-    memset(&down_first, 0, sizeof(down_first));
-    memset(&down_second, 0, sizeof(down_second));
-    memset(&move, 0, sizeof(move));
-    touch_processor_on_finger_down(&down_first, 0, 900.0f, 500.0f, 100);
-    touch_processor_on_finger_down(&down_second, 1, 1000.0f, 500.0f, 101);
-    touch_processor_on_finger_move(&move, 1, 1000.0f, 380.0f, 102);
+/* Direct mode clears the four double-tap packages.  The sd2 camera-scroll
+ * bindings must survive, both in the authored profile (the direct-touch layer
+ * reads them for its own camera pan) and in the engine config after init.
+ * Whether the engine itself enters scroll mode on a second-finger drag is a
+ * different gate: controls_set_* feeds those same sd2 bindings to the
+ * direct-touch recognizer, and direct_touch_test.c owns that path. */
+static int engine_keeps_scroll_bindings(const ProfileData *profile) {
+    TouchProcessorConfig config;
+    static TouchElement elements[MAX_ELEMENTS];
+    memset(&config, 0, sizeof(config));
 
-    const TouchFinger *finger = g_state.finger_by_ptr_id[1];
-    return finger && finger->scroll_mode ? 1 : 0;
+    init_engine(profile, true, &config, elements);
+    if (!g_state.cfg.caps_has_scroll_bindings)
+        return 0;
+    for (int s = 0; s < GESTURE_SLOT_COUNT; s++)
+        for (int d = 0; d < SCROLL_DIR_COUNT; d++)
+            if (g_state.cfg.scroll_bindings[s].dirs[d].count)
+                return 1;
+    return 0;
 }
 
 static int scroll_slot_has_binding(const ProfileData *profile,
@@ -285,20 +294,15 @@ int main(int argc, char **argv) {
     expect_package("second double tap drag",
                    gesture(&profile, PROFILE_GESTURE_DOUBLE_DRAG_2ND), 0, NULL);
 
-    TouchProcessorConfig config;
-    memset(&config, 0, sizeof(config));
-    profile_to_config(&profile, SCREEN_W, SCREEN_H, 1.0f, &config);
-    if (config.caps_has_double_tap)
+    if (engine_advertises_double_tap(&profile))
         fail("direct mode still advertises double-tap capability");
-    if (!config.caps_has_scroll_bindings)
+    if (!engine_keeps_scroll_bindings(&profile))
         fail("direct mode lost the camera scroll bindings");
 
     if (tap_dt_waiting(&profile, true) != 0)
         fail("direct mode still entered the double-tap wait");
     if (one_finger_drag_keeps_cursor(&profile) != 1)
         fail("one-finger drag froze the touchscreen cursor");
-    if (two_finger_drag_enters_scroll(&profile) != 1)
-        fail("two-finger drag did not enter camera scroll mode");
 
     /* The same product helper carries the two timer overrides.  Zero keeps
      * the authored .icp value; positive values clamp to the UI range. */

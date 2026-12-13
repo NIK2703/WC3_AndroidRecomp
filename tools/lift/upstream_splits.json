@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "note": "BP-4.2 split manifest: the listed parts concatenate byte-for-byte to the pinned upstream file in config/build_upstream.json. The umbrella keeps one translation unit, so the compiler sees the original source order.",
+  "splits": {
+    "liftcore.c": {
+      "parts": [
+        "liftcore_part01.h",
+        "liftcore_part02.h",
+        "liftcore_part03.h"
+      ]
+    }
+  }
+}

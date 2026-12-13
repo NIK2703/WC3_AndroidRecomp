@@ -66,6 +66,26 @@ uint32_t wc3_legacy_guest_alloc0(uint32_t size)
     return LOCALE_ADDR;
 }
 
+/* The crash report path is a diag module with its own T0 coverage.  This test
+ * only asserts that abort/_wassert reach it and still terminate with the CRT
+ * exit code, so the report writers stay no-ops here. */
+void wc3_crash_note_assert(const char *expression, const char *file,
+                           unsigned line)
+{
+    (void)expression;
+    (void)file;
+    (void)line;
+}
+
+void wc3_crash_emit(const char *reason, unsigned code, const char *detail,
+                    int signal_context)
+{
+    (void)reason;
+    (void)code;
+    (void)detail;
+    (void)signal_context;
+}
+
 int wc3_legacy_guest_ok(uint32_t addr, uint32_t size)
 {
     if (addr == CELL_ADDR) return size <= 4u;
