@@ -14,8 +14,38 @@
 #   tools/android/build_app.sh [--variant release|debug|perf] [--profile perf]
 #                              [--pgo off|generate|use]
 #                              [--pgo-profile <file>] [--pgo-raw-dir <dir>]
+#                              [--bolt-profile <file>]
+#                              [--bolt-mode lite|full] [--no-bolt]
 #                              [--corpus build/corpus-full] [--aar <file>]
 #                              [--ndk <dir>] [--cmake-args "<args>"] [--no-deps]
+#
+# --bolt-profile links with --emit-relocs and runs llvm-bolt on the unstripped
+# product .so (release only).  It is opt-in because BOLT does not make the APK
+# smaller (duplicate .eh_frame costs more than the layout saves) and the speed
+# gain is not measured yet.  The NDK 21.0.0 BOLT does not rewrite the
+# R_AARCH64_RELATIVE addends that target the code it moves, so the step runs
+# tools/android/bolt/patch_relocs.c afterwards: it maps every addend through the
+# function ordinal of the two symbol tables, rewrites the packed
+# SHT_ANDROID_RELA table in place and fails the build if any stale addend is
+# left (see §13 of docs/research/BOLT_PROFILE_2026-12-13.md).  The profile file
+# is either a portable "<function name> <samples>" list, whose names are
+# resolved to entry addresses in the binary being rewritten, or a
+# pre-aggregated ".pa" of "B <outside> <entry> <count> 0" records.
+# tools/android/bolt/ holds the portable profile from the 2026-12-13 capture;
+# --no-bolt stays accepted for callers that still pass it.  The .so in the
+# build tree is replaced by the BOLT copy, the original stays as
+# libwc3gameactivity.so.prebolt.  perf2bolt is not used: it needs an external
+# perf that Termux, the NDK and the device do not provide.  Why the pipeline
+# looks like this: docs/research/BOLT_PROFILE_2026-12-13.md.
+#
+# --bolt-mode chooses how much of the image BOLT rewrites.  full (default)
+# builds a CFG for every function and lays the whole .text out again, reusing
+# the original text in place (-use-old-text) so no dead copy stays in the
+# package; lite builds a CFG only for the functions the profile names and moves
+# those to the front, keeping the old text.  Before BOLT runs, the linked image
+# gets a size-preserving CFI rewrite (tools/android/bolt/patch_eh_frame.c) for
+# the one FDE that NDK-BOLT 21.0.0 cannot annotate; see
+# docs/research/BOLT_PROFILE_2026-12-13.md.
 #
 # --profile perf is the PM-14 measurement profile (BV-15/ADR-040): release
 # code generation and release hygiene plus -DWC3_PERF=ON, packaged under the
@@ -42,6 +72,9 @@ variant=debug
 pgo=""
 pgo_profile=build/pgo/wc3.profdata
 pgo_raw_dir=/data/data/wc3.recomp/files/pgo
+bolt_profile=""
+bolt_mode=full
+no_bolt=0
 jobs=""
 corpus=build/corpus-full
 aar=""
@@ -68,6 +101,11 @@ while [ $# -gt 0 ]; do
         --pgo-profile=*) pgo_profile=${1#*=}; shift ;;
         --pgo-raw-dir) pgo_raw_dir=${2:-}; shift 2 ;;
         --pgo-raw-dir=*) pgo_raw_dir=${1#*=}; shift ;;
+        --bolt-profile) bolt_profile=${2:-}; shift 2 ;;
+        --bolt-profile=*) bolt_profile=${1#*=}; shift ;;
+        --bolt-mode) bolt_mode=${2:-}; shift 2 ;;
+        --bolt-mode=*) bolt_mode=${1#*=}; shift ;;
+        --no-bolt) no_bolt=1; shift ;;
         --corpus) corpus=${2:-}; shift 2 ;;
         --corpus=*) corpus=${1#*=}; shift ;;
         --aar) aar=${2:-}; shift 2 ;;
@@ -77,12 +115,17 @@ while [ $# -gt 0 ]; do
         --cmake-args) read -r -a _extra <<<"${2:-}"; cmake_args+=(${_extra[@]+"${_extra[@]}"}); shift 2 ;;
         --cmake-args=*) read -r -a _extra <<<"${1#*=}"; cmake_args+=(${_extra[@]+"${_extra[@]}"}); shift ;;
         --no-deps) no_deps=1; shift ;;
-        -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+        -h|--help)
+            sed -n '2,/^[^#]/p' "$0" | sed '$d'
+            exit 0 ;;
         *) echo "build_app.sh: unknown argument: $1" >&2; exit 1 ;;
     esac
 done
 case "$variant" in release|debug|perf) ;;
     *) echo "build_app.sh: bad variant: $variant" >&2; exit 1 ;;
+esac
+case "$bolt_mode" in lite|full) ;;
+    *) echo "build_app.sh: bad BOLT mode: $bolt_mode" >&2; exit 1 ;;
 esac
 is_debug=0; [ "$variant" = debug ] && is_debug=1
 is_perf=0; [ "$variant" = perf ] && is_perf=1
@@ -112,6 +155,23 @@ is_profile=0; [ "$pgo" = generate ] && is_profile=1
 # The training pass keeps WC3_VARIANT=release but gets its own directory so it
 # can never overwrite the final release product.
 if [ "$is_profile" = 1 ]; then artifact_variant=release-pgo; else artifact_variant=$variant; fi
+# BOLT is opt-in: pass --bolt-profile <file>.  It used to be the release
+# default with the checked-in portable profile, and it stays off by default
+# because the image it produces is larger (the duplicate .eh_frame costs more
+# than the layout saves) while the speed gain is not measured.  The stale
+# R_AARCH64_RELATIVE addends of the NDK 21.0.0 BOLT (measured: 0 of 324 795
+# rewritten) are repaired afterwards by tools/android/bolt/patch_relocs.c, and
+# the gate below rejects any image the repair could not map.  The profile lives
+# in tools/android/bolt/.
+# A ".pa" file is pre-aggregated and used as-is; every other file is read as
+# the portable "<function name> <samples>" list.
+# Relative profile paths are resolved against the repository root, like --pgo.
+if [ -n "$bolt_profile" ]; then
+    case "$bolt_profile" in
+        /*|[A-Za-z]:[\\/]*) ;;
+        *) bolt_profile=$root/$bolt_profile ;;
+    esac
+fi
 # Probe the configured distcc workers (ideapad and ideacentre) by default.
 # WC3_DIST_AUTO=0 is the documented local-build escape hatch; keep it and
 # discard any transport inherited from a parent build.
@@ -405,6 +465,18 @@ else
     pgo_configure+=(-DWC3_PGO_MODE=off)
 fi
 
+# BOLT rewrites the linked image and needs the relocations that lld keeps only
+# with --emit-relocs.  It is a post-link step, so the flag list above is
+# unchanged; only the linker output grows.
+emit_relocs=OFF
+if [ -n "$bolt_profile" ]; then
+    [ "$variant" = release ] || {
+        echo '[app] --bolt-profile is release-only' >&2; exit 1; }
+    [ -f "$bolt_profile" ] || {
+        echo "[app] BOLT profile not found: $bolt_profile" >&2; exit 1; }
+    emit_relocs=ON
+fi
+
 configure=(
     -S "$root" -B "$cmake_dir" -G Ninja
     "-DCMAKE_MAKE_PROGRAM=$ninja"
@@ -438,7 +510,7 @@ configure=(
     "-DWC3_CALL_GRAPH_SORT=$call_graph_sort" "-DWC3_LTO_OPT_LEVEL=$lto_opt_level"
     "-DWC3_LTO_WHOLE_PROGRAM_VISIBILITY=$lto_whole_program_visibility"
     "-DWC3_THINLTO_CACHE=$thinlto_cache"
-    -DWC3_EMIT_RELOCS=OFF "-DWC3_POLLY=$polly"
+    -DWC3_EMIT_RELOCS=$emit_relocs "-DWC3_POLLY=$polly"
     "-DWC3_CORPUS_MACHINE_OUTLINER=$machine_outliner"
     "-DWC3_HIDDEN_VISIBILITY=$hidden_visibility"
     "-DWC3_NO_SEMANTIC_INTERPOSITION=$no_semantic_interposition"
@@ -469,12 +541,187 @@ echo "[app] patch   registry pipeline (default ON; --cmake-args can override)"
 echo "[app] jobs    $jobs"
 echo "[app] opt     $opt_level corpus $corpus_opt_level lto $lto polly $polly machine_outliner $machine_outliner"
 "$cmake" "${configure[@]}" || { echo '[app] configure failed' >&2; exit 1; }
+# BOLT rewrites the linked .so in place (mv), so a tree left over from an
+# earlier release build holds a BOLT image, not a link product.  Ninja compares
+# timestamps only: the BOLT output is newer than every input, so it would be
+# treated as up to date and the next run would feed an already rewritten,
+# relocation-consumed image back into BOLT.  Drop the recorded BOLT product to
+# force the link; a plain link output never carries the recorded size.  The
+# same rule keeps --no-bolt and debug builds from silently shipping the stale
+# BOLT image.
+bolt_marker=$cmake_dir/.bolt-output
+bolt_linked=$cmake_dir/libwc3gameactivity.so
+if [ -f "$bolt_linked" ]; then
+    bolt_stale=0
+    if [ -f "$bolt_marker" ] &&
+       [ "$(wc3_file_size "$bolt_linked")" = "$(cat "$bolt_marker")" ]; then
+        bolt_stale=1
+    else
+        # A tree written before the marker existed has no recorded size; BOLT
+        # output is still recognisable by its .bolt.* sections.
+        bolt_sections=$("$(wc3_ndk_tool "$ndk" llvm-readelf)" -SW "$bolt_linked" 2>/dev/null || true)
+        case "$bolt_sections" in *".bolt."*) bolt_stale=1 ;; esac
+    fi
+    if [ "$bolt_stale" = 1 ]; then
+        echo '[app] bolt     previous BOLT image in the tree; relinking'
+        rm -f "$bolt_linked"
+    fi
+fi
+rm -f "$bolt_marker"
 "$cmake" --build "$cmake_dir" --parallel "$jobs" || {
     echo '[app] build failed' >&2; exit 1; }
 
 so=$cmake_dir/libwc3gameactivity.so
 [ -f "$so" ] || so=$(find "$cmake_dir" -name libwc3gameactivity.so -print 2>/dev/null | head -n 1 || true)
 [ -f "$so" ] || { echo '[app] build produced no libwc3gameactivity.so' >&2; exit 1; }
+
+if [ -n "$bolt_profile" ]; then
+    bolt=$(wc3_ndk_tool "$ndk" llvm-bolt) || {
+        echo '[app] unavailable: llvm-bolt not found in the NDK' >&2; exit 2; }
+    bolt_readelf=$(wc3_ndk_tool "$ndk" llvm-readelf)
+    bolt_out=$so.bolt
+    rm -f "$bolt_out"
+    # NDK-BOLT 21.0.0 dies with SIGSEGV in BinaryFunction::annotateCFIState()
+    # on one FDE of this image (avpriv_packet_list_get, from the vendored
+    # ffmpeg prebuilt).  The CFI program opens with DW_CFA_remember_state before
+    # the first location advance; BOLT 21.0.0 sends every entry-offset
+    # directive to CIEFrameInstructions and the guard that keeps
+    # remember_state out of that list only exists after 21.0.0, so the replayed
+    # program starts with DW_CFA_restore_state and pops an empty std::stack
+    # (assert compiled out under NDEBUG).  BOLT cannot be rebuilt here and the
+    # FDE comes from a prebuilt archive, so patch_eh_frame.c rewrites that one
+    # program without changing its size.  The profile carries function
+    # execution counts only (pre-aggregated "B" records keyed by entry
+    # address), therefore block reordering and hot/cold splitting have no
+    # data: -split-functions would move every block except the entry one into
+    # .text.cold.  hfsort+ is deprecated in LLVM 21, cdsort replaces it.
+    # Details: docs/research/BOLT_PROFILE_2026-12-13.md.
+    bolt_cfi_src=$root/tools/android/bolt/patch_eh_frame.c
+    bolt_cfi_bin=$out/patch_eh_frame
+    bolt_relocs_src=$root/tools/android/bolt/patch_relocs.c
+    bolt_relocs_bin=$out/patch_relocs
+    bolt_ccache=$(wc3_find_ccache) || {
+        echo '[app] unavailable: ccache for the BOLT patches (BP-12)' >&2; exit 2; }
+    bolt_cc=$(command -v cc || command -v clang || command -v gcc || true)
+    [ -n "$bolt_cc" ] || {
+        echo '[app] unavailable: host C compiler for the BOLT patches' >&2; exit 2; }
+    "$bolt_ccache" "$bolt_cc" -O2 -std=c11 -o "$bolt_cfi_bin" "$bolt_cfi_src" \
+        || { echo '[app] BOLT CFI patch did not compile' >&2; exit 1; }
+    "$bolt_ccache" "$bolt_cc" -O2 -std=c11 -o "$bolt_relocs_bin" "$bolt_relocs_src" \
+        || { echo '[app] BOLT relocation patch did not compile' >&2; exit 1; }
+    "$bolt_cfi_bin" "$so" || { echo '[app] BOLT CFI patch failed' >&2; exit 1; }
+    bolt_args=()
+    bolt_mode_args=()
+    if [ "$bolt_mode" = lite ]; then
+        bolt_mode_args=(--lite --lite-threshold-pct=0)
+    else
+        # full: reuse the original text instead of emitting the rewritten
+        # functions into fresh sections and keeping the old ones as the dead
+        # .bolt.org.text (76.8 MB of the APK).  -use-old-text needs
+        # relocations, which the profile path always requests, and it is
+        # incompatible with --lite.  -no-huge-pages keeps 4 KB page
+        # granularity.  The profile has function counts only, so every
+        # non-entry block looks cold: -split-functions=0 keeps each function
+        # whole instead of emitting cold fragments with branch stubs (+1.8 MB
+        # measured).  Whole functions without profile still go to .text.cold;
+        # that is AssignSections, not splitting.  -align-functions=4 is the
+        # only value that fits: 16-byte alignment needs 77 827 208 bytes and the
+        # old .text offers 76 787 608, and BOLT answers a shortfall by silently
+        # keeping the whole old text as .bolt.org.text (226 824 160 B output).
+        # 4 bytes is the AArch64 instruction size, so it costs no padding; the
+        # check below fails the build if BOLT ever has to fall back again.
+        bolt_mode_args=(-use-old-text -no-huge-pages -split-functions=0
+                        -align-functions=4)
+    fi
+    case "$bolt_profile" in
+        *.pa) bolt_args=(-data="$bolt_profile" -pa) ;;
+        *)
+            # Portable profile: "<function name> <samples>" per line.  The
+            # names are resolved to entry addresses in the binary that is
+            # being rewritten, so a rebuild keeps the profile valid and a
+            # function that disappeared just drops out.  BOLT cannot do this
+            # itself: its YAML reader looks names up with
+            # getBinaryDataByName, which does not resolve local symbols.
+            bolt_nm=$(wc3_ndk_tool "$ndk" llvm-nm)
+            bolt_pa=$so.bolt-profile.pa
+            "$bolt_nm" --numeric-sort --defined-only "$so" |
+                awk '$2 ~ /^[TtWwVv]$/ &&
+                     $3 ~ /^[A-Za-z_][A-Za-z0-9_.$]*$/ { print $3, $1 }' \
+                > "$so.bolt-nm"
+            awk 'NR == FNR { addr[$1] = $2; next }
+                 !/^#/ && $2 ~ /^[0-9]+$/ && ($1 in addr) {
+                     printf "B 7fffffff %s %s 0\n", addr[$1], $2
+                     entries += 1; samples += $2 }
+                 END { printf "[app] bolt     profile %d functions %d samples\n",
+                              entries + 0, samples + 0 > "/dev/stderr" }' \
+                "$so.bolt-nm" "$bolt_profile" > "$bolt_pa"
+            rm -f "$so.bolt-nm"
+            [ -s "$bolt_pa" ] || {
+                echo "[app] BOLT profile matched no function: $bolt_profile" >&2
+                exit 1; }
+            bolt_args=(-data="$bolt_pa" -pa)
+            ;;
+    esac
+    echo "[app] bolt     $bolt mode=$bolt_mode ${bolt_args[*]}"
+    "$bolt" "$so" -o "$bolt_out" "${bolt_args[@]}" \
+        ${bolt_mode_args[@]+"${bolt_mode_args[@]}"} \
+        -reorder-functions=cdsort -reorder-blocks=none \
+        -use-gnu-stack \
+        || { echo '[app] BOLT failed' >&2; exit 1; }
+    [ -s "$bolt_out" ] || { echo '[app] BOLT produced no output' >&2; exit 1; }
+    if [ "$bolt_mode" = full ]; then
+        # -use-old-text is the only way to keep the old text out of the image,
+        # and BOLT falls back to keeping *all* of it ("original .text too small
+        # to fit the new code") with a warning on stdout and exit code 0.  A
+        # small remainder is normal: the reused .text is section-aligned, so the
+        # bytes before the new start cannot be overwritten.  That remainder is
+        # bounded by the .text alignment (64 KiB today: 0x2800, 2 MiB at worst
+        # with huge pages), while the fallback keeps 73 MiB, so 8 MiB separates
+        # the two cases by an order of magnitude either way.
+        bolt_left=$("$bolt_readelf" -SW "$bolt_out" 2>/dev/null |
+            awk '$2 == ".bolt.org.text" { print $6; exit }')
+        if [ -n "$bolt_left" ] && [ $((0x$bolt_left)) -gt 8388608 ]; then
+            echo "[app] BOLT kept $((0x$bolt_left)) bytes of the old .text: the new code" >&2
+            echo '[app] did not fit. Lower -align-functions or use --bolt-mode lite' >&2
+            echo '[app] (see docs/research/BOLT_PROFILE_2026-12-13.md).' >&2
+            exit 1
+        fi
+    fi
+    bolt_hot=$("$bolt_readelf" -SW "$bolt_out" 2>/dev/null |
+        awk '$2 == ".text" { print "0x" $6; exit }')
+    echo "[app] bolt     hot .text ${bolt_hot:-unknown} bytes"
+    # Android 15+ maps the product with 16 KB pages; a post-link rewriter that
+    # resets p_align would produce an APK that fails to install or load.
+    bolt_align=$("$bolt_readelf" -lW "$bolt_out" |
+        awk '/LOAD/{print $NF}' | sort -u | tr '\n' ' ')
+    case " $bolt_align " in
+        *" 0x4000 "*|*" 0x10000 "*) ;;
+        *) echo "[app] BOLT output lost 16 KB page alignment: $bolt_align" >&2
+           exit 1 ;;
+    esac
+    # BOLT 21.0.0 does not rewrite R_AARCH64_RELATIVE addends that point into
+    # the code it moves: measured 0 changed of 324 795 on this image, with
+    # 312 905 targets inside the original .text.  The loader applies
+    # base+addend, so the first static constructor lands in the middle of an
+    # unrelated function (init_have_lse_atomics -> codecvt::do_out+260 ->
+    # SIGSEGV at launch).  patch_relocs maps each addend through the STT_FUNC
+    # ordinal shared by both symbol tables (name lookup is ambiguous: 2 562
+    # names cover 5 642 addresses), rewrites the packed SHT_ANDROID_RELA table
+    # in place and the second run proves that every code addend is a symbol
+    # start.  Details: docs/research/BOLT_PROFILE_2026-12-13.md §13.
+    rm -f "$bolt_out.reloc-patched"
+    "$bolt_relocs_bin" "$so" "$bolt_out" --apply \
+        || { echo '[app] BOLT relocation patch failed' >&2; exit 1; }
+    "$bolt_relocs_bin" "$so" "$bolt_out" \
+        || { echo '[app] BOLT left stale code relocations' >&2; exit 1; }
+    mv "$so" "$so.prebolt"
+    mv "$bolt_out" "$so"
+    rm -f "$bolt_out.reloc-patched"
+    # Remember that this .so is a BOLT image: the next build must not treat it
+    # as an up-to-date link output (see the check before cmake --build).
+    wc3_file_size "$so" > "$cmake_dir/.bolt-output"
+    echo "[app] bolt     $(wc3_file_size "$so") bytes (pre-BOLT copy: libwc3gameactivity.so.prebolt)"
+fi
 
 readelf=$(wc3_ndk_tool "$ndk" llvm-readelf)
 nm=$(wc3_ndk_tool "$ndk" llvm-nm)

@@ -10,6 +10,7 @@
 # Usage:
 #   tools/android/build_apk.sh [--variant release|debug|perf] [--profile perf]
 #                              [--pgo off|generate|use]
+#                              [--bolt-profile <fdata>]
 #                              [--install] [--launch] [--offline] [--skip-native]
 #                              [--aar <file>] [--ndk <dir>]
 #                              [--serial <adb-serial>]
@@ -41,6 +42,7 @@ skip_native=0
 serial=""
 aar_arg=""
 ndk_arg=""
+bolt_profile=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --variant) variant=${2:-}; shift 2 ;;
@@ -55,6 +57,8 @@ while [ $# -gt 0 ]; do
             variant=perf; shift ;;
         --pgo) pgo=${2:-}; shift 2 ;;
         --pgo=*) pgo=${1#*=}; shift ;;
+        --bolt-profile) bolt_profile=${2:-}; shift 2 ;;
+        --bolt-profile=*) bolt_profile=${1#*=}; shift ;;
         --install) install=1; shift ;;
         --launch) launch=1; shift ;;
         --offline) offline=1; shift ;;
@@ -65,7 +69,7 @@ while [ $# -gt 0 ]; do
         --aar=*) aar_arg=${1#*=}; shift ;;
         --ndk) ndk_arg=${2:-}; shift 2 ;;
         --ndk=*) ndk_arg=${1#*=}; shift ;;
-        -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
         *) echo "build_apk.sh: unknown argument: $1" >&2; exit 1 ;;
     esac
 done
@@ -192,6 +196,7 @@ so_src=$out/cmake/libwc3gameactivity.so
 
 if [ "$skip_native" = 0 ]; then
     app_args=(--variant "$variant" --pgo "$pgo")
+    [ -n "$bolt_profile" ] && app_args+=(--bolt-profile "$bolt_profile")
     [ -n "$ndk_arg" ] && app_args+=(--ndk "$ndk_arg")
     [ -n "$aar_arg" ] && app_args+=(--aar "$aar_arg")
     "$root/tools/android/build_app.sh" "${app_args[@]}" || exit 1
