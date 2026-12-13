@@ -397,8 +397,11 @@ done
 # ---- Win32 surface --------------------------------------------------------
 win32_src=$shim/dxvk_win32.cpp
 win32_obj=$out/dxvk_win32.o
+shim_stamp=$out/dxvk_win32.tls-flags.txt
 needs_shim=0
-if [ "$full" = 1 ] || [ ! -f "$win32_obj" ] || [ "$win32_src" -nt "$win32_obj" ] ||
+if [ "$full" = 1 ] || [ ! -f "$win32_obj" ] ||
+   [ ! -f "$shim_stamp" ] || [ "$(cat "$shim_stamp")" != "$tls_stamp" ] ||
+   [ "$win32_src" -nt "$win32_obj" ] ||
    [ "$shim/wc3_lowmem.h" -nt "$win32_obj" ]; then
     needs_shim=1
 fi
@@ -411,6 +414,7 @@ if [ "$needs_shim" = 1 ]; then
         -I "$shim" -I "$directx" ${debug_flags[@]+"${debug_flags[@]}"} \
         -fno-emulated-tls -ftls-model=global-dynamic \
         -c "$win32_src" -o "$win32_obj"
+    printf '%s' "$tls_stamp" > "$shim_stamp"
 fi
 
 # ---- archives and symbol isolation ---------------------------------------
