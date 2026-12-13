@@ -1782,6 +1782,7 @@ TESTS = {
     "msvcr80_secure": test_msvcr80_secure,
     "msvcr80_error": test_msvcr80_error,
     "msvcr80_sort": test_msvcr80_sort,
+    "msvcr80_qsort_oracle": test_msvcr80_qsort_oracle,
     "msvcr80_time": test_msvcr80_time,
     "msvcr80_string": test_msvcr80_string,
     "msvcr80_rand": test_msvcr80_rand,

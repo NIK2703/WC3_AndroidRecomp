@@ -308,6 +308,18 @@ def test_msvcr80_sort() -> int:
     return 0
 
 
+def test_msvcr80_qsort_oracle() -> int:
+    """T0: execute the installed MSVCR80 qsort as a tie-order oracle."""
+    dll = Path(os.environ.get(
+        "WC3_MSVCR80", str(ROOT.parent / "Warcraft III" / "msvcr80.dll")))
+    if not dll.is_file():
+        print("msvcr80 qsort oracle: unavailable (no msvcr80.dll)")
+        return 2
+    return run([sys.executable,
+                str(ROOT / "tools" / "msvcr80_qsort_oracle.py"),
+                "--dll", str(dll), "--self-test"])
+
+
 def test_msvcr80_secure() -> int:
     """T0: MSVCR80 strcpy_s over a fake guest range."""
     cc = gcc()
