@@ -10,7 +10,7 @@
 # Usage:
 #   tools/android/build_apk.sh [--variant release|debug|perf] [--profile perf]
 #                              [--pgo off|generate|use]
-#                              [--bolt-profile <fdata>]
+#                              [--bolt-profile <fdata>] [--no-bolt]
 #                              [--install] [--launch] [--offline] [--skip-native]
 #                              [--aar <file>] [--ndk <dir>]
 #                              [--serial <adb-serial>]
@@ -22,6 +22,10 @@
 # Release defaults to --pgo use.  The internal training pass is
 # --variant release --pgo generate and produces wc3-release-pgo.apk.  Debug
 # rejects any non-off PGO mode.
+#
+# Release always runs BOLT with the checked-in portable profile.  Pass
+# --bolt-profile <fdata> to override it; --no-bolt is the explicit escape
+# hatch for A/B and debugging.  The PGO training pass and perf do not run BOLT.
 #
 # By default the native job count is derived from the reachable distcc
 # workers; WC3_DIST_AUTO=0 forces a local build.  There is no --jobs or
@@ -43,6 +47,7 @@ serial=""
 aar_arg=""
 ndk_arg=""
 bolt_profile=""
+no_bolt=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --variant) variant=${2:-}; shift 2 ;;
@@ -59,6 +64,7 @@ while [ $# -gt 0 ]; do
         --pgo=*) pgo=${1#*=}; shift ;;
         --bolt-profile) bolt_profile=${2:-}; shift 2 ;;
         --bolt-profile=*) bolt_profile=${1#*=}; shift ;;
+        --no-bolt) no_bolt=1; shift ;;
         --install) install=1; shift ;;
         --launch) launch=1; shift ;;
         --offline) offline=1; shift ;;
@@ -93,6 +99,16 @@ if [ "$is_perf" = 1 ] && [ "$pgo" = generate ]; then
 fi
 is_profile=0; [ "$pgo" = generate ] && is_profile=1
 if [ "$is_profile" = 1 ]; then artifact_variant=release-pgo; else artifact_variant=$variant; fi
+# BOLT is part of the standard release pipeline: the checked-in portable
+# profile is applied without a flag.  --bolt-profile overrides the file;
+# --no-bolt is the explicit escape hatch for A/B or debugging.  The training
+# pass (--pgo generate) and perf builds never run BOLT.
+if [ "$no_bolt" = 1 ]; then
+    bolt_profile=""
+elif [ "$variant" = release ] && [ "$pgo" != generate ] &&
+     [ -z "$bolt_profile" ]; then
+    bolt_profile=tools/android/bolt/wc3-1.27b-taskclock.profile
+fi
 # Probe the configured distcc workers (ideapad and ideacentre) by default.
 # WC3_DIST_AUTO=0 is the documented local-build escape hatch; keep it and
 # discard any transport inherited from a parent build.
@@ -197,6 +213,7 @@ so_src=$out/cmake/libwc3gameactivity.so
 if [ "$skip_native" = 0 ]; then
     app_args=(--variant "$variant" --pgo "$pgo")
     [ -n "$bolt_profile" ] && app_args+=(--bolt-profile "$bolt_profile")
+    [ "$no_bolt" = 1 ] && app_args+=(--no-bolt)
     [ -n "$ndk_arg" ] && app_args+=(--ndk "$ndk_arg")
     [ -n "$aar_arg" ] && app_args+=(--aar "$aar_arg")
     "$root/tools/android/build_app.sh" "${app_args[@]}" || exit 1

@@ -20,10 +20,12 @@
 #                              [--ndk <dir>] [--cmake-args "<args>"] [--no-deps]
 #
 # --bolt-profile links with --emit-relocs and runs llvm-bolt on the unstripped
-# product .so (release only).  It is opt-in because BOLT does not make the APK
-# smaller (duplicate .eh_frame costs more than the layout saves) and the speed
-# gain is not measured yet.  The NDK 21.0.0 BOLT does not rewrite the
-# R_AARCH64_RELATIVE addends that target the code it moves, so the step runs
+# product .so (release only).  Release applies the checked-in portable profile
+# by default; the image is larger (duplicate .eh_frame costs more than the
+# layout saves) and the speed gain is not measured yet, but the profile remains
+# part of the standard release pipeline.  The NDK 21.0.0 BOLT does not
+# rewrite the R_AARCH64_RELATIVE addends that target the code it moves, so
+# the step runs
 # tools/android/bolt/patch_relocs.c afterwards: it maps every addend through the
 # function ordinal of the two symbol tables, rewrites the packed
 # SHT_ANDROID_RELA table in place and fails the build if any stale addend is
@@ -32,7 +34,8 @@
 # resolved to entry addresses in the binary being rewritten, or a
 # pre-aggregated ".pa" of "B <outside> <entry> <count> 0" records.
 # tools/android/bolt/ holds the portable profile from the 2026-12-13 capture;
-# --no-bolt stays accepted for callers that still pass it.  The .so in the
+# release applies it by default.  Pass --bolt-profile <file> to override it or
+# --no-bolt for an explicit A/B/debug build without BOLT.  The .so in the
 # build tree is replaced by the BOLT copy, the original stays as
 # libwc3gameactivity.so.prebolt.  perf2bolt is not used: it needs an external
 # perf that Termux, the NDK and the device do not provide.  Why the pipeline
@@ -155,17 +158,24 @@ is_profile=0; [ "$pgo" = generate ] && is_profile=1
 # The training pass keeps WC3_VARIANT=release but gets its own directory so it
 # can never overwrite the final release product.
 if [ "$is_profile" = 1 ]; then artifact_variant=release-pgo; else artifact_variant=$variant; fi
-# BOLT is opt-in: pass --bolt-profile <file>.  It used to be the release
-# default with the checked-in portable profile, and it stays off by default
-# because the image it produces is larger (the duplicate .eh_frame costs more
-# than the layout saves) while the speed gain is not measured.  The stale
-# R_AARCH64_RELATIVE addends of the NDK 21.0.0 BOLT (measured: 0 of 324 795
-# rewritten) are repaired afterwards by tools/android/bolt/patch_relocs.c, and
-# the gate below rejects any image the repair could not map.  The profile lives
-# in tools/android/bolt/.
+# BOLT is part of the standard release pipeline: release applies the
+# checked-in portable profile without a flag.  --bolt-profile <file> overrides
+# it; --no-bolt is the explicit escape hatch for A/B or debugging.  The
+# training pass (--pgo generate) never runs BOLT.  The image is larger (the
+# duplicate .eh_frame costs more than the layout saves) and the speed gain is
+# not measured yet; the stale R_AARCH64_RELATIVE addends of the NDK 21.0.0
+# BOLT (measured: 0 of 324 795 rewritten) are repaired afterwards by
+# tools/android/bolt/patch_relocs.c, and the gate below rejects any image the
+# repair could not map.  The profile lives in tools/android/bolt/.
 # A ".pa" file is pre-aggregated and used as-is; every other file is read as
 # the portable "<function name> <samples>" list.
 # Relative profile paths are resolved against the repository root, like --pgo.
+if [ "$no_bolt" = 1 ]; then
+    bolt_profile=""
+elif [ "$variant" = release ] && [ "$is_profile" = 0 ] &&
+     [ -z "$bolt_profile" ]; then
+    bolt_profile=tools/android/bolt/wc3-1.27b-taskclock.profile
+fi
 if [ -n "$bolt_profile" ]; then
     case "$bolt_profile" in
         /*|[A-Za-z]:[\\/]*) ;;
