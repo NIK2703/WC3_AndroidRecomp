@@ -274,6 +274,89 @@ static void test_camera_scroll_zoom_ladder(void)
     assert(!wc3_dt_camera_scroll_ladder_valid(&zero_distance));
 }
 
+/* Pinch-to-zoom: the pinch sets the far end of the same distance curve the
+ * tilt walks, so the two gestures compose instead of fighting. */
+static void test_camera_pinch_math(void)
+{
+    Wc3CameraScrollLadder ladder = stock_zoom_ladder();
+
+    /* The stock height is a no-op: every sample matches the wheel curve. */
+    for (int tenth = 3000; tenth <= 3400; tenth += 25) {
+        const float aoa = (float)tenth / 10.0f;
+        expect_near_float("pinch stock curve",
+                          wc3_dt_camera_scroll_distance_for_aoa_height(
+                              &ladder, aoa, 1650.0f),
+                          wc3_dt_camera_scroll_distance_for_aoa(&ladder, aoa),
+                          1e-3f);
+    }
+
+    /* The pinch height is the distance at the standard (farthest) angle.  The
+     * near end keeps the stock 1200, so a tilt that starts at the minimum eye
+     * height stays there and rises to the pinch height at the far angle. */
+    expect_near_float("pinch high far",
+                      wc3_dt_camera_scroll_distance_for_aoa_height(
+                          &ladder, 304.0f, 2000.0f),
+                      2000.0f, 1e-3f);
+    expect_near_float("pinch high near",
+                      wc3_dt_camera_scroll_distance_for_aoa_height(
+                          &ladder, 335.0f, 2000.0f),
+                      1200.0f, 1e-3f);
+    /* Stock 1400 at 320 is 200 above the near end of a 450-unit span; with an
+     * 800-unit pinch span the same point is 200 * 800/450 above 1200. */
+    expect_near_float("pinch high mid",
+                      wc3_dt_camera_scroll_distance_for_aoa_height(
+                          &ladder, 320.0f, 2000.0f),
+                      1200.0f + 200.0f * (800.0f / 450.0f), 1e-3f);
+
+    /* A pinch below the stock near end flattens the curve instead of
+     * inverting it: the tilt keeps the chosen height as its floor. */
+    expect_near_float("pinch low far",
+                      wc3_dt_camera_scroll_distance_for_aoa_height(
+                          &ladder, 304.0f, 1000.0f), 1000.0f, 1e-3f);
+    expect_near_float("pinch low near",
+                      wc3_dt_camera_scroll_distance_for_aoa_height(
+                          &ladder, 335.0f, 1000.0f), 1000.0f, 1e-3f);
+    expect_near_float("pinch low mid",
+                      wc3_dt_camera_scroll_distance_for_aoa_height(
+                          &ladder, 320.0f, 1000.0f), 1000.0f, 1e-3f);
+
+    /* Heights are clamped to the product range. */
+    expect_near_float("pinch clamp high",
+                      wc3_dt_camera_pinch_height(1650.0f, 2.0f), 3000.0f,
+                      1e-3f);
+    expect_near_float("pinch clamp low",
+                      wc3_dt_camera_pinch_height(1650.0f, 0.5f), 1000.0f,
+                      1e-3f);
+
+    /* A pinch that stops near the stock height sticks to it, so the eye lands
+     * on the preset and the wheel keeps stepping from the right level. */
+    expect_near_float("pinch snap inside",
+                      wc3_dt_camera_pinch_height(1650.0f, 1.03f), 1650.0f,
+                      1e-3f);
+    expect_near_float("pinch snap edge",
+                      wc3_dt_camera_pinch_height(1650.0f, 1.05f), 1650.0f,
+                      1e-3f);
+    expect_near_float("pinch beyond snap",
+                      wc3_dt_camera_pinch_height(1650.0f, 1.10f), 1815.0f,
+                      1e-3f);
+    expect_near_float("pinch unchanged",
+                      wc3_dt_camera_pinch_height(1650.0f, 1.0f), 1650.0f,
+                      1e-3f);
+    /* Outside the band the ratio is applied directly, so a spread grip
+     * lowers the eye continuously instead of stepping. */
+    expect_near_float("pinch spread",
+                      wc3_dt_camera_pinch_height(1650.0f, 0.8f), 1320.0f,
+                      1e-3f);
+    /* A dropped span sample leaves the chosen height alone. */
+    expect_near_float("pinch no sample",
+                      wc3_dt_camera_pinch_height(1800.0f, 0.0f), 1800.0f,
+                      1e-3f);
+
+    assert(wc3_dt_camera_pinch_is_stock(1650.0f));
+    assert(!wc3_dt_camera_pinch_is_stock(1815.0f));
+    assert(!wc3_dt_camera_pinch_is_stock(1500.0f));
+}
+
 static void test_camera_pan_amplified_anchor(void)
 {
     /* 1.0 is the native anchor: 0x6F399CB0 gets the previous ground point
@@ -3245,6 +3328,7 @@ int main(void)
 {
     test_camera_scroll_math();
     test_camera_scroll_zoom_ladder();
+    test_camera_pinch_math();
     test_camera_pan_amplified_anchor();
 
     const int init = dt_lifted_guest_init();

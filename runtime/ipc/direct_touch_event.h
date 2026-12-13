@@ -187,9 +187,11 @@ typedef enum {
 typedef enum {
     WC3_DT_OWNER_ACTION = 1u,
     WC3_DT_OWNER_CAMERA = 2u,
-    /* Two-finger tilt/rotate camera.  It reuses the FIELD_CAMERA
+    /* Two-finger tilt/rotate/pinch camera.  It reuses the FIELD_CAMERA
      * BEGIN/MOVE/END kinds, but x/y carry the pair centroid and the guest
      * adjusts camera fields directly instead of panning the ground target.
+     * `pinch` carries the pair span ratio; a pair recognized beyond the
+     * tilt radius freezes the centroid and carries only the ratio.
      * It never posts mouse messages or moves the shared cursor. */
     WC3_DT_OWNER_CAMERA_SCROLL = 3u
 } Wc3DirectTouchOwnerRole;
@@ -216,6 +218,11 @@ typedef struct {
     uint32_t route;      /* Wc3DirectTouchRoute that produced the gesture */
     uint32_t gesture_id; /* monotonic camera gesture id, 0 for action events */
     uint32_t owner_role; /* Wc3DirectTouchOwnerRole, 0 means ACTION */
+    /* Pinch span ratio for WC3_DT_OWNER_CAMERA_SCROLL: the span the pair had
+     * at BEGIN divided by the current span.  1.0 leaves the eye height where
+     * it is, > 1 is a closing grip (zoom out) and < 1 is a spreading grip
+     * (zoom in).  Zero on every other event and when the span is unusable. */
+    float pinch;
 } Wc3DirectTouchEvent;
 
 /* The recognizer publishes through this sink.  It runs on the Android input

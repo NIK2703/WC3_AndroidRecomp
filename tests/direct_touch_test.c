@@ -99,6 +99,18 @@ static void expect_camera_scroll_event(int index, Wc3DirectTouchKind kind)
     assert(g_events[index].gesture_id != 0);
 }
 
+/* Pinch ratio carried by a camera-scroll event, measured against the span the
+ * pair had at BEGIN. */
+static void expect_camera_scroll_pinch(int index, float want)
+{
+    assert(index >= 0 && index < g_event_count);
+    if (fabsf(g_events[index].pinch - want) > 1e-4f) {
+        fprintf(stderr, "FAIL: pinch[%d]: got %.6f want %.6f\n", index,
+                g_events[index].pinch, want);
+        assert(0);
+    }
+}
+
 static void test_queue(void)
 {
     Wc3DirectTouchEvent input;
@@ -603,6 +615,96 @@ static void test_camera_scroll_pair_gate_close_and_fast(void)
     assert(g_camera_key_count == 0);
 }
 
+static void test_camera_scroll_pinch_ratio_on_close_pair(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(120);
+    events_clear();
+
+    /* A normal tilt grip: 40 px apart. */
+    wc3_direct_touch_down(&dt, 100, 500.0f, 600.0f, 1000);
+    wc3_direct_touch_down(&dt, 101, 540.0f, 600.0f, 1010);
+    assert(g_event_count == 1);
+    expect_camera_scroll_event(0, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    /* The pair's own span is the reference, so nothing zooms on contact. */
+    expect_camera_scroll_pinch(0, 1.0f);
+
+    /* Spreading the grip about the same centroid keeps the tilt still and
+     * reports the span change: 40 -> 60 -> 80 px. */
+    wc3_direct_touch_move(&dt, 100, 480.0f, 600.0f, 1020);
+    wc3_direct_touch_move(&dt, 101, 560.0f, 600.0f, 1030);
+    assert(g_event_count == 3);
+    expect_camera_scroll_event(1, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_camera_scroll_event(2, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_near("pinch tilt x", g_events[2].x, 0.52f);
+    expect_near("pinch tilt y", g_events[2].y, 0.6f);
+    /* Half the starting span: the guest doubles the distance. */
+    expect_camera_scroll_pinch(2, 0.5f);
+
+    /* The release carries the last ratio so the final sample is not lost. */
+    wc3_direct_touch_up(&dt, 100, 480.0f, 600.0f, 1040);
+    assert(g_event_count == 4);
+    expect_camera_scroll_event(3, WC3_DIRECT_TOUCH_FIELD_CAMERA_END);
+    expect_camera_scroll_pinch(3, 0.5f);
+    wc3_direct_touch_reset(&dt);
+}
+
+static void test_camera_scroll_pinch_only_between_radii(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(120);
+    events_clear();
+
+    /* 120 px apart: outside the 100 px tilt grip, inside the 130 px pinch
+     * grip.  The pair still forms, but it cannot tilt. */
+    wc3_direct_touch_down(&dt, 102, 500.0f, 600.0f, 1000);
+    wc3_direct_touch_down(&dt, 103, 620.0f, 600.0f, 1010);
+    assert(wc3_direct_touch_contact_role(&dt, 102) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(wc3_direct_touch_contact_role(&dt, 103) ==
+           WC3_DT_CONTACT_CAMERA_SCROLL);
+    assert(g_hover_count == 1);
+    assert(g_event_count == 1);
+    expect_camera_scroll_event(0, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    expect_near("pinch-only begin x", g_events[0].x, 0.56f);
+
+    /* Closing the grip moves the live centroid to 570 px, but a pinch-only
+     * pair publishes its frozen origin, so only the height changes. */
+    wc3_direct_touch_move(&dt, 102, 520.0f, 600.0f, 1020);
+    wc3_direct_touch_move(&dt, 103, 580.0f, 600.0f, 1030);
+    assert(g_event_count == 3);
+    expect_camera_scroll_event(2, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    expect_near("pinch-only frozen x", g_events[2].x, 0.56f);
+    expect_near("pinch-only frozen y", g_events[2].y, 0.6f);
+    /* 120 -> 60 px: the grip halved, which doubles the distance. */
+    expect_camera_scroll_pinch(2, 2.0f);
+
+    wc3_direct_touch_up(&dt, 102, 520.0f, 600.0f, 1050);
+    assert(g_event_count == 4);
+    expect_camera_scroll_event(3, WC3_DIRECT_TOUCH_FIELD_CAMERA_END);
+    expect_camera_scroll_pinch(3, 2.0f);
+    assert(wc3_direct_touch_active_count(&dt) == 1);
+    wc3_direct_touch_up(&dt, 103, 580.0f, 600.0f, 1060);
+    assert(wc3_direct_touch_active_count(&dt) == 0);
+    assert(g_event_count == 4);
+}
+
+static void test_camera_scroll_beyond_pinch_radius_keeps_two_finger_pan(void)
+{
+    Wc3DirectTouch dt = make_camera_recognizer(120);
+    events_clear();
+
+    /* 160 px apart: past even the pinch grip, so the pair stays a widespread
+     * two-finger contact and the legacy pan/selection path keeps it. */
+    wc3_direct_touch_down(&dt, 104, 500.0f, 600.0f, 1000);
+    wc3_direct_touch_down(&dt, 105, 660.0f, 600.0f, 1010);
+    assert(wc3_direct_touch_contact_role(&dt, 104) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(wc3_direct_touch_contact_role(&dt, 105) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(g_hover_count == 2);
+    assert(g_event_count == 0);
+    wc3_direct_touch_reset(&dt);
+}
+
 static void test_camera_scroll_pair_ignores_nonfield_contacts(void)
 {
     Wc3DirectTouch dt = make_camera_recognizer(120);
@@ -675,10 +777,11 @@ static void test_camera_scroll_three_eligible_is_ambiguous(void)
     Wc3DirectTouch dt = make_camera_recognizer(500);
     events_clear();
 
-    /* The first two are too far apart to pair, so both stay eligible.  A
-     * third finger close to one of them must not guess a partner. */
+    /* The first two are too far apart to pair even through the wider pinch
+     * grip (700 px vs. a 650 px limit), so both stay eligible.  A third
+     * finger close to one of them must not guess a partner. */
     wc3_direct_touch_down(&dt, 79, 100.0f, 100.0f, 0);
-    wc3_direct_touch_down(&dt, 80, 500.0f, 500.0f, 10);
+    wc3_direct_touch_down(&dt, 80, 800.0f, 100.0f, 10);
     wc3_direct_touch_down(&dt, 81, 140.0f, 100.0f, 20);
 
     assert(wc3_direct_touch_contact_role(&dt, 79) ==
@@ -3223,6 +3326,9 @@ int main(void)
     test_reset_releases_field_drag();
     test_two_finger_camera_and_action();
     test_camera_scroll_pair_gate_close_and_fast();
+    test_camera_scroll_pinch_ratio_on_close_pair();
+    test_camera_scroll_pinch_only_between_radii();
+    test_camera_scroll_beyond_pinch_radius_keeps_two_finger_pan();
     test_camera_scroll_pair_ignores_nonfield_contacts();
     test_camera_scroll_pair_ignores_action_contact();
     test_camera_scroll_three_eligible_is_ambiguous();

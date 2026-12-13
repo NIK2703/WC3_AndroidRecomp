@@ -112,8 +112,10 @@ typedef void (*Wc3DirectTouchKey)(int keycode, int down, void *user);
  * The direct-camera path uses the bindings only as the enable gate; step_px,
  * hold_step_px and the hold flags stay in the profile for compatibility with
  * the legacy key route.  A pair_max_px <= 0 selects 35% of the short surface
- * side (minimum 64 px).  A pair_window_ms of 0 selects the 300 ms product
- * default. */
+ * side (minimum 64 px).  That radius is the tilt/rotate grip.  A pinch pair is
+ * recognized a little farther out, up to 1.3x the same radius: such contacts
+ * cannot tilt (they are outside the tilt grip) but can still zoom by changing
+ * their span.  A pair_window_ms of 0 selects the 300 ms product default. */
 typedef struct {
     int up_keycode;
     int down_keycode;
@@ -157,6 +159,15 @@ typedef struct {
      * points and applies one field delta per pump. */
     float camera_scroll_last_x;
     float camera_scroll_last_y;
+    /* Pinch state.  The span at BEGIN is the reference: every MOVE publishes
+     * `start_span / current_span` in the event's pinch field, so the guest
+     * can derive an absolute height for the gesture.  A pair formed beyond
+     * the tilt radius sets pinch_only: its centroid stays frozen at the
+     * origin, so only the span drives the camera. */
+    float camera_scroll_start_span;
+    float camera_scroll_last_span;
+    float camera_scroll_last_pinch;
+    uint8_t camera_scroll_pinch_only;
     /* Legacy key-pulse origin and latched direction.  Used only when
      * camera_scroll_direct is 0. */
     float camera_scroll_step_x;
@@ -237,11 +248,16 @@ void wc3_direct_touch_set_camera_scroll_direct(Wc3DirectTouch *dt, int direct);
  *
  * Two close FIELD contacts form the camera-scroll pair instead when the
  * second arrives within the pair window and before either long-press
- * deadline, and both contacts are still unassigned.  ANOTHER active contact
+ * deadline, and both contacts are still unassigned.  The pair's centroid
+ * drives the camera fields directly and owns no mouse button.  Its span also
+ * drives the eye height: every event carries `pinch = start_span /
+ * current_span`, so spreading the grip zooms in and closing it zooms out.  A
+ * pair recognized between the tilt radius and 1.3x that radius is pinch-only:
+ * those fingers are too far apart for tilt/rotate, so the centroid is frozen
+ * and only the span moves the camera.  ANOTHER active contact
  * only blocks the pair when it is itself an eligible unassigned FIELD
  * contact; an ACTION cursor, portrait follow or raw NATIVE/MINIMAP contact is
- * ignored.  The pair's centroid drives the camera fields directly and owns no
- * mouse button.  The second DOWN suppresses its hover.  Lifting either
+ * ignored.  The second DOWN suppresses its hover.  Lifting either
  * contact ends the pair; the remaining contact stays inert until its own UP
  * so it cannot become a tap, pan, or selection. */
 void wc3_direct_touch_down_route(Wc3DirectTouch *dt, int pointer_id,

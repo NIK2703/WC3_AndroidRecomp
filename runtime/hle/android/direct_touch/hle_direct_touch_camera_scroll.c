@@ -83,10 +83,22 @@ typedef struct {
     float    applied_rotate_raw;
     float    applied_distance; /* last distance value written */
     float    distance_offset;  /* live distance minus the curve at BEGIN */
+    float    pending_pinch;    /* latest pinch span ratio, 0 = no sample */
+    float    pinch_base_height;/* eye height captured at BEGIN */
+    uint8_t  pinch_pending;    /* pending_pinch holds a usable sample */
     Wc3CameraScrollLadder ladder; /* stock zoom curve read at BEGIN */
 } Wc3CameraScroll;
 
 static Wc3CameraScroll g_camera_scroll;
+
+/* Eye height chosen by the pinch gesture.  It is the far end of the distance
+ * curve, so it also caps how far the two-finger tilt can raise the eye:
+ * 1650 is the stock far preset (AoA 304) and the value the tilt reproduces
+ * without a pinch.  A pinch rescales the curve's far end while the near end
+ * stays at the stock 1200, which is why this lives outside the gesture state:
+ * the player's zoom is a camera preference that must survive releases, new
+ * gestures and map changes, not a per-gesture sample. */
+static float g_camera_pinch_height = WC3_DT_CAMERA_PINCH_HEIGHT_DEFAULT;
 
 /* A release glide outlives the gesture state: dt_camera_scroll_reset() clears
  * the fingers, but the native rotation transition keeps running.  Keep its
@@ -331,9 +343,13 @@ static int dt_camera_scroll_capture(CPU *c, uint32_t camera, uint32_t ui)
                 c, camera + DT_CAMERA_DISTANCE_OFFSET, &distance) &&
             isfinite(distance) && distance > 0.0f) {
             const float baseline_deg = aoa * g_camera_scroll.deg_per_raw;
+            /* Offset against the curve the gesture will actually write, i.e.
+             * the pinch-scaled one.  For the stock height this is the stock
+             * ladder, so a stock camera still gets a zero offset. */
             g_camera_scroll.distance_offset = distance -
-                wc3_dt_camera_scroll_distance_for_aoa(
-                    &g_camera_scroll.ladder, baseline_deg);
+                wc3_dt_camera_scroll_distance_for_aoa_height(
+                    &g_camera_scroll.ladder, baseline_deg,
+                    g_camera_pinch_height);
         } else {
             /* No distance baseline: leave the field alone rather than
              * snapping the eye to a stock endpoint. */
@@ -473,6 +489,15 @@ int dt_camera_scroll_begin(CPU *c, const DtContext *ctx,
     g_camera_scroll.last_x = ev->x;
     g_camera_scroll.last_y = ev->y;
     g_camera_scroll.last_event_ms = ev->time_ms ? ev->time_ms : dt_now_ms();
+    /* The pinch is measured from the height and the span the pair had when it
+     * formed, so each move evaluates an absolute target instead of
+     * accumulating ratios.  A pair without a pinch sample keeps the current
+     * height untouched. */
+    g_camera_scroll.pinch_base_height = g_camera_pinch_height;
+    if (ev->pinch > 0.0f) {
+        g_camera_scroll.pending_pinch = ev->pinch;
+        g_camera_scroll.pinch_pending = 1;
+    }
     (void)dt_camera_scroll_capture(c, camera, ctx->ui);
     return 1;
 }
@@ -489,6 +514,10 @@ void dt_camera_scroll_move(CPU *c, const DtContext *ctx,
     g_camera_scroll.pending = 1;
     g_camera_scroll.pending_x = ev->x;
     g_camera_scroll.pending_y = ev->y;
+    if (ev->pinch > 0.0f) {
+        g_camera_scroll.pending_pinch = ev->pinch;
+        g_camera_scroll.pinch_pending = 1;
+    }
     g_camera_scroll.last_event_ms = ev->time_ms ? ev->time_ms : dt_now_ms();
 }
 
@@ -498,11 +527,15 @@ void dt_camera_scroll_end(const Wc3DirectTouchEvent *ev)
         g_camera_scroll.gesture_id != ev->gesture_id) {
         return;
     }
-    /* Keep the final centroid pending so the last travel is not lost.  The
-     * apply pass runs after this batch and then clears the gesture. */
+    /* Keep the final centroid so the last travel is not lost.  The apply pass
+     * runs after this batch and then clears the gesture. */
     g_camera_scroll.pending = 1;
     g_camera_scroll.pending_x = ev->x;
     g_camera_scroll.pending_y = ev->y;
+    if (ev->pinch > 0.0f) {
+        g_camera_scroll.pending_pinch = ev->pinch;
+        g_camera_scroll.pinch_pending = 1;
+    }
     g_camera_scroll.closing = 1;
     g_camera_scroll.last_event_ms = ev->time_ms ? ev->time_ms : dt_now_ms();
 }
@@ -581,7 +614,30 @@ void dt_camera_scroll_apply(CPU *c, const DtContext *ctx,
     g_camera_scroll.pending = 0;
     g_camera_scroll.last_x = pending_x;
     g_camera_scroll.last_y = pending_y;
-    if (fabsf(dx) < 0.001f && fabsf(dy) < 0.001f && !closing) return;
+
+    /* Pinch height.  The ratio is measured from the span and height the pair
+     * had at BEGIN, so this is an absolute target for the gesture and does
+     * not compound.  A pinch-only pair (fingers too far apart for tilt) still
+     * reaches this branch with dx/dy == 0, which is why the pinch counts as
+     * work of its own below. */
+    int pinch_changed = 0;
+    if (g_camera_scroll.pinch_pending &&
+        g_camera_scroll.pinch_base_height > 0.0f) {
+        const float height = wc3_dt_camera_pinch_height(
+            g_camera_scroll.pinch_base_height,
+            g_camera_scroll.pending_pinch);
+        if (fabsf(height - g_camera_pinch_height) > 0.01f) {
+            g_camera_pinch_height = height;
+            pinch_changed = 1;
+            dt_trace("camera-scroll-pinch", dt_bits(height),
+                     dt_bits(g_camera_scroll.pending_pinch));
+        }
+    }
+
+    if (fabsf(dx) < 0.001f && fabsf(dy) < 0.001f && !closing &&
+        !pinch_changed) {
+        return;
+    }
     g_camera_scroll.total_dx_px += dx;
     g_camera_scroll.total_dy_px += dy;
 
@@ -628,8 +684,10 @@ void dt_camera_scroll_apply(CPU *c, const DtContext *ctx,
      * write granularity matches the tilt instead of stepping between presets. */
     if (wc3_dt_camera_scroll_ladder_valid(&g_camera_scroll.ladder)) {
         const float aoa_deg = target.aoa_raw * deg_per_raw;
-        const float distance = wc3_dt_camera_scroll_distance_for_aoa(
-            &g_camera_scroll.ladder, aoa_deg) + g_camera_scroll.distance_offset;
+        const float distance =
+            wc3_dt_camera_scroll_distance_for_aoa_height(
+                &g_camera_scroll.ladder, aoa_deg, g_camera_pinch_height) +
+            g_camera_scroll.distance_offset;
         if (distance > 0.0f &&
             (!g_camera_scroll.distance_applied ||
              fabsf(distance - g_camera_scroll.applied_distance) > 1e-4f)) {
@@ -643,9 +701,12 @@ void dt_camera_scroll_apply(CPU *c, const DtContext *ctx,
         }
         /* Keep the native zoom index on the nearest stock preset so the next
          * wheel notch continues in the direction the player is looking
-         * instead of applying a stale level.  A shifted (custom) curve does
-         * not line up with the presets, so the index is left alone then. */
-        const int level = fabsf(g_camera_scroll.distance_offset) <= 0.5f
+         * instead of applying a stale level.  A shifted (custom) curve or a
+         * pinch-chosen height does not line up with the presets, so the index
+         * is left alone then. */
+        const int level =
+            fabsf(g_camera_scroll.distance_offset) <= 0.5f &&
+            wc3_dt_camera_pinch_is_stock(g_camera_pinch_height)
             ? wc3_dt_camera_scroll_nearest_level(
                   &g_camera_scroll.ladder, aoa_deg)
             : -1;

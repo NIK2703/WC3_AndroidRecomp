@@ -134,7 +134,7 @@ static float normalized_y(const Wc3DirectTouch *dt, float y)
 static void emit_event(Wc3DirectTouch *dt, Wc3DirectTouchKind kind,
                        int pointer_id, float x, float y, uint64_t now_ms,
                        uint32_t route, uint32_t owner_role,
-                       uint32_t gesture_id)
+                       uint32_t gesture_id, float pinch)
 {
     if (!dt->sink) return;
     Wc3DirectTouchEvent event;
@@ -147,20 +147,21 @@ static void emit_event(Wc3DirectTouch *dt, Wc3DirectTouchKind kind,
     event.route = route;
     event.gesture_id = gesture_id;
     event.owner_role = owner_role;
+    event.pinch = pinch;
     DT_LOG("emit kind=%s(%u) ptr=%d px=%.1f,%.1f n=%.4f,%.4f "
-           "route=%s role=%u gid=%u t=%llu",
+           "route=%s role=%u gid=%u pinch=%.4f t=%llu",
            dt_kind_name((uint32_t)kind), (unsigned)kind, pointer_id, x, y,
            event.x, event.y, dt_route_name(route), owner_role, gesture_id,
-           (unsigned long long)now_ms);
+           pinch, (unsigned long long)now_ms);
     /* Keep the file focused on contacts; the HLE trace already records the
      * move stream, and a camera drag can otherwise produce thousands of
      * lines. */
     if (kind != WC3_DIRECT_TOUCH_POINTER_MOVE) {
         TOUCH_LOG("emit kind=%s(%u) ptr=%d px=%.1f,%.1f n=%.4f,%.4f "
-                  "route=%s role=%u gid=%u event_t=%llu",
+                  "route=%s role=%u gid=%u pinch=%.4f event_t=%llu",
                   dt_kind_name((uint32_t)kind), (unsigned)kind, pointer_id,
                   x, y, event.x, event.y, dt_route_name(route), owner_role,
-                  gesture_id, (unsigned long long)now_ms);
+                  gesture_id, pinch, (unsigned long long)now_ms);
     }
     dt->sink(&event, dt->user);
 }
@@ -174,7 +175,7 @@ static void emit_pointer_event(Wc3DirectTouch *dt, Wc3DirectTouchKind kind,
     const int is_camera = p->role == WC3_DT_CONTACT_CAMERA;
     emit_event(dt, kind, p->pointer_id, x, y, now_ms, p->route,
                is_camera ? WC3_DT_OWNER_CAMERA : WC3_DT_OWNER_ACTION,
-               is_camera ? p->gesture_id : 0u);
+               is_camera ? p->gesture_id : 0u, 0.0f);
 }
 
 static void emit_action_hover(Wc3DirectTouch *dt,
@@ -182,7 +183,7 @@ static void emit_action_hover(Wc3DirectTouch *dt,
                               float x, float y, uint64_t now_ms)
 {
     emit_event(dt, WC3_DIRECT_TOUCH_FIELD_HOVER, p->pointer_id, x, y, now_ms,
-               p->route, WC3_DT_OWNER_ACTION, 0u);
+               p->route, WC3_DT_OWNER_ACTION, 0u, 0.0f);
 }
 
 static float distance_sq(float ax, float ay, float bx, float by)
@@ -356,6 +357,17 @@ static float camera_scroll_pair_max_px(const Wc3DirectTouch *dt)
     return max_px;
 }
 
+/* Pinch pairs are recognized a little farther apart than the tilt grip.
+ * Contacts inside this radius but outside the tilt radius cannot tilt: they
+ * are too far apart for the Sd2-style pair, yet close enough that the player
+ * clearly means a two-finger camera control rather than a widespread pan.
+ * Freezing their centroid and taking only the span keeps the extra zone from
+ * turning into an accidental tilt. */
+static float camera_scroll_pair_pinch_max_px(const Wc3DirectTouch *dt)
+{
+    return camera_scroll_pair_max_px(dt) * 1.3f;
+}
+
 static uint32_t camera_scroll_pair_window_ms(const Wc3DirectTouch *dt)
 {
     return dt->camera_scroll.pair_window_ms != 0
@@ -429,13 +441,27 @@ static void camera_scroll_pulse(Wc3DirectTouch *dt, int axis, int dir)
 }
 
 static void camera_scroll_emit(Wc3DirectTouch *dt, Wc3DirectTouchKind kind,
-                               float x, float y, uint64_t now_ms)
+                               float x, float y, float pinch,
+                               uint64_t now_ms)
 {
     if (!dt->sink || !dt->camera_scroll_gesture_id) return;
     emit_event(dt, kind, dt->camera_scroll_a, x, y, now_ms,
                WC3_DIRECT_TOUCH_ROUTE_FIELD,
                WC3_DT_OWNER_CAMERA_SCROLL,
-               dt->camera_scroll_gesture_id);
+               dt->camera_scroll_gesture_id, pinch);
+    dt->camera_scroll_last_x = x;
+    dt->camera_scroll_last_y = y;
+    if (pinch > 0.0f) dt->camera_scroll_last_pinch = pinch;
+}
+
+/* Span the pair had at BEGIN over the current span.  A spread grip returns
+ * < 1, a closing grip > 1.  An unusable span yields 0, which the guest reads
+ * as "no pinch sample". */
+static float camera_scroll_pinch_ratio(const Wc3DirectTouch *dt, float span)
+{
+    const float start = dt->camera_scroll_start_span;
+    if (!(start > 0.5f) || !(span > 0.5f)) return 0.0f;
+    return start / span;
 }
 
 static int camera_scroll_pointer_eligible(const Wc3DirectTouch *dt,
@@ -464,7 +490,8 @@ static void camera_scroll_end(Wc3DirectTouch *dt, uint64_t now_ms)
     if (dt->camera_scroll_direct) {
         camera_scroll_emit(dt, WC3_DIRECT_TOUCH_FIELD_CAMERA_END,
                            dt->camera_scroll_last_x,
-                           dt->camera_scroll_last_y, now_ms);
+                           dt->camera_scroll_last_y,
+                           dt->camera_scroll_last_pinch, now_ms);
     } else {
         camera_scroll_change_dir(dt, DT_CAMERA_AXIS_VERTICAL, -1);
         camera_scroll_change_dir(dt, DT_CAMERA_AXIS_HORIZONTAL, -1);
@@ -475,6 +502,10 @@ static void camera_scroll_end(Wc3DirectTouch *dt, uint64_t now_ms)
     dt->camera_scroll_gesture_id = 0;
     dt->camera_scroll_step_x = 0.0f;
     dt->camera_scroll_step_y = 0.0f;
+    dt->camera_scroll_start_span = 0.0f;
+    dt->camera_scroll_last_span = 0.0f;
+    dt->camera_scroll_last_pinch = 0.0f;
+    dt->camera_scroll_pinch_only = 0;
     dt->camera_scroll_held_dir[DT_CAMERA_AXIS_VERTICAL] = -1;
     dt->camera_scroll_held_dir[DT_CAMERA_AXIS_HORIZONTAL] = -1;
     DT_LOG("camera-scroll-end ptr=%d,%d t=%llu direct=%d", a, b,
@@ -485,9 +516,11 @@ static void camera_scroll_end(Wc3DirectTouch *dt, uint64_t now_ms)
 
 /* Both camera paths need the same two-finger centroid.  A lost half ends the
  * pair through the one release path, so neither path can leave the other
- * pointer inert in a different way. */
+ * pointer inert in a different way.  The span feeds the pinch ratio: it is
+ * the distance between the two live contacts, not their travel. */
 static int camera_scroll_centroid(Wc3DirectTouch *dt, uint64_t now_ms,
-                                  float *cx_out, float *cy_out)
+                                  float *cx_out, float *cy_out,
+                                  float *span_out)
 {
     Wc3DirectTouchPointer *a = find_pointer(dt, dt->camera_scroll_a);
     Wc3DirectTouchPointer *b = find_pointer(dt, dt->camera_scroll_b);
@@ -497,6 +530,8 @@ static int camera_scroll_centroid(Wc3DirectTouch *dt, uint64_t now_ms,
     }
     *cx_out = (a->last_x + b->last_x) * 0.5f;
     *cy_out = (a->last_y + b->last_y) * 0.5f;
+    *span_out = sqrtf(distance_sq(a->last_x, a->last_y,
+                                  b->last_x, b->last_y));
     return 1;
 }
 
@@ -508,22 +543,30 @@ static int camera_scroll_owns_pointer(const Wc3DirectTouch *dt,
             pointer_id == dt->camera_scroll_b);
 }
 
-/* Publish the centroid on every MOVE.  The guest-side executor coalesces the
- * queued points per pump and turns the net travel into camera-field deltas;
- * there is no threshold, key pulse, or hold state in this path. */
+/* Publish the centroid and pinch ratio on every MOVE.  The guest-side
+ * executor coalesces the queued points per pump and turns the net travel into
+ * camera-field deltas; there is no threshold, key pulse, or hold state in
+ * this path.  A pinch-only pair publishes its frozen origin, so its movement
+ * changes the span (and therefore the eye height) but never the tilt. */
 static void camera_scroll_process_direct(Wc3DirectTouch *dt, uint64_t now_ms)
 {
     float cx = 0.0f;
     float cy = 0.0f;
-    if (!camera_scroll_centroid(dt, now_ms, &cx, &cy)) return;
-    if (fabsf(cx - dt->camera_scroll_last_x) <= 0.01f &&
-        fabsf(cy - dt->camera_scroll_last_y) <= 0.01f) {
-        return;
+    float span = 0.0f;
+    if (!camera_scroll_centroid(dt, now_ms, &cx, &cy, &span)) return;
+    if (dt->camera_scroll_pinch_only) {
+        cx = dt->camera_scroll_origin_x;
+        cy = dt->camera_scroll_origin_y;
     }
+    const float pinch = camera_scroll_pinch_ratio(dt, span);
+    const int moved = fabsf(cx - dt->camera_scroll_last_x) > 0.01f ||
+                      fabsf(cy - dt->camera_scroll_last_y) > 0.01f;
+    const int pinched = pinch > 0.0f &&
+                        fabsf(pinch - dt->camera_scroll_last_pinch) > 0.0005f;
+    if (!moved && !pinched) return;
 
-    dt->camera_scroll_last_x = cx;
-    dt->camera_scroll_last_y = cy;
-    camera_scroll_emit(dt, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE, cx, cy,
+    dt->camera_scroll_last_span = span;
+    camera_scroll_emit(dt, WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE, cx, cy, pinch,
                        now_ms);
 }
 
@@ -533,7 +576,9 @@ static void camera_scroll_process_legacy(Wc3DirectTouch *dt, uint64_t now_ms)
 
     float cx = 0.0f;
     float cy = 0.0f;
-    if (!camera_scroll_centroid(dt, now_ms, &cx, &cy)) return;
+    float span = 0.0f;
+    if (!camera_scroll_centroid(dt, now_ms, &cx, &cy, &span)) return;
+    (void)span;
     const float dx = cx - dt->camera_scroll_origin_x;
     const float dy = cy - dt->camera_scroll_origin_y;
 
@@ -650,13 +695,20 @@ static int camera_scroll_try_begin(Wc3DirectTouch *dt,
     }
 
     const float max_px = camera_scroll_pair_max_px(dt);
+    /* Direct mode accepts a slightly wider pinch-only grip; the legacy
+     * key-pulse path keeps the original tilt radius so a wide pair still
+     * reaches two-finger pan/selection there. */
+    const float limit_px = dt->camera_scroll_direct
+        ? camera_scroll_pair_pinch_max_px(dt) : max_px;
     const float pair_dist_sq = distance_sq(first->last_x, first->last_y,
                                            second->down_x, second->down_y);
-    if (pair_dist_sq > max_px * max_px) {
+    const float pair_dist = sqrtf(pair_dist_sq);
+    if (pair_dist > limit_px) {
         DT_LOG("camera-scroll-reject distance=%.1f max=%.1f",
-               sqrtf(pair_dist_sq), max_px);
+               pair_dist, limit_px);
         return 0;
     }
+    const int pinch_only = dt->camera_scroll_direct && pair_dist > max_px;
 
     first->mode = WC3_DIRECT_TOUCH_FIELD_CAMERA_SCROLL;
     first->role = WC3_DT_CONTACT_CAMERA_SCROLL;
@@ -676,6 +728,12 @@ static int camera_scroll_try_begin(Wc3DirectTouch *dt,
     dt->camera_scroll_origin_y = (first->last_y + second->down_y) * 0.5f;
     dt->camera_scroll_last_x = dt->camera_scroll_origin_x;
     dt->camera_scroll_last_y = dt->camera_scroll_origin_y;
+    dt->camera_scroll_start_span = pair_dist;
+    dt->camera_scroll_last_span = pair_dist;
+    dt->camera_scroll_pinch_only = (uint8_t)pinch_only;
+    /* The pair starts at ratio 1: the fingers are the reference span, so the
+     * eye does not move until the grip actually changes. */
+    dt->camera_scroll_last_pinch = pair_dist > 0.5f ? 1.0f : 0.0f;
     if (dt->camera_scroll_direct) {
         uint32_t gid = ++dt->g_camera_seq;
         if (gid == 0) gid = ++dt->g_camera_seq;
@@ -684,7 +742,8 @@ static int camera_scroll_try_begin(Wc3DirectTouch *dt,
         second->gesture_id = gid;
         camera_scroll_emit(dt, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN,
                            dt->camera_scroll_origin_x,
-                           dt->camera_scroll_origin_y, now_ms);
+                           dt->camera_scroll_origin_y,
+                           dt->camera_scroll_last_pinch, now_ms);
     } else {
         dt->camera_scroll_step_x = dt->camera_scroll_origin_x;
         dt->camera_scroll_step_y = dt->camera_scroll_origin_y;
@@ -692,18 +751,20 @@ static int camera_scroll_try_begin(Wc3DirectTouch *dt,
         dt->camera_scroll_held_dir[DT_CAMERA_AXIS_HORIZONTAL] = -1;
     }
     DT_LOG("camera-scroll-begin ptr=%d,%d origin=%.1f,%.1f elapsed=%llu "
-           "max=%.1f direct=%d keys=%d,%d,%d,%d",
+           "max=%.1f limit=%.1f pinch_only=%d span=%.1f direct=%d "
+           "keys=%d,%d,%d,%d",
            first->pointer_id, second->pointer_id,
            dt->camera_scroll_origin_x, dt->camera_scroll_origin_y,
-           (unsigned long long)elapsed, max_px, dt->camera_scroll_direct,
+           (unsigned long long)elapsed, max_px, limit_px, pinch_only,
+           pair_dist, dt->camera_scroll_direct,
            dt->camera_scroll.up_keycode, dt->camera_scroll.down_keycode,
            dt->camera_scroll.left_keycode, dt->camera_scroll.right_keycode);
     TOUCH_LOG("camera-scroll-begin ptr=%d,%d origin=%.1f,%.1f elapsed=%llu "
-              "max=%.1f direct=%d",
+              "max=%.1f limit=%.1f pinch_only=%d span=%.1f direct=%d",
               first->pointer_id, second->pointer_id,
               dt->camera_scroll_origin_x, dt->camera_scroll_origin_y,
-              (unsigned long long)elapsed, max_px,
-              dt->camera_scroll_direct);
+              (unsigned long long)elapsed, max_px, limit_px, pinch_only,
+              pair_dist, dt->camera_scroll_direct);
     return 1;
 }
 
@@ -1257,7 +1318,7 @@ void wc3_direct_touch_emit_pointer_route(Wc3DirectTouch *dt,
     case WC3_DIRECT_TOUCH_POINTER_UP:
     case WC3_DIRECT_TOUCH_POINTER_CANCEL:
         emit_event(dt, kind, pointer_id, x, y, now_ms, route,
-                   WC3_DT_OWNER_ACTION, 0u);
+                   WC3_DT_OWNER_ACTION, 0u, 0.0f);
         break;
     default:
         break;
