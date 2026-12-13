@@ -1732,6 +1732,7 @@ TESTS = {
     "audit_tls": test_audit_tls,
     "corpus_flag_policy": test_corpus_flag_policy,
     "pass5_build_guards": test_pass5_build_guards,
+    "thin_split": test_thin_split,
     "pass6_build_guards": test_pass6_build_guards,
     "pass7_build_guards": test_pass7_build_guards,
     "audio_tap": test_audio_tap,

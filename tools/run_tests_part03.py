@@ -1833,3 +1833,9 @@ def _check_probe_contracts(script: Path) -> int:
         return 1
     return 0
 
+
+def test_thin_split() -> int:
+    """The generated D3D9 thin bridge is split for R4 and can be re-split."""
+    return run([sys.executable, str(ROOT / "tools" / "split_d3d9_thin_gen.py"),
+                "--check", "--self-test"])
+
