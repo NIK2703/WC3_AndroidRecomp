@@ -614,14 +614,26 @@ elseif(_wc3_pgo_lower STREQUAL "use")
             "WC3_PGO_MODE=use requires an existing WC3_PGO_PROFILE "
             "(got '${WC3_PGO_PROFILE}')")
     endif()
+    # ccache keys on the command line and the source bytes, not on the file a
+    # -fprofile-use path points at.  Compiling against a hash-named copy makes
+    # the key content-addressed: a profile update invalidates every object
+    # instead of mixing old and new ProfileSummary metadata, which ThinLTO
+    # rejects at import time ("module flags 'ProfileSummary'").
+    file(SHA1 "${WC3_PGO_PROFILE}" _wc3_pgo_sha1)
+    set(_wc3_pgo_use_dir "${CMAKE_BINARY_DIR}/pgo")
+    set(_wc3_pgo_use "${_wc3_pgo_use_dir}/wc3-${_wc3_pgo_sha1}.profdata")
+    if(NOT EXISTS "${_wc3_pgo_use}")
+        file(MAKE_DIRECTORY "${_wc3_pgo_use_dir}")
+        configure_file("${WC3_PGO_PROFILE}" "${_wc3_pgo_use}" COPYONLY)
+    endif()
     message(STATUS
-        "release: ${WC3_PGO_KIND} PGO use <- ${WC3_PGO_PROFILE}")
+        "release: ${WC3_PGO_KIND} PGO use <- ${WC3_PGO_PROFILE} (sha1 ${_wc3_pgo_sha1})")
     if(_wc3_pgo_kind_lower STREQUAL "instr")
         add_compile_options(
-            "-fprofile-instr-use=${WC3_PGO_PROFILE}")
+            "-fprofile-instr-use=${_wc3_pgo_use}")
     else()
         add_compile_options(
-            "-fprofile-use=${WC3_PGO_PROFILE}")
+            "-fprofile-use=${_wc3_pgo_use}")
     endif()
     # A partial training run is expected on a device.  Suppress the flood of
     # unprofiled-function warnings, but keep profile-read errors fatal.
