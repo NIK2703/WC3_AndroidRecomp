@@ -13,7 +13,12 @@ if (hostBuildDir != null) {
 val legacyJniLibsDir = providers.gradleProperty("wc3JniLibs").orNull
 val hostJniLibsRelease = providers.gradleProperty("wc3JniLibsRelease").orNull ?: legacyJniLibsDir
 val hostJniLibsDebug = providers.gradleProperty("wc3JniLibsDebug").orNull ?: legacyJniLibsDir
-if (hostJniLibsRelease == null && hostJniLibsDebug == null) {
+// BV-15 / ADR-040 / PM-14: the `perf` build type is a never-shipped
+// measurement profile of the release variant.  It keeps the product package
+// id (BV-1) and only makes the artifact debuggable so run-as and an external
+// profiler can attach.
+val hostJniLibsPerf = providers.gradleProperty("wc3JniLibsPerf").orNull
+if (hostJniLibsRelease == null && hostJniLibsDebug == null && hostJniLibsPerf == null) {
     throw GradleException(
         "No WC3 native library directory was supplied. " +
         "Run tools/android/build_apk.ps1 (canonical) or pass " +
@@ -59,6 +64,7 @@ android {
     sourceSets.getByName("main").jniLibs.setSrcDirs(emptyList<String>())
     hostJniLibsRelease?.let { sourceSets.maybeCreate("release").jniLibs.srcDir(it) }
     hostJniLibsDebug?.let { sourceSets.maybeCreate("debug").jniLibs.srcDir(it) }
+    hostJniLibsPerf?.let { sourceSets.maybeCreate("perf").jniLibs.srcDir(it) }
 
     packaging {
         jniLibs {
@@ -87,6 +93,21 @@ android {
                 signingConfigs.getByName("debug")
             }
             isMinifyEnabled = false
+        }
+        // BV-15 / ADR-040 / PM-14: release code generation, debuggable for the
+        // profiler, own build directory and artifact.  The package id stays
+        // wc3.recomp (BV-1: no third package); the `src/perf` manifest adds
+        // <profileable>, so neither product manifest changes.  Installing it
+        // replaces the release install and keeps app-private data.
+        create("perf") {
+            initWith(getByName("release"))
+            versionNameSuffix = "-perf"
+            isDebuggable = true
+            signingConfig = if (releaseStoreFile != null) {
+                signingConfigs.getByName("wc3Release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 

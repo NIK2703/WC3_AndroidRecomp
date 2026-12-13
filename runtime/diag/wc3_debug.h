@@ -28,6 +28,15 @@
 #define WC3_DEBUG 0
 #endif
 
+/* PM-14 measurement profile (BV-15/ADR-040).  CMake defines it as 1 only for
+ * the never-shipped `--profile perf` artifact; every product build sees 0, so
+ * a future `#if WC3_PERF` site costs nothing in release.  There are no
+ * consumers yet: the profile exists so a profiler can attach, not to add
+ * in-artifact instrumentation. */
+#ifndef WC3_PERF
+#define WC3_PERF 0
+#endif
+
 /* --- Tag registry: one default per subsystem --------------------------- */
 #if !defined(WC3_DEBUG_BOOT)
 #define WC3_DEBUG_BOOT 0

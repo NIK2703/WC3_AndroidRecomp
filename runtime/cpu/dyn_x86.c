@@ -212,8 +212,8 @@ static int dyn_cc(CPU *c, int cc)
     case 0x7: return !(c->cf || c->zf);
     case 0x8: return c->sf;
     case 0x9: return !c->sf;
-    case 0xA: return c->pf;
-    case 0xB: return !c->pf;
+    case 0xA: return WC3_PF(c);
+    case 0xB: return !WC3_PF(c);
     case 0xC: return c->sf != c->of;
     case 0xD: return c->sf == c->of;
     case 0xE: return c->zf || (c->sf != c->of);

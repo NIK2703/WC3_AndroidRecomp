@@ -54,21 +54,12 @@ typedef struct {
     int has_relocations;
 } pe_info;
 
-/* guest_mem.c: fixed low mappings. Returns host pointer or NULL. */
+/* guest_mem.c: fixed low mappings. Returns host pointer or NULL.  Committed
+ * ranges are published to runtime/guest/guest_memory.c, which owns the single
+ * validator; there is no second HLE range table. */
 void *guest_map(uint32_t base, uint32_t size);
 void  guest_unmap(uint32_t base, uint32_t size);
 int   guest_commit(uint32_t base, uint32_t size);
-/* Ranges committed *after* startup, i.e. not part of the fixed layout: the
- * D3D9 staging arena is VirtualAlloc'd in the gap immediately above game.dll,
- * so a validator built from the layout table alone rejects every pointer into
- * it.  guest_commit() records each committed range here. */
-void  guest_range_add(uint32_t base, uint32_t size);
-int   guest_range_ok(uint32_t base, uint32_t size);
-uint32_t guest_range_clamp(uint32_t base, uint32_t n);
-/* Record a range that a host allocator (the D3D9 bridge's direct low
- * mapping) already mapped RW.  Unlike guest_commit() this must not mprotect
- * the pages.  Returns 1 when the validator will accept the range. */
-int   guest_range_register(uint32_t base, uint32_t size);
 
 /* pe32.c */
 int  pe_load(const char *path, uint32_t preferred_base, pe_image *out, int allow_relocate);

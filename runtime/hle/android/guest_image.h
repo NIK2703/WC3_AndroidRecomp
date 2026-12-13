@@ -33,7 +33,7 @@ int wc3_guest_image_alloc(uint32_t requested, uint32_t alignment,
 /* Undo a failed allocation.  Never call this for a published image. */
 void wc3_guest_image_free(uint32_t base, uint32_t span);
 
-/* Publish a fully loaded image to both guest pointer validators.  The range
+/* Publish a fully loaded image to the guest pointer validator.  The range
  * stays mapped for the life of the process. */
 void wc3_guest_image_commit(uint32_t base, uint32_t span);
 

@@ -171,11 +171,11 @@ Emit lf_fpu(Lifter *L, cs_insn *insn)
         if (!strcmp(tail, "b")) cond = "c->cf";
         else if (!strcmp(tail, "e")) cond = "c->zf";
         else if (!strcmp(tail, "be")) cond = "(c->cf || c->zf)";
-        else if (!strcmp(tail, "u")) cond = "c->pf";
+        else if (!strcmp(tail, "u")) cond = "WC3_PF(c)";
         else if (!strcmp(tail, "nb")) cond = "!c->cf";
         else if (!strcmp(tail, "ne")) cond = "!c->zf";
         else if (!strcmp(tail, "nbe")) cond = "(!c->cf && !c->zf)";
-        else if (!strcmp(tail, "nu")) cond = "!c->pf";
+        else if (!strcmp(tail, "nu")) cond = "!WC3_PF(c)";
         if (!cond) {
             lf_push(&e, lf_todo((uint32_t)insn->address, lf_afmt("fcmov form: %s", insn->op_str)));
             return e;

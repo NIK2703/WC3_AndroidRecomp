@@ -288,6 +288,11 @@ static void scan_line(report *r, const char *file, const char *va, int line_no,
         } else if (strncmp(plain + i, "lahf", 4) == 0 &&
                    (i == 0 || !is_word((unsigned char)plain[i - 1]))) {
             len = 4;
+        } else if (strncmp(plain + i, "WC3_PF", 6) == 0 &&
+                   (i == 0 || !is_word((unsigned char)plain[i - 1]))) {
+            /* P-23 generated form: the corpus reads PF through WC3_PF(c), so
+             * the textual `c->pf` scan alone would miss every reader. */
+            len = 6;
         }
         if (len) {
             size_t j = i + len;
@@ -444,8 +449,15 @@ static int self_test(void)
         "    c->eax = eflags_pack(c);\n"
         "    return;\n"
         "}\n";
+    static const char *lazy_pf =
+        "void L_00000003(CPU *c)\n"
+        "{\n"
+        "    if (WC3_PF(c)) return;\n"
+        "    return;\n"
+        "}\n";
     report *r1 = scan_text("clean.c", clean);
     report *r2 = scan_text("dirty.c", dirty);
+    report *r3 = scan_text("lazy_pf.c", lazy_pf);
     int failed = 0;
     if (r1->nfindings != 0) {
         fprintf(stderr, "flag_read_audit self-test: clean fixture flagged\n");
@@ -457,8 +469,15 @@ static int self_test(void)
                 r2->nfindings);
         failed = 1;
     }
+    if (r3->nfindings < 1) {
+        fprintf(stderr,
+                "flag_read_audit self-test: WC3_PF(c) findings=%zu, want >=1\n",
+                r3->nfindings);
+        failed = 1;
+    }
     report_free(r1);
     report_free(r2);
+    report_free(r3);
     if (!failed) printf("flag_read_audit self-test: OK\n");
     return failed ? 1 : 0;
 }

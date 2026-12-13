@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application>
+        <!-- BV-15 / ADR-040: measurement-only profile of the release variant.
+             The package id stays wc3.recomp, so this APK is never shipped and
+             replaces the release install on the measurement device while
+             keeping app-private data.  The build type already sets
+             android:debuggable=true, which is what run-as and simpleperf need;
+             the profileable element also lets a shell profiler attach without
+             run-as.  It exists only in the perf source set, so neither product
+             manifest changes. -->
+        <profileable
+            android:shell="true"
+            tools:targetApi="29" />
+    </application>
+</manifest>

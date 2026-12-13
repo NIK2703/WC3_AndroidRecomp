@@ -800,17 +800,41 @@ static inline int16_t wc3_voice_decode_s16(const uint8_t *p)
  * high-water and is non-zero (the caller marks a zero high-water chunk
  * silent).  A stale `pub` is monotonic: it can only keep a tap silent for one
  * extra chunk, never expose unpublished PCM. */
-static inline void wc3_voice_sample_legacy_pair(
+/* Source format of one voice, read once per voice/chunk.  `bpf`, `bits` and
+ * `channels` are fixed when the slot is acquired (wc3_mixer_voice_add_impl)
+ * and a held `used` keeps the slot from being re-added, so hoisting them out
+ * of the sample loop cannot observe a different format mid-chunk.  Reading
+ * them per tap made the compiler reload all three fields for every tap
+ * (the tap loop also carries acquire loads in the legacy path, which it
+ * cannot move them across). */
+typedef struct Wc3VoiceFormat {
+    uint32_t bpf;
+    unsigned bits;
+    unsigned channels;
+    /* Byte offset of the right channel inside one frame, 0 for a mono
+     * voice.  P-12: the decoders used to branch on `channels` for every
+     * tap; the mixer always wants the mono value duplicated, so offset 0
+     * makes the same expression cover both cases. */
+    unsigned r_off;
+} Wc3VoiceFormat;
+
+/* P-17: `bits8` and `loop` are compile-time constants at the sinc tap call
+ * sites.  The fast tap loop below fixes both, so the sample-width test and
+ * the stale bound are folded out of all 16 taps of every output frame.  The
+ * wrappers keep the runtime form for the linear and short-ring paths. */
+static inline void wc3_voice_sample_legacy_pair_c(
     const Wc3Voice *v, const uint8_t *pcm, const _Atomic uint32_t *seq,
-    uint64_t pub, uint32_t pos, int loop, int16_t out[2])
+    Wc3VoiceFormat fmt, uint64_t pub, uint32_t pos, int loop, int bits8,
+    int16_t out[2])
 {
+    (void)v; /* debug-only counter, release reads no voice field here */
     out[0] = 0;
     out[1] = 0;
     if (!loop && (uint64_t)pos >= pub) {
         WC3_VOICE_DBG_INC(v, stale_read);
         return;
     }
-    uint32_t byte_off = pos * v->bpf;
+    uint32_t byte_off = pos * fmt.bpf;
     uint32_t slot = byte_off / WC3_VOICE_SLOT_BYTES;
     uint32_t in_slot = byte_off % WC3_VOICE_SLOT_BYTES;
     uint32_t s1 = atomic_load_explicit(&seq[slot], memory_order_acquire);
@@ -819,12 +843,12 @@ static inline void wc3_voice_sample_legacy_pair(
         return;
     }
     const uint8_t *p = pcm + (size_t)slot * WC3_VOICE_SLOT_BYTES + in_slot;
-    if (v->bits == 8u) {
+    if (bits8) {
         out[0] = wc3_voice_decode_u8(p);
-        out[1] = v->channels >= 2u ? wc3_voice_decode_u8(p + 1u) : out[0];
+        out[1] = wc3_voice_decode_u8(p + fmt.r_off);
     } else {
         out[0] = wc3_voice_decode_s16(p);
-        out[1] = v->channels >= 2u ? wc3_voice_decode_s16(p + 2u) : out[0];
+        out[1] = wc3_voice_decode_s16(p + fmt.r_off);
     }
     uint32_t s2 = atomic_load_explicit(&seq[slot], memory_order_acquire);
     if (s1 != s2) {
@@ -834,26 +858,43 @@ static inline void wc3_voice_sample_legacy_pair(
     }
 }
 
+static inline void wc3_voice_sample_legacy_pair(
+    const Wc3Voice *v, const uint8_t *pcm, const _Atomic uint32_t *seq,
+    Wc3VoiceFormat fmt, uint64_t pub, uint32_t pos, int loop, int16_t out[2])
+{
+    wc3_voice_sample_legacy_pair_c(v, pcm, seq, fmt, pub, pos, loop,
+                                   fmt.bits == 8u, out);
+}
+
 /* Same as above for an immutable N-18 snapshot.  No seqlock is needed: the
  * snapshot cannot be recycled while the render chunk holds its ref. */
-static inline void wc3_voice_sample_snap_pair(
-    const Wc3Voice *v, const uint8_t *pcm, uint64_t pub, uint32_t pos,
-    int loop, int16_t out[2])
+static inline void wc3_voice_sample_snap_pair_c(
+    const Wc3Voice *v, const uint8_t *pcm, Wc3VoiceFormat fmt, uint64_t pub,
+    uint32_t pos, int loop, int bits8, int16_t out[2])
 {
+    (void)v; /* debug-only counter, release reads no voice field here */
     out[0] = 0;
     out[1] = 0;
     if (!loop && (uint64_t)pos >= pub) {
         WC3_VOICE_DBG_INC(v, stale_read);
         return;
     }
-    const uint8_t *p = pcm + (size_t)pos * v->bpf;
-    if (v->bits == 8u) {
+    const uint8_t *p = pcm + (size_t)pos * fmt.bpf;
+    if (bits8) {
         out[0] = wc3_voice_decode_u8(p);
-        out[1] = v->channels >= 2u ? wc3_voice_decode_u8(p + 1u) : out[0];
+        out[1] = wc3_voice_decode_u8(p + fmt.r_off);
     } else {
         out[0] = wc3_voice_decode_s16(p);
-        out[1] = v->channels >= 2u ? wc3_voice_decode_s16(p + 2u) : out[0];
+        out[1] = wc3_voice_decode_s16(p + fmt.r_off);
     }
+}
+
+static inline void wc3_voice_sample_snap_pair(
+    const Wc3Voice *v, const uint8_t *pcm, Wc3VoiceFormat fmt, uint64_t pub,
+    uint32_t pos, int loop, int16_t out[2])
+{
+    wc3_voice_sample_snap_pair_c(v, pcm, fmt, pub, pos, loop,
+                                 fmt.bits == 8u, out);
 }
 
 static inline void wc3_voice_control(Wc3Voice *v, int playing, int loop,
@@ -969,6 +1010,46 @@ static inline void wc3_mixer_stats(Wc3PcmMixer *m, uint32_t *active,
 }
 
 /* Mix `frames` device frames.  Returns the byte count written. */
+/* P-17: instantiate the fast sinc tap loop once per (snapshot, width) pair.
+ * fast_wrap already means loop == 1, so the decoder's stale bound folds away
+ * together with the width test; both are invariant for a whole render chunk.
+ * The tap range carries no wrap test at all: the ring boundary splits the
+ * window into two runs, and the second run is empty when the window does not
+ * cross it.
+ *
+ * The multiply and the add are separate statements on purpose.  With
+ * `sum += sample * w` in one statement, -ffp-contract=on fused it in one
+ * instantiation but not the other, and the snapshot and legacy mixers then
+ * differed by 1 ULP in float output.  The product builds with
+ * -ffp-contract=off, but the tap body must not depend on that. */
+#define WC3_SINC_RUN(SNAPP, BITS8, FIRST, LAST, POSEXPR)                     \
+    do {                                                                     \
+        for (unsigned t = (FIRST); t < (LAST); t++) {                        \
+            uint32_t pos = (POSEXPR);                                        \
+            float w = w0[t] + (w1[t] - w0[t]) * blend;                       \
+            int16_t pair[2];                                                 \
+            if (SNAPP)                                                       \
+                wc3_voice_sample_snap_pair_c(v, snap_pcm, fmt, pub, pos, 1,  \
+                                             BITS8, pair);                   \
+            else                                                             \
+                wc3_voice_sample_legacy_pair_c(v, legacy_pcm, legacy_seq,    \
+                                               fmt, pub, pos, 1, BITS8,      \
+                                               pair);                        \
+            float cl = ((float)pair[0] / 32768.0f) * w;                      \
+            float cr = ((float)pair[1] / 32768.0f) * w;                      \
+            sum_l += cl;                                                     \
+            sum_r += cr;                                                     \
+        }                                                                    \
+    } while (0)
+
+#define WC3_SINC_FAST_TAPS(SNAPP, BITS8)                                     \
+    do {                                                                     \
+        uint32_t split = v_frames - p0;                                      \
+        uint32_t first = split < WC3_SINC_TAPS ? split : WC3_SINC_TAPS;      \
+        WC3_SINC_RUN(SNAPP, BITS8, 0u, first, p0 + t);                       \
+        WC3_SINC_RUN(SNAPP, BITS8, split, WC3_SINC_TAPS, t - split);         \
+    } while (0)
+
 static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
                                         uint32_t frames)
 {
@@ -986,6 +1067,10 @@ static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
     }
 
     const unsigned out_ch = m->channels;
+    /* Both are fixed by wc3_mixer_init() and never written again.  `out` may
+     * alias `m` as far as the compiler knows, so the field would otherwise be
+     * reloaded for every output sample. */
+    const int float_output = m->float_output;
     /* Always compute a stereo mix: a mono device is a (L+R)/2 downmix at the
      * output stage, not "take only the left channel".  A mono voice is
      * duplicated by the pair decoder, so this is also correct there. */
@@ -1047,6 +1132,10 @@ static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
             }
 
             const uint32_t v_frames = v->frames;
+            const Wc3VoiceFormat fmt = {
+                v->bpf, v->bits, v->channels,
+                v->channels >= 2u ? v->bits / 8u : 0u
+            };
             const uint8_t *legacy_pcm = v->pcm;
             const _Atomic uint32_t *legacy_seq = v->seq;
             /* One high-water snapshot per voice/chunk.  It is monotonic, so
@@ -1087,37 +1176,76 @@ static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
                         uint32_t base = loop
                             ? (uint32_t)(a % v_frames)
                             : (uint32_t)a;
+                        /* P-12: when the ring is at least one window wide,
+                         * the taps span at most one wrap.  base is already
+                         * in [0, v_frames); a negative first tap adds the
+                         * ring back once, and every later tap needs one
+                         * compare plus one conditional subtract.  The
+                         * general path stays for short rings and one-shot
+                         * voices, where the clamp repeats an edge sample. */
+                        const int fast_wrap = loop && v_frames >= WC3_SINC_TAPS;
+                        uint32_t p0 = 0u;
+                        if (fast_wrap) {
+                            int64_t start = (int64_t)base - 7;
+                            p0 = start < 0
+                                ? (uint32_t)(start + (int64_t)v_frames)
+                                : (uint32_t)start;
+                        }
                         float sum_l = 0.0f;
                         float sum_r = 0.0f;
-                        for (unsigned t = 0; t < WC3_SINC_TAPS; t++) {
-                            int64_t src = (int64_t)base + (int)t - 7;
-                            if (loop) {
-                                if (src < 0) {
-                                    do {
-                                        src += (int64_t)v_frames;
-                                    } while (src < 0);
-                                } else {
-                                    while (src >= (int64_t)v_frames)
-                                        src -= (int64_t)v_frames;
-                                }
-                            } else if (src < 0) {
-                                src = 0;
-                            } else if (src >= (int64_t)v_frames) {
-                                src = (int64_t)v_frames - 1;
+                        if (fast_wrap) {
+                            /* P-17: fast_wrap already means loop == 1 and a
+                             * ring at least one window wide, so the decoder
+                             * stale bound folds away as well.  Snapshot vs
+                             * legacy and 8- vs 16-bit are fixed for the
+                             * whole chunk: four instantiations remove two
+                             * more branches from every tap. */
+                            if (snap >= 0) {
+                                if (fmt.bits == 8u)
+                                    WC3_SINC_FAST_TAPS(1, 1);
+                                else
+                                    WC3_SINC_FAST_TAPS(1, 0);
+                            } else {
+                                if (fmt.bits == 8u)
+                                    WC3_SINC_FAST_TAPS(0, 1);
+                                else
+                                    WC3_SINC_FAST_TAPS(0, 0);
                             }
-                            uint32_t pos = (uint32_t)src;
-                            /* AM-1: one weight per tap, both channels. */
-                            float w = w0[t] + (w1[t] - w0[t]) * blend;
-                            int16_t pair[2];
-                            if (snap >= 0)
-                                wc3_voice_sample_snap_pair(
-                                    v, snap_pcm, pub, pos, loop, pair);
-                            else
-                                wc3_voice_sample_legacy_pair(
-                                    v, legacy_pcm, legacy_seq, pub, pos,
-                                    loop, pair);
-                            sum_l += ((float)pair[0] / 32768.0f) * w;
-                            sum_r += ((float)pair[1] / 32768.0f) * w;
+                        } else {
+                            /* Short ring or one-shot voice: the clamp repeats
+                             * an edge sample, so every tap keeps the full
+                             * wrap decision. */
+                            for (unsigned t = 0; t < WC3_SINC_TAPS; t++) {
+                                int64_t src = (int64_t)base + (int)t - 7;
+                                if (loop) {
+                                    if (src < 0) {
+                                        do {
+                                            src += (int64_t)v_frames;
+                                        } while (src < 0);
+                                    } else {
+                                        while (src >= (int64_t)v_frames)
+                                            src -= (int64_t)v_frames;
+                                    }
+                                } else if (src < 0) {
+                                    src = 0;
+                                } else if (src >= (int64_t)v_frames) {
+                                    src = (int64_t)v_frames - 1;
+                                }
+                                uint32_t pos = (uint32_t)src;
+                                /* AM-1: one weight per tap, both channels. */
+                                float w = w0[t] + (w1[t] - w0[t]) * blend;
+                                int16_t pair[2];
+                                if (snap >= 0)
+                                    wc3_voice_sample_snap_pair(
+                                        v, snap_pcm, fmt, pub, pos, loop,
+                                        pair);
+                                else
+                                    wc3_voice_sample_legacy_pair(
+                                        v, legacy_pcm, legacy_seq, fmt, pub,
+                                        pos, loop, pair);
+                                sum_l += ((float)pair[0] / 32768.0f) * w;
+                                sum_r += ((float)pair[1] / 32768.0f) * w;
+                            }
                         }
                         mix[f * 2u] += sum_l * gl;
                         mix[f * 2u + 1u] += sum_r * gr;
@@ -1138,15 +1266,15 @@ static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
                         int16_t pair1[2];
                         if (snap >= 0) {
                             wc3_voice_sample_snap_pair(
-                                v, snap_pcm, pub, pos0, loop, pair0);
+                                v, snap_pcm, fmt, pub, pos0, loop, pair0);
                             wc3_voice_sample_snap_pair(
-                                v, snap_pcm, pub, pos1, loop, pair1);
+                                v, snap_pcm, fmt, pub, pos1, loop, pair1);
                         } else {
                             wc3_voice_sample_legacy_pair(
-                                v, legacy_pcm, legacy_seq, pub, pos0, loop,
+                                v, legacy_pcm, legacy_seq, fmt, pub, pos0, loop,
                                 pair0);
                             wc3_voice_sample_legacy_pair(
-                                v, legacy_pcm, legacy_seq, pub, pos1, loop,
+                                v, legacy_pcm, legacy_seq, fmt, pub, pos1, loop,
                                 pair1);
                         }
                         float l0f = (float)pair0[0];
@@ -1204,7 +1332,7 @@ static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
                     clipped++;
                     x = x < 0.0f ? -1.0f : 1.0f;
                 }
-                if (m->float_output) {
+                if (float_output) {
                     size_t off = (size_t)(done + f) * out_ch + ch;
                     memcpy(out + off * sizeof x, &x, sizeof x);
                 } else {
@@ -1229,5 +1357,7 @@ static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
     uint32_t bpf = m->float_output ? out_ch * 4u : out_ch * 2u;
     return frames * bpf;
 }
+
+#undef WC3_SINC_FAST_TAPS
 
 #endif /* WC3_PLATFORM_AUDIO_MIXER_H */

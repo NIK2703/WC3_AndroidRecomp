@@ -110,6 +110,24 @@ if(NOT WC3_BUILD_VARIANT)
     set(WC3_BUILD_VARIANT "release")
 endif()
 option(WC3_DEBUG "Build with debug-only diagnostics" OFF)
+# PM-14 (docs/PERFORMANCE_CONTRACT.md §Валидность измерений): the measurement
+# profile is release code generation with release hygiene (WC3_DEBUG=0,
+# NDEBUG) plus this compile-time label.  It is selected by
+# tools/android/build_app.sh --profile perf, keeps -DWC3_VARIANT=release so the
+# native profile is exactly the shipped one, and ships under the product
+# package id with a debuggable manifest (BV-15/ADR-040), so an external
+# profiler can attach without <profileable> in the product manifest.  The
+# artifact is never shipped.  There are no consumers of the label yet: PM-14
+# stays `missing` until frame instrumentation exists and its own cost is
+# measured, so this is a seam, not a claimed measurement.
+option(WC3_PERF "Never-shipped measurement build (PM-14)" OFF)
+if(WC3_PERF)
+    if(WC3_DEBUG)
+        message(FATAL_ERROR "WC3_PERF=ON requires WC3_DEBUG=OFF (PM-14)")
+    endif()
+    message(STATUS "PM-14: measurement build; this artifact never ships")
+    add_compile_definitions(WC3_PERF=1)
+endif()
 # Phase 2 of docs/THIN_D3D9_COPY_PLAN.md.  D3DUSAGE_WRITEONLY promises the
 # application will not read the resource, so the copy-in from DXVK's mapping
 # into the low shadow is not observable.  This is part of the normal Android
@@ -935,6 +953,15 @@ include("${WC3_ROOT}/cmake/Wc3CompilerCache.cmake")
 # here and keep their own TLS model.
 if(ANDROID AND WC3_NATIVE_TLS)
     add_compile_options(-fno-emulated-tls -ftls-model=global-dynamic)
+    # ThinLTO re-emits TLS accesses at link time, so the link step needs the
+    # same choice as the compile step.  Without it the driver's link-time
+    # default turns surviving THREAD_LOCAL objects back into
+    # __emutls_get_address calls: the release .so carried 188 of them in
+    # product code (guest_ok's range cache and hle_call's g_last_cpu), i.e. a
+    # function call per access on the two hottest validators.  The configure
+    # audit below reports the product call count, so a regression is visible
+    # on the next configure instead of only in a profile.
+    add_link_options(-fno-emulated-tls)
     message(STATUS
         "O-52: native ELF TLS enabled (global-dynamic); verify T2 and the "
         "removed __emutls_get_address calls before claiming a speedup.")

@@ -226,6 +226,37 @@ def test_cpu_helpers() -> int:
     return run([str(exe)])
 
 
+def test_flags_lazy_pf() -> int:
+    """T0: lazy PF (P-23) keeps PF observable-identical in both modes.
+
+    The same fixture is built with -DWC3_LAZY_PF=0 (PF stored as a bit) and
+    -DWC3_LAZY_PF=1 (PF stored as the result byte, WC3_PF() converts).  Both
+    builds check PF against __builtin_parity() of the result, so the two modes
+    are never compared against each other.
+    """
+    cc = gcc()
+    if not cc:
+        print("flags lazy pf: unavailable (no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    include = ["-I" + str(ROOT / "runtime" / "cpu")]
+    src = str(ROOT / "tests" / "flags_lazy_pf_test.c")
+    for mode in (0, 1):
+        exe = BUILD / f"flags_lazy_pf_test_{mode}.exe"
+        obj = BUILD / f"flags_lazy_pf_test_{mode}.o"
+        rc = run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                  f"-DWC3_LAZY_PF={mode}", *include, "-c", src, "-o", str(obj)])
+        if rc != 0:
+            return rc
+        rc = run([cc, str(obj), "-lm", "-o", str(exe)])
+        if rc != 0:
+            return rc
+        rc = run([str(exe)])
+        if rc != 0:
+            return rc
+    return 0
+
+
 def test_thread_affinity() -> int:
     """T0: pure CPU affinity mask helpers (child/fast/count/has)."""
     cc = gcc()
@@ -1075,7 +1106,7 @@ def test_guest_memory() -> int:
 
 
 def test_hle_guest_mem() -> int:
-    """T0: HLE range coalescing keeps the exact full-scan fallback."""
+    """T0: guest_commit publishes to the single target range registry."""
     cc = gcc()
     if not cc:
         print("hle guest memory: unavailable (no host C compiler)")
@@ -1093,6 +1124,7 @@ def test_hle_guest_mem() -> int:
         cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
         *include,
         str(ROOT / "tests" / "hle_guest_mem_test.c"),
+        str(ROOT / "runtime" / "guest" / "guest_memory.c"),
         str(ROOT / "runtime" / "cpu" / "guest_host.c"),
         "-o", str(exe),
     ])
@@ -6271,6 +6303,7 @@ TESTS = {
     "inventory_gesture": test_inventory_gesture,
     "hero_target": test_hero_target,
     "cpu_helpers": test_cpu_helpers,
+    "flags_lazy_pf": test_flags_lazy_pf,
     "cpu_selftest": test_cpu_selftest,
     "thread_affinity": test_thread_affinity,
     "affinity_report": test_affinity_report,

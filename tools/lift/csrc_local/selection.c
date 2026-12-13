@@ -27,7 +27,7 @@
 #include "sha256.h"
 
 #define PASS "selection"
-#define PASS_REV 58
+#define PASS_REV 59   /* 59: accept the fused _fa_/_fb_/_fr compare header */
 
 /* The pass always emits the product 40-entry layout.  The site table is
  * authored against the 24-reference displacements and mapped once below. */
@@ -3221,9 +3221,16 @@ static int process_buffer(const char *data, size_t n, const char *profile,
                 break;
             case VA_TRACE_ORDEREV_RES:
                 next = p;
+                /* P-21/P-22: a `test eax, eax` that feeds a conditional jump
+                 * is emitted as the fused _fa_/_fb_/_fr header instead of
+                 * flags_logicz().  Both forms are accepted so the trace still
+                 * lands between the compare and the branch. */
                 if (handle_insert(out, &next, end,
                                   "flags_logicz(c, c->eax & c->eax, 4);",
-                                  NULL,
+                                  "{ uint32_t _fa_6F69BE1B = (uint32_t)(c->eax); "
+                                  "uint32_t _fb_6F69BE1B = (uint32_t)(c->eax); "
+                                  "uint32_t _fr_6F69BE1B = "
+                                  "(_fa_6F69BE1B & _fb_6F69BE1B);",
                                   "selection orderev result trace",
                                   INSERT_TRACE_ORDEREV_RES, 4,
                                   K_TRACE_APPLY, va, line, counts, sites,
@@ -3254,9 +3261,13 @@ static int process_buffer(const char *data, size_t n, const char *profile,
                 break;
             case VA_TRACE_ORDERDROP:
                 next = p;
+                /* P-21/P-22: fused compare/jcc header, see ORDEREV_RES. */
                 if (handle_insert(out, &next, end,
                                   "flags_logicz(c, c->eax & c->eax, 4);",
-                                  NULL,
+                                  "{ uint32_t _fa_6F69273F = (uint32_t)(c->eax); "
+                                  "uint32_t _fb_6F69273F = (uint32_t)(c->eax); "
+                                  "uint32_t _fr_6F69273F = "
+                                  "(_fa_6F69273F & _fb_6F69273F);",
                                   "selection order drop trace",
                                   INSERT_TRACE_ORDERDROP, 5,
                                   K_TRACE_ORDERDROP, va, line, counts, sites,

@@ -38,6 +38,7 @@
       "--clean-helper-scope={clean_helper_scope}",
       "--clean-helper-generic={clean_helper_generic}",
       "--clean-helper-out={clean_helper_out}",
+      "--clean-hot={clean_hot}",
       "--clean-helper-max={clean_helper_max}",
       "--clean-helper-min={clean_helper_min}",
       "--clean-helper-file-min={clean_helper_file_min}"

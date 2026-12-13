@@ -716,13 +716,13 @@ static inline void x87_compare_eflags(CPU *c, double a, double b,
     if (an || bn) {
         if (signaling || x87_is_snan_bits(ab) || x87_is_snan_bits(bb))
             x87_raise_invalid(c);
-        c->zf = c->pf = c->cf = 1;
+        c->zf = 1; WC3_PF_STORE_BIT(c, 1); c->cf = 1;
     } else if (a < b) {
-        c->zf = 0; c->pf = 0; c->cf = 1;
+        c->zf = 0; WC3_PF_STORE_BIT(c, 0); c->cf = 1;
     } else if (a == b) {
-        c->zf = 1; c->pf = 0; c->cf = 0;
+        c->zf = 1; WC3_PF_STORE_BIT(c, 0); c->cf = 0;
     } else {
-        c->zf = 0; c->pf = 0; c->cf = 0;
+        c->zf = 0; WC3_PF_STORE_BIT(c, 0); c->cf = 0;
     }
     c->of = c->sf = c->af = 0;
 }

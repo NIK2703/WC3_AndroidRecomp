@@ -220,7 +220,7 @@
   "corpus_manifest": {
     "sha256": "cc300b9a934608d9a56e16baf15d31da7eafe026863acd86bd8f9a794a908021", "inputs": 8, "generator": "wc3lift",
     "status": "generated",
-    "lift_rev": 6,
+    "lift_rev": 7,
     "layout_rev": 2
   }
 }

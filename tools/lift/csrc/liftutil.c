@@ -350,7 +350,7 @@ const char *lf_cond(const char *m)
         {"jle","(c->zf || (c->sf != c->of))"},{"jng","(c->zf || (c->sf != c->of))"},
         {"jg","(!c->zf && (c->sf == c->of))"},{"jnle","(!c->zf && (c->sf == c->of))"},
         {"js","c->sf"},{"jns","!c->sf"},{"jo","c->of"},{"jno","!c->of"},
-        {"jp","c->pf"},{"jpe","c->pf"},{"jnp","!c->pf"},{"jpo","!c->pf"},
+        {"jp","WC3_PF(c)"},{"jpe","WC3_PF(c)"},{"jnp","!WC3_PF(c)"},{"jpo","!WC3_PF(c)"},
         {"jecxz","(c->ecx == 0)"},{"jcxz","(R16(c->ecx) == 0)"},
     };
     size_t i;

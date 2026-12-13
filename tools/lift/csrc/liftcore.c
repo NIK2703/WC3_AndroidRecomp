@@ -1220,7 +1220,7 @@ Emit lf_translate(Lifter *L, cs_insn *insn, const uint32_t *labels, int nlabels)
     }
     if (!strcmp(m, "sahf")) { lf_push(&e, "do_sahf(c, R8H(c->eax));"); return e; }
     if (!strcmp(m, "lahf")) {
-        lf_push(&e, "SET8H(c->eax, (c->sf<<7)|(c->zf<<6)|(c->af<<4)|(c->pf<<2)|2|c->cf);");
+        lf_push(&e, "SET8H(c->eax, (c->sf<<7)|(c->zf<<6)|(c->af<<4)|(WC3_PF(c)<<2)|2|c->cf);");
         return e;
     }
 
@@ -2481,9 +2481,24 @@ static void flag_use(Lifter *L, const cs_insn *in, const uint32_t *labels,
                 OP(in, 0)->type == X86_OP_IMM) {
                 LfFlagSummary *s = lf_get_summary(L, (uint32_t)OP(in, 0)->imm);
                 if (s) {
-                    r |= (uint8_t)(s->entry_reads |
-                                  (uint8_t)(LF_FLAG_ALL &
-                                            ~s->exit_must_writes));
+                    /* The callee needs the caller's incoming flags only for
+                     * what it reads before overwriting them (entry_reads).
+                     * The flags it leaves untouched are the caller's own
+                     * values, so they must stay live only when the
+                     * continuation after the call reads them: that is exactly
+                     * the generic liveness rule `in = reads | (out & ~writes)`
+                     * with `writes = exit_must_writes` (a flag written on
+                     * every exit path carries the callee's value).  Adding
+                     * `~exit_must_writes` to `reads` here as well would make
+                     * every flag the callee might preserve live at every call
+                     * regardless of the continuation, cancelling that rule.
+                     * The must-set is sound (intersection over every exit;
+                     * external tails and traps count as must-write-none), so
+                     * the continuation rule is strictly tighter and
+                     * equivalent.  Measured on the game module (116 942
+                     * functions, shared func_map): 226 237 -> 225 901 flag
+                     * helper sites. */
+                    r |= s->entry_reads;
                     w |= s->exit_must_writes;
                 } else {
                     /* No summary (table or allocation failure).  The callee
@@ -2769,6 +2784,36 @@ static int is_must_flag_writer(const cs_insn *in)
            !strcmp(m, "cmpxchg") || !strcmp(m, "cmpxchg8b");
 }
 
+/* Interprocedural summary refinement.
+ *
+ * A direct call or a tail jump to a function of this module is not an opaque
+ * barrier: the target reads exactly entry_reads[target] before overwriting
+ * and guarantees exit_must_writes[target].  The masks are therefore a
+ * fixpoint over the call graph.  lf_precompute_summaries() repeats Phase 1
+ * from the barrier model until nothing changes; g_summary_xproc is set for
+ * the refinement passes only, so pass 0 is byte-identical to the old model
+ * and every pass can only shrink a mask (sound post-fixpoint at any cap).
+ */
+#ifndef LF_SUMMARY_PASSES
+/* Measured on the final game list (159 329 functions), entry_reads = ALL per
+ * pass: 75 790 (barrier), 43 935, 42 060, 41 948, 41 944, 41 944.  The fourth
+ * pass onward changes 193 / 86 / 31 functions and moves the emitted helper
+ * count from 178 636 to 178 488 (0,08%), so the lifter stops after three
+ * passes instead of paying for three more full decodes of every function. */
+#define LF_SUMMARY_PASSES 3
+#endif
+
+static int g_summary_xproc;
+
+static LfFlagSummary *summary_known(Lifter *L, uint32_t addr)
+{
+    LfFlagSummary *s;
+    if (!g_summary_xproc) return NULL;
+    s = lf_summary_lookup(L, addr);
+    if (!s || !s->computed) return NULL;
+    return s;
+}
+
 static int lf_summary_cfg(Lifter *L, const InsnCopy *ins, int n,
                           LfFlagInsn *d)
 {
@@ -2782,10 +2827,23 @@ static int lf_summary_cfg(Lifter *L, const InsnCopy *ins, int n,
         flag_use_arch(L, in, &d[i].reads, &d[i].writes);
         if (!strcmp(m, "call") || is_flag_barrier(m)) {
             /* A callee or trap handler may read any incoming flag and leave
-             * any outgoing flag; nothing is a guaranteed write. */
-            d[i].reads = LF_FLAG_ALL;
-            d[i].writes = LF_FLAG_ALL;
-            d[i].must_writes = 0;
+             * any outgoing flag; nothing is a guaranteed write.  A direct
+             * call to a function of this module is not an opaque barrier in
+             * the refinement passes: its summary says exactly what it reads
+             * before overwriting and what it guarantees to write. */
+            LfFlagSummary *cs = NULL;
+            if (!strcmp(m, "call") && NOPS(in) >= 1 &&
+                OP(in, 0)->type == X86_OP_IMM)
+                cs = summary_known(L, (uint32_t)OP(in, 0)->imm);
+            if (cs) {
+                d[i].reads = cs->entry_reads;
+                d[i].writes = cs->exit_may_writes;
+                d[i].must_writes = cs->exit_must_writes;
+            } else {
+                d[i].reads = LF_FLAG_ALL;
+                d[i].writes = LF_FLAG_ALL;
+                d[i].must_writes = 0;
+            }
         } else if (d[i].is_ret) {
             d[i].reads = 0;
             d[i].writes = 0;
@@ -2803,9 +2861,20 @@ static int lf_summary_cfg(Lifter *L, const InsnCopy *ins, int n,
             if (NOPS(in) >= 1 && OP(in, 0)->type == X86_OP_IMM) {
                 int t = flag_insn_index(ins, n, (uint64_t)OP(in, 0)->imm);
                 if (t < 0) {
-                    d[i].reads = LF_FLAG_ALL;
-                    d[i].writes = LF_FLAG_ALL;
-                    d[i].must_writes = 0;
+                    /* The target leaves the decoded extent.  In a refinement
+                     * pass a known function of this module is exact; only an
+                     * unknown target has to read any incoming flag. */
+                    LfFlagSummary *js =
+                        summary_known(L, (uint32_t)OP(in, 0)->imm);
+                    if (js) {
+                        d[i].reads = js->entry_reads;
+                        d[i].writes = js->exit_may_writes;
+                        d[i].must_writes = js->exit_must_writes;
+                    } else {
+                        d[i].reads = LF_FLAG_ALL;
+                        d[i].writes = LF_FLAG_ALL;
+                        d[i].must_writes = 0;
+                    }
                 }
                 d[i].succ1 = t >= 0 ? t : -1;
             } else {
@@ -2821,8 +2890,19 @@ static int lf_summary_cfg(Lifter *L, const InsnCopy *ins, int n,
             if (NOPS(in) >= 1 && OP(in, 0)->type == X86_OP_IMM) {
                 int t = flag_insn_index(ins, n, (uint64_t)OP(in, 0)->imm);
                 if (t < 0) {
-                    d[i].reads = LF_FLAG_ALL;
-                    d[i].writes = LF_FLAG_ALL;
+                    /* Only the taken edge leaves the extent: it needs what
+                     * the target reads before overwriting, while the
+                     * fallthrough keeps the ordinary dataflow.  Modelling the
+                     * whole instruction as a barrier would poison both. */
+                    LfFlagSummary *js =
+                        summary_known(L, (uint32_t)OP(in, 0)->imm);
+                    if (js) {
+                        d[i].reads |= js->entry_reads;
+                        d[i].writes |= js->exit_may_writes;
+                    } else {
+                        d[i].reads = LF_FLAG_ALL;
+                        d[i].writes = LF_FLAG_ALL;
+                    }
                     d[i].must_writes = 0;
                 }
                 d[i].succ1 = t >= 0 ? t : -1;
@@ -3989,6 +4069,8 @@ void lf_precompute_summaries(Lifter *L)
     size_t fi;
     uint8_t *addr_taken = NULL;
     uint8_t *phase1_done = NULL;
+    int g_pass, pass_changed;
+    int plan_pass = 0;
 
     /* Per-function x87/MMX read summaries are built lazily at emission time.
      * The arrays are keyed by func_map index so they do not disturb the flag
@@ -4031,122 +4113,161 @@ void lf_precompute_summaries(Lifter *L)
     phase1_done = (uint8_t *)calloc(L->func_n ? L->func_n : 1, 1);
     if (!phase1_done) L->summary_incomplete = 1;
 
-    /* Phase 1: entry_reads / exit_may_writes / exit_must_writes.  Calls are
-     * modelled as barriers, so these masks do not depend on callee summaries
-     * and this pass is order-independent. */
-    for (fi = 0; fi < L->func_n; fi++) {
-        uint32_t addr = L->func_map[fi].addr;
-        uint32_t size = L->func_map[fi].size;
-        InsnCopy *ins = NULL;
-        int n = 0;
-        uint32_t *labels = NULL;
-        int nlabels = 0;
-        uint8_t *role = NULL;
-        LfFlagFuse *fuse = NULL;
-        uint8_t *live_out = NULL;
-        int i;
-        int indirect = 0;
-        int have_s = 0;
-        uint8_t cur_needed = 0;
-        LfFlagSummary tmp;
-        LfFlagSummary *s;
+    /* Phase 1a: entry_reads / exit_may_writes / exit_must_writes as the
+     * greatest fixpoint over the call graph.  Pass 0 keeps the barrier model,
+     * where a call and a tail jump out of the extent read every flag; later
+     * passes read the previous pass, so a mask can only shrink and every
+     * intermediate result is still a sound post-fixpoint.  Capping the pass
+     * count therefore costs precision, never correctness.
+     *
+     * Phase 1b builds the plans and propagates exit_flags_needed.  It runs in
+     * a single extra pass, after the masks have settled: needs propagation is
+     * a union that never shrinks, so feeding it intermediate masks would
+     * inflate N for every later pass and turn extra passes into a net loss. */
+    for (g_pass = 0; ; g_pass++) {
+        g_summary_xproc = LF_SUMMARY_PASSES > 1 && (g_pass > 0 || plan_pass);
+        pass_changed = 0;
+        for (fi = 0; fi < L->func_n; fi++) {
+            uint32_t addr = L->func_map[fi].addr;
+            uint32_t size = L->func_map[fi].size;
+            InsnCopy *ins = NULL;
+            int n = 0;
+            uint32_t *labels = NULL;
+            int nlabels = 0;
+            uint8_t *role = NULL;
+            LfFlagFuse *fuse = NULL;
+            uint8_t *live_out = NULL;
+            int i;
+            int indirect = 0;
+            int have_s = 0;
+            uint8_t cur_needed = 0;
+            LfFlagSummary tmp;
+            LfFlagSummary *s;
 
-        if (!lf_decode_extent(L, addr, size, &ins, &n, NULL) || n <= 0) {
-            free(ins);
-            continue;
-        }
-        labels = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
-        if (!labels) { free(ins); continue; }
-        for (i = 0; i < n; i++) labels[i] = (uint32_t)ins[i].insn.address;
-        qsort(labels, (size_t)n, sizeof(uint32_t), u32_cmp);
-        nlabels = 1;
-        for (i = 1; i < n; i++)
-            if (labels[i] != labels[nlabels - 1]) labels[nlabels++] = labels[i];
+            if (!lf_decode_extent(L, addr, size, &ins, &n, NULL) || n <= 0) {
+                free(ins);
+                continue;
+            }
+            labels = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+            if (!labels) { free(ins); continue; }
+            for (i = 0; i < n; i++) labels[i] = (uint32_t)ins[i].insn.address;
+            qsort(labels, (size_t)n, sizeof(uint32_t), u32_cmp);
+            nlabels = 1;
+            for (i = 1; i < n; i++)
+                if (labels[i] != labels[nlabels - 1]) labels[nlabels++] = labels[i];
 
-        for (i = 0; i < n; i++) {
-            const char *m = ins[i].insn.mnemonic;
-            if ((!strcmp(m, "jmp") || m[0] == 'j' ||
-                 !strncmp(m, "loop", 4) || !strcmp(m, "call")) &&
-                (NOPS(&ins[i].insn) < 1 ||
-                 OP(&ins[i].insn, 0)->type != X86_OP_IMM))
-                indirect = 1;
-        }
-        lf_scan_addr_taken(L, addr_taken, ins, n);
-
-        lf_compute_summary(L, ins, n, addr, &tmp);
-        tmp.computed = 1;
-        tmp.queued = 0;
-        if (indirect || tmp.conservative) {
-            tmp.entry_reads = LF_FLAG_ALL;
-            tmp.exit_may_writes = LF_FLAG_ALL;
-            tmp.exit_must_writes = 0;
-            tmp.exit_flags_needed = LF_FLAG_ALL;
-            tmp.conservative = 1;
-        } else {
-            LfFlagSummary *old = lf_summary_lookup(L, addr);
-            tmp.exit_flags_needed = old ? old->exit_flags_needed : 0;
-            /* An indirect caller cannot add its needs to this function;
-             * keep every may-written flag visible at its ret instead. */
-            if (!addr_taken || addr_taken[fi])
-                tmp.exit_flags_needed = LF_FLAG_ALL;
-            tmp.conservative = 0;
-        }
-        s = lf_summary_insert(L, addr);
-        have_s = s != NULL;
-        if (s) {
-            uint8_t q = s->queued;
-            *s = tmp;
-            s->queued = q;
-            tmp = *s;
-            cur_needed = tmp.exit_flags_needed;
-        }
-
-        /* Tail jumps first: N(F) travels through the jump to the target's
-         * ret, because the caller of F still needs those flags after the
-         * target eventually returns.  This may rehash the summary table; tmp
-         * and have_s are the only values used below. */
-        if (cur_needed) {
             for (i = 0; i < n; i++) {
                 const char *m = ins[i].insn.mnemonic;
                 if ((!strcmp(m, "jmp") || m[0] == 'j' ||
-                     !strncmp(m, "loop", 4)) &&
-                    NOPS(&ins[i].insn) >= 1 &&
-                    OP(&ins[i].insn, 0)->type == X86_OP_IMM) {
-                    uint32_t target = (uint32_t)OP(&ins[i].insn, 0)->imm;
-                    if (target != addr && !label_has(labels, nlabels, target) &&
-                        lf_func_size(L, target))
-                        lf_summary_add_needed(L, target, cur_needed);
-                }
+                     !strncmp(m, "loop", 4) || !strcmp(m, "call")) &&
+                    (NOPS(&ins[i].insn) < 1 ||
+                     OP(&ins[i].insn, 0)->type != X86_OP_IMM))
+                    indirect = 1;
             }
-        }
+            lf_scan_addr_taken(L, addr_taken, ins, n);
 
-        if (n > 0 && have_s) {
-            int save = L->flag_boundary;
-            L->flag_boundary = 1;
-            L->summary = tmp;
-            if (build_flag_plan(L, ins, n, labels, nlabels,
-                                &role, &fuse, &live_out) < 0) {
-                role = NULL; fuse = NULL; live_out = NULL;
-                /* No live_out means no call-needs propagation below. */
-                L->summary_incomplete = 1;
+            lf_compute_summary(L, ins, n, addr, &tmp);
+            tmp.computed = 1;
+            tmp.queued = 0;
+            if (indirect || tmp.conservative) {
+                tmp.entry_reads = LF_FLAG_ALL;
+                tmp.exit_may_writes = LF_FLAG_ALL;
+                tmp.exit_must_writes = 0;
+                tmp.exit_flags_needed = LF_FLAG_ALL;
+                tmp.conservative = 1;
+            } else {
+                LfFlagSummary *old = lf_summary_lookup(L, addr);
+                tmp.exit_flags_needed = old ? old->exit_flags_needed : 0;
+                /* An indirect caller cannot add its needs to this function;
+                 * keep every may-written flag visible at its ret instead. */
+                if (!addr_taken || addr_taken[fi])
+                    tmp.exit_flags_needed = LF_FLAG_ALL;
+                tmp.conservative = 0;
             }
-            L->flag_boundary = save;
-        }
-        if (live_out) {
-            for (i = 0; i < n; i++) {
-                const char *m = ins[i].insn.mnemonic;
-                if (!strcmp(m, "call") && NOPS(&ins[i].insn) >= 1 &&
-                    OP(&ins[i].insn, 0)->type == X86_OP_IMM) {
-                    uint32_t target = (uint32_t)OP(&ins[i].insn, 0)->imm;
-                    lf_summary_add_needed(L, target, live_out[i]);
+            /* The masks are solved by Gauss-Seidel over a call graph with
+             * cycles and one shared summary table, and the unclamped
+             * iteration is not monotone: measured on game, six passes emit
+             * more flag helpers than two, because a later pass can widen a
+             * mask again.  Clamp each refinement against the previous pass —
+             * reads/may from above, must from below.  Every intermediate
+             * value is a sound post-fixpoint, the sequence is monotone over a
+             * finite lattice, so it converges and cannot end above the best
+             * pass it went through. */
+            {
+                LfFlagSummary *prev = lf_summary_lookup(L, addr);
+                if (g_pass > 0 && prev && prev->computed) {
+                    tmp.entry_reads &= prev->entry_reads;
+                    tmp.exit_may_writes &= prev->exit_may_writes;
+                    tmp.exit_must_writes |= prev->exit_must_writes;
+                }
+                if (!pass_changed) {
+                    if (!prev || prev->entry_reads != tmp.entry_reads ||
+                        prev->exit_may_writes != tmp.exit_may_writes ||
+                        prev->exit_must_writes != tmp.exit_must_writes)
+                        pass_changed = 1;
                 }
             }
+            s = lf_summary_insert(L, addr);
+            have_s = s != NULL;
+            if (s) {
+                uint8_t q = s->queued;
+                *s = tmp;
+                s->queued = q;
+                tmp = *s;
+                cur_needed = tmp.exit_flags_needed;
+            }
+            if (!plan_pass) { free(labels); free(ins); continue; }
+
+            /* Tail jumps first: N(F) travels through the jump to the target's
+             * ret, because the caller of F still needs those flags after the
+             * target eventually returns.  This may rehash the summary table; tmp
+             * and have_s are the only values used below. */
+            if (cur_needed) {
+                for (i = 0; i < n; i++) {
+                    const char *m = ins[i].insn.mnemonic;
+                    if ((!strcmp(m, "jmp") || m[0] == 'j' ||
+                         !strncmp(m, "loop", 4)) &&
+                        NOPS(&ins[i].insn) >= 1 &&
+                        OP(&ins[i].insn, 0)->type == X86_OP_IMM) {
+                        uint32_t target = (uint32_t)OP(&ins[i].insn, 0)->imm;
+                        if (target != addr && !label_has(labels, nlabels, target) &&
+                            lf_func_size(L, target))
+                            lf_summary_add_needed(L, target, cur_needed);
+                    }
+                }
+            }
+
+            if (n > 0 && have_s) {
+                int save = L->flag_boundary;
+                L->flag_boundary = 1;
+                L->summary = tmp;
+                if (build_flag_plan(L, ins, n, labels, nlabels,
+                                    &role, &fuse, &live_out) < 0) {
+                    role = NULL; fuse = NULL; live_out = NULL;
+                    /* No live_out means no call-needs propagation below. */
+                    L->summary_incomplete = 1;
+                }
+                L->flag_boundary = save;
+            }
+            if (live_out) {
+                for (i = 0; i < n; i++) {
+                    const char *m = ins[i].insn.mnemonic;
+                    if (!strcmp(m, "call") && NOPS(&ins[i].insn) >= 1 &&
+                        OP(&ins[i].insn, 0)->type == X86_OP_IMM) {
+                        uint32_t target = (uint32_t)OP(&ins[i].insn, 0)->imm;
+                        lf_summary_add_needed(L, target, live_out[i]);
+                    }
+                }
+            }
+            free(role); free(fuse); free(live_out);
+            free(labels);
+            free(ins);
+            if (phase1_done) phase1_done[fi] = 1;
         }
-        free(role); free(fuse); free(live_out);
-        free(labels);
-        free(ins);
-        if (phase1_done) phase1_done[fi] = 1;
+        if (plan_pass) break;
+        if (!pass_changed || g_pass + 1 >= LF_SUMMARY_PASSES) plan_pass = 1;
     }
+    g_summary_xproc = 0;
 
     /* Phase 1 can compute a summary on demand while an earlier caller is
      * processed.  computed=1 then only proves that the masks exist; it does

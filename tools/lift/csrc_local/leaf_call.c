@@ -1021,8 +1021,50 @@ static int cmp_clean_count(const void *pa, const void *pb)
     return (a->target > b->target) - (a->target < b->target);
 }
 
-/* Pick the globally hottest clean targets.  The cap is deliberately small:
- * this is a pilot, not an unconditional rewrite of every clean site. */
+/* P-6: profile-ranked clean targets.  The cap below selects by *site count*,
+ * which is the wrong unit: a target called from one place 27.8 million times
+ * looks cold next to one called from 700 places.  The boot/menu profile showed
+ * 101 183 generic sites over 16 770 targets, and the top 20 targets alone
+ * accounted for 69.3% of the 412.5 M generic executions.  A list of targets in
+ * execution order (tools/lift/clean_hot_from_pgo.py) turns those sites into
+ * direct calls. */
+static VaVec g_clean_hot;
+
+static void load_clean_hot(const char *path)
+{
+    char line[128];
+    FILE *f;
+    size_t i, w;
+    if (!path || !*path) return;   /* the pipeline passes an empty param */
+    f = fopen(path, "r");
+    if (!f) die("cannot read --clean-hot file: %s", path);
+    while (fgets(line, sizeof line, f)) {
+        char *p = line;
+        char *end;
+        unsigned long va;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '#' || *p == '\n' || *p == '\r' || !*p) continue;
+        if ((p[0] == 'L' || p[0] == 'l') && p[1] == '_') p += 2;
+        va = strtoul(p, &end, 16);
+        if (end == p || va > 0xFFFFFFFFul) continue;
+        vec_push(&g_clean_hot, (uint32_t)va);
+    }
+    fclose(f);
+    sort_vas(&g_clean_hot);
+    /* Deduplicate: a repeated address would select the same helper twice. */
+    for (i = 0, w = 0; i < g_clean_hot.n; i++)
+        if (w == 0 || g_clean_hot.p[w - 1u] != g_clean_hot.p[i])
+            g_clean_hot.p[w++] = g_clean_hot.p[i];
+    g_clean_hot.n = w;
+    if (g_clean_hot.n == 0u)
+        fprintf(stderr, "leaf_call: --clean-hot list is empty: %s\n", path);
+}
+
+/* Pick the globally hottest clean targets.  The cap is deliberately small for
+ * the site-count heuristic; the profile list is exempt because it was already
+ * ranked by measured executions.  A listed address that this corpus does not
+ * contain is skipped: emitting a helper prototype for a missing function would
+ * fail the link after a corpus change. */
 static void clean_helper_select(CleanCountVec *counts, VaVec *helpers)
 {
     size_t i;
@@ -1031,6 +1073,15 @@ static void clean_helper_select(CleanCountVec *counts, VaVec *helpers)
     for (i = 0; i < counts->n && helpers->n < g_clean_helper_max; i++) {
         if (counts->p[i].sites < g_clean_helper_min) break;
         vec_push(helpers, counts->p[i].target);
+    }
+    sort_vas(helpers);
+    for (i = 0; i < g_clean_hot.n; i++) {
+        size_t k;
+        for (k = 0; k < counts->n; k++)
+            if (counts->p[k].target == g_clean_hot.p[i]) break;
+        if (k == counts->n) continue;
+        if (!va_contains(helpers, g_clean_hot.p[i]))
+            vec_push(helpers, g_clean_hot.p[i]);
     }
     sort_vas(helpers);
 }
@@ -1771,7 +1822,10 @@ static void rewrite_file(const char *path, const char *out_dir,
                                       clean_helper_counts);
             for (i = 0; i < clean_helpers_global->n; i++) {
                 uint32_t target = clean_helpers_global->p[i];
-                if (clean_helper_counts[i] < g_clean_helper_file_min) continue;
+                int hot = g_clean_hot.n && va_contains(&g_clean_hot, target);
+                if (clean_helper_counts[i] == 0u) continue;
+                if (!hot && clean_helper_counts[i] < g_clean_helper_file_min)
+                    continue;
                 vec_push(&clean_helpers, target);
                 if (!clean_helper_defined(text, target)) {
                     append_clean_helper_def(&clean_helper_defs, target,
@@ -3127,6 +3181,8 @@ int main(int argc, char **argv)
             } else {
                 die("invalid --clean-helper-scope value: %s", value);
             }
+        } else if (!strncmp(argv[i], "--clean-hot=", 12)) {
+            load_clean_hot(argv[i] + 12);
         } else if (!strncmp(argv[i], "--clean-helper-out=", 19)) {
             g_clean_helper_out = argv[i] + 19;
             if (!*g_clean_helper_out) g_clean_helper_out = NULL;
@@ -3141,6 +3197,8 @@ int main(int argc, char **argv)
         die("--clean-helper-generic requires --clean-helper-scope=global");
     if (g_clean_helper_out && g_clean_helper_scope != CLEAN_HELPER_SCOPE_GLOBAL)
         die("--clean-helper-out requires --clean-helper-scope=global");
+    if (g_clean_hot.n && !g_clean_helper)
+        die("--clean-hot requires --clean-helper=1");
 
     read_paths(inputs, &paths);
     jobs = leaf_worker_count(paths.n);

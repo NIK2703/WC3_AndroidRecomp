@@ -29,6 +29,27 @@ static inline void *guest_host_ptr(uint32_t va)
     return (void *)(g_guest_host_base + (uintptr_t)va);
 }
 
+/* Single-word guest accesses through the window.  These carry the same
+ * expression as rd32g()/wr32g() in hle_android.c, inline.  The legacy
+ * bridge and the D3D9 thunk layer perform several of them per guest
+ * call; the outlined form added a call frame to every access (62.0M
+ * loads and 183M stores in the boot/menu profile).  volatile keeps the
+ * guest-visible access count exact. */
+static inline uint32_t guest_ld32(uint32_t va)
+{
+    return *(volatile uint32_t *)(uintptr_t)guest_host_ptr(va);
+}
+
+static inline void guest_st32(uint32_t va, uint32_t v)
+{
+    *(volatile uint32_t *)(uintptr_t)guest_host_ptr(va) = v;
+}
+
+static inline uint8_t guest_ld8(uint32_t va)
+{
+    return *(volatile uint8_t *)(uintptr_t)guest_host_ptr(va);
+}
+
 static inline int guest_host_contains(const void *p)
 {
     uintptr_t v = (uintptr_t)p;

@@ -130,10 +130,37 @@ wc3_guest_drain_outlined(CPU *c)
 {
     wc3_guest_drain(c);
 }
-#define WC3_CLEAN_DRAIN(c) wc3_guest_drain_outlined(c)
+#define WC3_CLEAN_DRAIN_SLOW(c) wc3_guest_drain_outlined(c)
 #else
-#define WC3_CLEAN_DRAIN(c) wc3_guest_drain(c)
+#define WC3_CLEAN_DRAIN_SLOW(c) wc3_guest_drain(c)
 #endif
+
+/* P-1: a pending target is published only by a tail, and every generated tail
+ * is followed by its own `return;` (see the D4b note above).  So when a clean
+ * frame reaches this point the slot is empty unless the callee really
+ * published one.  The boot/menu profile measured 812 155 688 drain entries
+ * and only 27 343 905 with work (3.4%): the other 785 M entered the outlined
+ * drain to test the same field, set disp_draining, and leave.
+ *
+ * The guard is a load plus a not-taken branch and removes the call.  Net
+ * CPU state is identical in both cases: with an empty slot wc3_guest_drain()
+ * only flips disp_draining 0 -> 1 -> 0, and the clean frame stores the saved
+ * value right after this line anyway. */
+#define WC3_CLEAN_DRAIN(c) WC3_CLEAN_DRAIN_AFTER(c, (void)0)
+
+/* Same guard, but `after` runs only when the drain really ran.  A clean frame
+ * uses it to re-assert disp_depth after guest code executed inside the drain.
+ * The common path (no pending target) therefore skips that second store: the
+ * PGO build showed the frame storing the same value twice around the drain,
+ * and the store is only defensive against a callee that ran through the
+ * drain.  The predicate itself still has exactly one owner (this macro). */
+#define WC3_CLEAN_DRAIN_AFTER(c, after)                                      \
+    do {                                                                     \
+        if ((c)->disp_pending_valid) {                                       \
+            WC3_CLEAN_DRAIN_SLOW(c);                                         \
+            after;                                                           \
+        }                                                                    \
+    } while (0)
 
 static inline void wc3_guest_enter(CPU *c, Wc3DispFrame *saved)
 {
@@ -218,8 +245,7 @@ static inline void wc3_guest_leave(CPU *c, const Wc3DispFrame *saved)
         (c)->disp_draining = 0u;                                             \
         (fn)(c);                                                             \
         (c)->disp_depth = wc3_saved_depth_;                                  \
-        WC3_CLEAN_DRAIN(c);                                                  \
-        (c)->disp_depth = wc3_saved_depth_;                                  \
+        WC3_CLEAN_DRAIN_AFTER(c, (c)->disp_depth = wc3_saved_depth_);        \
         (c)->disp_draining = wc3_saved_draining_;                            \
     } while (0)
 

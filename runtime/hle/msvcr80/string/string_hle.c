@@ -25,17 +25,21 @@
  *
  * Every byte used to cost one call into the range validator, and that call
  * consults two tables.  A 200-byte string therefore cost 200 validator calls
- * on the guest's hot UI path.  The reader validates a 64-byte window once and
- * then answers from it, so the same string costs four calls.
+ * on the guest's hot UI path.  The reader validates a BSTR_WINDOW-byte run
+ * once and then answers from it.
  *
  * The per-byte contract is unchanged.  A byte that is not mapped still reads
  * as 0 (or reports "not readable" through bstr_read), and an address that
  * wraps the 32-bit space is still not readable.  The window is only trusted
  * after wc3_legacy_guest_ok() accepted the whole run, so a window never spans
- * into an unmapped page; when the run is rejected, the readable prefix is
- * measured with single-byte checks and the next window starts after it.
- */
-#define BSTR_WINDOW 64u
+ * into an unmapped page.  When the run is rejected, the readable prefix is
+ * found with exponential + binary search: wc3_legacy_guest_ok(a, n) is
+ * monotone in n (ok(a, 8) implies ok(a, k) for every k < 8), so the first
+ * unreadable byte costs O(log window) validator calls instead of one call per
+ * byte.  That is what makes a 512-byte window safe: a string that ends at a
+ * committed-region edge used to walk the prefix one byte at a time, and a
+ * larger window would have made that walk eight times longer. */
+#define BSTR_WINDOW 512u
 
 typedef struct {
     uint32_t base;  /* 0 means "null pointer": nothing is readable */
@@ -64,9 +68,35 @@ static void bstr_load(BStr *s, uint32_t off)
     uint32_t got = 0;
     if (want && wc3_legacy_guest_ok(s->base + off, want)) {
         got = want;
-    } else {
-        while (got < want && wc3_legacy_guest_ok(s->base + off + got, 1u))
-            got++;
+    } else if (want) {
+        /* Longest readable prefix, in O(log want) validator calls.  The
+         * predicate is monotone: if a run of n bytes is fully readable then
+         * every shorter run at the same address is readable too.  Grow the
+         * known-good prefix exponentially, then binary-search the window in
+         * which the first unreadable byte sits. */
+        uint32_t step = 1;
+        while (got + step <= want &&
+               wc3_legacy_guest_ok(s->base + off + got, step)) {
+            got += step;
+            step <<= 1;
+        }
+        if (got < want) {
+            uint32_t bad = got + step <= want ? got + step : want;
+            if (bad == want &&
+                wc3_legacy_guest_ok(s->base + off + got, want - got)) {
+                /* The exponential step overshot before the edge; the tail
+                 * is readable as a whole. */
+                got = want;
+            } else {
+                while (got + 1 < bad) {
+                    uint32_t mid = got + (bad - got) / 2;
+                    if (wc3_legacy_guest_ok(s->base + off + got, mid - got))
+                        got = mid;
+                    else
+                        bad = mid;
+                }
+            }
+        }
     }
     s->at = off;
     s->len = got;
@@ -79,7 +109,11 @@ static int bstr_read(BStr *s, uint32_t off, uint8_t *out)
     if (!s->base) return 0;
     if (off < s->at || off - s->at >= s->len) bstr_load(s, off);
     if (off - s->at >= s->len) return 0;
-    *out = wc3_legacy_rd8g(s->base + off);
+    /* The window above already proved the byte readable, so this is the
+     * same volatile load wc3_legacy_rd8g performs, without the call:
+     * the boot/menu run made 28.8M bstr_read calls (one per character
+     * of the case-insensitive compares) and each paid that frame. */
+    *out = guest_ld8(s->base + off);
     return 1;
 }
 

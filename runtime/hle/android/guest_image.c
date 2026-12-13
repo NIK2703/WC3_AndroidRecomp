@@ -16,7 +16,6 @@
 #include "guest_layout.h"
 #include "guest_memory.h"
 #include "guest_window.h"
-#include "hle_android.h"
 #include "host.h"
 #include "wc3_debug.h"
 #include "wc3_lowmem.h"
@@ -102,7 +101,7 @@ int wc3_guest_image_alloc(uint32_t requested, uint32_t alignment,
     while ((uint64_t)addr + want < 0x100000000ull) {
         int lowmem = addr < WC3_LOWMEM_END &&
                      (uint64_t)addr + want > WC3_LOWMEM_BEGIN;
-        if (!lowmem && !hle_android_static_guest_range(addr, want) &&
+        if (!lowmem && !wc3_guest_static_overlap(addr, want) &&
             wc3_guest_window_map(addr, want) == 0) {
             void *host = wc3_guest_window_host_ptr(addr);
             if (!host) {
@@ -132,6 +131,5 @@ void wc3_guest_image_free(uint32_t base, uint32_t span)
 void wc3_guest_image_commit(uint32_t base, uint32_t span)
 {
     if (!base || !span) return;
-    guest_range_add(base, span);
     wc3_guest_range_add(base, span);
 }

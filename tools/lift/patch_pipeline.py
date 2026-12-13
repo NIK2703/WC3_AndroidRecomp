@@ -1477,6 +1477,10 @@ def _run_batch(
             and params.get("clean_helper_scope", "") == "global"
             and not params.get("clean_helper_out")):
         params["clean_helper_out"] = str(overlay / "wc3_clean_helpers.c")
+    # P-6 hot list is optional: a standalone `apply` that does not know about
+    # it must still substitute the placeholder, and an empty value makes
+    # leaf_call ignore the option instead of dying on an unknown file.
+    params.setdefault("clean_hot", "")
     stage_dir = work_root / "stages" / patch.id
     inputs_file = stage_dir / "inputs.txt"
     out_dir = stage_dir / "out"

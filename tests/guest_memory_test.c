@@ -2,7 +2,7 @@
  * T0: the dynamic guest-range page hint must stay a hint.
  *
  * This is a white-box test: it includes the implementation so it can observe
- * the internal one-byte page table directly.  The public range check is still
+ * the internal 16-bit page hint directly.  The public range check is still
  * exercised for every acceptance and rejection; the page table is only an
  * additional assertion about the fast path's bookkeeping.
  */
@@ -38,6 +38,16 @@ static void expect_ok(uint32_t base, uint32_t size, int want)
     }
 }
 
+static void expect_guest(uint32_t base, uint32_t size, int want)
+{
+    int got = wc3_guest_ok(base, size);
+    if (got != want) {
+        fprintf(stderr, "FAIL guest_ok(0x%08X, 0x%X): want %d, got %d\n", base,
+                size, want, got);
+        failures++;
+    }
+}
+
 static void reset_ranges(void)
 {
     for (uint32_t i = 0; i < GUEST_RANGE_MAX; i++)
@@ -50,6 +60,32 @@ static void reset_ranges(void)
     g_cached_range = 0u;
     g_cached_epoch = 0u;
     g_range_hint = 0u;
+}
+
+/* The HLE validator used to seed the static layout into its own coalescing
+ * range log.  With one target registry, the static page map and exact union
+ * path must still accept the same layout, including the ver-IX86-3 image and
+ * a range that crosses a seam between two adjacent arenas. */
+static void test_static_layout_and_seams(void)
+{
+    reset_ranges();
+    expect_guest(GUEST_IMAGE_VER, 0x1000u, 1);
+    expect_guest(GUEST_HEAP_BASE + GUEST_HEAP_SIZE - 0x1000u, 0x2000u, 1);
+    expect_guest(GUEST_HEAP_BASE + GUEST_HEAP_SIZE, 0u, 1);
+    expect_guest(0x20000000u, 0x1000u, 0);
+
+    if (!wc3_guest_static_overlap(GUEST_IMAGE_VER, 0x1000u)) {
+        fprintf(stderr, "FAIL static overlap missed ver-IX86-3\n");
+        failures++;
+    }
+    if (wc3_guest_static_overlap(0x20000000u, 0x1000u)) {
+        fprintf(stderr, "FAIL static overlap accepted a free gap\n");
+        failures++;
+    }
+    if (!wc3_guest_static_overlap(0u, 1u)) {
+        fprintf(stderr, "FAIL static overlap accepted a null range\n");
+        failures++;
+    }
 }
 
 static void test_aligned_merge_and_split(void)
@@ -236,9 +272,8 @@ static void test_slot_reuse_after_removal(void)
         failures++;
     }
 
-    /* The page hint must address every slot.  With the old one-byte hint,
-     * slots 254..511 were never marked and every validation of those ranges
-     * fell back to the 512-entry linear scan. */
+    /* The page hint must address every slot, including the top of the
+     * 4096-entry table. */
     expect_page(0x10000000u + 255u * 0x10000u, 256u);
     expect_page(0x10000000u + 300u * 0x10000u, 301u);
 
@@ -277,10 +312,8 @@ static void test_hint_covers_full_table(void)
 {
     reset_ranges();
 
-    /* A full table must stay addressable from the page hint.  With a one-byte
-     * id, slots 254..511 were never marked, so every validation of those
-     * ranges fell back to the 512-entry scan.  The stride keeps every range
-     * disjoint from its neighbours, so the fill cannot coalesce. */
+    /* A full table must stay addressable from the page hint.  The stride keeps
+     * every range disjoint from its neighbours, so the fill cannot coalesce. */
     for (uint32_t i = 0; i < GUEST_RANGE_MAX; i++) {
         uint32_t base = 0x20000000u + i * 0x20000u;
         wc3_guest_range_add(base, 0x1000u);
@@ -319,6 +352,7 @@ int main(void)
     test_stale_hint_cannot_widen();
     test_slot_reuse_after_removal();
     test_hint_covers_full_table();
+    test_static_layout_and_seams();
 
     if (failures != 0) {
         fprintf(stderr, "guest memory: %d failure(s)\n", failures);

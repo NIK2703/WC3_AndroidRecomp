@@ -44,6 +44,7 @@
 #include <sched.h>
 
 #include "host.h"
+#include "guest_memory.h"
 #include "hle_android.h"
 #include "hle_android_mouse_private.h"
 #include "direct_touch/hle_direct_touch.h"
@@ -453,85 +454,24 @@ static unsigned    g_io_trace;
 /* guest memory                                                        */
 /* ------------------------------------------------------------------ */
 
-/* Every range the guest may legally touch.  Built from the layout macros in
- * host.h rather than written out again: this table used to be a hand copy, and
- * a hand copy of a moved layout is a lie that only shows up as a refused
- * pointer much later.  The Android layout is different from the Windows one -
- * see host.h and docs/ANDROID_WSI.md section 10. */
-static const struct { uint32_t lo, hi; } g_arenas[] = {
-    { GUEST_IMAGE_WAR3,  0x01000000u },                              /* war3.exe + room */
-    { GUEST_HEAP_BASE,   GUEST_HEAP_BASE + GUEST_HEAP_SIZE },        /* guest heap (Storm) */
-    { GUEST_HLE_HEAP_BASE, GUEST_HLE_HEAP_BASE + GUEST_HLE_HEAP_SIZE }, /* HLE heap */
-    { GUEST_VA_BASE,     GUEST_VA_BASE + GUEST_VA_SIZE },            /* VirtualAlloc arena 1 */
-    { GUEST_IMAGE_STORM, GUEST_IMAGE_STORM + 0x00100000u },          /* Storm.dll */
-    { GUEST_IMAGE_MSS,   GUEST_IMAGE_MSS + 0x00100000u },            /* Mss32.dll */
-    { GUEST_IMAGE_MSSFAST, GUEST_IMAGE_MSSFAST + 0x00020000u },      /* Mssfast.m3d */
-    { GUEST_IMAGE_MP3DEC, GUEST_IMAGE_MP3DEC + 0x00040000u },        /* Mp3dec.asi */
-    { GUEST_IMAGE_VER,    GUEST_IMAGE_VER + 0x00010000u },           /* ver-IX86-3.dll */
-    { GUEST_STACK_BASE,  GUEST_STACK_BASE + GUEST_STACK_SIZE },      /* main guest stack */
-    { GUEST_THREAD_STACK_BASE, GUEST_THREAD_STACK_BASE +
-      GUEST_THREAD_MAX * GUEST_THREAD_STACK_SIZE },                  /* worker stacks */
-    { GUEST_VA2_BASE,    GUEST_VA2_BASE + GUEST_VA2_SIZE },          /* VirtualAlloc arena 2 */
-    { GUEST_VA3_BASE,    GUEST_VA3_BASE + GUEST_VA3_SIZE },          /* VirtualAlloc arena 3 */
-    { GUEST_VA4_BASE,    GUEST_VA4_BASE + GUEST_VA4_SIZE },          /* VirtualAlloc arena 4 */
-    { GUEST_VA5_BASE,    GUEST_VA5_BASE + GUEST_VA5_SIZE },          /* VirtualAlloc arena 5 */
-    { GUEST_VA6_BASE,    GUEST_VA6_BASE + GUEST_VA6_SIZE },          /* VirtualAlloc arena 6 */
-    { GUEST_VA7_BASE,    GUEST_VA7_BASE + GUEST_VA7_SIZE },          /* VirtualAlloc arena 7 */
-    { GUEST_IMAGE_IJL,   GUEST_IMAGE_IJL + 0x00100000u },            /* ijl15.dll */
-    { GUEST_IMAGE_GAME,  GUEST_IMAGE_GAME + 0x01000000u },           /* game.dll */
-    { GUEST_TEB_BASE,    GUEST_TEB_BASE + 0x00010000u },             /* TEB page */
-    { GUEST_HLE_BASE,    GUEST_HLE_BASE + 0x00100000u },             /* HLE thunks */
-};
-
-/* True when [base, base+size) overlaps any part of the static guest layout.
- * The allocator uses this before it asks the window registry for a mapping:
- * a static arena may not be mapped yet, so the registry alone cannot answer
- * the question.  Guard pages and worker TEBs are part of the layout even
- * though they are not in g_arenas (the validator intentionally treats only
- * the TEB data as guest-visible). */
-int hle_android_static_guest_range(uint32_t base, uint32_t size)
-{
-    uint64_t lo = base, hi = (uint64_t)base + size;
-    if (!size || hi > 0x100000000ull) return 1;
-    for (unsigned i = 0; i < sizeof g_arenas / sizeof g_arenas[0]; i++) {
-        if (lo < g_arenas[i].hi && g_arenas[i].lo < hi) return 1;
-    }
-    static const struct { uint32_t lo, hi; } extra[] = {
-        { GUEST_THREAD_TEB_BASE,
-          GUEST_THREAD_TEB_BASE + GUEST_THREAD_MAX * 0x00001000u },
-        { GUEST_THREAD_STACK_BASE +
-              GUEST_THREAD_MAX * GUEST_THREAD_STACK_SIZE,
-          GUEST_THREAD_STACK_BASE +
-              GUEST_THREAD_MAX * GUEST_THREAD_STACK_SIZE + 0x00001000u },
-    };
-    for (unsigned i = 0; i < sizeof extra / sizeof extra[0]; i++) {
-        if (lo < extra[i].hi && extra[i].lo < hi) return 1;
-    }
-    return 0;
-}
-
+/* Guest memory validation is owned by runtime/guest/guest_memory.c.  The HLE
+ * surface used to keep a second arena table, a second dynamic range log and a
+ * second page index; the target validator now serves both the HLE imports and
+ * the thin D3D9 bridge.  guest_ok() stays as the local spelling so the many
+ * import sites do not depend on the target symbol name. */
 static int guest_ok(uint32_t addr, uint32_t size)
 {
-    uint64_t lo = addr, hi = (uint64_t)addr + size;
-    if (hi > 0x100000000ull) return 0;
-    /* The layout table is seeded into guest_range_* at start, so the page
-     * index answers the common case without walking all arenas. */
-    if (guest_range_ok(addr, size)) return 1;
-    /* Keep the exact layout check as the fallback if a partial page was not
-     * marked by the index, or if seeding ever failed. */
-    for (unsigned i = 0; i < sizeof g_arenas / sizeof g_arenas[0]; i++)
-        if (lo >= g_arenas[i].lo && hi <= g_arenas[i].hi) return 1;
-    return 0;
+    return wc3_guest_ok(addr, size);
 }
 
 /* The thin D3D9 COM bridge (runtime/hle/d3d9/d3d9_thin.cpp)
  * hands guest pointers straight to native DXVK COM methods.  It must reject
  * an unmapped pointer instead of letting the host fault, and it needs the
- * same validator the CRT imports use - including the fallback for ranges
- * committed after startup (the staging arena).  Export it read-only. */
+ * same validator the CRT imports use - including ranges committed after
+ * startup (the staging arena).  Export it read-only. */
 int hle_android_guest_ok(uint32_t addr, uint32_t size)
 {
-    return guest_ok(addr, size);
+    return wc3_guest_ok(addr, size);
 }
 
 /* Clamp `n` so that [a, a+n) stays inside one mapped arena.  guest_ok() is
@@ -540,13 +480,7 @@ int hle_android_guest_ok(uint32_t addr, uint32_t size)
  * happened nowhere", not as "the capacity was wrong". */
 uint32_t guest_clamp(uint32_t a, uint32_t n)
 {
-    for (unsigned i = 0; i < sizeof g_arenas / sizeof g_arenas[0]; i++) {
-        if (a < g_arenas[i].lo || a >= g_arenas[i].hi) continue;
-        uint32_t avail = g_arenas[i].hi - a;
-        return n < avail ? n : avail;
-    }
-    if (guest_range_ok(a, 1)) return guest_range_clamp(a, n);
-    return 0;
+    return wc3_guest_clamp(a, n);
 }
 
 /* Guest memory accessors.
@@ -556,8 +490,8 @@ uint32_t guest_clamp(uint32_t a, uint32_t n)
  * four plus arg32 are the ABI between the two translation units.  They stay
  * `static inline`-sized wrappers over a volatile load on purpose - a fault
  * here has to be attributable to the caller's address, not to a library. */
-uint32_t rd32g(uint32_t a) { return *(volatile uint32_t *)(uintptr_t)guest_host_ptr(a); }
-void wr32g(uint32_t a, uint32_t v) { *(volatile uint32_t *)(uintptr_t)guest_host_ptr(a) = v; }
+uint32_t rd32g(uint32_t a) { return guest_ld32(a); }
+void wr32g(uint32_t a, uint32_t v) { guest_st32(a, v); }
 static uint16_t rd16g(uint32_t a) { return *(volatile uint16_t *)(uintptr_t)guest_host_ptr(a); }
 static void wr16g(uint32_t a, uint16_t v) { *(volatile uint16_t *)(uintptr_t)guest_host_ptr(a) = v; }
 static uint8_t rd8g(uint32_t a) { return *(volatile uint8_t *)(uintptr_t)guest_host_ptr(a); }
@@ -751,7 +685,6 @@ static struct { uint32_t addr, size; } g_va_free[VA_FREE_MAX];
 static unsigned g_va_free_n;
 static struct { uint32_t addr, size; } g_va_live[VA_LIVE_MAX];
 static unsigned g_va_live_n;
-
 /* Both tables are shared by every guest thread that imports VirtualAlloc, and
  * hle_call() runs the handler on the calling thread with no serialization.
  * The heap allocator serializes every call inside guest_heap.c for exactly
@@ -769,32 +702,72 @@ static unsigned g_va_live_n;
  * when the faulting thread died holding this lock. */
 static pthread_mutex_t g_va_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Sorted view over g_va_live: slot indices ordered by addr.  g_va_live itself
+ * stays in insertion order because va_describe() walks it without the lock -
+ * a crash report must work even when the faulting thread died holding
+ * g_va_lock.  Sorting the table in place would let that lock-free reader see
+ * a block transiently disappear during a memmove; the separate index keeps
+ * the reader exact and moves the cost to the locked path. */
+static uint16_t g_va_order[VA_LIVE_MAX];
+static unsigned g_va_order_n;
+#define VA_ORDER_NONE ((unsigned)-1)
+
+/* First position whose addr is greater than the key. */
+static unsigned va_order_upper(uint32_t addr)
+{
+    unsigned lo = 0, hi = g_va_order_n;
+    while (lo < hi) {
+        unsigned mid = lo + (hi - lo) / 2u;
+        if (g_va_live[g_va_order[mid]].addr <= addr) lo = mid + 1u;
+        else hi = mid;
+    }
+    return lo;
+}
+
+/* Position of the entry whose addr is exactly the key, or VA_ORDER_NONE.
+ * Live blocks never overlap (va_live_overlaps refuses that), so addr is a
+ * unique key. */
+static unsigned va_order_find(uint32_t addr)
+{
+    unsigned at = va_order_upper(addr);
+    if (at && g_va_live[g_va_order[at - 1u]].addr == addr) return at - 1u;
+    return VA_ORDER_NONE;
+}
+
+static void va_order_insert(unsigned slot)
+{
+    unsigned at = va_order_upper(g_va_live[slot].addr);
+    memmove(&g_va_order[at + 1u], &g_va_order[at],
+            (g_va_order_n - at) * sizeof g_va_order[0]);
+    g_va_order[at] = (uint16_t)slot;
+    g_va_order_n++;
+}
+
 /* Returns 0 when the table is full.  The caller must then give the block back:
  * a mapped but untracked range breaks the reservation model in exactly the
  * same way a lost entry does. */
 static int va_live_add(uint32_t addr, uint32_t size)
 {
-    for (unsigned i = 0; i < g_va_live_n; i++)
-        if (!g_va_live[i].addr) {
-            g_va_live[i].addr = addr;
-            g_va_live[i].size = size;
-            return 1;
-        }
-    if (g_va_live_n < VA_LIVE_MAX) {
-        g_va_live[g_va_live_n].addr = addr;
-        g_va_live[g_va_live_n].size = size;
-        g_va_live_n++;
-        return 1;
-    }
+    unsigned slot;
+    for (slot = 0; slot < g_va_live_n; slot++)
+        if (!g_va_live[slot].addr) break;
+    if (slot == g_va_live_n) {
+        if (g_va_live_n >= VA_LIVE_MAX) {
 #if WC3_DEBUG && WC3_DEBUG_MEMORY
-    {
-        static unsigned drops;
-        if ((drops++ & 63u) == 0)
-            fprintf(stderr, "[va] live table full (%u slots), dropped %08X+%X\n",
-                    (unsigned)VA_LIVE_MAX, addr, size);
-    }
+            static unsigned drops;
+            if ((drops++ & 63u) == 0)
+                fprintf(stderr,
+                        "[va] live table full (%u slots), dropped %08X+%X\n",
+                        (unsigned)VA_LIVE_MAX, addr, size);
 #endif
-    return 0;
+            return 0;
+        }
+        g_va_live_n++;
+    }
+    g_va_live[slot].addr = addr;
+    g_va_live[slot].size = size;
+    va_order_insert(slot);
+    return 1;
 }
 
 /* Does [addr, addr+size) touch a block we already own?  Two live entries for
@@ -809,13 +782,21 @@ static int va_live_add(uint32_t addr, uint32_t size)
  * of its own address space. */
 static int va_live_overlaps(uint32_t addr, uint32_t size)
 {
+    unsigned at;
     if (!size) return 0;
     uint64_t lo = addr, hi = (uint64_t)addr + size;
-    for (unsigned i = 0; i < g_va_live_n; i++) {
-        if (!g_va_live[i].addr || !g_va_live[i].size) continue;
-        uint64_t elo = g_va_live[i].addr;
-        uint64_t ehi = elo + g_va_live[i].size;
-        if (lo < ehi && elo < hi)
+    /* Live blocks never overlap, so only two neighbours can touch [lo, hi):
+     * the last block starting at or below lo, and the first one above it. */
+    at = va_order_upper(addr);
+    if (at) {
+        unsigned p = g_va_order[at - 1u];
+        uint64_t elo = g_va_live[p].addr;
+        if (g_va_live[p].size && lo < elo + g_va_live[p].size)
+            return 1;
+    }
+    if (at < g_va_order_n) {
+        unsigned s = g_va_order[at];
+        if (g_va_live[s].size && (uint64_t)g_va_live[s].addr < hi)
             return 1;
     }
     return 0;
@@ -826,15 +807,19 @@ static int va_live_overlaps(uint32_t addr, uint32_t size)
  * h_virtual_alloc has to ask instead of returning success unconditionally. */
 static int va_live_covers(uint32_t addr, uint32_t size)
 {
+    unsigned at;
     uint64_t lo = addr, hi = (uint64_t)addr + size;
     if (!size || hi > 0x100000000ull) return 0;
-    for (unsigned i = 0; i < g_va_live_n; i++) {
-        if (!g_va_live[i].addr || !g_va_live[i].size) continue;
-        uint64_t elo = g_va_live[i].addr;
-        uint64_t ehi = elo + g_va_live[i].size;
-        if (lo >= elo && hi <= ehi) return 1;
+    /* A covering block must start at or below lo, so only the predecessor of
+     * the insertion point can be the answer. */
+    at = va_order_upper(addr);
+    if (!at) return 0;
+    {
+        unsigned p = g_va_order[at - 1u];
+        uint64_t elo = g_va_live[p].addr;
+        if (!g_va_live[p].size) return 0;
+        return lo >= elo && hi <= elo + g_va_live[p].size;
     }
-    return 0;
 }
 
 /* Does the range fall inside one of the bump arenas?  A MEM_COMMIT there is
@@ -886,13 +871,17 @@ int hle_android_guest_committed(uint32_t addr, uint32_t size)
  * table rather than from the call. */
 static uint32_t va_live_take(uint32_t addr)
 {
-    for (unsigned i = 0; i < g_va_live_n; i++) {
-        if (g_va_live[i].addr != addr) continue;
-        uint32_t s = g_va_live[i].size;
-        g_va_live[i].addr = 0;
-        return s;
-    }
-    return 0;
+    unsigned at = va_order_find(addr);
+    unsigned slot;
+    uint32_t s;
+    if (at == VA_ORDER_NONE) return 0;
+    slot = g_va_order[at];
+    s = g_va_live[slot].size;
+    g_va_live[slot].addr = 0;
+    memmove(&g_va_order[at], &g_va_order[at + 1u],
+            (g_va_order_n - at - 1u) * sizeof g_va_order[0]);
+    g_va_order_n--;
+    return s;
 }
 
 static void va_release(uint32_t addr, uint32_t size)
@@ -12189,6 +12178,10 @@ static HleEnt *reg_ent(const char *dll, const char *name, uint16_t ord,
     e->argc = (uint16_t)argc;
     e->cdecl_abi = (uint8_t)cdecl_abi;
     e->used = 1;
+    /* P-16: a row with a real handler goes into the fast bridge now, while
+     * registration is still single-threaded.  Rows left on hle_stub stay out
+     * so hle_call() keeps naming the missing import. */
+    if (fn) wc3_legacy_bind_row(e);
     return e;
 }
 
@@ -12204,10 +12197,9 @@ HleEnt *reg(const char *dll, const char *name, uint16_t ord, HleFn fn,
 
 HleEnt *hle_entry(uint32_t thunk)
 {
-    if (thunk < GUEST_HLE_BASE) return NULL;
-    uint32_t idx = (thunk - GUEST_HLE_BASE) / HLE_STRIDE;
-    if (idx >= g_hle_count) return NULL;
-    return &g_hle[idx];
+    /* Same body as hle_entry_inl() in the header; kept as the exported form for
+     * consumers that cannot include the table. */
+    return hle_entry_inl(thunk);
 }
 
 uint32_t g_alloc0(uint32_t size)
@@ -12269,16 +12261,9 @@ static int decorated_argc(const char *name)
 
 void hle_android_start(const char *exe_path, const char *cmdline)
 {
-    /* Turn the fixed layout into exact ranges plus page marks once.  Adjacent
-     * arenas may coalesce in the range table, but every byte in the resulting
-     * intervals is still backed by a fixed layout entry.  Doing it here keeps
-     * later probes on the page path instead of walking all arenas. */
-    static int layout_seeded;
-    if (!layout_seeded) {
-        layout_seeded = 1;
-        for (unsigned i = 0; i < sizeof g_arenas / sizeof g_arenas[0]; i++)
-            guest_range_add(g_arenas[i].lo, g_arenas[i].hi - g_arenas[i].lo);
-    }
+    /* The target validator owns the immutable static layout page map.  Build
+     * it once before guest threads can race the lazy first-use path. */
+    wc3_guest_static_init();
 
     wc3_hle_direct_touch_start();
 

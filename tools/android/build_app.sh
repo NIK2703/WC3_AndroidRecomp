@@ -11,10 +11,16 @@
 # and config/debug_tags.txt.
 #
 # Usage:
-#   tools/android/build_app.sh [--variant release|debug] [--pgo off|generate|use]
+#   tools/android/build_app.sh [--variant release|debug|perf] [--profile perf]
+#                              [--pgo off|generate|use]
 #                              [--pgo-profile <file>] [--pgo-raw-dir <dir>]
 #                              [--corpus build/corpus-full] [--aar <file>]
 #                              [--ndk <dir>] [--cmake-args "<args>"] [--no-deps]
+#
+# --profile perf is the PM-14 measurement profile (BV-15/ADR-040): release
+# code generation and release hygiene plus -DWC3_PERF=ON, packaged under the
+# product package id with a debuggable manifest so a profiler can attach.  It
+# is never shipped and the PowerShell pipeline does not implement it.
 #
 # --no-deps skips the lift-tools/adrenotools bootstrap.  DXVK is target code,
 # not a bootstrap dependency: its archives are always built and verified so a
@@ -47,6 +53,15 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --variant) variant=${2:-}; shift 2 ;;
         --variant=*) variant=${1#*=}; shift ;;
+        --profile)
+            # PM-14 spelling: only the measurement variant has a profile name.
+            [ "${2:-}" = perf ] || {
+                echo "build_app.sh: --profile accepts only 'perf'" >&2; exit 1; }
+            variant=perf; shift 2 ;;
+        --profile=*)
+            [ "${1#*=}" = perf ] || {
+                echo "build_app.sh: --profile accepts only 'perf'" >&2; exit 1; }
+            variant=perf; shift ;;
         --pgo) pgo=${2:-}; shift 2 ;;
         --pgo=*) pgo=${1#*=}; shift ;;
         --pgo-profile) pgo_profile=${2:-}; shift 2 ;;
@@ -66,16 +81,24 @@ while [ $# -gt 0 ]; do
         *) echo "build_app.sh: unknown argument: $1" >&2; exit 1 ;;
     esac
 done
-case "$variant" in release|debug) ;;
+case "$variant" in release|debug|perf) ;;
     *) echo "build_app.sh: bad variant: $variant" >&2; exit 1 ;;
 esac
+is_debug=0; [ "$variant" = debug ] && is_debug=1
+is_perf=0; [ "$variant" = perf ] && is_perf=1
+# perf is release-equivalent code generation, so it consumes the same PGO
+# profile as release.  The training pass itself stays a release-only mode.
 case "$pgo" in
-    '') [ "$variant" = release ] && pgo=use || pgo=off ;;
+    '') if [ "$variant" = release ] || [ "$is_perf" = 1 ]; then pgo=use; else pgo=off; fi ;;
     off|generate|use) ;;
     *) echo "build_app.sh: bad PGO mode: $pgo" >&2; exit 1 ;;
 esac
-if [ "$variant" = debug ] && [ "$pgo" != off ]; then
+if [ "$is_debug" = 1 ] && [ "$pgo" != off ]; then
     echo "build_app.sh: --pgo is only valid with --variant release" >&2
+    exit 1
+fi
+if [ "$is_perf" = 1 ] && [ "$pgo" = generate ]; then
+    echo "build_app.sh: --pgo generate is the release training pass, not a perf build" >&2
     exit 1
 fi
 # Relative profile paths are relative to the repository root, matching
@@ -98,10 +121,13 @@ export WC3_DIST_AUTO
 if [ "$WC3_DIST_AUTO" = 0 ]; then
     wc3_dist_clear_env
 fi
-is_debug=0; [ "$variant" = debug ] && is_debug=1
 [ -n "$aar" ] || aar=${WC3_GAMEACTIVITY_AAR:-}
 
 if [ "$WC3_IS_WINDOWS" = 1 ]; then
+    if [ "$is_perf" = 1 ]; then
+        echo "build_app.sh: --profile perf is implemented only in the POSIX pipeline; build_app.ps1 has no perf variant" >&2
+        exit 2
+    fi
     if [ -n "${WC3_SDK:-}" ]; then
         sdk_win=$(wc3_win_path "$(wc3_abs "$WC3_SDK")")
         export WC3_SDK=$sdk_win
@@ -168,8 +194,9 @@ out=$root/build/android_app/$artifact_variant
 cmake_dir=$out/cmake
 ga=$out/gameactivity-aar
 # The training pass shares the release DXVK archives: only the native profile
-# instrumentation differs, not the renderer.
-if [ "$variant" = release ]; then dxvk_variant=release; else dxvk_variant=debug; fi
+# instrumentation differs, not the renderer.  The perf build is release
+# code generation too, so it uses the release archives (BV-14).
+if [ "$variant" = debug ]; then dxvk_variant=debug; else dxvk_variant=release; fi
 if [ -n "${WC3_ADRENOTOOLS_DIR:-}" ]; then
     adrenotools_dir=$(wc3_abs "$WC3_ADRENOTOOLS_DIR")
 else
@@ -309,9 +336,10 @@ fi
 
 # Release is the optimized product.  The internal training pass keeps the same
 # O3/codegen base but skips LTO and profile-use layout decisions.  Debug keeps
-# the conservative profile.
+# the conservative profile.  The perf build (BV-14) is release code generation:
+# the same branch, with -DWC3_PERF=ON passed to CMake below.
 pgo_configure=()
-if [ "$variant" = release ]; then
+if [ "$variant" = release ] || [ "$is_perf" = 1 ]; then
     pgo_kind=ir
     opt_level=O3
     corpus_opt_level=O3
@@ -384,8 +412,9 @@ configure=(
     "-DCMAKE_TOOLCHAIN_FILE=$toolchain"
     -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 "-DANDROID_NDK=$ndk"
     -DCMAKE_BUILD_TYPE=Release
-    "-DWC3_VARIANT=$variant"
+    "-DWC3_VARIANT=$([ "$is_perf" = 1 ] && echo release || echo "$variant")"
     "-DWC3_DEBUG=$([ "$is_debug" = 1 ] && echo ON || echo OFF)"
+    "-DWC3_PERF=$([ "$is_perf" = 1 ] && echo ON || echo OFF)"
     "-DWC3_DEBUG_TAGS=$debug_tags"
     -DWC3_USE_CCACHE=ON -DWC3_REQUIRE_CCACHE=ON
     -DWC3_BUILD_PLATFORM_TEST=OFF -DWC3_BUILD_APP=ON

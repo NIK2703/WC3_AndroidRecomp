@@ -569,12 +569,43 @@ static inline uint64_t atomic_cmpxchg64(uint32_t a, uint64_t cmp, uint64_t nv) {
     return atomic_cmpxchg64_slow(a, cmp, nv);
 }
 
+/* ---- parity / lazy PF ----
+ *
+ * parity8 is needed before eflags_pack, so it lives here rather than next to
+ * the arithmetic helpers. */
+static inline uint32_t parity8(uint8_t v) {
+    v ^= v >> 4; v ^= v >> 2; v ^= v >> 1; return (~v) & 1;
+}
+
+/* P-23: lazy PF.  The parity bit is a pure function of the low byte of the
+ * result, and the corpus observes PF only at jp/jnp/lahf/pushf (338 live reads
+ * in the packaged corpus).  With WC3_LAZY_PF=1 the stored field keeps that
+ * byte and the readers convert, which removes parity8() from every arithmetic
+ * site.  The generated C reads PF through WC3_PF(c), so its text does not
+ * depend on the mode and one relift serves both configurations.
+ *
+ * WC3_LAZY_PF=1 is only correct for a corpus that was lifted with WC3_PF(c)
+ * readers; `grep -c 'c->pf' <generated>.c` must be 0.  The default stays 0
+ * until the relifted corpus is measured (PM-19: one change per measurement). */
+#ifndef WC3_LAZY_PF
+#define WC3_LAZY_PF 0
+#endif
+#if WC3_LAZY_PF
+#define WC3_PF(c) (parity8((uint8_t)((c)->pf)))
+/* A PF bit that came from outside the CPU (popf/sahf).  Lazily the field holds
+ * a byte whose own parity encodes the bit: 0x00 is even, 0x01 odd. */
+#define WC3_PF_STORE_BIT(c, b) ((c)->pf = (b) ? 0u : 1u)
+#else
+#define WC3_PF(c) ((c)->pf)
+#define WC3_PF_STORE_BIT(c, b) ((c)->pf = (b))
+#endif
+
 static inline uint32_t eflags_pack(CPU *c) {
-    return 0x202u | (c->cf) | (c->pf << 2) | (c->af << 4) |
+    return 0x202u | (c->cf) | (WC3_PF(c) << 2) | (c->af << 4) |
            (c->zf << 6) | (c->sf << 7) | (c->of << 11);
 }
 static inline void eflags_unpack(CPU *c, uint32_t v) {
-    c->cf = v & 1; c->pf = (v >> 2) & 1; c->af = (v >> 4) & 1;
+    c->cf = v & 1; WC3_PF_STORE_BIT(c, (v >> 2) & 1); c->af = (v >> 4) & 1;
     c->zf = (v >> 6) & 1; c->sf = (v >> 7) & 1; c->of = (v >> 11) & 1;
 }
 
@@ -635,11 +666,22 @@ extern uint32_t g_image_delta;   /* live_base - PE ImageBase */
 #ifndef WC3_FLAGS_FAST_PF_AF
 #define WC3_FLAGS_FAST_PF_AF 0
 #endif
+
+/* P-23 mode macros (WC3_LAZY_PF, WC3_PF, WC3_PF_STORE_BIT) are defined next to
+ * eflags_pack because the packed-flags helpers need them there. */
+#if WC3_LAZY_PF && WC3_FLAGS_FAST_PF_AF
+#error "WC3_LAZY_PF keeps the PF field; it cannot be combined with WC3_FLAGS_FAST_PF_AF"
+#endif
+
+/* WC3_SET_PF takes the raw result; the mode decides what is stored. */
 #if WC3_FLAGS_FAST_PF_AF
 #define WC3_SET_PF(c, v) ((void)0)
 #define WC3_SET_AF(c, v) ((void)0)
+#elif WC3_LAZY_PF
+#define WC3_SET_PF(c, v) ((c)->pf = (uint32_t)(uint8_t)(v))
+#define WC3_SET_AF(c, v) ((c)->af = (v))
 #else
-#define WC3_SET_PF(c, v) ((c)->pf = (v))
+#define WC3_SET_PF(c, v) ((c)->pf = parity8((uint8_t)(v)))
 #define WC3_SET_AF(c, v) ((c)->af = (v))
 #endif
 
@@ -651,10 +693,6 @@ extern uint32_t g_image_delta;   /* live_base - PE ImageBase */
 #else
 #define WC3_PF_VALUE(c, r) (parity8((uint8_t)(r)))
 #endif
-
-static inline uint32_t parity8(uint8_t v) {
-    v ^= v >> 4; v ^= v >> 2; v ^= v >> 1; return (~v) & 1;
-}
 
 /* Exact per-site flag masks.  These values are part of the generated-C
  * contract and must match LF_FLAG_* in tools/lift/csrc/liftflags.h.  The
@@ -673,10 +711,10 @@ enum {
 
 /* logical ops (AND/OR/XOR/TEST): CF=OF=0 */
 static inline void flags_logic32(CPU *c, uint32_t r) {
-    c->cf = 0; c->of = 0; c->sf = r >> 31; c->zf = (r == 0); WC3_SET_PF(c, parity8((uint8_t)r));
+    c->cf = 0; c->of = 0; c->sf = r >> 31; c->zf = (r == 0); WC3_SET_PF(c, r);
 }
 static inline void flags_logic8(CPU *c, uint8_t r) {
-    c->cf = 0; c->of = 0; c->sf = (r >> 7) & 1; c->zf = (r == 0); WC3_SET_PF(c, parity8(r));
+    c->cf = 0; c->of = 0; c->sf = (r >> 7) & 1; c->zf = (r == 0); WC3_SET_PF(c, r);
 }
 /* cmp/sub (a - b) */
 static inline uint32_t flags_sub32(CPU *c, uint32_t a, uint32_t b) {
@@ -686,7 +724,7 @@ static inline uint32_t flags_sub32(CPU *c, uint32_t a, uint32_t b) {
     c->sf = r >> 31;
     c->of = (((a ^ b) & (a ^ r)) >> 31) & 1;
     WC3_SET_AF(c, ((a ^ b ^ r) >> 4) & 1);
-    WC3_SET_PF(c, parity8((uint8_t)r));
+    WC3_SET_PF(c, r);
     return r;
 }
 /* add (a + b) */
@@ -697,7 +735,7 @@ static inline uint32_t flags_add32(CPU *c, uint32_t a, uint32_t b) {
     c->sf = r >> 31;
     c->of = ((~(a ^ b) & (a ^ r)) >> 31) & 1;
     WC3_SET_AF(c, ((a ^ b ^ r) >> 4) & 1);
-    WC3_SET_PF(c, parity8((uint8_t)r));
+    WC3_SET_PF(c, r);
     return r;
 }
 /* inc/dec: like add/sub by 1 but CF preserved */
@@ -754,19 +792,19 @@ WC3_FULL_FLAG_FN uint32_t flags_sub(CPU *c, uint32_t a, uint32_t b, int sz) {
     a &= m; b &= m; uint32_t r = (a - b) & m;
     c->cf = (a < b); c->zf = (r == 0); c->sf = (r & s) != 0;
     c->of = (((a ^ b) & (a ^ r)) & s) != 0; WC3_SET_AF(c, ((a ^ b ^ r) & 0x10) != 0);
-    WC3_SET_PF(c, parity8((uint8_t)r)); return r;
+    WC3_SET_PF(c, r); return r;
 }
 WC3_FULL_FLAG_FN uint32_t flags_add(CPU *c, uint32_t a, uint32_t b, int sz) {
     uint32_t m = mask_sz(sz), s = sign_sz(sz);
     a &= m; b &= m; uint32_t r = (a + b) & m;
     c->cf = (r < a); c->zf = (r == 0); c->sf = (r & s) != 0;
     c->of = ((~(a ^ b) & (a ^ r)) & s) != 0; WC3_SET_AF(c, ((a ^ b ^ r) & 0x10) != 0);
-    WC3_SET_PF(c, parity8((uint8_t)r)); return r;
+    WC3_SET_PF(c, r); return r;
 }
 WC3_FULL_FLAG_FN uint32_t flags_logicz(CPU *c, uint32_t r, int sz) {
     uint32_t m = mask_sz(sz), s = sign_sz(sz); r &= m;
     c->cf = 0; c->of = 0; c->sf = (r & s) != 0; c->zf = (r == 0);
-    WC3_SET_PF(c, parity8((uint8_t)r)); return r;
+    WC3_SET_PF(c, r); return r;
 }
 static inline uint32_t flags_incs(CPU *c, uint32_t a, int sz) {
     uint32_t keep = c->cf, r = flags_add(c, a, 1, sz); c->cf = keep; return r;
@@ -779,14 +817,14 @@ WC3_FULL_FLAG_FN uint32_t flags_adc(CPU *c, uint32_t a, uint32_t b, int sz) {
     a &= m; b &= m; uint64_t full = (uint64_t)a + b + cin; uint32_t r = (uint32_t)full & m;
     c->cf = (full >> (sz * 8)) & 1; c->zf = (r == 0); c->sf = (r & s) != 0;
     c->of = ((~(a ^ b) & (a ^ r)) & s) != 0; WC3_SET_AF(c, ((a ^ b ^ r) & 0x10) != 0);
-    WC3_SET_PF(c, parity8((uint8_t)r)); return r;
+    WC3_SET_PF(c, r); return r;
 }
 WC3_FULL_FLAG_FN uint32_t flags_sbb(CPU *c, uint32_t a, uint32_t b, int sz) {
     uint32_t m = mask_sz(sz), s = sign_sz(sz), bin = c->cf & 1;
     a &= m; b &= m; uint64_t full = (uint64_t)a - b - bin; uint32_t r = (uint32_t)full & m;
     c->cf = (full >> (sz * 8)) & 1; c->zf = (r == 0); c->sf = (r & s) != 0;
     c->of = (((a ^ b) & (a ^ r)) & s) != 0; WC3_SET_AF(c, ((a ^ b ^ r) & 0x10) != 0);
-    WC3_SET_PF(c, parity8((uint8_t)r)); return r;
+    WC3_SET_PF(c, r); return r;
 }
 
 /* P0b `_nopf` variants.  They are retained for A/B and fallback; the
@@ -842,7 +880,7 @@ static inline uint32_t flags_sub_mask(CPU *c, uint32_t a, uint32_t b,
     if (mask & WC3_FLAG_SF) c->sf = (r & s) != 0;
     if (mask & WC3_FLAG_OF) c->of = (((a ^ b) & (a ^ r)) & s) != 0;
     if (mask & WC3_FLAG_AF) WC3_SET_AF(c, ((a ^ b ^ r) & 0x10) != 0);
-    if (mask & WC3_FLAG_PF) WC3_SET_PF(c, parity8((uint8_t)r));
+    if (mask & WC3_FLAG_PF) WC3_SET_PF(c, r);
     return r;
 }
 static inline uint32_t flags_add_mask(CPU *c, uint32_t a, uint32_t b,
@@ -854,7 +892,7 @@ static inline uint32_t flags_add_mask(CPU *c, uint32_t a, uint32_t b,
     if (mask & WC3_FLAG_SF) c->sf = (r & s) != 0;
     if (mask & WC3_FLAG_OF) c->of = ((~(a ^ b) & (a ^ r)) & s) != 0;
     if (mask & WC3_FLAG_AF) WC3_SET_AF(c, ((a ^ b ^ r) & 0x10) != 0);
-    if (mask & WC3_FLAG_PF) WC3_SET_PF(c, parity8((uint8_t)r));
+    if (mask & WC3_FLAG_PF) WC3_SET_PF(c, r);
     return r;
 }
 static inline uint32_t flags_logicz_mask(CPU *c, uint32_t r,
@@ -864,7 +902,7 @@ static inline uint32_t flags_logicz_mask(CPU *c, uint32_t r,
     if (mask & WC3_FLAG_OF) c->of = 0;
     if (mask & WC3_FLAG_SF) c->sf = (r & s) != 0;
     if (mask & WC3_FLAG_ZF) c->zf = (r == 0);
-    if (mask & WC3_FLAG_PF) WC3_SET_PF(c, parity8((uint8_t)r));
+    if (mask & WC3_FLAG_PF) WC3_SET_PF(c, r);
     return r;
 }
 static inline uint32_t flags_incs_mask(CPU *c, uint32_t a,
@@ -887,7 +925,7 @@ static inline uint32_t flags_adc_mask(CPU *c, uint32_t a, uint32_t b,
     if (mask & WC3_FLAG_SF) c->sf = (r & s) != 0;
     if (mask & WC3_FLAG_OF) c->of = ((~(a ^ b) & (a ^ r)) & s) != 0;
     if (mask & WC3_FLAG_AF) WC3_SET_AF(c, ((a ^ b ^ r) & 0x10) != 0);
-    if (mask & WC3_FLAG_PF) WC3_SET_PF(c, parity8((uint8_t)r));
+    if (mask & WC3_FLAG_PF) WC3_SET_PF(c, r);
     return r;
 }
 static inline uint32_t flags_sbb_mask(CPU *c, uint32_t a, uint32_t b,
@@ -900,7 +938,7 @@ static inline uint32_t flags_sbb_mask(CPU *c, uint32_t a, uint32_t b,
     if (mask & WC3_FLAG_SF) c->sf = (r & s) != 0;
     if (mask & WC3_FLAG_OF) c->of = (((a ^ b) & (a ^ r)) & s) != 0;
     if (mask & WC3_FLAG_AF) WC3_SET_AF(c, ((a ^ b ^ r) & 0x10) != 0);
-    if (mask & WC3_FLAG_PF) WC3_SET_PF(c, parity8((uint8_t)r));
+    if (mask & WC3_FLAG_PF) WC3_SET_PF(c, r);
     return r;
 }
 
@@ -909,20 +947,20 @@ static inline uint32_t op_shl(CPU *c, uint32_t v, uint32_t cnt, int sz) {
     uint32_t w = (uint32_t)sz * 8u;
     if (cnt >= w) {                 /* count >= width: result 0, CF undefined */
         c->cf = 0; uint32_t r = 0;
-        c->zf = 1; c->sf = 0; WC3_SET_PF(c, parity8((uint8_t)r)); return r;
+        c->zf = 1; c->sf = 0; WC3_SET_PF(c, r); return r;
     }
     c->cf = (v >> (w - cnt)) & 1; uint32_t r = (v << cnt) & m;
-    c->zf = (r == 0); c->sf = (r & sign_sz(sz)) != 0; WC3_SET_PF(c, parity8((uint8_t)r)); return r;
+    c->zf = (r == 0); c->sf = (r & sign_sz(sz)) != 0; WC3_SET_PF(c, r); return r;
 }
 static inline uint32_t op_shr(CPU *c, uint32_t v, uint32_t cnt, int sz) {
     uint32_t m = mask_sz(sz); v &= m; cnt &= 31; if (!cnt) return v;
     uint32_t w = (uint32_t)sz * 8u;
     if (cnt >= w) {                 /* count >= width: result 0, CF undefined */
         c->cf = 0; uint32_t r = 0;
-        c->zf = 1; c->sf = 0; WC3_SET_PF(c, parity8((uint8_t)r)); return r;
+        c->zf = 1; c->sf = 0; WC3_SET_PF(c, r); return r;
     }
     c->cf = (v >> (cnt - 1)) & 1; uint32_t r = v >> cnt;
-    c->zf = (r == 0); c->sf = (r & sign_sz(sz)) != 0; WC3_SET_PF(c, parity8((uint8_t)r)); return r;
+    c->zf = (r == 0); c->sf = (r & sign_sz(sz)) != 0; WC3_SET_PF(c, r); return r;
 }
 static inline uint32_t op_sar(CPU *c, uint32_t v, uint32_t cnt, int sz) {
     uint32_t m = mask_sz(sz), s = sign_sz(sz); v &= m; cnt &= 31; if (!cnt) return v;
@@ -935,7 +973,7 @@ static inline uint32_t op_sar(CPU *c, uint32_t v, uint32_t cnt, int sz) {
         c->cf = (v >> (cnt - 1)) & 1;
         r = ((v >> cnt) | ext) & m;
     }
-    c->zf = (r == 0); c->sf = (r & s) != 0; WC3_SET_PF(c, parity8((uint8_t)r)); return r;
+    c->zf = (r == 0); c->sf = (r & s) != 0; WC3_SET_PF(c, r); return r;
 }
 
 /* ---- rotates. Unlike the shifts these leave ZF/SF/PF alone, which is not an
@@ -1017,7 +1055,7 @@ static inline uint32_t op_shld(CPU *c, uint32_t d, uint32_t s, uint32_t cnt, int
     if (!cnt || cnt > (uint32_t)w) return d;      /* count > width is undefined */
     uint32_t r = ((d << cnt) | (s >> (w - cnt))) & m;
     c->cf = (d >> (w - cnt)) & 1;
-    c->zf = (r == 0); c->sf = (r & sign_sz(sz)) != 0; WC3_SET_PF(c, parity8((uint8_t)r));
+    c->zf = (r == 0); c->sf = (r & sign_sz(sz)) != 0; WC3_SET_PF(c, r);
     return r;
 }
 /* BSF/BSR: the index of the lowest (or highest) set bit. The flag is the
@@ -1117,7 +1155,7 @@ static inline uint32_t op_shrd(CPU *c, uint32_t d, uint32_t s, uint32_t cnt, int
     if (!cnt || cnt > (uint32_t)w) return d;
     uint32_t r = ((d >> cnt) | (s << (w - cnt))) & m;
     c->cf = (d >> (cnt - 1)) & 1;
-    c->zf = (r == 0); c->sf = (r & sign_sz(sz)) != 0; WC3_SET_PF(c, parity8((uint8_t)r));
+    c->zf = (r == 0); c->sf = (r & sign_sz(sz)) != 0; WC3_SET_PF(c, r);
     return r;
 }
 
@@ -1194,21 +1232,21 @@ static inline uint32_t shr32(CPU *c, uint32_t v, uint32_t cnt) {
     cnt &= 31; if (!cnt) return v;
     c->cf = (v >> (cnt - 1)) & 1;
     uint32_t r = v >> cnt;
-    c->zf = (r == 0); c->sf = r >> 31; WC3_SET_PF(c, parity8((uint8_t)r));
+    c->zf = (r == 0); c->sf = r >> 31; WC3_SET_PF(c, r);
     return r;
 }
 static inline uint32_t shl32(CPU *c, uint32_t v, uint32_t cnt) {
     cnt &= 31; if (!cnt) return v;
     c->cf = (v >> (32 - cnt)) & 1;
     uint32_t r = v << cnt;
-    c->zf = (r == 0); c->sf = r >> 31; WC3_SET_PF(c, parity8((uint8_t)r));
+    c->zf = (r == 0); c->sf = r >> 31; WC3_SET_PF(c, r);
     return r;
 }
 static inline uint8_t shr8(CPU *c, uint8_t v, uint32_t cnt) {
     cnt &= 31; if (!cnt) return v;
     if (cnt <= 8) c->cf = (v >> (cnt - 1)) & 1;
     uint8_t r = (cnt < 8) ? (uint8_t)(v >> cnt) : 0;
-    c->zf = (r == 0); c->sf = (r >> 7) & 1; WC3_SET_PF(c, parity8(r));
+    c->zf = (r == 0); c->sf = (r >> 7) & 1; WC3_SET_PF(c, r);
     return r;
 }
 
@@ -1610,7 +1648,7 @@ static inline uint64_t mmx_packsswb(uint64_t a, uint64_t b) {
  * guest C0-C3 status bits. */
 /* sahf: load AH into CF,PF,AF,ZF,SF */
 static inline void do_sahf(CPU *c, uint8_t ah) {
-    c->cf = ah & 1; c->pf = (ah >> 2) & 1; c->af = (ah >> 4) & 1;
+    c->cf = ah & 1; WC3_PF_STORE_BIT(c, (ah >> 2) & 1); c->af = (ah >> 4) & 1;
     c->zf = (ah >> 6) & 1; c->sf = (ah >> 7) & 1;
 }
 
@@ -1660,8 +1698,8 @@ static inline void xmm_store_full(XMM *d, const XMM *s) {
  * compiler emits `ja`/`jbe` after a float compare, never `jg`/`jle`. */
 static inline void sse_compare(CPU *c, double a, double b) {
     c->of = 0; c->sf = 0; c->af = 0;
-    if (a != a || b != b) { c->zf = 1; c->pf = 1; c->cf = 1; }   /* unordered */
-    else                  { c->zf = (a == b); c->pf = 0; c->cf = (a < b); }
+    if (a != a || b != b) { c->zf = 1; WC3_PF_STORE_BIT(c, 1); c->cf = 1; }   /* unordered */
+    else                  { c->zf = (a == b); WC3_PF_STORE_BIT(c, 0); c->cf = (a < b); }
 }
 
 /* A.8: LAHF after an SSE compare.  AH = SF<<7 | ZF<<6 | AF<<4 | PF<<2 |

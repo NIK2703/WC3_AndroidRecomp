@@ -148,7 +148,7 @@ int main(void)
     eq("sar 16-bit by 20 negative -> FFFF", op_sar(&c, 0x8000u, 20, 2), 0xFFFFu);
     eq("shl by 8 sets ZF/SF/PF", (op_shl(&c, 0x12u, 8, 1), c.zf), 1u);
     eq("shl by 8 clears SF", c.sf, 0u);
-    eq("shl by 8 sets PF", c.pf, 1u);
+    eq("shl by 8 sets PF", WC3_PF(&c), 1u);
     eq("sar by 8 negative sets SF", (op_sar(&c, 0x80u, 8, 1), c.sf), 1u);
     eq("shl 8-bit by 7 -> 0 (CF 0)", op_shl(&c, 0x80u, 7, 1), 0x00u);
     eq("shr 8-bit by 7 -> 1", op_shr(&c, 0x80u, 7, 1), 0x01u);
@@ -245,7 +245,7 @@ int main(void)
      * which is what makes `ucomiss; jp` a NaN test. */
     sse_compare(&c, 2.0, 1.0);
     eq("ucomiss 2>1 zf", c.zf, 0u); eq("ucomiss 2>1 cf", c.cf, 0u);
-    eq("ucomiss 2>1 pf", c.pf, 0u);
+    eq("ucomiss 2>1 pf", WC3_PF(&c), 0u);
     sse_compare(&c, 1.0, 2.0);
     eq("ucomiss 1<2 cf", c.cf, 1u); eq("ucomiss 1<2 zf", c.zf, 0u);
     sse_compare(&c, 1.0, 1.0);
@@ -253,7 +253,7 @@ int main(void)
     c.sf = c.of = c.af = 1;
     sse_compare(&c, NAN, 1.0);
     eq("ucomiss NaN zf", c.zf, 1u);
-    eq("ucomiss NaN pf", c.pf, 1u);
+    eq("ucomiss NaN pf", WC3_PF(&c), 1u);
     eq("ucomiss NaN cf", c.cf, 1u);
     eq("ucomiss clears of", c.of, 0u);
     eq("ucomiss clears sf", c.sf, 0u);
@@ -314,7 +314,7 @@ int main(void)
     x87_compare(&c, one80, one80, 1);  eq("fcom equal    -> C3", c.fpu_sw & 0x4700u, 0x4000u);
     x87_compare(&c, nan80, one80, 1);  eq("fcom unord -> C3|C2|C0", c.fpu_sw & 0x4700u, 0x4500u);
 
-#define FLAGS3(cc) (((cc).zf << 2) | ((cc).pf << 1) | (cc).cf)
+#define FLAGS3(cc) (((cc).zf << 2) | (WC3_PF(&(cc)) << 1) | (cc).cf)
     x87_compare_eflags(&c, two80, one80, 1); eq("fcomi greater  -> 000", FLAGS3(c), 0u);
     x87_compare_eflags(&c, one80, two80, 1); eq("fcomi less     -> CF",  FLAGS3(c), 1u);
     x87_compare_eflags(&c, one80, one80, 1); eq("fcomi equal    -> ZF",  FLAGS3(c), 4u);

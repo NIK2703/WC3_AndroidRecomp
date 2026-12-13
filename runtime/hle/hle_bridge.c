@@ -179,11 +179,16 @@ static int find_hle_row(const char *dll, const char *name)
     return -1;
 }
 
-static void bind_fast_slot(HleEnt *e)
+void wc3_legacy_bind_row(HleEnt *e)
 {
     if (!e || !e->fn) return;
     wc3_hle_fast_bind((uint32_t)(e - &g_hle[0]), e->fn, e->argc,
                       e->cdecl_abi);
+}
+
+static void bind_fast_slot(HleEnt *e)
+{
+    wc3_legacy_bind_row(e);
 }
 
 int wc3_legacy_hle_override(const char *dll, const char *name,
@@ -322,12 +327,10 @@ int wc3_legacy_hle_bind_ordinal(const char *dll, uint16_t ordinal, int argc,
 
 int wc3_legacy_guest_ok(uint32_t addr, uint32_t size)
 {
-    /* O-07: the new validator owns the static-arena page map.  Its dynamic
-     * range log is not identical to the as-built one yet, so a rejection
-     * still falls through to the as-built check.  A positive answer from the
-     * new table is always an actually mapped or statically owned range. */
-    if (wc3_guest_ok(addr, size)) return 1;
-    return hle_android_guest_ok(addr, size);
+    /* A-1: the target validator is the only owner of the static page map and
+     * the dynamic range log.  Every producer publishes there, so there is no
+     * second HLE table to fall back to. */
+    return wc3_guest_ok(addr, size);
 }
 
 uint8_t wc3_legacy_rd8g(uint32_t addr)
@@ -342,7 +345,7 @@ uint16_t wc3_legacy_rd16g(uint32_t addr)
 
 uint32_t wc3_legacy_rd32g(uint32_t addr)
 {
-    return rd32g(addr);
+    return guest_ld32(addr);
 }
 
 void wc3_legacy_wr8g(uint32_t addr, uint8_t value)
@@ -355,15 +358,19 @@ void wc3_legacy_wr16g(uint32_t addr, uint16_t value)
     *(volatile uint16_t *)(uintptr_t)guest_host_ptr(addr) = value;
 }
 
+/* The frozen guest-ABI name for the same store wr32g() performs.  The
+ * forwarding call cost one extra frame on 180.6M stores in the boot/menu
+ * profile (1.34% of all blocks); the 8/16-bit siblings below never had
+ * it.  Guest-visible behaviour is the single volatile store. */
 void wc3_legacy_wr32g(uint32_t addr, uint32_t value)
 {
-    wr32g(addr, value);
+    guest_st32(addr, value);
 }
 
 uint32_t wc3_legacy_arg32(const CPU *cpu, unsigned index)
 {
     if (!cpu) return 0;
-    return rd32g(cpu->esp + 4u + index * 4u);
+    return guest_ld32(cpu->esp + 4u + index * 4u);
 }
 
 uint32_t wc3_legacy_guest_alloc(uint32_t size)
@@ -392,14 +399,69 @@ uint32_t wc3_legacy_guest_size(uint32_t addr)
     return hle_guest_size(addr);
 }
 
+#if WC3_DEBUG && WC3_DEBUG_MEMORY
+/* P-4 step 1 (docs/research/PGO_PROFILE_BOOT_MENU_2026-12-12.md §P-4).
+ * wc3_legacy_guest_ok() is entered 125.8M times from 62.9M copies, but the
+ * lifted counters cannot say how many copies the validator rejected: LLVM
+ * merges the validator blocks, so "memcpy path 1.99M" and "entry 62.9M" are
+ * not a ratio.  These counters are the missing denominator, split by the
+ * first failing test.  A rejected copy is a behavioural fact (the game asked
+ * to copy a range the validator refuses), not only a perf datum, so the
+ * report prints absolute totals and the ratio.  Release compiles all of it
+ * out: the counters and the report live only under the MEMORY tag. */
+static unsigned long long g_copy_calls, g_copy_ok;
+static unsigned long long g_copy_reject_size0, g_copy_reject_dst,
+                          g_copy_reject_src;
+
+static void copy_report(void)
+{
+    fprintf(stderr,
+            "[copy] calls=%llu ok=%llu reject: size0=%llu dst=%llu src=%llu "
+            "ok%%=%.2f\n",
+            g_copy_calls, g_copy_ok, g_copy_reject_size0, g_copy_reject_dst,
+            g_copy_reject_src,
+            g_copy_calls ? 100.0 * (double)g_copy_ok / (double)g_copy_calls
+                         : 0.0);
+}
+
+void wc3_legacy_copy_stats(unsigned long long *calls, unsigned long long *ok,
+                           unsigned long long *reject_size0,
+                           unsigned long long *reject_dst,
+                           unsigned long long *reject_src)
+{
+    if (calls) *calls = g_copy_calls;
+    if (ok) *ok = g_copy_ok;
+    if (reject_size0) *reject_size0 = g_copy_reject_size0;
+    if (reject_dst) *reject_dst = g_copy_reject_dst;
+    if (reject_src) *reject_src = g_copy_reject_src;
+}
+
+void wc3_legacy_copy_report(void) { copy_report(); }
+#endif
+
 void wc3_legacy_guest_copy(uint32_t dst, uint32_t src, uint32_t size)
 {
-    /* wc3_legacy_guest_ok takes the target page-map fast path first and still
-     * falls back to the as-built check, so the accepted set is unchanged. */
-    if (!size || !wc3_legacy_guest_ok(dst, size) ||
-        !wc3_legacy_guest_ok(src, size))
+#if WC3_DEBUG && WC3_DEBUG_MEMORY
+    /* Same order and the same two validator calls as the release path; only
+     * the counter increments are added.  Sampling is per 2^24 copies, so the
+     * print never lands in a per-copy steady state. */
+    ++g_copy_calls;
+    if (!size) { ++g_copy_reject_size0; return; }
+    if (!wc3_legacy_guest_ok(dst, size)) { ++g_copy_reject_dst; return; }
+    if (!wc3_legacy_guest_ok(src, size)) { ++g_copy_reject_src; return; }
+    ++g_copy_ok;
+    memcpy((void *)(uintptr_t)guest_host_ptr(dst), (const void *)(uintptr_t)guest_host_ptr(src), size);
+    if ((g_copy_calls & 0xFFFFFFull) == 0ull) copy_report();
+#else
+    /* Both sides go through the single target validator.  Calling it
+     * directly instead of through the frozen-name wrapper removes two
+     * call frames per copy: the boot/menu run made 62.9M copies and the
+     * wrapper's own 1-block body ran 125.8M times for them (0.94% of all
+     * blocks).  The validator, its order and its result are unchanged. */
+    if (!size || !wc3_guest_ok(dst, size) || !wc3_guest_ok(src, size))
         return;
     memcpy((void *)(uintptr_t)guest_host_ptr(dst), (const void *)(uintptr_t)guest_host_ptr(src), size);
+#endif
 }
 
 void wc3_legacy_guest_move(uint32_t dst, uint32_t src, uint32_t size)

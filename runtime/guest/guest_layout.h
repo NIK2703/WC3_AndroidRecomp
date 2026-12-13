@@ -19,6 +19,10 @@
 #define GUEST_IMAGE_MSS     0x35100000u
 #define GUEST_IMAGE_MSSFAST 0x35200000u
 #define GUEST_IMAGE_MP3DEC  0x35300000u
+/* ver-IX86-3.dll is loaded by the 1.27 client after Battle.net login.  The
+ * static recompiler has no interpreter, so the image is data only, but the
+ * address is part of the guest layout and must be accepted by the validator. */
+#define GUEST_IMAGE_VER     0x35400000u
 #define GUEST_IMAGE_IJL     0x60000000u
 
 #define GUEST_STACK_BASE    0x31000000u

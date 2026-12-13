@@ -6,9 +6,10 @@
  * the fixed arenas from guest_layout.h, the per-image ranges, and the dynamic
  * ranges a guest VirtualAlloc commits later.
  *
- * The range table is append-only and lock-free.  runtime/guest must not take a
- * host lock (AGENTS.md), and the common path is bootstrap or one guest thread
- * reserving an arena slot.  Readers use acquire/release on the entry count.
+ * The range table is lock-free and supports explicit slot removal.
+ * runtime/guest must not take a host lock (AGENTS.md), and the common path is
+ * bootstrap or one guest thread reserving an arena slot.  Readers use
+ * acquire/release on the entry count and still bounds-check the entry.
  */
 #ifndef WC3_GUEST_MEMORY_H
 #define WC3_GUEST_MEMORY_H
@@ -26,6 +27,10 @@ extern "C" {
  * legacy boot path calls this before guest threads start; the new path gets
  * it from wc3_guest_memory_init(). */
 void wc3_guest_static_init(void);
+
+/* Static-layout overlap used by the runtime image allocator.  Returns 1 for an
+ * overlap or an invalid range, 0 when the range is outside the fixed layout. */
+int wc3_guest_static_overlap(uint32_t base, uint32_t size);
 
 /* Map the core arenas required before any guest code runs.  Returns 0 on
  * success, -1 on a missing platform or an address conflict. */

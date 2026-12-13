@@ -736,6 +736,103 @@ static void test_byte_identical_nonconcurrent_render(void)
         test_byte_identical_rate(rates[i]);
 }
 
+/* The parity test above runs a voice at the mixer's own rate, so step == 1 and
+ * only the linear interpolation path executes.  The product primary voice
+ * resamples (44.1 kHz source into a 48 kHz device), which is the 16-tap sinc
+ * loop, and it may be 8-bit, mono or stereo.  This case keeps both
+ * implementations of that loop byte-identical across many ring revolutions,
+ * for every source format and both output formats. */
+static void resampled_parity_case(uint32_t bits, uint32_t channels,
+                                  int float_output)
+{
+    static const uint32_t dev_rate = 48000u;
+    static const uint32_t src_rate = 44100u;
+    uint32_t bpf = channels * (bits / 8u);
+    uint32_t bytes = TEST_BYTES - (TEST_BYTES % bpf);
+    uint32_t slots = (bytes + WC3_VOICE_SLOT_BYTES - 1u) / WC3_VOICE_SLOT_BYTES;
+    size_t ring = (size_t)slots * WC3_VOICE_SLOT_BYTES;
+
+    /* The mixer output is always stereo: a mono voice is duplicated, and a
+     * mono device is a later downmix.  Only the voice format varies here. */
+    Wc3PcmMixer *legacy = (Wc3PcmMixer *)calloc(1, sizeof *legacy);
+    Wc3PcmMixer *snapshot = (Wc3PcmMixer *)calloc(1, sizeof *snapshot);
+    uint8_t *lp = (uint8_t *)calloc(1, ring);
+    uint8_t *sp = (uint8_t *)calloc(1, 3u * ring);
+    int ready = legacy && snapshot && lp && sp &&
+        wc3_mixer_init(legacy, dev_rate, 2u, float_output) == 0 &&
+        wc3_mixer_init(snapshot, dev_rate, 2u, float_output) == 0;
+    check(ready, "resampled comparison allocation");
+    if (!ready) {
+        free(lp);
+        free(sp);
+        if (legacy) { wc3_mixer_deinit(legacy); free(legacy); }
+        if (snapshot) { wc3_mixer_deinit(snapshot); free(snapshot); }
+        return;
+    }
+
+    uintptr_t hl = 0, hs = 0;
+    int rl = wc3_mixer_voice_add(legacy, lp, bytes, src_rate, channels, bits,
+                                 &hl);
+    int rs = wc3_mixer_voice_add_snapshot(snapshot, sp, bytes, src_rate,
+                                          channels, bits, &hs);
+    check(rl == 0 && rs == 0, "resampled comparison voices created");
+    Wc3Voice *lv = rl == 0 ? wc3_mixer_voice(legacy, hl) : NULL;
+    Wc3Voice *sv = rs == 0 ? wc3_mixer_voice(snapshot, hs) : NULL;
+    check(lv && sv, "resampled comparison voices live");
+    if (!lv || !sv) {
+        free(lp);
+        free(sp);
+        wc3_mixer_deinit(legacy);
+        wc3_mixer_deinit(snapshot);
+        free(legacy);
+        free(snapshot);
+        return;
+    }
+
+    /* A source frequency below the device rate selects the sinc tap loop.
+     * 300 chunks are 76 800 output frames: ~81 revolutions of the 1 024-frame
+     * ring, so the wrap in the tap window is exercised on both channels. */
+    wc3_voice_control(lv, 1, 1, src_rate, 0, 0);
+    wc3_voice_control(sv, 1, 1, src_rate, 0, 0);
+
+    uint8_t src[TEST_BYTES];
+    fill_pattern(src, sizeof src);
+    check(wc3_voice_publish(lv, 0u, src, bytes) == bytes &&
+              wc3_voice_publish(sv, 0u, src, bytes) == bytes,
+          "resampled comparison publish");
+
+    uint8_t out_a[TEST_CHUNK * 2u * sizeof(float)];
+    uint8_t out_b[TEST_CHUNK * 2u * sizeof(float)];
+    int equal = 1;
+    for (int chunk = 0; chunk < 300 && equal; chunk++) {
+        uint32_t ga = wc3_mixer_render(legacy, out_a, TEST_CHUNK);
+        uint32_t gb = wc3_mixer_render(snapshot, out_b, TEST_CHUNK);
+        equal = ga == gb && memcmp(out_a, out_b, ga) == 0;
+    }
+    check(equal, "resampled snapshot render is byte-identical to the legacy path");
+
+    wc3_mixer_voice_remove(legacy, hl);
+    wc3_mixer_voice_remove(snapshot, hs);
+    wc3_mixer_voice_release(lv);
+    wc3_mixer_voice_release(sv);
+    free(lp);
+    free(sp);
+    wc3_mixer_deinit(legacy);
+    wc3_mixer_deinit(snapshot);
+    free(legacy);
+    free(snapshot);
+}
+
+static void test_byte_identical_resampled(void)
+{
+    static const uint32_t formats[][2] = {
+        { 16u, 2u }, { 16u, 1u }, { 8u, 2u }, { 8u, 1u },
+    };
+    for (size_t i = 0; i < sizeof formats / sizeof formats[0]; i++)
+        for (int float_output = 1; float_output >= 0; float_output--)
+            resampled_parity_case(formats[i][0], formats[i][1], float_output);
+}
+
 /* ---- threaded 10^6-frame race ---------------------------------------- */
 
 static Wc3PcmMixer *g_stress_mixer;
@@ -898,6 +995,7 @@ int main(void)
     test_reset_zeroes_all_snapshots();
     test_remove_release_lifetime();
     test_byte_identical_nonconcurrent_render();
+    test_byte_identical_resampled();
     test_threaded_stress();
 
     int failures = atomic_load_explicit(&g_failures, memory_order_relaxed);

@@ -23,7 +23,6 @@ static uint32_t g_static_hi = TEST_STATIC_HI;
 static struct { uint32_t base, size; } g_maps[16];
 static int g_map_count;
 static unsigned char g_zero[0x40000];
-static int g_legacy_adds;
 static int g_new_adds;
 static int failures;
 
@@ -91,17 +90,10 @@ void *wc3_guest_window_host_ptr(uint32_t gva)
     return g_zero;
 }
 
-int hle_android_static_guest_range(uint32_t base, uint32_t size)
+int wc3_guest_static_overlap(uint32_t base, uint32_t size)
 {
     if (g_static_all) return 1;
     return base < g_static_hi && base + size > TEST_START;
-}
-
-void guest_range_add(uint32_t base, uint32_t size)
-{
-    (void)base;
-    (void)size;
-    g_legacy_adds++;
 }
 
 void wc3_guest_range_add(uint32_t base, uint32_t size)
@@ -118,7 +110,6 @@ static void reset_state(void)
     g_static_all = 0;
     g_static_hi = TEST_STATIC_HI;
     g_map_count = 0;
-    g_legacy_adds = 0;
     g_new_adds = 0;
     memset(g_zero, 0xA5, sizeof g_zero);
 }
@@ -147,8 +138,7 @@ int main(void)
     check_u32("reused base", TEST_STATIC_HI, base);
 
     wc3_guest_image_commit(base, span);
-    check_int("legacy commit", 1, g_legacy_adds);
-    check_int("new commit", 1, g_new_adds);
+    check_int("single commit", 1, g_new_adds);
 
     reset_state();
     check_int("aligned span", 0,

@@ -113,6 +113,20 @@ void     wc3_legacy_guest_free(uint32_t addr);
 uint32_t wc3_legacy_guest_size(uint32_t addr);
 void     wc3_legacy_guest_copy(uint32_t dst, uint32_t src, uint32_t size);
 void     wc3_legacy_guest_move(uint32_t dst, uint32_t src, uint32_t size);
+
+#if defined(WC3_DEBUG) && WC3_DEBUG && \
+    defined(WC3_DEBUG_MEMORY) && WC3_DEBUG_MEMORY
+/* P-4 step 1: rejected-copy counters (docs/research/PGO_PROFILE_BOOT_MENU_2026-12-12.md
+ * §P-4).  Only the MEMORY tag builds them; a caller that wants the numbers
+ * uses the accessor, and copy_report prints the same values periodically.
+ * No wc3_debug.h include: the header must stay usable by T0 tests, which
+ * compile a module with a minimal include list and no tag registry. */
+void wc3_legacy_copy_stats(unsigned long long *calls, unsigned long long *ok,
+                           unsigned long long *reject_size0,
+                           unsigned long long *reject_dst,
+                           unsigned long long *reject_src);
+void wc3_legacy_copy_report(void);
+#endif
 void     wc3_legacy_guest_fill(uint32_t dst, uint8_t value, uint32_t size);
 void     wc3_legacy_guest_zero(uint32_t dst, uint32_t size);
 

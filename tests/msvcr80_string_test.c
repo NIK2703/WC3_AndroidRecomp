@@ -22,6 +22,10 @@
 #define MAX_ROWS 64u
 
 static uint8_t g_mem[ARENA_SIZE];
+/* guest_host.h accessors add this base to the guest VA; the fake arena is
+ * the whole address space, so it plays the role the product gives the
+ * mapped window.  Identity mode (0) would point at absolute address 0. */
+uintptr_t g_guest_host_base = (uintptr_t)g_mem;
 static uint32_t g_heap_end;
 static uint32_t g_args[4];
 

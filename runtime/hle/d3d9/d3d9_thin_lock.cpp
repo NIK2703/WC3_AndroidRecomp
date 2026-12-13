@@ -43,6 +43,7 @@
 #include "d3d9_thin.h"
 #include "wc3_lowmem.h"
 #include "guest_host.h"
+#include "guest_memory.h"
 #include "guest_window.h"
 
 #include <stdio.h>
@@ -108,7 +109,7 @@ struct ThinLockStats {
 static ThinLockStats g_lk;
 
 #if WC3_DEBUG && WC3_DEBUG_PERF
-extern "C" int guest_range_dbg_count(void);
+extern "C" int wc3_guest_range_dbg_count(void);
 #endif
 
 #define LK_INC(f) (++g_lk.f)
@@ -158,7 +159,7 @@ static void thin_lock_stats_dump(const char *why)
             g_lk.rect_fb_low_reject, g_lk.rect_fb_zero_bytes,
             g_lk.rect_fb_bpp0, g_lk.rect_fb_readonly,
             g_lk.rect_fb_default_backed,
-            guest_range_dbg_count(), g_lk.range_reg_calls,
+            wc3_guest_range_dbg_count(), g_lk.range_reg_calls,
             g_lk.frames, g_lk.frames_copy_in, g_lk.frames_copy_out);
 
 #if WC3_DEBUG && WC3_DEBUG_PERF
@@ -483,8 +484,8 @@ static void low_free(void *p, size_t n)
  * placed it below 4 GB the guest can use that pointer directly: the guest
  * writes become DXVK's writes, and Unlock has nothing to copy.
  *
- * guest_range_register() only teaches the validator about the range; it does
- * not mprotect, because the pages belong to the Vulkan driver's mapping.
+ * wc3_guest_range_add() only teaches the target validator about the range; it
+ * does not mprotect, because the pages belong to the Vulkan driver's mapping.
  */
 static int low_buffer_usable(void *ptr, uint32_t off, uint32_t size,
                              uint32_t total)
@@ -533,7 +534,8 @@ static int low_buffer_usable(void *ptr, uint32_t off, uint32_t size,
         LK_INC(reject_range);
         return 0;
     }
-    if (!guest_range_register(base, total)) {
+    wc3_guest_range_add(base, total);
+    if (!wc3_guest_range_ok(base, total)) {
         LK_INC(low_register_fail);
         return 0;
     }

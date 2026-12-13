@@ -307,6 +307,169 @@ static void wrap_cache_reset(void)
     memset(g_wrap_cache, 0, sizeof g_wrap_cache);
 }
 
+/* P-2: host -> record index with linear probing.  The registry used to be
+ * found by scanning all 16 384 records on every cache miss: the boot/menu run
+ * inserted 62 250 resources, which cost 62 250 x 16 384 = 1.02 billion
+ * iterations, 15.40% of the whole profile.  g_wrap_cache stays as the
+ * one-probe fast path; the index replaces only the fallback scan.
+ *
+ * Deletion leaves a tombstone because g_rec keeps the authoritative host
+ * pointer: rec_free() and thin_forget_host() drop the key there, and a
+ * tombstone keeps the probe chain intact for the rest of the cluster.
+ * Tombstones are rebuilt away at half the table, so a long session cannot
+ * degrade the probe length. */
+#define THIN_INDEX_SIZE (THIN_MAX_REC * 2u)
+#define THIN_INDEX_TOMB 0xFFFFu
+static_assert((THIN_INDEX_SIZE & (THIN_INDEX_SIZE - 1u)) == 0u,
+              "index masks with THIN_INDEX_SIZE - 1");
+static_assert(THIN_MAX_REC < THIN_INDEX_TOMB,
+              "tombstone marker must not collide with record index + 1");
+static uint16_t g_index[THIN_INDEX_SIZE];
+static uint32_t g_index_tomb;
+
+/* Returns 0 when every probed slot is a tombstone and none can be reused. */
+static int index_place(ThinObj *r)
+{
+    uint32_t h = wrap_hash(r->host);
+    uint32_t hole = UINT32_MAX;
+    for (uint32_t n = 0; n < THIN_INDEX_SIZE; n++) {
+        uint16_t v = g_index[h];
+        if (!v) {
+            uint32_t at = (hole != UINT32_MAX) ? hole : h;
+            g_index[at] = (uint16_t)((r - g_rec) + 1);
+            if (hole != UINT32_MAX && g_index_tomb) g_index_tomb--;
+            return 1;
+        }
+        if (v == THIN_INDEX_TOMB) {
+            if (hole == UINT32_MAX) hole = h;
+        } else {
+            ThinObj *o = &g_rec[v - 1u];
+            if (o == r) return 1;
+            if (o->host == r->host) {
+                /* Defensive: never let one host own two keys.  A stale entry
+                 * here would make index_remove() hide the live record. */
+                g_index[h] = (uint16_t)((r - g_rec) + 1);
+                return 1;
+            }
+        }
+        h = (h + 1u) & (THIN_INDEX_SIZE - 1u);
+    }
+    if (hole == UINT32_MAX) return 0;
+    g_index[hole] = (uint16_t)((r - g_rec) + 1);
+    if (g_index_tomb) g_index_tomb--;
+    return 1;
+}
+
+/* `skip` is the record whose key is being removed right now.  index_remove()
+ * runs before the caller clears r->host, so a plain rebuild would re-insert
+ * the very key it just deleted; the record would then keep a slot pointing at
+ * a host that no longer resolves, and the next reuse of that slot could lose
+ * the new key.  Pass the record instead of reordering the callers. */
+static void index_rebuild_except(const ThinObj *skip)
+{
+    memset(g_index, 0, sizeof g_index);
+    g_index_tomb = 0;
+    for (uint32_t i = 0; i < THIN_MAX_REC; i++) {
+        ThinObj *r = &g_rec[i];
+        if (r == skip) continue;
+        if ((r->flags & THIN_F_USED) && r->host) (void)index_place(r);
+    }
+}
+
+static void index_rebuild(void)
+{
+    index_rebuild_except(NULL);
+}
+
+static void index_insert(ThinObj *r)
+{
+    if (!index_place(r)) {
+        index_rebuild();
+        (void)index_place(r);
+    }
+}
+
+static ThinObj *index_find(const void *host)
+{
+    uint32_t h = wrap_hash(host);
+    for (uint32_t n = 0; n < THIN_INDEX_SIZE; n++) {
+        uint16_t v = g_index[h];
+        if (!v) return NULL;
+        if (v != THIN_INDEX_TOMB) {
+            ThinObj *r = &g_rec[v - 1u];
+            if ((r->flags & THIN_F_USED) && r->host == host) return r;
+        }
+        h = (h + 1u) & (THIN_INDEX_SIZE - 1u);
+    }
+    return NULL;
+}
+
+static void index_remove(const void *host)
+{
+    uint32_t h = wrap_hash(host);
+    for (uint32_t n = 0; n < THIN_INDEX_SIZE; n++) {
+        uint16_t v = g_index[h];
+        if (!v) return;
+        if (v != THIN_INDEX_TOMB) {
+            ThinObj *r = &g_rec[v - 1u];
+            if (r->host == host) {
+                g_index[h] = THIN_INDEX_TOMB;
+                g_index_tomb++;
+                if (g_index_tomb > THIN_INDEX_SIZE / 2u)
+                    index_rebuild_except(r);
+                return;
+            }
+        }
+        h = (h + 1u) & (THIN_INDEX_SIZE - 1u);
+    }
+}
+
+static void index_reset(void)
+{
+    memset(g_index, 0, sizeof g_index);
+    g_index_tomb = 0;
+}
+
+#if WC3_DEBUG && WC3_DEBUG_GRAPHICS
+/* Startup oracle for the host index.  A release fuzz harness proved the
+ * algorithm, but this runs the compiled table itself, including the one path
+ * that is impossible to hit in a short debug session: a tombstone rebuild
+ * triggered by index_remove() must not resurrect the key it is removing. */
+static void index_selftest(void)
+{
+    ThinObj *a = &g_rec[0], *b = &g_rec[1], *c = &g_rec[2];
+    int i;
+
+    index_reset();
+    for (i = 0; i < 3; i++) {
+        g_rec[i].host = (void *)(uintptr_t)(0x1000u + (uintptr_t)i * 0x1000u);
+        g_rec[i].flags = THIN_F_USED;
+    }
+    index_insert(a);
+    index_insert(b);
+    index_insert(c);
+    if (index_find(a->host) != a || index_find(b->host) != b ||
+        index_find(c->host) != c)
+        abort();
+    /* Force the rebuild branch: half a table of tombstones is what makes
+     * index_rebuild() run inside index_remove(). */
+    g_index_tomb = THIN_INDEX_SIZE / 2u;
+    index_remove(b->host);
+    if (index_find(b->host) != NULL || index_find(a->host) != a ||
+        index_find(c->host) != c)
+        abort();
+    b->host = NULL;
+    b->flags = 0;
+    index_rebuild();
+    if (index_find(a->host) != a || index_find(c->host) != c) abort();
+    for (i = 0; i < 3; i++) {
+        g_rec[i].host = NULL;
+        g_rec[i].flags = 0;
+    }
+    index_reset();
+}
+#endif
+
 static IDirect3D9 *g_d3d;
 static IDirect3DDevice9 *g_dev;
 static uint32_t g_d3d_obj;
@@ -324,6 +487,10 @@ static void rec_pool_init(void)
     g_rec[THIN_MAX_REC - 1u].guest = UINT32_MAX;
     g_free_head = 0;
     g_free_ready = 1;
+    index_reset();
+#if WC3_DEBUG && WC3_DEBUG_GRAPHICS
+    index_selftest();
+#endif
 }
 
 static ThinObj *rec_alloc(void)
@@ -357,6 +524,7 @@ static void wrap_cache_clear(const ThinObj *r)
 static void rec_free(ThinObj *r)
 {
     uint32_t i = (uint32_t)rec_index(r);
+    if (r->host) index_remove(r->host);
     r->host = NULL;
     r->guest = g_free_head;
     r->flags = 0;
@@ -414,11 +582,10 @@ uint32_t thin_wrap(void *host, int iface, int take_ref)
             return wrap_hit(r, iface, take_ref);
     }
 
-    for (int i = 0; i < THIN_MAX_REC; i++) {
-        ThinObj *r = &g_rec[i];
-        if (!(r->flags & THIN_F_USED) || r->host != host) continue;
-        g_wrap_cache[slot] = (uint16_t)(i + 1);
-        return wrap_hit(r, iface, take_ref);
+    ThinObj *hit = index_find(host);
+    if (hit) {
+        g_wrap_cache[slot] = (uint16_t)(rec_index(hit) + 1);
+        return wrap_hit(hit, iface, take_ref);
     }
 
     int kind = iface;
@@ -447,6 +614,7 @@ uint32_t thin_wrap(void *host, int iface, int take_ref)
     r->iface = (uint16_t)kind;
     r->flags = THIN_F_USED;
     if (!take_ref) unk->AddRef();
+    index_insert(r);
     g_wrap_cache[slot] = (uint16_t)(rec_index(r) + 1);
     return g;
 }
@@ -574,14 +742,27 @@ void thin_out_u32(CPU *c, unsigned n, uint32_t value)
 
 void thin_forget_host(void *host)
 {
+    ThinObj *r;
     if (!host) return;
-    for (int i = 0; i < THIN_MAX_REC; i++) {
-        ThinObj *r = &g_rec[i];
-        if (!(r->flags & THIN_F_USED) || r->host != host) continue;
-        wrap_cache_clear(r);
-        r->host = NULL;
-        r->flags |= THIN_F_DETACHED;
+    /* Host keys are unique: thin_wrap allocates a record only after a full
+     * index miss, so one lookup replaces the 16 384-record scan.  In a match
+     * this runs on every destroyed resource, which the boot/menu profile
+     * cannot see. */
+    r = index_find(host);
+    if (!r) return;
+    wrap_cache_clear(r);
+    index_remove(host);
+    r->host = NULL;
+    r->flags |= THIN_F_DETACHED;
+#if WC3_DEBUG && WC3_DEBUG_GRAPHICS
+    /* Keep the old full scan as a debug oracle: a duplicated key would leak a
+     * wrapper, and that is exactly the failure this rewrite must not hide. */
+    {
+        for (uint32_t i = 0; i < THIN_MAX_REC; i++)
+            if ((g_rec[i].flags & THIN_F_USED) && g_rec[i].host == host)
+                THIN_LOG("duplicate registry key %p survives forget", host);
     }
+#endif
 }
 
 /* Drop every native reference a guest wrapper still holds.  Native D3D9
@@ -603,6 +784,11 @@ void thin_detach_all(void)
         r->flags |= THIN_F_DETACHED;
     }
     wrap_cache_reset();
+    /* Every non-device host was just dropped, so the index is rebuilt from
+     * the records: the device and IDirect3D9 entries keep their keys and must
+     * stay resolvable, otherwise the next thin_wrap() would mint a second
+     * wrapper for the same native object. */
+    index_rebuild();
     /* The shadows described native objects that no longer exist. */
     thin_lock_reset();
 }
@@ -1872,7 +2058,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
 
 static void thin_entry(CPU *c)
 {
-    HleEnt *e = hle_entry(c->eip);
+    HleEnt *e = hle_entry_inl(c->eip);
     const ThinSlot *s = e ? (const ThinSlot *)e->fwd : NULL;
     if (!s) {
         c->eax = D3DERR_INVALIDCALL;

@@ -3,7 +3,8 @@
  *
  * This is the Android replacement for runtime/host/guest_mem.c.  It uses the
  * platform memory table, not POSIX directly, and it lives in runtime/guest, so
- * it deliberately has no mutex: the range table is an append-only atomic log.
+ * it deliberately has no mutex: the range table is an atomic log with explicit
+ * slot removal, and every reader still bounds-checks what it reads.
  */
 #define _GNU_SOURCE 1
 
@@ -18,12 +19,21 @@
 #ifndef WC3_DEBUG
 #define WC3_DEBUG 0
 #endif
+#ifndef WC3_DEBUG_PERF
+#define WC3_DEBUG_PERF 0
+#endif
 
-#define GUEST_RANGE_MAX 512u
+/* Same capacity the as-built HLE table used.  A map load and the direct D3D9
+ * path can each publish thousands of distinct staging ranges; a smaller table
+ * would silently drop live ranges and force the shadow copy. */
+#define GUEST_RANGE_MAX 4096u
 #define GUEST_PAGE_SHIFT 12u
 #define GUEST_PAGE_SIZE (1u << GUEST_PAGE_SHIFT)
 #define GUEST_PAGE_COUNT (1u << (32u - GUEST_PAGE_SHIFT))
 #define GUEST_PAGE_OVERLAP 0xFFu
+/* A large clamp is cheaper as one exact-range compare than as a page walk;
+ * this keeps a 64 MiB guest copy from touching 16 K index bytes. */
+#define GUEST_DYN_CLAMP_FAST_MAX (1u << 20)
 
 static const Wc3Platform *g_platform;
 
@@ -44,6 +54,7 @@ static const struct {
     {GUEST_IMAGE_MSS, GUEST_IMAGE_MSS + 0x00100000u},
     {GUEST_IMAGE_MSSFAST, GUEST_IMAGE_MSSFAST + 0x00020000u},
     {GUEST_IMAGE_MP3DEC, GUEST_IMAGE_MP3DEC + 0x00040000u},
+    {GUEST_IMAGE_VER, GUEST_IMAGE_VER + 0x00010000u},
     {GUEST_STACK_BASE, GUEST_STACK_BASE + GUEST_STACK_SIZE},
     {GUEST_THREAD_STACK_BASE,
      GUEST_THREAD_STACK_BASE + GUEST_THREAD_MAX * GUEST_THREAD_STACK_SIZE},
@@ -81,6 +92,8 @@ _Static_assert(sizeof g_arenas / sizeof g_arenas[0] < GUEST_PAGE_OVERLAP,
  * bounds-checked against the complete [base, hi) request. */
 #define GUEST_DYN_PAGE_MAX_ID 0xFFFEu
 #define GUEST_DYN_PAGE_OVERFLOW 0xFFFFu
+_Static_assert(GUEST_RANGE_MAX <= GUEST_DYN_PAGE_MAX_ID,
+               "range slot id must fit the page hint");
 static _Atomic uint16_t g_dyn_page_id[GUEST_PAGE_COUNT];
 
 /* Publish `id` for the pages [first, last). */
@@ -204,6 +217,16 @@ static uint32_t range_count(void)
     uint32_t n = atomic_load_explicit(&g_range_count, memory_order_acquire);
     return n > GUEST_RANGE_MAX ? GUEST_RANGE_MAX : n;
 }
+
+/* Debug-only: raw claimed-slot count, including slots lost to a full table.
+ * The thin bridge prints it next to its register counter; it is evidence for
+ * registry pressure, never a product path. */
+#if WC3_DEBUG && WC3_DEBUG_PERF
+int wc3_guest_range_dbg_count(void)
+{
+    return (int)atomic_load_explicit(&g_range_count, memory_order_relaxed);
+}
+#endif
 
 /* Claim a slot a removal has cleared.  The high-water count never shrinks, so
  * without reuse a long alloc/free session would run out of slots and start
@@ -361,7 +384,15 @@ static int range_remove(uint32_t base, uint32_t size)
     return removed;
 }
 
-static void static_page_map_init(void)
+/* Cold: the 1 MiB page-map fill used to be inlined into every validator
+ * (wc3_guest_ok, wc3_guest_range_ok, wc3_guest_static_overlap).  That
+ * pushed the fill's register pressure onto the hot path: the product
+ * frame of wc3_guest_ok saved x19..x22 and a frame pointer before the
+ * first guest-call validation, on 185 M calls in the boot/menu profile.
+ * Keeping the fill out of line leaves the validators leaf-shaped; the
+ * first validation pays one call, every later one pays a load and a
+ * branch.  The function still runs at most once per process. */
+static __attribute__((noinline)) void static_page_map_init(void)
 {
     memset(g_page_arena, 0, sizeof g_page_arena);
     for (size_t i = 0; i < sizeof g_arenas / sizeof g_arenas[0]; i++) {
@@ -395,12 +426,59 @@ static int static_page_ok(uint8_t id, uint32_t base, uint32_t size)
     return base >= g_arenas[i].lo && hi <= g_arenas[i].hi;
 }
 
+/* Exact static check.  A range may cross a seam between two arenas that are
+ * both mapped and touch (the heap and the HLE heap, the stack and the worker
+ * stacks, two adjacent images), so the exact form walks the union instead of
+ * requiring one table entry to contain the whole range.  The as-built table
+ * coalesced those seams when it seeded its range log; keeping the union here
+ * avoids narrowing the accepted set while the page map stays a single-arena
+ * fast path.  Gaps still stop the walk, so this cannot accept unmapped holes. */
 static int static_range_ok(uint32_t base, uint32_t size)
 {
     uint64_t hi = (uint64_t)base + size;
     if (hi > 0x100000000ull) return 0;
+    if (size == 0u) {
+        for (size_t i = 0; i < sizeof g_arenas / sizeof g_arenas[0]; i++) {
+            if (base >= g_arenas[i].lo && base <= g_arenas[i].hi) return 1;
+        }
+        return 0;
+    }
+
+    uint64_t cur = base;
+    for (;;) {
+        int advanced = 0;
+        for (size_t i = 0; i < sizeof g_arenas / sizeof g_arenas[0]; i++) {
+            if (cur < g_arenas[i].lo || cur >= g_arenas[i].hi) continue;
+            cur = g_arenas[i].hi;
+            advanced = 1;
+            if (cur >= hi) return 1;
+        }
+        if (!advanced) return 0;
+    }
+}
+
+/* Static-layout overlap used by the runtime image allocator.  Unlike the
+ * validator, a zero-size or wrapping range is invalid here: the allocator
+ * would otherwise treat the whole address space as free.  Worker TEBs and the
+ * guard page above the worker stacks are part of the layout even though they
+ * are not guest-visible ranges. */
+int wc3_guest_static_overlap(uint32_t base, uint32_t size)
+{
+    uint64_t lo = base, hi = (uint64_t)base + size;
+    if (base == 0u || !size || hi > 0x100000000ull) return 1;
     for (size_t i = 0; i < sizeof g_arenas / sizeof g_arenas[0]; i++) {
-        if (base >= g_arenas[i].lo && hi <= g_arenas[i].hi) return 1;
+        if (lo < g_arenas[i].hi && g_arenas[i].lo < hi) return 1;
+    }
+    static const struct { uint32_t lo, hi; } extra[] = {
+        {GUEST_THREAD_TEB_BASE,
+         GUEST_THREAD_TEB_BASE + GUEST_THREAD_MAX * 0x00001000u},
+        {GUEST_THREAD_STACK_BASE +
+             GUEST_THREAD_MAX * GUEST_THREAD_STACK_SIZE,
+         GUEST_THREAD_STACK_BASE +
+             GUEST_THREAD_MAX * GUEST_THREAD_STACK_SIZE + 0x00001000u},
+    };
+    for (size_t i = 0; i < sizeof extra / sizeof extra[0]; i++) {
+        if (lo < extra[i].hi && extra[i].lo < hi) return 1;
     }
     return 0;
 }
@@ -463,7 +541,34 @@ int wc3_guest_range_ok(uint32_t base, uint32_t size)
 
 uint32_t wc3_guest_range_clamp(uint32_t base, uint32_t size)
 {
+    if (!size) return 0;
     uint32_t n = range_count();
+
+    /* The as-built clamp had this page fast path.  Keep it while the table
+     * moves to the target owner: the hint names one range that fully covers
+     * the page, and the exact bounds below still decide how much is safe.
+     * A stale hint only costs the scan. */
+    if (size <= GUEST_DYN_CLAMP_FAST_MAX) {
+        uint16_t dyn = atomic_load_explicit(&g_dyn_page_id[base >> GUEST_PAGE_SHIFT],
+                                            memory_order_acquire);
+        if (dyn != 0u && dyn != GUEST_DYN_PAGE_OVERFLOW) {
+            uint32_t slot = (uint32_t)dyn - 1u;
+            if (slot < n) {
+                uint64_t value = atomic_load_explicit(&g_ranges[slot],
+                                                      memory_order_acquire);
+                if (value != 0u) {
+                    uint32_t lo, len;
+                    range_decode(value, &lo, &len);
+                    uint64_t hi = (uint64_t)lo + len;
+                    if (base >= lo && (uint64_t)base < hi) {
+                        uint64_t avail = hi - base;
+                        return size < avail ? size : (uint32_t)avail;
+                    }
+                }
+            }
+        }
+    }
+
     for (uint32_t i = 0; i < n; i++) {
         uint64_t value = atomic_load_explicit(&g_ranges[i],
                                               memory_order_acquire);
@@ -494,17 +599,16 @@ int wc3_guest_ok(uint32_t addr, uint32_t size)
     const uint8_t id = g_page_arena[addr >> GUEST_PAGE_SHIFT];
 
     /* id == 0 means no static arena overlaps this page, so no arena can
-     * contain a range starting here: skip the 20-arena scan.  A single
-     * non-overlap id whose bounds do not contain the range cannot be rescued
-     * by another arena either; only an overlapping page needs the exact
-     * linear fallback. */
+     * contain a range starting here: skip the static scan. */
     if (id == 0u)
         return wc3_guest_range_ok(addr, size);
     if (static_page_ok(id, addr, size)) return 1;
-    if (id == GUEST_PAGE_OVERLAP)
-        return static_range_ok(addr, size) ||
-               wc3_guest_range_ok(addr, size);
-    return wc3_guest_range_ok(addr, size);
+    /* A single non-overlap id only says that one arena owns the first page;
+     * the request may still cross a mapped seam into the next arena, and an
+     * overlapping page has no single owner at all.  Both need the exact
+     * static-union check before the dynamic table is consulted. */
+    return static_range_ok(addr, size) ||
+           wc3_guest_range_ok(addr, size);
 }
 
 uint32_t wc3_guest_clamp(uint32_t addr, uint32_t size)

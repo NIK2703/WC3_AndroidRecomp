@@ -56,6 +56,27 @@ HleEnt *reg(const char *dll, const char *name, uint16_t ord, HleFn fn,
             int argc, int cdecl_abi);
 HleEnt *hle_entry(uint32_t thunk);
 
+/* Inline fast path for the one hot caller: the D3D9 thunk entry resolves its
+ * own entry once per COM call (10.5M in the boot/menu profile).  The lookup is
+ * two compares, so the only cost of the exported form was its call frame; the
+ * body here is identical, and hle_entry() now delegates to it. */
+static inline HleEnt *hle_entry_inl(uint32_t thunk)
+{
+    if (thunk < GUEST_HLE_BASE) return NULL;
+    unsigned idx = (thunk - GUEST_HLE_BASE) / HLE_STRIDE;
+    if (idx >= g_hle_count) return NULL;
+    return &g_hle[idx];
+}
+
+/* P-16: bind a row that has a real handler to the fast HLE call bridge the
+ * moment it is created.  The release thunk path then never falls back to
+ * legacy_call_direct(), which adds a host frame and four callee-saved
+ * register saves to every call.  Implemented in hle_bridge.c, which already
+ * owns the module-override bind.  A row without a handler (hle_stub, i.e. an
+ * import nobody implemented) is deliberately not bound: it keeps the legacy
+ * path so its missing-import report is still produced. */
+void wc3_legacy_bind_row(HleEnt *e);
+
 const char *hle_describe(uint32_t thunk);
 
 /* Guest memory helpers (hle_android.c).  Non-static because the D3D9 layer

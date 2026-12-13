@@ -10,6 +10,7 @@
 # Usage:
 #   tools/android/profile_cp0.sh --check
 #   tools/android/profile_cp0.sh --variant debug --seconds 10 --run
+#   tools/android/profile_cp0.sh --variant perf --seconds 30 --run
 #   tools/android/profile_cp0.sh --run --dry-run
 #
 # The capture path mirrors profile_app.ps1: the NDK simpleperf binary is
@@ -53,7 +54,9 @@ done
 case "$variant" in
     debug)   [ -n "$package" ] || package="wc3.recomp.debug" ;;
     release) [ -n "$package" ] || package="wc3.recomp" ;;
-    *)       die "--variant must be debug or release" ;;
+    # BV-15/ADR-040: the perf profile keeps the product package id.
+    perf)    [ -n "$package" ] || package="wc3.recomp" ;;
+    *)       die "--variant must be debug, release or perf" ;;
 esac
 
 case "$seconds" in

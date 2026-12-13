@@ -401,8 +401,8 @@ target_include_directories(wc3_hle_android PRIVATE
     "${WC3_ROOT}/runtime/cpu"
     "${WC3_ROOT}/runtime/guest"
     "${WC3_ROOT}/runtime/platform")
-# guest_image.c publishes a dynamic image to both guest validators; the
-# legacy HLE arena validator lives in this archive, the newer one in wc3_guest.
+# guest_image.c and the D3D9 thin bridge publish committed ranges to the one
+# validator in wc3_guest; this archive has no range table of its own.
 target_link_libraries(wc3_hle_android PUBLIC wc3_platform wc3_guest)
 target_compile_definitions(wc3_hle_android PRIVATE
     GVA_DELTA=0
@@ -458,7 +458,6 @@ target_compile_definitions(wc3_hle_d3d9 PRIVATE
     NOMINMAX
     _WIN32_WINNT=0xa00)
 target_compile_options(wc3_hle_d3d9 PRIVATE
-    -fshort-wchar
     -fdeclspec
     -fno-strict-aliasing
     -fwrapv
@@ -467,14 +466,16 @@ target_compile_options(wc3_hle_d3d9 PRIVATE
     -Wno-sign-compare
     -U_FORTIFY_SOURCE
     -D_FORTIFY_SOURCE=0)
-if(_wc3_lto_upper STREQUAL "THIN")
-    # -fshort-wchar changes the wchar_size module flag to 2.  The rest of the
-    # product (C HLE and the lifted corpus) keeps the platform default of 4,
-    # and LLVM refuses to ThinLTO-link modules whose flags disagree.  Keep
-    # PGO for this bridge but leave its two objects native at link time; the
-    # rest of the product still gets ThinLTO.
-    target_compile_options(wc3_hle_d3d9 PRIVATE -fno-lto)
-endif()
+# This target used to add -fshort-wchar and, under WC3_LTO=THIN, -fno-lto.
+# -fshort-wchar exists for Windows wchar_t ABI compatibility, but none of
+# the four translation units uses wchar_t, WCHAR, L"" or a W-suffixed entry
+# point, and every sizeof() it marshals is a D3D struct with no WCHAR field.
+# Keeping it only diverged the wchar_size module flag (2 against the product
+# default of 4) and forced these objects out of ThinLTO: the bridge kept its
+# cross-TU calls native while the rest of the product was optimized, so
+# hle_entry, thin_arg and the wr32g layer stayed real frames on the D3D9
+# call path.  With the flag gone the module flags match and this target takes
+# part in the same ThinLTO link as the corpus and the C HLE.
 set_target_properties(wc3_hle_d3d9 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # --- DXVK entry point ------------------------------------------------------

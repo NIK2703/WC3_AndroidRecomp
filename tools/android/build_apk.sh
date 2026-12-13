@@ -8,10 +8,15 @@
 # PC and in Termux without a second implementation.
 #
 # Usage:
-#   tools/android/build_apk.sh [--variant release|debug] [--pgo off|generate|use]
+#   tools/android/build_apk.sh [--variant release|debug|perf] [--profile perf]
+#                              [--pgo off|generate|use]
 #                              [--install] [--launch] [--offline] [--skip-native]
 #                              [--aar <file>] [--ndk <dir>]
 #                              [--serial <adb-serial>]
+#
+# --profile perf packages the PM-14 measurement profile (BV-15/ADR-040); it
+# keeps the product package id, is never shipped, and the PowerShell pipeline
+# does not implement it.
 #
 # Release defaults to --pgo use.  The internal training pass is
 # --variant release --pgo generate and produces wc3-release-pgo.apk.  Debug
@@ -40,6 +45,14 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --variant) variant=${2:-}; shift 2 ;;
         --variant=*) variant=${1#*=}; shift ;;
+        --profile)
+            [ "${2:-}" = perf ] || {
+                echo "build_apk.sh: --profile accepts only 'perf'" >&2; exit 1; }
+            variant=perf; shift 2 ;;
+        --profile=*)
+            [ "${1#*=}" = perf ] || {
+                echo "build_apk.sh: --profile accepts only 'perf'" >&2; exit 1; }
+            variant=perf; shift ;;
         --pgo) pgo=${2:-}; shift 2 ;;
         --pgo=*) pgo=${1#*=}; shift ;;
         --install) install=1; shift ;;
@@ -56,16 +69,22 @@ while [ $# -gt 0 ]; do
         *) echo "build_apk.sh: unknown argument: $1" >&2; exit 1 ;;
     esac
 done
-case "$variant" in release|debug) ;;
+case "$variant" in release|debug|perf) ;;
     *) echo "build_apk.sh: bad variant: $variant" >&2; exit 1 ;;
 esac
+is_debug=0; [ "$variant" = debug ] && is_debug=1
+is_perf=0; [ "$variant" = perf ] && is_perf=1
 case "$pgo" in
-    '') [ "$variant" = release ] && pgo=use || pgo=off ;;
+    '') if [ "$variant" = release ] || [ "$is_perf" = 1 ]; then pgo=use; else pgo=off; fi ;;
     off|generate|use) ;;
     *) echo "build_apk.sh: bad PGO mode: $pgo" >&2; exit 1 ;;
 esac
-if [ "$variant" = debug ] && [ "$pgo" != off ]; then
+if [ "$is_debug" = 1 ] && [ "$pgo" != off ]; then
     echo "build_apk.sh: --pgo is only valid with --variant release" >&2
+    exit 1
+fi
+if [ "$is_perf" = 1 ] && [ "$pgo" = generate ]; then
+    echo "build_apk.sh: --pgo generate is the release training pass, not a perf build" >&2
     exit 1
 fi
 is_profile=0; [ "$pgo" = generate ] && is_profile=1
@@ -79,13 +98,20 @@ export WC3_DIST_AUTO
 if [ "$WC3_DIST_AUTO" = 0 ]; then
     wc3_dist_clear_env
 fi
-is_debug=0; [ "$variant" = debug ] && is_debug=1
 gradle_variant=$variant
 gradle_task=assembleDebug
 [ "$is_debug" = 0 ] && gradle_task=assembleRelease
+[ "$is_perf" = 1 ] && gradle_task=assemblePerf
+jni_prop=Release
+[ "$is_debug" = 1 ] && jni_prop=Debug
+[ "$is_perf" = 1 ] && jni_prop=Perf
 [ -n "$aar_arg" ] || aar_arg=${WC3_GAMEACTIVITY_AAR:-}
 
 if [ "$WC3_IS_WINDOWS" = 1 ]; then
+    if [ "$is_perf" = 1 ]; then
+        echo '[apk] --profile perf is implemented only in the POSIX pipeline; build_apk.ps1 has no perf variant' >&2
+        exit 2
+    fi
     if [ "$skip_native" = 1 ]; then
         echo '[apk] --skip-native is not available through the PowerShell pipeline' >&2
         exit 2
@@ -318,7 +344,7 @@ gradle_args=(
     --project-cache-dir "$gradle_cache"
     -p "$root/apps/android_gameactivity"
     "-Pwc3GameActivityBuildDir=$gradle_app"
-    "-Pwc3JniLibs$([ "$is_debug" = 1 ] && echo Debug || echo Release)=$jni_root"
+    "-Pwc3JniLibs$jni_prop=$jni_root"
     "-Pwc3LocalMaven=$local_maven"
     "-Pandroid.aapt2FromMavenOverride=$aapt2"
     ':app:clean' "$gradle_task"
