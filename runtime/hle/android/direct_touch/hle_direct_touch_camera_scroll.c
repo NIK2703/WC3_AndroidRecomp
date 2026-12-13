@@ -98,7 +98,8 @@ static Wc3CameraScroll g_camera_scroll;
  * gesture captures that ladder.  A pinch rescales the curve's far end while
  * the near end keeps its stock distance, which is why this lives outside the
  * gesture state: the player's zoom is a camera preference that must survive
- * releases, new gestures and map changes, not a per-gesture sample. */
+ * releases, new gestures and pause within the map, not a per-gesture sample.
+ * A context/map change clears it so the new map starts from its own ladder. */
 static float g_camera_pinch_height;
 
 /* A release glide outlives the gesture state: dt_camera_scroll_reset() clears
@@ -123,6 +124,14 @@ void dt_camera_scroll_reset(void)
      * END resets the finger state while the native rotation transition is
      * still running; dt_camera_scroll_cancel_glide() owns that lifetime. */
     memset(&g_camera_scroll, 0, sizeof g_camera_scroll);
+}
+
+/* A context/map change re-derives the pinch ceiling from the new ladder.
+ * Persisting a height from the previous map would offset the new stock
+ * camera and let the tilt dip below the product floor. */
+void dt_camera_scroll_forget_pinch_height(void)
+{
+    g_camera_pinch_height = 0.0f;
 }
 
 static uint32_t dt_camera_scroll_field_offset(uint32_t field_id)
@@ -341,8 +350,8 @@ static int dt_camera_scroll_capture(CPU *c, uint32_t camera, uint32_t ui)
     if (dt_camera_scroll_load_ladder(&g_camera_scroll.ladder) > 0) {
         /* The stock eye height is the ladder's far endpoint, read from the
          * guest image.  Initialize the persistent pinch choice from it on the
-         * first capture; later maps use the same stock ladder, so a height
-         * the player pinched earlier is kept. */
+         * first capture; a context/map reset clears it, so the new map
+         * re-derives it here. */
         if (!(g_camera_pinch_height > 0.0f)) {
             g_camera_pinch_height =
                 wc3_dt_camera_scroll_ladder_far_distance(
@@ -503,6 +512,16 @@ int dt_camera_scroll_begin(CPU *c, const DtContext *ctx,
      * height from the ladder's far endpoint, and the pinch baseline must be
      * taken after that so it starts at the stock height. */
     (void)dt_camera_scroll_capture(c, camera, ctx->ui);
+    /* A lost END or a pause can leave a height inside the release band; land
+     * it before it becomes the next gesture's base.  A changed stock ladder
+     * also lands here instead of after the first move. */
+    if (wc3_dt_camera_scroll_ladder_valid(&g_camera_scroll.ladder)) {
+        const float stock_far =
+            wc3_dt_camera_scroll_ladder_far_distance(&g_camera_scroll.ladder);
+        if (stock_far > 0.0f)
+            g_camera_pinch_height =
+                wc3_dt_camera_pinch_snap(g_camera_pinch_height, stock_far);
+    }
     /* The pinch is measured from the height and the span the pair had when it
      * formed, so each move evaluates an absolute target instead of
      * accumulating ratios.  A pair without a pinch sample keeps the current
@@ -630,17 +649,18 @@ void dt_camera_scroll_apply(CPU *c, const DtContext *ctx,
 
     /* Pinch height.  The ratio is measured from the span and height the pair
      * had at BEGIN, so this is an absolute target for the gesture and does
-     * not compound.  A pinch-only pair (fingers too far apart for tilt) still
-     * reaches this branch with dx/dy == 0, which is why the pinch counts as
-     * work of its own below. */
+     * not compound.  A wide pinch grip still reaches this branch with
+     * dx/dy == 0, which is why the pinch counts as work of its own below. */
     const float stock_far =
         wc3_dt_camera_scroll_ladder_far_distance(&g_camera_scroll.ladder);
     int pinch_changed = 0;
     if (g_camera_scroll.pinch_pending && stock_far > 0.0f &&
         g_camera_scroll.pinch_base_height > 0.0f) {
-        const float height = wc3_dt_camera_pinch_height(
+        float height = wc3_dt_camera_pinch_height(
             g_camera_scroll.pinch_base_height,
             g_camera_scroll.pending_pinch, stock_far);
+        /* The stock band is a release detent, not a per-sample quantizer. */
+        if (closing) height = wc3_dt_camera_pinch_snap(height, stock_far);
         if (height > 0.0f && fabsf(height - g_camera_pinch_height) > 0.01f) {
             g_camera_pinch_height = height;
             pinch_changed = 1;
@@ -699,10 +719,19 @@ void dt_camera_scroll_apply(CPU *c, const DtContext *ctx,
      * write granularity matches the tilt instead of stepping between presets. */
     if (wc3_dt_camera_scroll_ladder_valid(&g_camera_scroll.ladder)) {
         const float aoa_deg = target.aoa_raw * deg_per_raw;
-        const float distance =
+        float distance =
             wc3_dt_camera_scroll_distance_for_aoa_height(
                 &g_camera_scroll.ladder, aoa_deg, g_camera_pinch_height) +
             g_camera_scroll.distance_offset;
+        /* A wheel step or a custom map can leave the live camera below the
+         * pinch curve.  The captured offset then slides the near end below
+         * the product floor, so a negatively shifted curve never writes
+         * below 1200.  A stock/positive-offset camera is untouched. */
+        if (distance > 0.0f &&
+            g_camera_scroll.distance_offset < 0.0f &&
+            distance < WC3_DT_CAMERA_PINCH_HEIGHT_MIN) {
+            distance = WC3_DT_CAMERA_PINCH_HEIGHT_MIN;
+        }
         if (distance > 0.0f &&
             (!g_camera_scroll.distance_applied ||
              fabsf(distance - g_camera_scroll.applied_distance) > 1e-4f)) {

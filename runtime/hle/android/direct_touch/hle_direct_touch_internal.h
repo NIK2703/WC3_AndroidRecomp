@@ -481,6 +481,7 @@ void dt_portrait_service_release(CPU *c);
 /* ---- camera scroll unit (hle_direct_touch_camera_scroll.c) ------------- */
 
 void dt_camera_scroll_reset(void);
+void dt_camera_scroll_forget_pinch_height(void);
 void dt_camera_scroll_cancel_glide(CPU *c, int snap);
 void dt_camera_scroll_finish(CPU *c, int smooth);
 void dt_camera_scroll_restore_rotation(CPU *c, int smooth);

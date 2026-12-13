@@ -5662,6 +5662,7 @@ static void dt_state_reset(DtResetPolicy policy, CPU *c)
          * stale camera value during teardown. */
         dt_camera_scroll_cancel_glide(c, 0);
         dt_camera_scroll_reset();
+        dt_camera_scroll_forget_pinch_height();
         dt_field_click_reset();
         dt_native_release();
         dt_portrait_release(c);

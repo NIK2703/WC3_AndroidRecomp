@@ -348,20 +348,31 @@ static void test_camera_pinch_math(void)
                       wc3_dt_camera_pinch_height(far, 0.5f, far), 1200.0f,
                       1e-3f);
 
-    /* A pinch that stops within 100 units of the stock height sticks to it,
-     * so the eye lands on the preset and the wheel keeps stepping from the
-     * right level. */
-    expect_near_float("pinch snap inside",
-                      wc3_dt_camera_pinch_height(far, 1.03f, far), far,
+    /* A mid-gesture sample is continuous: only the release landing snaps.
+     * Snapping every sample would freeze the zoom through the ±100 band and
+     * jump at its edges. */
+    const float inside_high = wc3_dt_camera_pinch_height(far, 1.03f, far);
+    expect_near_float("pinch mid high", inside_high, far * 1.03f, 1e-3f);
+    expect_near_float("pinch land high",
+                      wc3_dt_camera_pinch_snap(inside_high, far), far,
                       1e-3f);
-    expect_near_float("pinch snap low inside",
-                      wc3_dt_camera_pinch_height(far, 0.97f, far), far,
+    const float inside_low = wc3_dt_camera_pinch_height(far, 0.97f, far);
+    expect_near_float("pinch mid low", inside_low, far * 0.97f, 1e-3f);
+    expect_near_float("pinch land low",
+                      wc3_dt_camera_pinch_snap(inside_low, far), far,
                       1e-3f);
+    /* The curve follows the raw height too; it does not snap a mid-band
+     * sample on its own. */
+    expect_near_float("pinch curve no snap",
+                      wc3_dt_camera_scroll_distance_for_aoa_height(
+                          &ladder, 304.0f, 1700.0f), 1700.0f, 1e-3f);
     expect_near_float("pinch just outside snap",
-                      wc3_dt_camera_pinch_height(far, 1.07f, far),
+                      wc3_dt_camera_pinch_snap(
+                          wc3_dt_camera_pinch_height(far, 1.07f, far), far),
                       far * 1.07f, 1e-3f);
     expect_near_float("pinch beyond snap",
-                      wc3_dt_camera_pinch_height(far, 1.10f, far),
+                      wc3_dt_camera_pinch_snap(
+                          wc3_dt_camera_pinch_height(far, 1.10f, far), far),
                       far * 1.10f, 1e-3f);
     expect_near_float("pinch unchanged",
                       wc3_dt_camera_pinch_height(far, 1.0f, far), far,
@@ -378,8 +389,12 @@ static void test_camera_pinch_math(void)
 
     /* The height starts at the ladder's far endpoint, never a literal. */
     assert(wc3_dt_camera_pinch_is_stock(far, far));
-    assert(wc3_dt_camera_pinch_is_stock(
+    /* Mid-gesture the height is raw; only the release landing snaps. */
+    assert(!wc3_dt_camera_pinch_is_stock(
         wc3_dt_camera_pinch_height(far, 1.05f, far), far));
+    assert(wc3_dt_camera_pinch_is_stock(
+        wc3_dt_camera_pinch_snap(
+            wc3_dt_camera_pinch_height(far, 1.05f, far), far), far));
     assert(!wc3_dt_camera_pinch_is_stock(far * 1.10f, far));
     assert(!wc3_dt_camera_pinch_is_stock(far * 0.8f, far));
 }

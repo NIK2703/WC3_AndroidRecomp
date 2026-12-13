@@ -284,11 +284,13 @@ void wc3_direct_touch_set_camera_scroll_direct(Wc3DirectTouch *dt, int direct);
  * drives the camera fields directly and owns no mouse button.  Its span also
  * drives the eye height: every event carries `pinch = start_span /
  * current_span`, so spreading the grip zooms in and closing it zooms out.  A
- * pair recognized between the tilt radius and twice that radius is pinch-only:
- * those fingers are too far apart for tilt/rotate, so the centroid is frozen
- * and only the span moves the camera.  Inside the tilt radius the first motion
- * commits the pair: centroid travel locks it to tilt/rotate, span change locks
- * it to pinch, and the other input is ignored for the rest of the gesture.
+ * pair recognized out to twice the tilt radius: the extra room admits a wide
+ * pinch grip, but the pair still starts undecided, so a wide two-finger pan
+ * still pans.  The first unambiguous motion commits it: centroid travel
+ * locks it to tilt/rotate, while a span change that dominates the centroid
+ * and moves the two contacts in opposite axial directions locks it to pinch.
+ * A pinch with one anchored finger may confirm after the short window.  The
+ * other input is ignored for the rest of the gesture.
  * ANOTHER active contact
  * only blocks the pair when it is itself an eligible unassigned FIELD
  * contact; an ACTION cursor, portrait follow or raw NATIVE/MINIMAP contact is

@@ -356,16 +356,21 @@ static Wc3DirectTouchPointer *alloc_pointer(Wc3DirectTouch *dt)
  *   PINCH_DOMINANCE span change must beat centroid travel by this factor, so
  *                   fingers that slide relative during a pan still pan
  *   PINCH_CONFIRM_MS  how long an anchored-finger pinch (only one contact
- *                   moves) may wait before the span evidence is trusted
+ *                   moves) may wait before the span evidence is trusted; it
+ *                   matches the move window so a slow leading finger of a
+ *                   pan has time to reveal the second contact
  *   MOVE_TIMEOUT_MS   last-resort decision window for an ambiguous pair
+ *   PINCH_RATIO_STEP  smallest ratio change worth a queued event; below it
+ *                   the height step is sub-pixel
  */
 #define DT_CAMERA_SCROLL_MODE_DP 1.0f
 #define DT_CAMERA_SCROLL_MOVE_DOMINANCE 1.2f
 #define DT_CAMERA_SCROLL_PINCH_MIN_DP 8.0f
 #define DT_CAMERA_SCROLL_PINCH_RATIO 0.08f
 #define DT_CAMERA_SCROLL_PINCH_DOMINANCE 1.5f
-#define DT_CAMERA_SCROLL_PINCH_CONFIRM_MS 60u
+#define DT_CAMERA_SCROLL_PINCH_CONFIRM_MS 120u
 #define DT_CAMERA_SCROLL_MOVE_TIMEOUT_MS 120u
+#define DT_CAMERA_SCROLL_PINCH_RATIO_STEP 0.002f
 
 static float camera_scroll_pair_max_px(const Wc3DirectTouch *dt)
 {
@@ -382,11 +387,9 @@ static float camera_scroll_pair_max_px(const Wc3DirectTouch *dt)
     return max_px;
 }
 
-/* Pinch pairs are recognized twice as far apart as the tilt grip.  Contacts
- * inside this radius but outside the tilt radius cannot tilt: they are too
- * far apart for the Sd2-style pair, yet close enough that the player clearly
- * means a two-finger camera control rather than a widespread pan.  Such a
- * pair starts in pinch mode with a frozen centroid. */
+/* Direct mode accepts camera pairs up to twice the tilt radius.  The extra
+ * room lets a pinch start with a wide grip; the pair still starts undecided,
+ * so a wide two-finger pan is not forced into a zoom. */
 static float camera_scroll_pair_pinch_max_px(const Wc3DirectTouch *dt)
 {
     return camera_scroll_pair_max_px(dt) * 2.0f;
@@ -739,7 +742,8 @@ static void camera_scroll_process_direct(Wc3DirectTouch *dt, uint64_t now_ms)
     const int moved = fabsf(cx - dt->camera_scroll_last_x) > 0.01f ||
                       fabsf(cy - dt->camera_scroll_last_y) > 0.01f;
     const int pinched = pinch > 0.0f &&
-                        fabsf(pinch - dt->camera_scroll_last_pinch) > 0.0005f;
+                        fabsf(pinch - dt->camera_scroll_last_pinch) >
+                            DT_CAMERA_SCROLL_PINCH_RATIO_STEP;
     if (!moved && !pinched) return;
 
     dt->camera_scroll_last_span = span;
@@ -872,9 +876,9 @@ static int camera_scroll_try_begin(Wc3DirectTouch *dt,
     }
 
     const float max_px = camera_scroll_pair_max_px(dt);
-    /* Direct mode accepts a slightly wider pinch-only grip; the legacy
-     * key-pulse path keeps the original tilt radius so a wide pair still
-     * reaches two-finger pan/selection there. */
+    /* Direct mode accepts the wider pinch radius; the legacy key-pulse path
+     * keeps the original tilt radius so a wide pair still reaches two-finger
+     * pan/selection there. */
     const float limit_px = dt->camera_scroll_direct
         ? camera_scroll_pair_pinch_max_px(dt) : max_px;
     const float pair_dist_sq = distance_sq(first->last_x, first->last_y,
@@ -885,7 +889,6 @@ static int camera_scroll_try_begin(Wc3DirectTouch *dt,
                pair_dist, limit_px);
         return 0;
     }
-    const int pinch_only = dt->camera_scroll_direct && pair_dist > max_px;
 
     first->mode = WC3_DIRECT_TOUCH_FIELD_CAMERA_SCROLL;
     first->role = WC3_DT_CONTACT_CAMERA_SCROLL;
@@ -918,13 +921,14 @@ static int camera_scroll_try_begin(Wc3DirectTouch *dt,
      * configuration change cannot move the threshold under this gesture. */
     dt->camera_scroll_density =
         (float)wc3_direct_touch_density_milli() / 1000.0f;
-    /* A pair formed outside the tilt grip can only zoom; one inside it stays
-     * undecided until the first motion picks the intent. */
-    dt->camera_scroll_mode = (uint8_t)(pinch_only
-        ? WC3_DT_CAMERA_SCROLL_MODE_PINCH
-        : WC3_DT_CAMERA_SCROLL_MODE_UNDECIDED);
+    /* Every formed pair starts undecided.  The first unambiguous motion
+     * picks the intent; a wide grip is not forced into a pinch, so a
+     * two-finger pan there still pans. */
+    dt->camera_scroll_mode = WC3_DT_CAMERA_SCROLL_MODE_UNDECIDED;
     /* The pair starts at ratio 1: the fingers are the reference span, so the
-     * eye does not move until the grip actually changes. */
+     * eye does not move until the grip actually changes.  The BEGIN event
+     * carries no pinch sample; only a move that actually changes the span
+     * publishes one. */
     dt->camera_scroll_last_pinch = pair_dist > 0.5f ? 1.0f : 0.0f;
     if (dt->camera_scroll_direct) {
         uint32_t gid = ++dt->g_camera_seq;
@@ -935,7 +939,7 @@ static int camera_scroll_try_begin(Wc3DirectTouch *dt,
         camera_scroll_emit(dt, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN,
                            dt->camera_scroll_origin_x,
                            dt->camera_scroll_origin_y,
-                           dt->camera_scroll_last_pinch, now_ms);
+                           0.0f, now_ms);
     } else {
         dt->camera_scroll_step_x = dt->camera_scroll_origin_x;
         dt->camera_scroll_step_y = dt->camera_scroll_origin_y;
@@ -943,19 +947,19 @@ static int camera_scroll_try_begin(Wc3DirectTouch *dt,
         dt->camera_scroll_held_dir[DT_CAMERA_AXIS_HORIZONTAL] = -1;
     }
     DT_LOG("camera-scroll-begin ptr=%d,%d origin=%.1f,%.1f elapsed=%llu "
-           "max=%.1f limit=%.1f pinch_only=%d span=%.1f direct=%d "
+           "max=%.1f limit=%.1f span=%.1f direct=%d "
            "keys=%d,%d,%d,%d",
            first->pointer_id, second->pointer_id,
            dt->camera_scroll_origin_x, dt->camera_scroll_origin_y,
-           (unsigned long long)elapsed, max_px, limit_px, pinch_only,
+           (unsigned long long)elapsed, max_px, limit_px,
            pair_dist, dt->camera_scroll_direct,
            dt->camera_scroll.up_keycode, dt->camera_scroll.down_keycode,
            dt->camera_scroll.left_keycode, dt->camera_scroll.right_keycode);
     TOUCH_LOG("camera-scroll-begin ptr=%d,%d origin=%.1f,%.1f elapsed=%llu "
-              "max=%.1f limit=%.1f pinch_only=%d span=%.1f direct=%d",
+              "max=%.1f limit=%.1f span=%.1f direct=%d",
               first->pointer_id, second->pointer_id,
               dt->camera_scroll_origin_x, dt->camera_scroll_origin_y,
-              (unsigned long long)elapsed, max_px, limit_px, pinch_only,
+              (unsigned long long)elapsed, max_px, limit_px,
               pair_dist, dt->camera_scroll_direct);
     return 1;
 }
