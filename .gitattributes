@@ -15,3 +15,7 @@
 *.tsv text
 # POSIX launchers run under bash on Termux, Linux and MSYS2.
 *.sh text eol=lf
+
+# Git hooks are POSIX shell scripts: a CRLF `set -eu` line makes every
+# pre-commit invocation fail before the junk check runs.
+/.githooks/* text eol=lf
