@@ -97,6 +97,23 @@ static inline int wc3_dt_camera_scroll_ladder_valid(
     return 1;
 }
 
+/* The curve is ordered by increasing AoA, so the first point is the standard
+ * (farthest) camera and the last is the closest.  Both numbers come from the
+ * guest image; 0 means the ladder is unusable. */
+static inline float wc3_dt_camera_scroll_ladder_far_distance(
+    const Wc3CameraScrollLadder *ladder)
+{
+    return wc3_dt_camera_scroll_ladder_valid(ladder)
+        ? ladder->point[0].distance : 0.0f;
+}
+
+static inline float wc3_dt_camera_scroll_ladder_near_distance(
+    const Wc3CameraScrollLadder *ladder)
+{
+    return wc3_dt_camera_scroll_ladder_valid(ladder)
+        ? ladder->point[ladder->count - 1].distance : 0.0f;
+}
+
 /* Distance that pairs with the given AoA on the stock zoom curve.  Outside
  * the curve the nearest endpoint is used; an unusable ladder returns 0 so
  * the caller leaves the distance field untouched. */
@@ -123,29 +140,27 @@ static inline float wc3_dt_camera_scroll_distance_for_aoa(
  * Pinch-to-zoom.
  *
  * The stock ladder pairs every AoA with a distance, so its far endpoint is
- * also the highest eye position the tilt can reach: AoA 304 sits at 1650 and
- * AoA 335 at 1200.  A pinch does not add a second distance axis; it rescales
- * that far endpoint.  The chosen height becomes "the distance at the
- * standard (farthest) angle", while the near endpoint keeps the stock 1200,
- * so the tilt still runs from the same minimum eye height up to the height
- * the pinch selected.  A height of 1650 is the stock curve exactly; a height
- * below 1200 flattens the curve at the chosen value so it stays monotonic.
+ * also the highest eye position the tilt can reach.  A pinch does not add a
+ * second distance axis; it rescales that far endpoint.  The chosen height
+ * becomes "the distance at the standard (farthest) angle", while the near
+ * endpoint keeps its stock value, so the tilt still runs from the same
+ * minimum eye height up to the height the pinch selected.  Both endpoints
+ * come from the ladder read out of the guest image; nothing here repeats the
+ * game's numbers.  A height equal to the far endpoint is the stock curve
+ * exactly; a height below the near endpoint flattens the curve at the chosen
+ * value so it stays monotonic.
  */
-#define WC3_DT_CAMERA_PINCH_HEIGHT_MIN     1000.0f
+#define WC3_DT_CAMERA_PINCH_HEIGHT_MIN     1200.0f
 #define WC3_DT_CAMERA_PINCH_HEIGHT_MAX     3000.0f
-/* The stock far preset: AoA 304 pairs with distance 1650. */
-#define WC3_DT_CAMERA_PINCH_HEIGHT_DEFAULT 1650.0f
-/* The stock near preset: the tilt's minimum eye height. */
-#define WC3_DT_CAMERA_PINCH_HEIGHT_NEAR    1200.0f
-/* A pinch that stops this close to the standard height lands exactly on it,
- * so the eye sits on the stock preset and the wheel keeps stepping from the
- * right level instead of starting a few units off.  The band is roughly one
- * stock step on either side. */
-#define WC3_DT_CAMERA_PINCH_SNAP           90.0f
+/* A pinch that stops this close to the stock far endpoint lands exactly on
+ * it, so the eye sits on the preset and the wheel keeps stepping from the
+ * right level instead of starting a few units off. */
+#define WC3_DT_CAMERA_PINCH_SNAP          100.0f
 
-static inline float wc3_dt_camera_pinch_clamp(float height)
+static inline float wc3_dt_camera_pinch_clamp(float height, float stock_far)
 {
-    if (!isfinite(height)) return WC3_DT_CAMERA_PINCH_HEIGHT_DEFAULT;
+    if (!isfinite(height) || !(height > 0.0f)) height = stock_far;
+    if (!isfinite(height) || !(height > 0.0f)) return 0.0f;
     if (height < WC3_DT_CAMERA_PINCH_HEIGHT_MIN)
         return WC3_DT_CAMERA_PINCH_HEIGHT_MIN;
     if (height > WC3_DT_CAMERA_PINCH_HEIGHT_MAX)
@@ -154,12 +169,14 @@ static inline float wc3_dt_camera_pinch_clamp(float height)
 }
 
 /* Clamp, then stick to the stock height when the pinch ends near it. */
-static inline float wc3_dt_camera_pinch_snap(float height)
+static inline float wc3_dt_camera_pinch_snap(float height, float stock_far)
 {
-    height = wc3_dt_camera_pinch_clamp(height);
-    if (fabsf(height - WC3_DT_CAMERA_PINCH_HEIGHT_DEFAULT) <=
-        WC3_DT_CAMERA_PINCH_SNAP) {
-        return WC3_DT_CAMERA_PINCH_HEIGHT_DEFAULT;
+    height = wc3_dt_camera_pinch_clamp(height, stock_far);
+    if (height <= 0.0f) return 0.0f;
+    if (stock_far >= WC3_DT_CAMERA_PINCH_HEIGHT_MIN &&
+        stock_far <= WC3_DT_CAMERA_PINCH_HEIGHT_MAX &&
+        fabsf(height - stock_far) <= WC3_DT_CAMERA_PINCH_SNAP) {
+        return stock_far;
     }
     return height;
 }
@@ -169,40 +186,41 @@ static inline float wc3_dt_camera_pinch_snap(float height)
  * whole gesture: it does not compound across moves and a dropped sample
  * cannot drift the camera.  A spread grip (ratio < 1) lowers the distance,
  * a closed grip (ratio > 1) raises it. */
-static inline float wc3_dt_camera_pinch_height(float base, float ratio)
+static inline float wc3_dt_camera_pinch_height(float base, float ratio,
+                                               float stock_far)
 {
-    if (!isfinite(base) || !(base > 0.0f))
-        base = WC3_DT_CAMERA_PINCH_HEIGHT_DEFAULT;
+    if (!isfinite(base) || !(base > 0.0f)) base = stock_far;
+    if (!isfinite(base) || !(base > 0.0f)) return 0.0f;
     if (!isfinite(ratio) || !(ratio > 0.0f))
-        return wc3_dt_camera_pinch_snap(base);
-    return wc3_dt_camera_pinch_snap(base * ratio);
+        return wc3_dt_camera_pinch_snap(base, stock_far);
+    return wc3_dt_camera_pinch_snap(base * ratio, stock_far);
 }
 
 /* True while the height is still the stock far preset.  Only then does the
  * written distance match the wheel's presets, so the native zoom index may be
  * synced. */
-static inline int wc3_dt_camera_pinch_is_stock(float height)
+static inline int wc3_dt_camera_pinch_is_stock(float height, float stock_far)
 {
-    return fabsf(height - WC3_DT_CAMERA_PINCH_HEIGHT_DEFAULT) <= 0.5f;
+    return stock_far > 0.0f && fabsf(height - stock_far) <= 0.5f;
 }
 
-/* Stock curve rescaled to a pinch-chosen height.  At the stock 1650 the
- * result is the unmodified ladder (the common case returns it verbatim); the
- * near end stays 1200 so the tilt's minimum is unchanged, and only the far
- * end follows the pinch. */
+/* Stock curve rescaled to a pinch-chosen height.  At the stock far endpoint
+ * the result is the unmodified ladder (the common case returns it verbatim);
+ * the near end stays at its stock distance so the tilt's minimum is
+ * unchanged, and only the far end follows the pinch. */
 static inline float wc3_dt_camera_scroll_distance_for_aoa_height(
     const Wc3CameraScrollLadder *ladder, float aoa_deg, float height)
 {
     const float stock = wc3_dt_camera_scroll_distance_for_aoa(ladder, aoa_deg);
     if (!(stock > 0.0f)) return 0.0f;
-    height = wc3_dt_camera_pinch_snap(height);
-    if (height == WC3_DT_CAMERA_PINCH_HEIGHT_DEFAULT) return stock;
-    const float near = height < WC3_DT_CAMERA_PINCH_HEIGHT_NEAR
-        ? height : WC3_DT_CAMERA_PINCH_HEIGHT_NEAR;
-    const float scale = (height - near) /
-        (WC3_DT_CAMERA_PINCH_HEIGHT_DEFAULT - WC3_DT_CAMERA_PINCH_HEIGHT_NEAR);
-    const float distance = near +
-        (stock - WC3_DT_CAMERA_PINCH_HEIGHT_NEAR) * scale;
+    const float far = wc3_dt_camera_scroll_ladder_far_distance(ladder);
+    const float stock_near = wc3_dt_camera_scroll_ladder_near_distance(ladder);
+    if (!(far > stock_near)) return stock;
+    height = wc3_dt_camera_pinch_snap(height, far);
+    if (!(height > 0.0f) || height == far) return stock;
+    const float near = height < stock_near ? height : stock_near;
+    const float scale = (height - near) / (far - stock_near);
+    const float distance = near + (stock - stock_near) * scale;
     return distance > 0.0f ? distance : near;
 }
 

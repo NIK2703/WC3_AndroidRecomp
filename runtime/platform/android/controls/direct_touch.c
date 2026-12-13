@@ -341,6 +341,31 @@ static Wc3DirectTouchPointer *alloc_pointer(Wc3DirectTouch *dt)
  * centroid. */
 #define DT_CAMERA_SCROLL_DEFAULT_STEP 30.0f
 #define DT_CAMERA_SCROLL_DEFAULT_WINDOW_MS 300u
+/* Two-finger camera intent.  The pair starts undecided; the first sample
+ * with strong enough evidence commits it.  A move is centroid travel with a
+ * steady span, a pinch is span travel with a steady centroid.  Distances are
+ * authored in dp and converted with the density captured at pair BEGIN, so
+ * the gesture keeps the same physical size on every screen:
+ *
+ *   MODE_DP         sample deadband; below it the sample is finger jitter
+ *   MOVE_DOMINANCE  centroid travel must beat span change by this factor to
+ *                   commit a move without waiting for the second contact
+ *   PINCH_MIN_DP    smallest span change that can be a pinch (8 dp is about
+ *                   20 px at 395 dpi)
+ *   PINCH_RATIO     ... or this fraction of the grip span, for wide grips
+ *   PINCH_DOMINANCE span change must beat centroid travel by this factor, so
+ *                   fingers that slide relative during a pan still pan
+ *   PINCH_CONFIRM_MS  how long an anchored-finger pinch (only one contact
+ *                   moves) may wait before the span evidence is trusted
+ *   MOVE_TIMEOUT_MS   last-resort decision window for an ambiguous pair
+ */
+#define DT_CAMERA_SCROLL_MODE_DP 1.0f
+#define DT_CAMERA_SCROLL_MOVE_DOMINANCE 1.2f
+#define DT_CAMERA_SCROLL_PINCH_MIN_DP 8.0f
+#define DT_CAMERA_SCROLL_PINCH_RATIO 0.08f
+#define DT_CAMERA_SCROLL_PINCH_DOMINANCE 1.5f
+#define DT_CAMERA_SCROLL_PINCH_CONFIRM_MS 60u
+#define DT_CAMERA_SCROLL_MOVE_TIMEOUT_MS 120u
 
 static float camera_scroll_pair_max_px(const Wc3DirectTouch *dt)
 {
@@ -357,15 +382,14 @@ static float camera_scroll_pair_max_px(const Wc3DirectTouch *dt)
     return max_px;
 }
 
-/* Pinch pairs are recognized a little farther apart than the tilt grip.
- * Contacts inside this radius but outside the tilt radius cannot tilt: they
- * are too far apart for the Sd2-style pair, yet close enough that the player
- * clearly means a two-finger camera control rather than a widespread pan.
- * Freezing their centroid and taking only the span keeps the extra zone from
- * turning into an accidental tilt. */
+/* Pinch pairs are recognized twice as far apart as the tilt grip.  Contacts
+ * inside this radius but outside the tilt radius cannot tilt: they are too
+ * far apart for the Sd2-style pair, yet close enough that the player clearly
+ * means a two-finger camera control rather than a widespread pan.  Such a
+ * pair starts in pinch mode with a frozen centroid. */
 static float camera_scroll_pair_pinch_max_px(const Wc3DirectTouch *dt)
 {
-    return camera_scroll_pair_max_px(dt) * 1.3f;
+    return camera_scroll_pair_max_px(dt) * 2.0f;
 }
 
 static uint32_t camera_scroll_pair_window_ms(const Wc3DirectTouch *dt)
@@ -373,6 +397,29 @@ static uint32_t camera_scroll_pair_window_ms(const Wc3DirectTouch *dt)
     return dt->camera_scroll.pair_window_ms != 0
         ? dt->camera_scroll.pair_window_ms
         : DT_CAMERA_SCROLL_DEFAULT_WINDOW_MS;
+}
+
+/* dp -> surface px with the density captured at pair BEGIN.  A live display
+ * density change therefore cannot move a threshold under an active gesture.
+ * The 1 px floor keeps a degenerate density from collapsing the threshold. */
+static float camera_scroll_dp_px(const Wc3DirectTouch *dt, float dp)
+{
+    float density = dt->camera_scroll_density;
+    if (!(density >= 0.5f && density <= 8.0f)) density = 1.0f;
+    const float px = dp * density;
+    return px > 1.0f ? px : 1.0f;
+}
+
+/* Smallest span change that can mean a pinch for this grip.  The dp floor
+ * rejects finger jitter and the relative slip of a two-finger pan; the ratio
+ * term keeps a wide grip from zooming on the same absolute slip. */
+static float camera_scroll_pinch_min_px(const Wc3DirectTouch *dt)
+{
+    const float scaled = dt->camera_scroll_start_span *
+                         DT_CAMERA_SCROLL_PINCH_RATIO;
+    const float floor_px = camera_scroll_dp_px(
+        dt, DT_CAMERA_SCROLL_PINCH_MIN_DP);
+    return scaled > floor_px ? scaled : floor_px;
 }
 
 /*
@@ -505,7 +552,15 @@ static void camera_scroll_end(Wc3DirectTouch *dt, uint64_t now_ms)
     dt->camera_scroll_start_span = 0.0f;
     dt->camera_scroll_last_span = 0.0f;
     dt->camera_scroll_last_pinch = 0.0f;
-    dt->camera_scroll_pinch_only = 0;
+    dt->camera_scroll_mode = WC3_DT_CAMERA_SCROLL_MODE_UNDECIDED;
+    dt->camera_scroll_anchor_a_x = 0.0f;
+    dt->camera_scroll_anchor_a_y = 0.0f;
+    dt->camera_scroll_anchor_b_x = 0.0f;
+    dt->camera_scroll_anchor_b_y = 0.0f;
+    dt->camera_scroll_moved_mask = 0u;
+    dt->camera_scroll_motion_seen = 0u;
+    dt->camera_scroll_motion_ms = 0u;
+    dt->camera_scroll_density = 0.0f;
     dt->camera_scroll_held_dir[DT_CAMERA_AXIS_VERTICAL] = -1;
     dt->camera_scroll_held_dir[DT_CAMERA_AXIS_HORIZONTAL] = -1;
     DT_LOG("camera-scroll-end ptr=%d,%d t=%llu direct=%d", a, b,
@@ -543,22 +598,144 @@ static int camera_scroll_owns_pointer(const Wc3DirectTouch *dt,
             pointer_id == dt->camera_scroll_b);
 }
 
+/* Fix the gesture intent.  Once committed the other input is ignored for the
+ * rest of the gesture, so a move pair cannot drift into a pinch and a pinch
+ * cannot drift into a move. */
+static void camera_scroll_lock_mode(Wc3DirectTouch *dt, uint8_t mode)
+{
+    if (dt->camera_scroll_mode == mode) return;
+    dt->camera_scroll_mode = mode;
+    if (mode == WC3_DT_CAMERA_SCROLL_MODE_MOVE) {
+        /* A move gesture never zooms; drop the begin ratio so the release
+         * does not carry a stale pinch sample either. */
+        dt->camera_scroll_last_pinch = 0.0f;
+    }
+    DT_LOG("camera-scroll-lock ptr=%d,%d mode=%u span=%.1f",
+           dt->camera_scroll_a, dt->camera_scroll_b, (unsigned)mode,
+           dt->camera_scroll_last_span);
+}
+
 /* Publish the centroid and pinch ratio on every MOVE.  The guest-side
  * executor coalesces the queued points per pump and turns the net travel into
  * camera-field deltas; there is no threshold, key pulse, or hold state in
- * this path.  A pinch-only pair publishes its frozen origin, so its movement
- * changes the span (and therefore the eye height) but never the tilt. */
+ * this path.  The pair commits to one intent on its first unambiguous
+ * sample: a move pair publishes centroid travel with no pinch sample, a pinch
+ * pair publishes its frozen origin with only the span ratio.  The lock
+ * compares centroid travel with span change, and a pinch must additionally
+ * cross a grip-scaled span threshold, so a pan whose fingers slide relative
+ * to each other cannot turn into a zoom. */
 static void camera_scroll_process_direct(Wc3DirectTouch *dt, uint64_t now_ms)
 {
     float cx = 0.0f;
     float cy = 0.0f;
     float span = 0.0f;
     if (!camera_scroll_centroid(dt, now_ms, &cx, &cy, &span)) return;
-    if (dt->camera_scroll_pinch_only) {
+
+    if (dt->camera_scroll_mode == WC3_DT_CAMERA_SCROLL_MODE_UNDECIDED) {
+        const float mode_px = camera_scroll_dp_px(
+            dt, DT_CAMERA_SCROLL_MODE_DP);
+        Wc3DirectTouchPointer *a = find_pointer(dt, dt->camera_scroll_a);
+        Wc3DirectTouchPointer *b = find_pointer(dt, dt->camera_scroll_b);
+        if (a && distance_sq(a->last_x, a->last_y,
+                             dt->camera_scroll_anchor_a_x,
+                             dt->camera_scroll_anchor_a_y) >=
+                 mode_px * mode_px) {
+            dt->camera_scroll_moved_mask |= 1u;
+        }
+        if (b && distance_sq(b->last_x, b->last_y,
+                             dt->camera_scroll_anchor_b_x,
+                             dt->camera_scroll_anchor_b_y) >=
+                 mode_px * mode_px) {
+            dt->camera_scroll_moved_mask |= 2u;
+        }
+
+        const float move_x = cx - dt->camera_scroll_origin_x;
+        const float move_y = cy - dt->camera_scroll_origin_y;
+        const float move_px = sqrtf(move_x * move_x + move_y * move_y);
+        const float span_px = fabsf(span - dt->camera_scroll_start_span);
+        /* Publish nothing until the pair commits, so the first sample cannot
+         * leak into the gesture it did not choose. */
+        if (move_px < mode_px && span_px < mode_px) {
+            return;
+        }
+        if (!dt->camera_scroll_motion_seen) {
+            dt->camera_scroll_motion_seen = 1;
+            dt->camera_scroll_motion_ms = now_ms;
+        }
+
+        /* A pan whose fingers start asynchronously changes the span too: the
+         * leading finger travels first, so the pair momentarily closes (or
+         * opens) while both contacts still move in the same axial direction.
+         * Measure each contact's travel along the BEGIN pair axis; a real
+         * pinch is the only case where those two projections have opposite
+         * signs.  Same-direction travel is a pan and must not zoom, however
+         * large the transient span change is.  An anchored-finger pinch has
+         * only one contact beyond the deadband and stays on the timed path. */
+        const float axis_x = dt->camera_scroll_anchor_b_x -
+                             dt->camera_scroll_anchor_a_x;
+        const float axis_y = dt->camera_scroll_anchor_b_y -
+                             dt->camera_scroll_anchor_a_y;
+        const float axis_len_sq = axis_x * axis_x + axis_y * axis_y;
+        int axial_opposed = 0;
+        if (a && b && dt->camera_scroll_moved_mask == 3u &&
+            axis_len_sq > 0.25f) {
+            const float inv_len = 1.0f / sqrtf(axis_len_sq);
+            const float a_axial =
+                ((a->last_x - dt->camera_scroll_anchor_a_x) * axis_x +
+                 (a->last_y - dt->camera_scroll_anchor_a_y) * axis_y) *
+                inv_len;
+            const float b_axial =
+                ((b->last_x - dt->camera_scroll_anchor_b_x) * axis_x +
+                 (b->last_y - dt->camera_scroll_anchor_b_y) * axis_y) *
+                inv_len;
+            axial_opposed = a_axial * b_axial < 0.0f;
+        }
+        const int same_direction =
+            dt->camera_scroll_moved_mask == 3u && !axial_opposed;
+
+        const float pinch_min = camera_scroll_pinch_min_px(dt);
+        const int span_evident = span_px >= pinch_min;
+        const int span_dominant = span_px >
+            move_px * DT_CAMERA_SCROLL_PINCH_DOMINANCE;
+        const uint64_t elapsed = now_ms - dt->camera_scroll_motion_ms;
+        if (span_evident && span_dominant && !same_direction) {
+            /* Fingers that move toward or away from each other commit at
+             * once.  A pinch with one anchored finger waits for the
+             * confirmation window so a single longitudinal pointer update
+             * cannot lock it. */
+            if (axial_opposed ||
+                elapsed >= DT_CAMERA_SCROLL_PINCH_CONFIRM_MS) {
+                camera_scroll_lock_mode(dt,
+                                        WC3_DT_CAMERA_SCROLL_MODE_PINCH);
+            } else {
+                return;
+            }
+        } else if (move_px >
+                   span_px * DT_CAMERA_SCROLL_MOVE_DOMINANCE) {
+            /* The pair translated clearly more than it stretched: a pan,
+             * tilt or rotation.  This is the common case and it does not
+             * need the second contact to settle. */
+            camera_scroll_lock_mode(dt, WC3_DT_CAMERA_SCROLL_MODE_MOVE);
+        } else if (elapsed >= DT_CAMERA_SCROLL_MOVE_TIMEOUT_MS) {
+            /* A sub-threshold stretch or a pan whose fingers slipped never
+             * became a pinch within the window: treat it as the pan it
+             * looks like, so the rest of the gesture is not dead. */
+            camera_scroll_lock_mode(dt, WC3_DT_CAMERA_SCROLL_MODE_MOVE);
+        } else {
+            /* Still ambiguous: wait for the other contact or the window. */
+            return;
+        }
+    }
+
+    float pinch = 0.0f;
+    if (dt->camera_scroll_mode == WC3_DT_CAMERA_SCROLL_MODE_PINCH) {
+        /* Pinch owns the gesture: freeze the centroid at the pair origin so
+         * the same fingers cannot tilt or rotate. */
         cx = dt->camera_scroll_origin_x;
         cy = dt->camera_scroll_origin_y;
+        pinch = camera_scroll_pinch_ratio(dt, span);
     }
-    const float pinch = camera_scroll_pinch_ratio(dt, span);
+
     const int moved = fabsf(cx - dt->camera_scroll_last_x) > 0.01f ||
                       fabsf(cy - dt->camera_scroll_last_y) > 0.01f;
     const int pinched = pinch > 0.0f &&
@@ -730,7 +907,22 @@ static int camera_scroll_try_begin(Wc3DirectTouch *dt,
     dt->camera_scroll_last_y = dt->camera_scroll_origin_y;
     dt->camera_scroll_start_span = pair_dist;
     dt->camera_scroll_last_span = pair_dist;
-    dt->camera_scroll_pinch_only = (uint8_t)pinch_only;
+    dt->camera_scroll_anchor_a_x = first->last_x;
+    dt->camera_scroll_anchor_a_y = first->last_y;
+    dt->camera_scroll_anchor_b_x = second->last_x;
+    dt->camera_scroll_anchor_b_y = second->last_y;
+    dt->camera_scroll_moved_mask = 0u;
+    dt->camera_scroll_motion_seen = 0u;
+    dt->camera_scroll_motion_ms = 0u;
+    /* Capture the live density for the dp-authored intent thresholds.  A
+     * configuration change cannot move the threshold under this gesture. */
+    dt->camera_scroll_density =
+        (float)wc3_direct_touch_density_milli() / 1000.0f;
+    /* A pair formed outside the tilt grip can only zoom; one inside it stays
+     * undecided until the first motion picks the intent. */
+    dt->camera_scroll_mode = (uint8_t)(pinch_only
+        ? WC3_DT_CAMERA_SCROLL_MODE_PINCH
+        : WC3_DT_CAMERA_SCROLL_MODE_UNDECIDED);
     /* The pair starts at ratio 1: the fingers are the reference span, so the
      * eye does not move until the grip actually changes. */
     dt->camera_scroll_last_pinch = pair_dist > 0.5f ? 1.0f : 0.0f;

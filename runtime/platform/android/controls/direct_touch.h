@@ -113,9 +113,9 @@ typedef void (*Wc3DirectTouchKey)(int keycode, int down, void *user);
  * hold_step_px and the hold flags stay in the profile for compatibility with
  * the legacy key route.  A pair_max_px <= 0 selects 35% of the short surface
  * side (minimum 64 px).  That radius is the tilt/rotate grip.  A pinch pair is
- * recognized a little farther out, up to 1.3x the same radius: such contacts
- * cannot tilt (they are outside the tilt grip) but can still zoom by changing
- * their span.  A pair_window_ms of 0 selects the 300 ms product default. */
+ * recognized twice as far out: such contacts cannot tilt (they are outside the
+ * tilt grip) but can still zoom by changing their span.  A pair_window_ms of 0
+ * selects the 300 ms product default. */
 typedef struct {
     int up_keycode;
     int down_keycode;
@@ -128,6 +128,21 @@ typedef struct {
     uint8_t hold_vertical;
     uint8_t hold_horizontal;
 } Wc3DirectTouchCameraScrollConfig;
+
+/* Intent of a two-finger camera pair.  The pair starts undecided and the
+ * first sample with strong enough evidence commits it: movement dominated by
+ * centroid travel is a move (tilt/rotate), movement dominated by span change
+ * is a pinch.  A move needs the centroid to beat the span change by a
+ * margin, while a pinch additionally needs the span change to cross a
+ * grip-scaled threshold, so finger jitter and the relative slip of a two
+ * finger pan cannot turn a pan into a zoom.  After the lock the other input
+ * is ignored for the rest of the gesture.  A pair formed beyond the tilt
+ * radius starts in pinch mode. */
+typedef enum {
+    WC3_DT_CAMERA_SCROLL_MODE_UNDECIDED = 0,
+    WC3_DT_CAMERA_SCROLL_MODE_MOVE = 1,
+    WC3_DT_CAMERA_SCROLL_MODE_PINCH = 2
+} Wc3DirectTouchCameraScrollMode;
 
 typedef struct {
     float width;
@@ -161,13 +176,30 @@ typedef struct {
     float camera_scroll_last_y;
     /* Pinch state.  The span at BEGIN is the reference: every MOVE publishes
      * `start_span / current_span` in the event's pinch field, so the guest
-     * can derive an absolute height for the gesture.  A pair formed beyond
-     * the tilt radius sets pinch_only: its centroid stays frozen at the
-     * origin, so only the span drives the camera. */
+     * can derive an absolute height for the gesture.  `mode` records the
+     * intent fixed by the first motion; a pinch never emits centroid travel
+     * and a move never emits a pinch sample. */
     float camera_scroll_start_span;
     float camera_scroll_last_span;
     float camera_scroll_last_pinch;
-    uint8_t camera_scroll_pinch_only;
+    uint8_t camera_scroll_mode;
+    /* Per-contact pairing positions and first-motion lock state.  A pair
+     * whose fingers move along the pair axis is ambiguous on the first
+     * sample (one pointer update changes both centroid and span), so the
+     * lock waits for both contacts to travel or for the confirmation
+     * window.  moved_mask bit 0 is contact a, bit 1 is contact b. */
+    float camera_scroll_anchor_a_x;
+    float camera_scroll_anchor_a_y;
+    float camera_scroll_anchor_b_x;
+    float camera_scroll_anchor_b_y;
+    /* Display density captured at pair BEGIN (densityDpi / 160).  The
+     * first-motion thresholds are authored in dp and converted with this
+     * value, so the same gesture is the same physical size on every screen
+     * and a live density change cannot move the threshold mid-gesture. */
+    float camera_scroll_density;
+    uint8_t camera_scroll_moved_mask;
+    uint8_t camera_scroll_motion_seen;
+    uint64_t camera_scroll_motion_ms;
     /* Legacy key-pulse origin and latched direction.  Used only when
      * camera_scroll_direct is 0. */
     float camera_scroll_step_x;
@@ -252,9 +284,12 @@ void wc3_direct_touch_set_camera_scroll_direct(Wc3DirectTouch *dt, int direct);
  * drives the camera fields directly and owns no mouse button.  Its span also
  * drives the eye height: every event carries `pinch = start_span /
  * current_span`, so spreading the grip zooms in and closing it zooms out.  A
- * pair recognized between the tilt radius and 1.3x that radius is pinch-only:
+ * pair recognized between the tilt radius and twice that radius is pinch-only:
  * those fingers are too far apart for tilt/rotate, so the centroid is frozen
- * and only the span moves the camera.  ANOTHER active contact
+ * and only the span moves the camera.  Inside the tilt radius the first motion
+ * commits the pair: centroid travel locks it to tilt/rotate, span change locks
+ * it to pinch, and the other input is ignored for the rest of the gesture.
+ * ANOTHER active contact
  * only blocks the pair when it is itself an eligible unassigned FIELD
  * contact; an ACTION cursor, portrait follow or raw NATIVE/MINIMAP contact is
  * ignored.  The second DOWN suppresses its hover.  Lifting either
