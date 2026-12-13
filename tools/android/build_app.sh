@@ -688,8 +688,11 @@ if [ -n "$bolt_profile" ]; then
         # bounded by the .text alignment (64 KiB today: 0x2800, 2 MiB at worst
         # with huge pages), while the fallback keeps 73 MiB, so 8 MiB separates
         # the two cases by an order of magnitude either way.
+        # awk must consume the whole readelf stream: exiting on the first match
+        # closes the pipe, readelf dies on SIGPIPE and `set -o pipefail` turns
+        # that into a silent script exit before the checks below can report.
         bolt_left=$("$bolt_readelf" -SW "$bolt_out" 2>/dev/null |
-            awk '$2 == ".bolt.org.text" { print $6; exit }')
+            awk '$2 == ".bolt.org.text" { v=$6 } END { print v }')
         if [ -n "$bolt_left" ] && [ $((0x$bolt_left)) -gt 8388608 ]; then
             echo "[app] BOLT kept $((0x$bolt_left)) bytes of the old .text: the new code" >&2
             echo '[app] did not fit. Lower -align-functions or use --bolt-mode lite' >&2
@@ -698,7 +701,7 @@ if [ -n "$bolt_profile" ]; then
         fi
     fi
     bolt_hot=$("$bolt_readelf" -SW "$bolt_out" 2>/dev/null |
-        awk '$2 == ".text" { print "0x" $6; exit }')
+        awk '$2 == ".text" { v="0x" $6 } END { print v }')
     echo "[app] bolt     hot .text ${bolt_hot:-unknown} bytes"
     # Android 15+ maps the product with 16 KB pages; a post-link rewriter that
     # resets p_align would produce an APK that fails to install or load.
