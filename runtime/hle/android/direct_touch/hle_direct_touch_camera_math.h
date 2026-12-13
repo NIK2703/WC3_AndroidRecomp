@@ -152,11 +152,11 @@ static inline float wc3_dt_camera_scroll_distance_for_aoa(
  */
 #define WC3_DT_CAMERA_PINCH_HEIGHT_MIN     1200.0f
 #define WC3_DT_CAMERA_PINCH_HEIGHT_MAX     3000.0f
-/* A pinch that is released this close to the stock far endpoint lands exactly
- * on it, so the eye sits on the preset and the wheel keeps stepping from the
- * right level instead of starting a few units off.  This is a release
- * detent: applying it to every sample would freeze the zoom through the
- * whole band and jump at its edges. */
+/* A pinch that stops this close to the stock far endpoint lands exactly on
+ * it, so the eye holds the preset while the fingers cross the band and the
+ * wheel keeps stepping from the right level instead of starting a few units
+ * off.  This is a per-sample detent: the band is the magnet, and its edge is
+ * where the raw height takes over again. */
 #define WC3_DT_CAMERA_PINCH_SNAP          100.0f
 
 static inline float wc3_dt_camera_pinch_clamp(float height, float stock_far)
@@ -170,9 +170,9 @@ static inline float wc3_dt_camera_pinch_clamp(float height, float stock_far)
     return height;
 }
 
-/* Clamp, then stick to the stock height when the pinch is released near it.
- * Call this once for the final gesture sample; the per-move height stays
- * continuous. */
+/* Clamp, then stick to the stock height while the pinch stays inside the
+ * band.  Apply this to every pinch sample: the band is what the player feels
+ * as the magnet around the stock preset. */
 static inline float wc3_dt_camera_pinch_snap(float height, float stock_far)
 {
     height = wc3_dt_camera_pinch_clamp(height, stock_far);
@@ -189,16 +189,16 @@ static inline float wc3_dt_camera_pinch_snap(float height, float stock_far)
  * `ratio` is start_span / current_span, so the result is absolute for the
  * whole gesture: it does not compound across moves and a dropped sample
  * cannot drift the camera.  A spread grip (ratio < 1) lowers the distance,
- * a closed grip (ratio > 1) raises it.  The sample is clamped but not
- * snapped; the caller applies the release detent once, on the last sample. */
+ * a closed grip (ratio > 1) raises it.  The sample is clamped and detented:
+ * a height inside the stock band sticks to the preset for the whole gesture. */
 static inline float wc3_dt_camera_pinch_height(float base, float ratio,
                                                float stock_far)
 {
     if (!isfinite(base) || !(base > 0.0f)) base = stock_far;
     if (!isfinite(base) || !(base > 0.0f)) return 0.0f;
     if (!isfinite(ratio) || !(ratio > 0.0f))
-        return wc3_dt_camera_pinch_clamp(base, stock_far);
-    return wc3_dt_camera_pinch_clamp(base * ratio, stock_far);
+        return wc3_dt_camera_pinch_snap(base, stock_far);
+    return wc3_dt_camera_pinch_snap(base * ratio, stock_far);
 }
 
 /* True while the height is still the stock far preset.  Only then does the
@@ -213,8 +213,8 @@ static inline int wc3_dt_camera_pinch_is_stock(float height, float stock_far)
  * the result is the unmodified ladder (the common case returns it verbatim);
  * the near end stays at its stock distance so the tilt's minimum is
  * unchanged, and only the far end follows the pinch.  The height is taken as
- * given (clamped): the release detent is the caller's job, so a mid-gesture
- * sample is not quantized to the stock band. */
+ * given (clamped only): the caller has already applied the stock detent, so
+ * this function does not double-snap a mid-gesture sample. */
 static inline float wc3_dt_camera_scroll_distance_for_aoa_height(
     const Wc3CameraScrollLadder *ladder, float aoa_deg, float height)
 {

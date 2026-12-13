@@ -512,9 +512,9 @@ int dt_camera_scroll_begin(CPU *c, const DtContext *ctx,
      * height from the ladder's far endpoint, and the pinch baseline must be
      * taken after that so it starts at the stock height. */
     (void)dt_camera_scroll_capture(c, camera, ctx->ui);
-    /* A lost END or a pause can leave a height inside the release band; land
-     * it before it becomes the next gesture's base.  A changed stock ladder
-     * also lands here instead of after the first move. */
+    /* Land a height that no longer matches the current stock ladder before
+     * it becomes the next gesture's base.  A map reset clears it; a ladder
+     * change can also leave it within the new far endpoint's band. */
     if (wc3_dt_camera_scroll_ladder_valid(&g_camera_scroll.ladder)) {
         const float stock_far =
             wc3_dt_camera_scroll_ladder_far_distance(&g_camera_scroll.ladder);
@@ -656,11 +656,10 @@ void dt_camera_scroll_apply(CPU *c, const DtContext *ctx,
     int pinch_changed = 0;
     if (g_camera_scroll.pinch_pending && stock_far > 0.0f &&
         g_camera_scroll.pinch_base_height > 0.0f) {
-        float height = wc3_dt_camera_pinch_height(
+        /* The stock band is a per-sample detent inside pinch_height(). */
+        const float height = wc3_dt_camera_pinch_height(
             g_camera_scroll.pinch_base_height,
             g_camera_scroll.pending_pinch, stock_far);
-        /* The stock band is a release detent, not a per-sample quantizer. */
-        if (closing) height = wc3_dt_camera_pinch_snap(height, stock_far);
         if (height > 0.0f && fabsf(height - g_camera_pinch_height) > 0.01f) {
             g_camera_pinch_height = height;
             pinch_changed = 1;
