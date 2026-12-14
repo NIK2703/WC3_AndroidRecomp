@@ -292,7 +292,7 @@ static void ws2_trace_line(const Ws2TraceRec *r, int with_hex)
     int n;
 
     if (r->kind == WS2_TRACE_EV) {
-        n = snprintf(line, sizeof line, "%s%u ev h=%08X %s a=%u b=%u\n",
+        n = snprintf(line, sizeof line, "%s%u ev h=%08X %s a=%u b=%u",
                      tag, (unsigned)r->t_ms, (unsigned)r->handle, r->note,
                      (unsigned)r->a, (unsigned)r->b);
     } else if (r->kind == WS2_TRACE_TX) {
@@ -423,11 +423,22 @@ static void ws2_trace_stream_dump(const char *dir, const uint8_t *buf,
     fprintf(stderr, "[net:tail] stream %s total=%u from=%u\n", dir,
             (unsigned)total, (unsigned)first);
     for (uint32_t off = 0; off < shown; off += 32u) {
-        fprintf(stderr, "[net:tail]  %8u:", (unsigned)(first + off));
-        for (uint32_t i = 0; i < 32u && off + i < shown; i++)
-            fprintf(stderr, "%02X",
-                    (unsigned)buf[(start + off + i) % WS2_TRACE_STREAM]);
-        fputc('\n', stderr);
+        char line[128];
+        int n = snprintf(line, sizeof line, "[net:tail]  %8u:",
+                         (unsigned)(first + off));
+        if (n < 0) return;
+        size_t len = (size_t)n < sizeof line ? (size_t)n : sizeof line - 1u;
+        for (uint32_t i = 0; i < 32u && off + i < shown; i++) {
+            static const char digits[] = "0123456789ABCDEF";
+            if (len + 3u >= sizeof line) break;
+            unsigned v = buf[(start + off + i) % WS2_TRACE_STREAM];
+            line[len++] = digits[v >> 4];
+            line[len++] = digits[v & 0x0Fu];
+        }
+        line[len++] = '\n';
+        /* One write, like ws2_trace_line: the bytes are the whole point of the
+         * window, so a torn line is not acceptable here either. */
+        fwrite(line, 1, len, stderr);
     }
 }
 

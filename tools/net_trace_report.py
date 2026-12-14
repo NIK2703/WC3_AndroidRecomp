@@ -37,7 +37,7 @@ TX_RE = re.compile(
     r"^\[net\] (?P<ts>\d+) tx #(?P<seq>\d+) h=(?P<handle>[0-9A-F]{8}) "
     r"len=(?P<len>\d+) cum=(?P<cum>\d+) fnv=(?P<fnv>[0-9A-F]{8}) "
     r"cfnv=(?P<cfnv>[0-9A-F]{8}) id=(?P<id>[0-9A-F]{2})"
-    r"(?: (?P<name>[A-Za-z0-9_?]{0,24}))?")
+    r"(?: (?P<name>[A-Za-z0-9_?]{0,24}))?(?: x=(?P<hex>[0-9A-F]*))?")
 RX_RE = re.compile(
     r"^\[net\] (?P<ts>\d+) rx #(?P<seq>\d+) h=(?P<handle>[0-9A-F]{8}) "
     r"len=(?P<len>\d+) cum=(?P<cum>\d+) gap=(?P<gap>\d+) "
@@ -94,6 +94,10 @@ class SocketTrace:
         self.rx: list[dict] = []
         self.events: list[dict] = []
         self.tails: list[str] = []
+        # Frame ids seen in the ring replay (second byte of a 0xF7 frame).  The
+        # replay is not counted as traffic, but it is the only place that keeps
+        # per-chunk bytes, so the id histogram comes from here.
+        self.ring_ids: dict[int, int] = {}
         # Post-mortem byte windows: {"tx"|"rx": {absolute_offset: byte}}.
         self.stream: dict[str, dict[int, int]] = {"tx": {}, "rx": {}}
 
@@ -133,7 +137,15 @@ def parse_log(path: Path) -> dict[int, SocketTrace]:
                     current_dir = None
                 if RING_RE.match(body) or body.startswith("end "):
                     # The tail reprints the ring; those records already appeared
-                    # live and must not be counted twice.
+                    # live and must not be counted twice.  Its bytes are still
+                    # the only per-chunk copy, so keep the 0xF7 frame id.
+                    ring = RX_RE.match("[net] " + body) or TX_RE.match("[net] " + body)
+                    hexs = ring.groupdict().get("hex") if ring else None
+                    if hexs and len(hexs) >= 4 and hexs[:2] == "F7":
+                        sock = sockets.setdefault(
+                            int(ring.group("handle"), 16), SocketTrace())
+                        fid = int(hexs[2:4], 16)
+                        sock.ring_ids[fid] = sock.ring_ids.get(fid, 0) + 1
                     continue
                 found = re.search(r"h=([0-9A-F]{8})", body)
                 current_handle = int(found.group(1), 16) if found else 0
@@ -417,6 +429,27 @@ def check(sockets: dict[int, SocketTrace]) -> int:
             reason = tail.split("reason=")[1].split()[0] if "reason=" in tail else "?"
             notes.append(f"h={handle:08X}: terminal event '{reason}'")
 
+    # WC3 gameplay frames all start with 0xF7 and carry their own id in the
+    # *second* byte, so the first byte alone says nothing.  The ring keeps the
+    # first 16 bytes of each chunk, which is where the real id is read from.
+    first_bytes: dict[int, int] = {}
+    frame_ids: dict[int, int] = {}
+    for sock in sockets.values():
+        for rec in sock.tx:
+            first_bytes[rec["id"]] = first_bytes.get(rec["id"], 0) + 1
+        for fid, count in sock.ring_ids.items():
+            frame_ids[fid] = frame_ids.get(fid, 0) + count
+    if first_bytes:
+        shown = ", ".join(f"{b:02X}x{n}" for b, n in
+                          sorted(first_bytes.items(), key=lambda kv: (-kv[1], kv[0]))[:8])
+        notes.append(f"tx first bytes: {shown}")
+        if 0xF7 not in first_bytes:
+            notes.append("no 0xF7 frames: this log has no WC3 game-protocol traffic")
+    if frame_ids:
+        shown = ", ".join(f"{i:02X}x{n}" for i, n in
+                          sorted(frame_ids.items(), key=lambda kv: (-kv[1], kv[0]))[:10])
+        notes.append(f"frame ids (second byte of 0xF7 frames): {shown}")
+
     print(f"[check] records={records} sockets={len(sockets)}")
     if records == 0:
         problems.append("no [net] records at all: the binary was built without "
@@ -601,6 +634,29 @@ def selftest(tmp: Path) -> int:
     if doubled_status == 0 or "duplicate seq" not in out.getvalue():
         print("selftest FAILED: duplicated records were accepted\n" + out.getvalue())
         return 1
+
+    # A concurrent writer appends its text to a record before the newline lands
+    # (measured: 5 of 339 rx records in the first LAN repro).  The record must
+    # be recovered, flagged, and reported instead of breaking the cum chain.
+    torn = tmp / "torn.log"
+    torn_lines = list(lines)
+    idx = next(i for i, line in enumerate(torn_lines) if " tx #5 " in line)
+    torn_lines[idx] += "[thin-d3d9] lock kind=2 sub=0"
+    torn_lines.insert(idx, "[net:slot] evict h=00000003 bytes=1/2 calls=3/4")
+    torn.write_text("\n".join(torn_lines) + "\n", encoding="utf-8")
+    sockets = parse_log(torn)
+    if len(sockets[3].tx) != 103 or not sockets[3].tx[4].get("torn"):
+        print(f"selftest FAILED: torn record not recovered "
+              f"({len(sockets[3].tx)} tx records)")
+        return 1
+    out = io.StringIO()
+    with redirect_stdout(out):
+        torn_status = check(sockets)
+    if torn_status != 0 or "torn" not in out.getvalue():
+        print("selftest FAILED: --check did not report the torn record\n"
+              + out.getvalue())
+        return 1
+    print("selftest: torn record recovered and reported")
 
     clean = write_pcap("clean.pcap", pcap_frames(tx_stream, rx_stream))
     streams = tcp_streams(clean, port, phone)
