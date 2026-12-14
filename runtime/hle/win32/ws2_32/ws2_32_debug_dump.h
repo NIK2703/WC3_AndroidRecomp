@@ -651,6 +651,79 @@ static void ws2_trace_peer_close(uint32_t handle, uint32_t requested)
 
 static unsigned g_ws2_chain_lines;
 
+/* wc3_legacy_guest_ok() answers "is this VA inside a declared arena", not "is
+ * this page mapped".  Image arenas are declared at their full 16 MB PE span
+ * while only SizeOfImage is mapped, so a junk stack word such as 0x006D3375
+ * passes the arena test and the opcode read below then faults (measured: the
+ * first PC connect after this sampler landed, signal 11 at 0x1006D3375).
+ * The kernel page map is the only truthful oracle.  It is re-read at most once
+ * a second so a module mapped after the first socket call still becomes
+ * readable, and a probe costs one short parse plus a binary search. */
+#define WS2_HOST_RANGES 1024u
+
+typedef struct {
+    uintptr_t lo, hi;
+} Ws2HostRange;
+
+static Ws2HostRange g_ws2_host_ranges[WS2_HOST_RANGES];
+static unsigned g_ws2_host_range_count;
+static uint32_t g_ws2_host_ranges_ms;
+static pthread_mutex_t g_ws2_host_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void ws2_host_ranges_read_locked(void)
+{
+    g_ws2_host_range_count = 0;
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (f) {
+        char line[256];
+        while (g_ws2_host_range_count < WS2_HOST_RANGES &&
+               fgets(line, sizeof line, f)) {
+            unsigned long lo = 0, hi = 0;
+            char perms[5] = { 0 };
+            if (sscanf(line, "%lx-%lx %4s", &lo, &hi, perms) != 3) continue;
+            if (perms[0] != 'r' || hi <= lo) continue;
+            g_ws2_host_ranges[g_ws2_host_range_count].lo = (uintptr_t)lo;
+            g_ws2_host_ranges[g_ws2_host_range_count].hi = (uintptr_t)hi;
+            g_ws2_host_range_count++;
+        }
+        fclose(f);
+    }
+    g_ws2_host_ranges_ms = ws2_trace_now_ms();
+}
+
+static int ws2_host_lookup_locked(uintptr_t addr, uintptr_t end)
+{
+    unsigned lo = 0, hi = g_ws2_host_range_count;
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2u;
+        if (g_ws2_host_ranges[mid].hi <= addr) lo = mid + 1u;
+        else hi = mid;
+    }
+    return lo < g_ws2_host_range_count &&
+           addr >= g_ws2_host_ranges[lo].lo && end <= g_ws2_host_ranges[lo].hi;
+}
+
+/* Fail closed: with no page map nothing is probed at all, because an unmapped
+ * read is a crash, not a lost sample. */
+static int ws2_host_readable(const void *p, uint32_t n)
+{
+    const uintptr_t addr = (uintptr_t)p;
+    uint32_t now = ws2_trace_now_ms();
+    pthread_mutex_lock(&g_ws2_host_lock);
+    if (!g_ws2_host_range_count || now - g_ws2_host_ranges_ms > 1000u)
+        ws2_host_ranges_read_locked();
+    int ok = ws2_host_lookup_locked(addr, addr + n);
+    pthread_mutex_unlock(&g_ws2_host_lock);
+    return ok;
+}
+
+/* The guest window is a flat host offset (identity mapping plus the arena
+ * base), so the host address is what /proc/self/maps lists. */
+static int ws2_guest_readable(uint32_t va, uint32_t n)
+{
+    return ws2_host_readable((const void *)(uintptr_t)guest_host_ptr(va), n);
+}
+
 static int ws2_trace_in_code(uint32_t va)
 {
     if (va >= GUEST_IMAGE_WAR3 && va < GUEST_IMAGE_WAR3 + 0x00600000u) return 1;
@@ -676,7 +749,7 @@ static int ws2_trace_is_callsite(uint32_t ra)
 {
     static const uint8_t lens[4] = { 2u, 3u, 5u, 6u };
     if (ra < 8u || !ws2_trace_in_code(ra)) return 0;
-    if (!wc3_legacy_guest_ok(ra - 8u, 8u)) return 0;
+    if (!ws2_guest_readable(ra - 8u, 8u)) return 0;
     for (unsigned i = 0; i < 4u; i++) {
         uint8_t op = wc3_legacy_rd8g(ra - lens[i]);
         if (lens[i] == 5u && (op == 0xE8u || op == 0xE9u)) return 1;
@@ -708,14 +781,14 @@ static void ws2_trace_chain(const char *what, uint32_t handle, const CPU *c,
     uint32_t list[WS2_CHAIN_MAX];
     unsigned n = 0;
     uint32_t esp = c->esp;
-    if (wc3_legacy_guest_ok(esp, 4u)) {
+    if (ws2_guest_readable(esp, 4u)) {
         uint32_t ra = wc3_legacy_rd32g(esp);
         if (ws2_trace_is_callsite(ra)) ws2_trace_add(list, &n, ra);
     }
     uint32_t fp = c->ebp;
     for (unsigned i = 0; i < WS2_CHAIN_MAX && n < WS2_CHAIN_MAX &&
                             ws2_trace_in_stack(fp) &&
-                            wc3_legacy_guest_ok(fp, 8u); i++) {
+                            ws2_guest_readable(fp, 8u); i++) {
         uint32_t ra = wc3_legacy_rd32g(fp + 4u);
         uint32_t next = wc3_legacy_rd32g(fp);
         if (ws2_trace_is_callsite(ra)) ws2_trace_add(list, &n, ra);
@@ -724,7 +797,7 @@ static void ws2_trace_chain(const char *what, uint32_t handle, const CPU *c,
     }
     for (uint32_t i = 1; i < WS2_CHAIN_SCAN && n < WS2_CHAIN_MAX; i++) {
         uint32_t va = esp + i * 4u;
-        if (!ws2_trace_in_stack(va)) break;
+        if (!ws2_trace_in_stack(va) || !ws2_guest_readable(va, 4u)) break;
         uint32_t word = wc3_legacy_rd32g(va);
         if (ws2_trace_is_callsite(word)) ws2_trace_add(list, &n, word);
     }
@@ -755,7 +828,7 @@ static void ws2_trace_hex(const char *tag, const char *what, uint32_t handle,
                           uint32_t base, uint32_t span)
 {
     static const char digits[] = "0123456789ABCDEF";
-    if (!span || !wc3_legacy_guest_ok(base, span)) return;
+    if (!span || !ws2_guest_readable(base, span)) return;
     fprintf(stderr, "[net:%s] %s h=%08X base=%08X span=%u\n", tag, what,
             (unsigned)handle, (unsigned)base, (unsigned)span);
     char line[128];
@@ -788,7 +861,7 @@ static void ws2_trace_hex(const char *tag, const char *what, uint32_t handle,
  * socket layer itself does not keep. */
 static void ws2_trace_object(uint32_t handle, uint32_t obj, const char *what)
 {
-    if (!obj || !wc3_legacy_guest_ok(obj, WS2_OBJ_SPAN)) return;
+    if (!obj || !ws2_guest_readable(obj, WS2_OBJ_SPAN)) return;
     ws2_trace_hex("obj", what, handle, obj, WS2_OBJ_SPAN);
     unsigned followed = 0;
     for (uint32_t off = 0; off < WS2_OBJ_SPAN && followed < WS2_OBJ_FOLLOW;
@@ -796,7 +869,7 @@ static void ws2_trace_object(uint32_t handle, uint32_t obj, const char *what)
         uint32_t v = rd32(obj + off);
         if (v < 0x00010000u || v == obj) continue;
         if (ws2_trace_in_code(v) || ws2_trace_in_stack(v)) continue;
-        if (!wc3_legacy_guest_ok(v, WS2_OBJ_LEAF)) continue;
+        if (!ws2_guest_readable(v, WS2_OBJ_LEAF)) continue;
         char label[32];
         snprintf(label, sizeof label, "%s+%02X", what, (unsigned)off);
         ws2_trace_hex("obj", label, handle, v, WS2_OBJ_LEAF);
