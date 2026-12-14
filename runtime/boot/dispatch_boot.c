@@ -339,7 +339,14 @@ static void dispatch_common(CPU *c, uint32_t target, int tail,
      * targets were drained; four and above fold into CHAIN3P. */
     unsigned iterations = 1;
 #endif
-    c->disp_pending_valid = 0;
+    /* P-1 invariant: every generated tail is followed by its own `return;`,
+     * and every direct-call frame drains its slot before returning.  A
+     * dispatch_common() entry therefore starts with an empty slot, so release
+     * skips the store that used to clear it.  A debug build proves the
+     * invariant instead of silently clearing a caller's target. */
+#if WC3_DEBUG
+    if (c->disp_pending_valid) abort();
+#endif
     if (resolved)
         resolved(c);
     else
