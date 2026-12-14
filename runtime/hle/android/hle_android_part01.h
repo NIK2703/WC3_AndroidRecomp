@@ -189,6 +189,132 @@ static int save_path(const char *p)
     return 0;
 }
 
+#if WC3_DEBUG
+/*
+ * Map-load telemetry (DESYNC_NET_TRACE_PLAN §10.4).
+ *
+ * The 2026-12-14 host run lost the LAN session 47.0 s after the peers
+ * connected, and the log could not say whether the game was still loading or
+ * already in a match: `[file] open` stops after 120 lines and nothing counted
+ * bytes.  A per-handle byte counter separates "the handoff never finished"
+ * from "the game ran and then diverged", which is the whole question.
+ *
+ * One line per second per handle.  The archive itself is mapped in one
+ * pread(MapViewOfFile), so progress through it is not visible here by design;
+ * what is visible is every ReadFile the game issues, which is where the save,
+ * the replay and any direct .w3m read live.
+ */
+#define ASSET_SLOTS 16u
+#define ASSET_NAME  44u
+
+typedef struct {
+    uint32_t handle;
+    uint32_t reads;
+    uint32_t last_off;
+    uint32_t last_report_ms;
+    uint32_t last_read_ms;
+    uint64_t bytes;
+    uint8_t  used;
+    uint8_t  eof;
+    char     name[ASSET_NAME];
+} AssetSlot;
+
+static AssetSlot g_asset[ASSET_SLOTS];
+
+/* .w3m/.w3x/.mpq are the map and archive; .w3z/.w3g are the save and replay
+ * the LAN session itself writes and reads.  Case folded because the guest
+ * path is not normalised. */
+static int asset_data_path(const char *name)
+{
+    static const char *const ext[] = { ".w3m", ".w3x", ".mpq", ".w3z",
+                                       ".w3g", ".w3v" };
+    if (!name) return 0;
+    size_t n = strlen(name);
+    for (unsigned i = 0; i < sizeof ext / sizeof ext[0]; i++) {
+        size_t e = strlen(ext[i]);
+        if (n < e) continue;
+        int same = 1;
+        for (size_t k = 0; k < e; k++) {
+            char a = name[n - e + k];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (a != ext[i][k]) { same = 0; break; }
+        }
+        if (same) return 1;
+    }
+    return 0;
+}
+
+static AssetSlot *asset_slot(uint32_t h)
+{
+    AssetSlot *spare = NULL;
+    for (unsigned i = 0; i < ASSET_SLOTS; i++) {
+        if (g_asset[i].used && g_asset[i].handle == h) return &g_asset[i];
+        if (!g_asset[i].used && !spare) spare = &g_asset[i];
+    }
+    return spare;
+}
+
+static void asset_open(uint32_t h, const char *name)
+{
+    if (!asset_data_path(name)) return;
+    AssetSlot *s = asset_slot(h);
+    if (!s) return;
+    memset(s, 0, sizeof *s);
+    s->used = 1;
+    s->handle = h;
+    s->last_report_ms = wc3_log_ms();
+    s->last_read_ms = s->last_report_ms;
+    /* Keep the basename: the directory is identical for every map and the
+     * basename is what identifies the file in a log. */
+    const char *base = name;
+    for (const char *p = name; *p; p++)
+        if (*p == '/' || *p == '\\') base = p + 1;
+    size_t n = strlen(base);
+    if (n >= ASSET_NAME) n = ASSET_NAME - 1u;
+    memcpy(s->name, base, n);
+    s->name[n] = '\0';
+    fprintf(stderr, "[asset] t=%u open h=%08X \"%s\"\n",
+            (unsigned)wc3_log_ms(), (unsigned)h, s->name);
+}
+
+static void asset_read(uint32_t h, uint32_t request, int64_t off, ssize_t moved)
+{
+    AssetSlot *s = asset_slot(h);
+    if (!s || !s->used) return;
+    uint32_t now = wc3_log_ms();
+    s->last_read_ms = now;
+    s->last_off = (uint32_t)off;    /* -1 when the position is unknown */
+    if (moved > 0) {
+        s->bytes += (uint64_t)moved;
+        s->reads++;
+    } else if (moved == 0) {
+        s->eof = 1;
+    }
+    if (now - s->last_report_ms < 1000u) return;
+    s->last_report_ms = now;
+    fprintf(stderr,
+            "[asset] t=%u progress h=%08X \"%s\" bytes=%llu reads=%u "
+            "req=%u off=%d eof=%u\n",
+            (unsigned)now, (unsigned)h, s->name,
+            (unsigned long long)s->bytes, (unsigned)s->reads,
+            (unsigned)request, (int)s->last_off, (unsigned)s->eof);
+}
+
+/* Every data-file close is a milestone: "the save finished" and "the map was
+ * released" are different answers to the same 47-second question. */
+static void asset_close(uint32_t h)
+{
+    AssetSlot *s = asset_slot(h);
+    if (!s || !s->used) return;
+    fprintf(stderr,
+            "[asset] t=%u close h=%08X \"%s\" bytes=%llu reads=%u eof=%u\n",
+            (unsigned)wc3_log_ms(), (unsigned)h, s->name,
+            (unsigned long long)s->bytes, (unsigned)s->reads,
+            (unsigned)s->eof);
+    s->used = 0;
+}
+#endif /* WC3_DEBUG */
+
 static void h_create_file(CPU *c)
 {
     const char *name = gstr(arg32(c, 0));
@@ -229,22 +355,28 @@ static void h_create_file(CPU *c)
     g->save_trace = is_save;
     g->overlapped = (flags & 0x40000000u) != 0;   /* FILE_FLAG_OVERLAPPED */
     c->hle_last_error = 0;
+#if WC3_DEBUG
+    asset_open(h, name);
+#endif
 #if WC3_DEBUG && WC3_DEBUG_HLE
     if (is_save)
         fprintf(stderr, "[save] create \"%s\" access=%08X disp=%u flags=%08X "
                         "-> h=%08X fd=%d\n", real, access, disp, flags, h, fd);
 #endif
     /* The archive open path is the one place where "found" and "opened" differ,
-     * so name the handle as well as the file.  Every other open is logged too
-     * (bounded), because "was the file ever opened at all" is the question a
-     * failing GetFileAttributesA-then-open sequence turns on. */
+     * so name the handle as well as the file.  Every data-file open is logged
+     * unconditionally: the 120-line cap used to hide the map and the save, and
+     * "was the file opened at all" is exactly what the load timeline turns on.
+     * Other opens stay bounded because a running game reopens UI files. */
 #if WC3_DEBUG
     {
         static unsigned opens;
-        if (strstr(name, ".mpq") || strstr(name, ".MPQ") || opens < 120) {
-            if (opens < 120) opens++;
-            fprintf(stderr, "[file] open \"%s\" -> handle=%08X fd=%d ra=%08X\n",
-                    real, h, fd, rd32g(c->esp));
+        int data = asset_data_path(name);
+        if (data || opens < 120) {
+            if (!data && opens < 120) opens++;
+            fprintf(stderr,
+                    "[file] t=%u open \"%s\" -> handle=%08X fd=%d ra=%08X\n",
+                    (unsigned)wc3_log_ms(), real, h, fd, rd32g(c->esp));
         }
     }
 #endif
@@ -277,6 +409,9 @@ static void h_close_handle(CPU *c)
 #if WC3_DEBUG && WC3_DEBUG_HLE
     if (g->save_trace)
         fprintf(stderr, "[save] close h=%08X fd=%d\n", h, g->fd);
+#endif
+#if WC3_DEBUG
+    asset_close(h);
 #endif
     if (g->fd >= 0) close(g->fd);
     if (g->dir) closedir(g->dir);
@@ -329,7 +464,8 @@ static void h_read_file(CPU *c)
     if (r < 0) { c->hle_last_error = 3; c->eax = 0; return; }
     if (got && guest_ok(got, 4)) wr32g(got, (uint32_t)r);
 #if WC3_DEBUG
-    if (g_io_trace < 400) { g_io_trace++; fprintf(stderr, "[file] read h=%08X n=%u -> %d\n", h, n, (int)r); }
+    asset_read(h, n, (int64_t)off, r);
+    if (g_io_trace < 400) { g_io_trace++; fprintf(stderr, "[file] t=%u read h=%08X n=%u -> %d\n", (unsigned)wc3_log_ms(), h, n, (int)r); }
 #endif
     /* Win32 queues a completion packet only for an overlapped request.  A
      * synchronous ReadFile on a port-associated handle completes in place and
@@ -459,8 +595,8 @@ static void h_get_file_attributes(CPU *c)
 #if WC3_DEBUG
         char cwd[256];
         if (!getcwd(cwd, sizeof cwd)) cwd[0] = 0;
-        fprintf(stderr, "[file] attributes \"%s\" -> \"%s\": not found ra=%08X cwd=%s\n",
-                guest, real, rd32g(c->esp), cwd);
+        fprintf(stderr, "[file] t=%u attributes \"%s\" -> \"%s\": not found ra=%08X cwd=%s\n",
+                (unsigned)wc3_log_ms(), guest, real, rd32g(c->esp), cwd);
 #endif
         c->hle_last_error = 2;
         c->eax = GH_INVALID;
@@ -470,8 +606,8 @@ static void h_get_file_attributes(CPU *c)
      * check in game.dll and Storm's own SFileOpenArchive both ask, and only
      * the address tells them apart. */
 #if WC3_DEBUG
-    fprintf(stderr, "[file] attributes \"%s\" -> \"%s\": found attr=%08X ra=%08X\n",
-            guest, real, st_attrs(&st), rd32g(c->esp));
+    fprintf(stderr, "[file] t=%u attributes \"%s\" -> \"%s\": found attr=%08X ra=%08X\n",
+            (unsigned)wc3_log_ms(), guest, real, st_attrs(&st), rd32g(c->esp));
 #endif
     c->eax = st_attrs(&st);
 }

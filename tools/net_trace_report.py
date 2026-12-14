@@ -830,7 +830,267 @@ def selftest(tmp: Path) -> int:
         return 1
     print(f"selftest: corrupted capture diverges at byte 10000 (cfnv {got:08X}), "
           "phone bytes printed from the tail window")
+
+    # The story parser is the only consumer of the layer 0/1/2 record formats,
+    # so pin one line of every kind.  Without this, a format drift in the C
+    # emitter is discovered by a human squinting at a 12 MB log after a lost
+    # repro, which is exactly how the previous attempt was wasted.
+    funcs = tmp / "funcs.txt"
+    funcs.write_text("0x6F09D000 64 known_6f09d000\n"
+                     "0x6F0A22C0 64 known_6f0a22c0\n", encoding="utf-8")
+    story_log = tmp / "story.log"
+    story_log.write_text(
+        "[asset] t=100 open h=00000001 \"7j.w3z\"\n"
+        "[asset] t=1200 progress h=00000001 \"7j.w3z\" bytes=4096 reads=1 "
+        "req=4096 off=4096 eof=0\n"
+        "[thr] t=150 + gid=4096 start=6F001000 arg=0 h=00000005 "
+        "stk=7D000000-7D100000 tid=1234\n"
+        "[net:frame] t=37082197 dir=tx h=0B000C0C id=0E len=14 of=0 "
+        "x=F70E0E0001020304\n"
+        "[net:objchg] t=37082190 h=0B000C0C during=recv obj=12345000 "
+        "+38:00000000>00000001 n=1\n"
+        "[net:call] t=37082195 target=6F09D000 from=6F0A22C0 ra=6F0A22C0 "
+        "depth=7 chain=6F0A22C0 6F09D000\n"
+        "[net:calls] h=0B000C0C ws2 total=900 kept=512 shown=64 "
+        "guest_total=77\n"
+        "[net:calls] guest 6F09D000:5 6F0A22C0:2\n"
+        "[net:ws2] t=37082319 h=0B000C0C call=closesocket res=0 a0=0 a1=0\n"
+        "[net:end] t=37082319 h=0B000C0C cause=close since_rx=4 since_tx=20 "
+        "tx=432/344 rx=2064/343 maxgap=234 obj=12345000 objchg=1 err=0\n"
+        "[net:frames] h=0B000C0C tx=0C:344,0E:1 rx=27:343\n"
+        "[thr] t=37082330 - gid=4096 code=0\n",
+        encoding="utf-8")
+    out = io.StringIO()
+    with redirect_stdout(out):
+        story_status = story(story_log, funcs, 2000, 40)
+    text = out.getvalue()
+    for needle in ("cause=close", "tx 432 B / 344 calls", "27×343",
+                   "L_6F09D000 from=L_6F0A22C0", "during=recv",
+                   "res=0 a0=0 a1=0", '"7j.w3z"', "gid=4096"):
+        if story_status != 0 or needle not in text:
+            print(f"selftest FAILED: --story lost {needle!r}\n" + text)
+            return 1
+    print("selftest: story parser reads every layer 0/1/2 record")
     print("selftest OK")
+    return 0
+
+
+# ---- session story (layer 0/1/2 records) --------------------------------
+
+STORY_END_RE = re.compile(
+    r"^\[net:end\] t=(\d+) h=([0-9A-F]{8}) cause=(\S+)")
+STORY_FRAMES_RE = re.compile(r"^\[net:frames\] h=([0-9A-F]{8})(.*)$")
+STORY_FRAME_RE = re.compile(
+    r"^\[net:frame\] t=(\d+) dir=(tx|rx) h=([0-9A-F]{8}) id=([0-9A-F]{2}) "
+    r"len=(\d+)(?: of=(\d+))?(?: x=([0-9A-F]*))?")
+STORY_WS2_RE = re.compile(
+    r"^\[net:ws2\] t=(\d+) h=([0-9A-F]{8}) call=(\S+)(.*)$")
+STORY_OBJCHG_RE = re.compile(
+    r"^\[net:objchg\] t=(\d+) h=([0-9A-F]{8}) during=(\S+) obj=([0-9A-F]{8})"
+    r"(.*)$")
+STORY_CALL_RE = re.compile(
+    r"^\[net:call\] t=(\d+) target=([0-9A-F]{8}) from=([0-9A-F]{8}) "
+    r"ra=([0-9A-F]{8}) depth=(\d+) chain=(.*)$")
+STORY_CALLS_RE = re.compile(r"^\[net:calls\] h=([0-9A-F]{8})(.*)$")
+STORY_GUEST_RE = re.compile(r"^\[net:calls\] guest((?: [0-9A-F]{8}:\d+)*)")
+STORY_ASSET_RE = re.compile(r"^\[asset\] t=(\d+) (open|progress|close|map) (.*)$")
+STORY_THR_RE = re.compile(r"^\[thr\] t=(\d+) ([+-]) (.*)$")
+STORY_KV_RE = re.compile(r"([a-z_][a-z0-9_]*)=(-?\d+(?:/\d+)?)")
+STORY_NET_TS_RE = re.compile(r"^\[net\] (\d+) ")
+
+
+def _frame_hist(text: str) -> str:
+    """`0C:344,27:343` -> `27×343 0C×344`, busiest first."""
+    items = []
+    for part in text.split(","):
+        if ":" not in part:
+            continue
+        fid, count = part.split(":", 1)
+        items.append((int(count, 10), fid))
+    items.sort(reverse=True)
+    return " ".join(f"{fid}×{count}" for count, fid in items) or "-"
+
+
+def story(path: Path, index: Path | None, window_ms: int, tail: int) -> int:
+    """Print the session story: verdict, load timeline, decision window.
+
+    The four artifacts answer different questions and only together do they
+    name a cause: `[net:end]` says how the session ended, the `[asset]`/`[thr]`
+    timeline says whether the game was loading or playing, `[net:objchg]` dates
+    the internal state change, and `[net:call]` names the guest function that
+    made the decision.  Printing them in one pass avoids re-reading a 12 MB log
+    with four different grep scripts, which is how the previous run was lost.
+    """
+    addrs = entries = None
+    if index and index.exists():
+        addrs, entries = load_function_index(index)
+
+    def name(va: int) -> str:
+        if entries is None:
+            return f"{va:08X}"
+        return function_frame(addrs, entries, va)[1]
+
+    def short(va: int) -> str:
+        if entries is None:
+            return f"{va:08X}"
+        return function_frame(addrs, entries, va)[0]
+
+    ends: list[re.Match] = []
+    frame_sum: list[re.Match] = []
+    asset: list[re.Match] = []
+    thr: list[re.Match] = []
+    objchg: list[re.Match] = []
+    calls: list[re.Match] = []
+    ws2: list[re.Match] = []
+    calls_hdr: list[re.Match] = []
+    guest_top: list[re.Match] = []
+    frames: list[re.Match] = []
+    last_ts = 0
+
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            line = line.rstrip("\n")
+            if line.startswith("[net:end]"):
+                m = STORY_END_RE.match(line)
+                if m:
+                    ends.append(m)
+            elif line.startswith("[net:frames]"):
+                m = STORY_FRAMES_RE.match(line)
+                if m:
+                    frame_sum.append(m)
+                    last_ts = max(last_ts, 0)
+            elif line.startswith("[net:frame]"):
+                m = STORY_FRAME_RE.match(line)
+                if m:
+                    frames.append(m)
+                    last_ts = max(last_ts, int(m.group(1)))
+            elif line.startswith("[net:ws2]"):
+                m = STORY_WS2_RE.match(line)
+                if m:
+                    ws2.append(m)
+                    last_ts = max(last_ts, int(m.group(1)))
+            elif line.startswith("[net:objchg]"):
+                m = STORY_OBJCHG_RE.match(line)
+                if m:
+                    objchg.append(m)
+                    last_ts = max(last_ts, int(m.group(1)))
+            elif line.startswith("[net:calls] guest"):
+                m = STORY_GUEST_RE.match(line)
+                if m:
+                    guest_top.append(m)
+            elif line.startswith("[net:calls]"):
+                m = STORY_CALLS_RE.match(line)
+                if m:
+                    calls_hdr.append(m)
+            elif line.startswith("[net:call]"):
+                m = STORY_CALL_RE.match(line)
+                if m:
+                    calls.append(m)
+                    last_ts = max(last_ts, int(m.group(1)))
+            elif line.startswith("[asset]"):
+                m = STORY_ASSET_RE.match(line)
+                if m:
+                    asset.append(m)
+                    last_ts = max(last_ts, int(m.group(1)))
+            elif line.startswith("[thr]"):
+                m = STORY_THR_RE.match(line)
+                if m:
+                    thr.append(m)
+                    last_ts = max(last_ts, int(m.group(1)))
+            elif line.startswith("[net]"):
+                # A log from before layer 1 still has the byte trace; its last
+                # record is the honest end of the session for window purposes.
+                m = STORY_NET_TS_RE.match(line)
+                if m:
+                    last_ts = max(last_ts, int(m.group(1)))
+
+    print(f"== verdict ==   ({path})")
+    if not ends:
+        print("  no [net:end]: the session never reached a terminal event")
+        end_ts = last_ts
+        print(f"  window anchored at last trace activity t={end_ts}")
+    else:
+        end_ts = int(ends[0].group(1))
+        if len(ends) > 1:
+            print(f"  {len(ends)} verdicts; the first decided the session")
+        for m in ends:
+            kv = dict(STORY_KV_RE.findall(m.string))
+            tx, tx_calls = kv.get("tx", "0/0").split("/")
+            rx, rx_calls = kv.get("rx", "0/0").split("/")
+            print(f"  t={m.group(1)} h={m.group(2)} cause={m.group(3)} "
+                  f"since_rx={kv.get('since_rx', '?')} ms "
+                  f"since_tx={kv.get('since_tx', '?')} ms")
+            print(f"  tx {tx} B / {tx_calls} calls, rx {rx} B / {rx_calls} "
+                  f"calls, max gap {kv.get('maxgap', '?')} ms")
+            print(f"  object {kv.get('obj', '?')} changed "
+                  f"{kv.get('objchg', '?')}x, last error "
+                  f"{kv.get('err', '?')}")
+    for m in frame_sum:
+        rest = m.group(2)
+        tx = re.search(r"\btx=(\S*)", rest)
+        rx = re.search(r"\brx=(\S*)", rest)
+        print(f"  frames {m.group(1)}: tx {_frame_hist(tx.group(1) if tx else '')}"
+              f" | rx {_frame_hist(rx.group(1) if rx else '')}")
+    if frames:
+        watched = [m for m in frames if m.group(4) in ("0E", "23", "26", "28")]
+        print(f"  frame lines: {len(frames)} total, {len(watched)} on "
+              f"0E/23/26/28")
+
+    print("== load / lifecycle timeline ==")
+    events: list[tuple[int, str]] = []
+    for m in asset:
+        events.append((int(m.group(1)), f"[asset] {m.group(2):8} {m.group(3)}"))
+    for m in thr:
+        events.append((int(m.group(1)), f"[thr]   {m.group(2)} {m.group(3)}"))
+    events.sort(key=lambda item: item[0])
+    if not events:
+        print("  no [asset]/[thr] records (layer 0 not enabled?)")
+    for ts, text in events:
+        print(f"  {ts:>9} {text}")
+
+    print("== connection object changes ==")
+    if not objchg:
+        print("  none (object never bound, or no change during the session)")
+    for m in objchg:
+        print(f"  t={m.group(1)} h={m.group(2)} during={m.group(3)} "
+              f"obj={m.group(4)}{m.group(5)}")
+
+    print(f"== decision window (last {window_ms} ms before "
+          f"t={end_ts}) ==")
+    window = [m for m in calls if end_ts - window_ms <= int(m.group(1)) <= end_ts]
+    if not calls:
+        print("  no [net:call] records (layer 2 not enabled?)")
+    elif not window:
+        print(f"  {len(calls)} records exist but none in the window; "
+              f"newest is t={calls[-1].group(1)}")
+    else:
+        print(f"  {len(window)} of {len(calls)} records")
+        for m in window[-tail:]:
+            chain = m.group(6).strip()
+            rendered = " ".join(short(int(v, 16)) for v in chain.split())
+            print(f"  t={m.group(1)} {name(int(m.group(2), 16))} "
+                  f"from={name(int(m.group(3), 16))} "
+                  f"ra={name(int(m.group(4), 16))} d={m.group(5)} | {rendered}")
+    for m in calls_hdr:
+        kv = dict(STORY_KV_RE.findall(m.group(2)))
+        print(f"  ring h={m.group(1)}: ws2 {kv.get('total', '?')} total, "
+              f"{kv.get('kept', '?')} kept; guest "
+              f"{kv.get('guest_total', '?')} total")
+    for m in guest_top:
+        parts = m.group(1).split()
+        named = " ".join(f"{short(int(p.split(':')[0], 16))}:{p.split(':')[1]}"
+                         for p in parts)
+        print(f"  net-module targets: {named}")
+
+    print(f"== control plane (last {window_ms} ms) ==")
+    plane = [m for m in ws2 if end_ts - window_ms <= int(m.group(1)) <= end_ts]
+    if not plane:
+        print("  none in the window")
+    for m in plane[-tail:]:
+        kv = dict(STORY_KV_RE.findall(m.group(4)))
+        print(f"  t={m.group(1)} h={m.group(2)} {m.group(3)} "
+              f"res={kv.get('res', '?')} a0={kv.get('a0', '?')} "
+              f"a1={kv.get('a1', '?')}")
     return 0
 
 
@@ -857,6 +1117,12 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--stk-tail", type=int, default=0, metavar="N",
                         help="with --ra: expand the last N samples")
     parser.add_argument("--selftest", action="store_true")
+    parser.add_argument("--story", action="store_true",
+                        help="print the session story: [net:end] verdict, "
+                             "[asset]/[thr] load timeline, [net:objchg], and "
+                             "the [net:call] decision window")
+    parser.add_argument("--window", type=int, default=2000, metavar="MS",
+                        help="with --story: decision window before the end")
     parser.add_argument("--tmp", type=Path, default=Path("./build/net_trace_selftest"))
     args = parser.parse_args(argv)
 
@@ -866,6 +1132,8 @@ def main(argv: list[str]) -> int:
         parser.error("--log is required unless --selftest")
     if args.ra:
         return stack_report(args.log, args.index, args.stk_tail)
+    if args.story:
+        return story(args.log, args.index, args.window, args.tail or 40)
     sockets = parse_log(args.log)
     if args.check:
         status = check(sockets)

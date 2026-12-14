@@ -249,6 +249,9 @@ static void h_send(CPU *c)
 #endif
     int r = g_net->send(g_net->ctx, host,
                         (const void *)(uintptr_t)guest_host_ptr(buf), len, flags, &sent);
+    WS2_TRACE_CALL(c, wc3_legacy_arg32(c, 0), WS2_CALL_SEND,
+                   r < 0 ? (int32_t)net_error_result(r) : (int32_t)sent,
+                   len, (uint32_t)sent);
 #if WC3_DEBUG && (WC3_DEBUG_NET || WC3_DEBUG_BATTLE_NET)
     fprintf(stderr, "[" WC3_PACKET_TAG "] send handle=%08X len=%u -> "
             "%s (%d) last=%d\n",
@@ -277,6 +280,9 @@ static void h_recv(CPU *c)
     uint32_t received = 0;
     int r = g_net->recv(g_net->ctx, host, (void *)(uintptr_t)guest_host_ptr(buf), len,
                         flags, &received);
+    WS2_TRACE_CALL(c, wc3_legacy_arg32(c, 0), WS2_CALL_RECV,
+                   r < 0 ? (int32_t)net_error_result(r) : (int32_t)received,
+                   len, (uint32_t)received);
 #if WC3_DEBUG && (WC3_DEBUG_NET || WC3_DEBUG_BATTLE_NET)
     fprintf(stderr, "[" WC3_PACKET_TAG "] recv handle=%08X len=%u -> "
             "%s (%d) last=%d\n",
@@ -322,6 +328,9 @@ static void h_sendto(CPU *c)
     int r = g_net->sendto(g_net->ctx, host, (const void *)(uintptr_t)guest_host_ptr(buf),
                           len, flags, (const void *)(uintptr_t)guest_host_ptr(addr),
                           addr_len, &sent);
+    WS2_TRACE_CALL(c, wc3_legacy_arg32(c, 0), WS2_CALL_SENDTO,
+                   r < 0 ? (int32_t)net_error_result(r) : (int32_t)sent,
+                   len, (uint32_t)sent);
 #if WC3_DEBUG && WC3_DEBUG_NET
     uint32_t ip = 0;
     uint16_t port = 0;
@@ -371,6 +380,9 @@ static void h_recvfrom(CPU *c)
     int r = g_net->recvfrom(g_net->ctx, host, (void *)(uintptr_t)guest_host_ptr(buf), len,
                             flags, addr ? (void *)(uintptr_t)guest_host_ptr(addr) : NULL,
                             addr_len_ptr ? &addr_len : NULL, &received);
+    WS2_TRACE_CALL(c, wc3_legacy_arg32(c, 0), WS2_CALL_RECVFROM,
+                   r < 0 ? (int32_t)net_error_result(r) : (int32_t)received,
+                   len, (uint32_t)received);
 #if WC3_DEBUG && WC3_DEBUG_NET
     uint32_t ip = 0;
     uint16_t port = 0;
@@ -396,6 +408,9 @@ static void h_shutdown(CPU *c)
     if (!socket_from_arg(c, 0, &host)) { c->eax = WSA_SOCKET_ERROR; return; }
     int r = g_net->shutdown(g_net->ctx, host, (int)wc3_legacy_arg32(c, 1));
     c->eax = r < 0 ? fail_net(r) : 0;
+    WS2_TRACE_CALL(c, wc3_legacy_arg32(c, 0), WS2_CALL_SHUTDOWN,
+                   r < 0 ? (int32_t)net_error_result(r) : 0,
+                   wc3_legacy_arg32(c, 1), 0u);
 #if WC3_DEBUG && WC3_DEBUG_NET
     /* A deliberate shutdown(SD_SEND) is how a graceful exit starts; it has to
      * show up in the timeline before the FIN does. */
@@ -504,6 +519,9 @@ static void h_setsockopt(CPU *c)
     }
     int r = g_net->setsockopt(g_net->ctx, host, mapped, data, data_len);
     c->eax = r < 0 ? fail_net(r) : 0;
+    WS2_TRACE_CALL(c, handle, WS2_CALL_SETSOCKOPT,
+                   r < 0 ? (int32_t)net_error_result(r) : 0,
+                   option, data_len);
 }
 
 static void h_getsockopt(CPU *c)
@@ -556,6 +574,8 @@ static void h_getsockopt(CPU *c)
         if (guest_read(value, &code, 4u)) {
             uint32_t wsa = (uint32_t)net_error_result(-(int)code);
             (void)guest_write(value, &wsa, 4u);
+            WS2_TRACE_CALL(c, wc3_legacy_arg32(c, 0), WS2_CALL_GETSOCKOPT,
+                           (int32_t)wsa, option, 0u);
         }
     }
     guest_write(len_ptr, &length, 4u);
@@ -583,6 +603,8 @@ static void h_ioctlsocket(CPU *c)
         int r = g_net->bytes_available(g_net->ctx, host, &bytes);
         if (r < 0) { c->eax = fail_net(r); return; }
         wc3_legacy_wr32g(argp, bytes);
+        WS2_TRACE_CALL(c, wc3_legacy_arg32(c, 0), WS2_CALL_IOCTLSOCKET,
+                       (int32_t)bytes, command, 0u);
         c->eax = 0;
         return;
     }
@@ -690,6 +712,10 @@ static void h_select(CPU *c)
                               except_set.present ? &except_set.host : NULL,
                               timeout_us);
     if (ready < 0) { c->eax = fail_net(ready); return; }
+    WS2_TRACE_CALL(c, 0, WS2_CALL_SELECT, (int32_t)ready,
+                   read_set.host.count,
+                   (uint32_t)(timeout_us < 0 ? 0xFFFFFFFFu
+                                            : (uint32_t)(timeout_us / 1000)));
     select_set_write(&read_set);
     select_set_write(&write_set);
     select_set_write(&except_set);
@@ -1055,6 +1081,9 @@ static void h_wsarecvex(CPU *c)
     uint32_t received = 0;
     int r = g_net->recv(g_net->ctx, host, (void *)(uintptr_t)guest_host_ptr(buf), len,
                         flags, &received);
+    WS2_TRACE_CALL(c, wc3_legacy_arg32(c, 0), WS2_CALL_WSARECV,
+                   r < 0 ? (int32_t)net_error_result(r) : (int32_t)received,
+                   len, (uint32_t)received);
     if (r < 0) { c->eax = fail_net(r); return; }
     if (flags_ptr) {
         uint32_t out = 0;
@@ -1617,6 +1646,8 @@ static void h_get_queued_completion(CPU *c)
     WsaIocpEvent event;
     if (iocp_pop(port, &event)) {
         completion_deliver(c, &event);
+        WS2_TRACE_CALL(c, port, WS2_CALL_GETQUEUED, (int32_t)event.bytes,
+                       timeout, (uint32_t)(event.success ? 0u : 1u));
         return;
     }
 
@@ -1639,6 +1670,8 @@ static void h_get_queued_completion(CPU *c)
         if (error != WSA_WAIT_TIMEOUT) return;
         if (iocp_pop(port, &event)) {
             completion_deliver(c, &event);
+            WS2_TRACE_CALL(c, port, WS2_CALL_GETQUEUED, (int32_t)event.bytes,
+                           timeout, (uint32_t)(event.success ? 0u : 1u));
             return;
         }
         if (timeout != WSA_INFINITE) {
@@ -1646,6 +1679,7 @@ static void h_get_queued_completion(CPU *c)
                 completion_clear_outputs(c);
                 wc3_legacy_set_last_error(c, WSA_WAIT_TIMEOUT);
                 c->eax = 0;
+                WS2_TRACE_CALL(c, port, WS2_CALL_GETQUEUED, 0, timeout, 2u);
                 return;
             }
             remaining -= slice;
