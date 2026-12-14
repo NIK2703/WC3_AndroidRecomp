@@ -243,6 +243,9 @@ static void h_send(CPU *c)
 #if WC3_DEBUG && (WC3_DEBUG_NET || WC3_DEBUG_BATTLE_NET)
     debug_dump_packet("send", wc3_legacy_arg32(c, 0),
                       (const void *)(uintptr_t)guest_host_ptr(buf), len);
+#if WC3_DEBUG_NET
+    ws2_trace_chain("send", wc3_legacy_arg32(c, 0), c, len, 0u);
+#endif
 #endif
     int r = g_net->send(g_net->ctx, host,
                         (const void *)(uintptr_t)guest_host_ptr(buf), len, flags, &sent);
@@ -290,6 +293,7 @@ static void h_recv(CPU *c)
         /* Successful zero-byte read on a non-empty buffer: the peer sent FIN. */
         ws2_trace_peer_close(wc3_legacy_arg32(c, 0), len);
     }
+    ws2_trace_chain("recv", wc3_legacy_arg32(c, 0), c, received, 0u);
 #endif
 #endif
     c->eax = r < 0 ? fail_net(r) : received;
@@ -397,6 +401,8 @@ static void h_shutdown(CPU *c)
      * show up in the timeline before the FIN does. */
     ws2_trace_note(wc3_legacy_arg32(c, 0), "shutdown",
                    (uint32_t)wc3_legacy_arg32(c, 1), (uint32_t)(r < 0));
+    ws2_trace_chain("shutdown", wc3_legacy_arg32(c, 0), c,
+                    (uint32_t)wc3_legacy_arg32(c, 1), (uint32_t)(r < 0));
 #endif
 #if WC3_DEBUG && WC3_DEBUG_BATTLE_NET
     fprintf(stderr, "[bnet] shutdown h=%08X how=%u -> %s (%d)\n",

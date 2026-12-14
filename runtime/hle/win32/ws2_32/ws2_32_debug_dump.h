@@ -143,8 +143,8 @@ static void battle_net_decode_0x50(const char *direction,
 #define WS2_TRACE_DEPTH    1024u
 #define WS2_TRACE_SLOTS    64u   /* WC3 opens bnet + LAN + helpers; 16 was not enough */
 #define WS2_TRACE_HEX      32u
-#define WS2_TRACE_STREAM   2048u  /* last bytes of each direction, per socket */
-#define WS2_TRACE_STREAM_DUMP 512u /* of that, printed in the post-mortem */
+#define WS2_TRACE_STREAM   8192u  /* last bytes of each direction, per socket */
+#define WS2_TRACE_STREAM_DUMP 8192u /* of that, printed in the post-mortem */
 #define WS2_TRACE_TAIL_MAX 8u  /* full ring dumps per process */
 #define WS2_TRACE_IDLE_MS  3000u /* no data for this long is a stall */
 #define WS2_TRACE_NO_HANDLE 0xFFFFFFFFu
@@ -623,6 +623,192 @@ static void ws2_trace_peer_close(uint32_t handle, uint32_t requested)
     ws2_trace_tail_locked(handle, "peer-close", &g_ws2_tail_dumps,
                           WS2_TRACE_TAIL_MAX);
     pthread_mutex_unlock(&g_ws2_trace_lock);
+}
+
+/* ------------------------------------------------------------------
+ * Guest stack samples and the object dump at close
+ *
+ * The socket layer says what the wire carried and when it stopped; it cannot
+ * say which game function decided to end the game.  The decision is reached
+ * through a vtable -- L_6F09D000 (CNetSocket::Close) has no static caller in
+ * the lifted corpus -- so the caller's chain exists only in the guest stack
+ * that is still live at the API boundary.  Walking it here costs nothing in
+ * release (not compiled) and names the deciding function offline, from the
+ * corpus index.
+ *
+ * Sampling every socket call, not just the close, turns the 10 Hz session
+ * tick into a profiler: a check that runs once per tick appears in every
+ * sample, and a check that only runs before the disconnect is a function
+ * that appears at the end and nowhere earlier.  The two cases are the whole
+ * difference between "fixed timeout" and "game logic ended the game".
+ * ------------------------------------------------------------------ */
+#define WS2_CHAIN_MAX   8u   /* frames printed per sample */
+#define WS2_CHAIN_SCAN  192u /* dwords above esp that are searched */
+#define WS2_CHAIN_LINES 6000u /* samples per process; keeps the log mailable */
+#define WS2_OBJ_SPAN    256u /* bytes dumped for the object at Close() */
+#define WS2_OBJ_FOLLOW  8u   /* pointers in it that get dumped as well */
+#define WS2_OBJ_LEAF    64u  /* bytes per followed pointer */
+
+static unsigned g_ws2_chain_lines;
+
+static int ws2_trace_in_code(uint32_t va)
+{
+    if (va >= GUEST_IMAGE_WAR3 && va < GUEST_IMAGE_WAR3 + 0x00600000u) return 1;
+    if (va >= GUEST_IMAGE_GAME && va < GUEST_IMAGE_GAME + 0x00800000u) return 1;
+    if (va >= GUEST_IMAGE_STORM && va < GUEST_IMAGE_MP3DEC + 0x00100000u) return 1;
+    if (va >= GUEST_IMAGE_IJL && va < GUEST_IMAGE_IJL + 0x00100000u) return 1;
+    return 0;
+}
+
+static int ws2_trace_in_stack(uint32_t va)
+{
+    if (va >= GUEST_STACK_BASE && va < GUEST_STACK_BASE + GUEST_STACK_SIZE)
+        return 1;
+    return va >= GUEST_THREAD_STACK_BASE &&
+           va < GUEST_THREAD_STACK_BASE +
+                    (uint32_t)GUEST_THREAD_MAX * GUEST_THREAD_STACK_SIZE;
+}
+
+/* A return address is the byte after a call instruction.  Accepting only the
+ * encodings this build emits keeps a stack word that happens to point into
+ * .text from being reported as a frame. */
+static int ws2_trace_is_callsite(uint32_t ra)
+{
+    static const uint8_t lens[4] = { 2u, 3u, 5u, 6u };
+    if (ra < 8u || !ws2_trace_in_code(ra)) return 0;
+    if (!wc3_legacy_guest_ok(ra - 8u, 8u)) return 0;
+    for (unsigned i = 0; i < 4u; i++) {
+        uint8_t op = wc3_legacy_rd8g(ra - lens[i]);
+        if (lens[i] == 5u && (op == 0xE8u || op == 0xE9u)) return 1;
+        if (op != 0xFFu) continue;
+        uint8_t modrm = wc3_legacy_rd8g(ra - lens[i] + 1u);
+        if ((modrm & 0x38u) != 0x10u) continue;          /* /2 = call */
+        if (lens[i] == 2u) return 1;                     /* call reg / [reg] */
+        if (lens[i] == 6u && (modrm & 0xC7u) == 0x05u) return 1; /* [disp32] */
+        if (lens[i] == 3u && (modrm & 0xC0u) == 0x40u) return 1; /* [reg+8] */
+    }
+    return 0;
+}
+
+static void ws2_trace_add(uint32_t *list, unsigned *count, uint32_t ra)
+{
+    if (*count >= WS2_CHAIN_MAX) return;
+    for (unsigned i = 0; i < *count; i++)
+        if (list[i] == ra) return;
+    list[(*count)++] = ra;
+}
+
+/* Print one sample: the immediate return address, the ebp frame chain (exact
+ * where the callee keeps a frame pointer, which most of the 1.27 net code
+ * does) and then the plain stack scan for the frames in between. */
+static void ws2_trace_chain(const char *what, uint32_t handle, const CPU *c,
+                            uint32_t a, uint32_t b)
+{
+    if (!c || g_ws2_chain_lines >= WS2_CHAIN_LINES) return;
+    uint32_t list[WS2_CHAIN_MAX];
+    unsigned n = 0;
+    uint32_t esp = c->esp;
+    if (wc3_legacy_guest_ok(esp, 4u)) {
+        uint32_t ra = wc3_legacy_rd32g(esp);
+        if (ws2_trace_is_callsite(ra)) ws2_trace_add(list, &n, ra);
+    }
+    uint32_t fp = c->ebp;
+    for (unsigned i = 0; i < WS2_CHAIN_MAX && n < WS2_CHAIN_MAX &&
+                            ws2_trace_in_stack(fp) &&
+                            wc3_legacy_guest_ok(fp, 8u); i++) {
+        uint32_t ra = wc3_legacy_rd32g(fp + 4u);
+        uint32_t next = wc3_legacy_rd32g(fp);
+        if (ws2_trace_is_callsite(ra)) ws2_trace_add(list, &n, ra);
+        if (next <= fp) break;
+        fp = next;
+    }
+    for (uint32_t i = 1; i < WS2_CHAIN_SCAN && n < WS2_CHAIN_MAX; i++) {
+        uint32_t va = esp + i * 4u;
+        if (!ws2_trace_in_stack(va)) break;
+        uint32_t word = wc3_legacy_rd32g(va);
+        if (ws2_trace_is_callsite(word)) ws2_trace_add(list, &n, word);
+    }
+    char line[224];
+    int k = snprintf(line, sizeof line,
+                     "[net:stk] t=%u %s h=%08X a=%u b=%u n=%u",
+                     (unsigned)ws2_trace_now_ms(), what, (unsigned)handle,
+                     (unsigned)a, (unsigned)b, n);
+    if (k < 0) return;
+    size_t len = (size_t)k < sizeof line ? (size_t)k : sizeof line - 1u;
+    for (unsigned i = 0; i < n && len + 10u < sizeof line; i++) {
+        int m = snprintf(line + len, sizeof line - len, " %08X",
+                         (unsigned)list[i]);
+        if (m < 0) break;
+        len += (size_t)m;
+    }
+    if (len + 20u < sizeof line) {
+        int m = snprintf(line + len, sizeof line - len, " esp=%08X ebp=%08X",
+                         (unsigned)esp, (unsigned)c->ebp);
+        if (m > 0) len += (size_t)m;
+    }
+    if (len + 1u < sizeof line) line[len++] = '\n';
+    fwrite(line, 1, len, stderr);
+    g_ws2_chain_lines++;
+}
+
+static void ws2_trace_hex(const char *tag, const char *what, uint32_t handle,
+                          uint32_t base, uint32_t span)
+{
+    static const char digits[] = "0123456789ABCDEF";
+    if (!span || !wc3_legacy_guest_ok(base, span)) return;
+    fprintf(stderr, "[net:%s] %s h=%08X base=%08X span=%u\n", tag, what,
+            (unsigned)handle, (unsigned)base, (unsigned)span);
+    char line[128];
+    for (uint32_t off = 0; off + 16u <= span; off += 16u) {
+        int k = snprintf(line, sizeof line, "[net:%s]  +%02X:", tag,
+                         (unsigned)off);
+        if (k < 0) return;
+        size_t len = (size_t)k;
+        for (uint32_t i = 0; i < 16u; i++) {
+            unsigned v = rd8(base + off + i);
+            line[len++] = ' ';
+            line[len++] = digits[v >> 4];
+            line[len++] = digits[v & 0x0Fu];
+        }
+        line[len++] = ' ';
+        line[len++] = '|';
+        for (uint32_t i = 0; i < 16u; i++) {
+            unsigned v = rd8(base + off + i);
+            line[len++] = (char)(v >= 0x20u && v < 0x7Fu ? v : '.');
+        }
+        line[len++] = '|';
+        line[len++] = '\n';
+        fwrite(line, 1, len, stderr);
+    }
+}
+
+/* CNetSocket::Close() is `mov esi, ecx; ... call closesocket`, so ecx is
+ * still the connection object when the HLE entry runs.  Its fields are the
+ * only per-connection state (handle, expected sequence, last frame) that the
+ * socket layer itself does not keep. */
+static void ws2_trace_object(uint32_t handle, uint32_t obj, const char *what)
+{
+    if (!obj || !wc3_legacy_guest_ok(obj, WS2_OBJ_SPAN)) return;
+    ws2_trace_hex("obj", what, handle, obj, WS2_OBJ_SPAN);
+    unsigned followed = 0;
+    for (uint32_t off = 0; off < WS2_OBJ_SPAN && followed < WS2_OBJ_FOLLOW;
+         off += 4u) {
+        uint32_t v = rd32(obj + off);
+        if (v < 0x00010000u || v == obj) continue;
+        if (ws2_trace_in_code(v) || ws2_trace_in_stack(v)) continue;
+        if (!wc3_legacy_guest_ok(v, WS2_OBJ_LEAF)) continue;
+        char label[32];
+        snprintf(label, sizeof label, "%s+%02X", what, (unsigned)off);
+        ws2_trace_hex("obj", label, handle, v, WS2_OBJ_LEAF);
+        followed++;
+    }
+}
+
+static void ws2_trace_close(CPU *c, uint32_t handle, int failed)
+{
+    ws2_trace_chain("close", handle, c, failed ? 1u : 0u, 0u);
+    if (c) ws2_trace_object(handle, c->ecx, "close");
+    ws2_trace_note(handle, "close", failed ? 1u : 0u, 0u);
 }
 #endif /* WC3_DEBUG_NET */
 

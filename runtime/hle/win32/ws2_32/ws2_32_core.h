@@ -1431,6 +1431,12 @@ static void io_submit(CPU *c, int is_send)
     if (is_send && parsed.total_length)
         debug_dump_packet("send", handle, data, parsed.total_length);
 #endif
+#if WC3_DEBUG && WC3_DEBUG_NET
+    /* Whose caller posted this I/O.  The completion runs on the io worker,
+     * where the guest stack is gone, so the attribution has to be taken now. */
+    ws2_trace_chain(is_send ? "wsasend" : "wsarecv", handle, c,
+                    parsed.total_length, 0u);
+#endif
 
     /* Publish the initial zeroes now, while the caller's stack frame is still
      * alive.  Completion must not write these in/out parameters again: the
@@ -1954,7 +1960,7 @@ static void h_closesocket(CPU *c)
     fprintf(stderr, "[net] closesocket handle=%08X -> %s last=%u ra=%08X\n",
             (unsigned)handle, r < 0 ? "failed" : "ok",
             (unsigned)wc3_legacy_get_last_error(c), (unsigned)ra);
-    ws2_trace_note(handle, "close", r < 0 ? 1u : 0u, 0u);
+    ws2_trace_close(c, handle, r < 0);
 #endif
 #if WC3_DEBUG && WC3_DEBUG_BATTLE_NET
     fprintf(stderr, "[bnet] closesocket handle=%08X -> %s last=%u ra=%08X\n",

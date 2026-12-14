@@ -14,10 +14,16 @@ offsets* that the phone reported.
 
 Wire format understood by this tool is the `[net]` / `[net:tail]` subset that
 `runtime/hle/win32/ws2_32/ws2_32_debug_dump.h` emits under WC3_DEBUG_NET.
+
+`--ra` reads the third artifact, `[net:stk]`, which carries the guest call
+chain sampled at every socket call together with the corpus function table
+(`build/corpus-full/wc3_all_funcs.txt`).  It answers the question the byte
+trace cannot: which game function decided to end the session.
 """
 from __future__ import annotations
 
 import argparse
+import bisect
 import io
 import re
 import struct
@@ -171,6 +177,124 @@ def parse_log(path: Path) -> dict[int, SocketTrace]:
                 getattr(sock, attr).append(rec)
                 break
     return sockets
+
+
+STK_RE = re.compile(
+    r"^\[net:stk\] t=(\d+) (\S+) h=([0-9A-F]{8}) a=(\d+) b=(\d+) n=(\d+)"
+    r"((?: [0-9A-F]{8})*)(?: esp=([0-9A-F]{8}) ebp=([0-9A-F]{8}))?")
+FUNC_RE = re.compile(r"^(0x[0-9A-Fa-f]+) (\d+) (\S+)$")
+CORPUS_NAME_RE = re.compile(r"^(?:known|seed)_([0-9A-Fa-f]{8})$")
+
+
+def load_function_index(path: Path):
+    """Read `0xADDR size name` lines into (sorted addrs, entries).
+
+    This table is the only lookup that turns a guest return address into a
+    name: the lifted C is generated, so it is indexed offline and never
+    searched per sample.  The size column is the length of the entry block,
+    not of the function, so it is not used for containment.
+    """
+    entries: list[tuple[int, int, str]] = []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise SystemExit(f"{path}: {exc}") from exc
+    for line in text.splitlines():
+        match = FUNC_RE.match(line.strip())
+        if match:
+            entries.append((int(match.group(1), 16), int(match.group(2)),
+                            match.group(3)))
+    entries.sort()
+    return [entry[0] for entry in entries], entries
+
+
+def corpus_name(name: str) -> str:
+    """`known_6F09D000` and `seed_6f09d000` are `L_6F09D000` in the lifted C."""
+    match = CORPUS_NAME_RE.match(name)
+    return f"L_{match.group(1).upper()}" if match else name
+
+
+def function_frame(addrs, entries, ra: int):
+    """Return (function, rendered frame) for one guest return address.
+
+    The nearest preceding entry is the anchor.  A large offset means the
+    address is in a gap the lift never named (or in a block of a function
+    whose entry was not reached), and the '?' keeps that visible instead of
+    presenting a wrong attribution as fact.
+    """
+    index = bisect.bisect_right(addrs, ra) - 1
+    if index < 0:
+        return f"{ra:08X}", f"{ra:08X} <before first function>"
+    addr, _size, name = entries[index]
+    fn = corpus_name(name)
+    offset = ra - addr
+    if offset == 0:
+        return fn, fn
+    mark = "?" if offset > 0x1000 else ""
+    return fn, f"{fn}+0x{offset:X}{mark}"
+
+
+def read_stack_samples(path: Path):
+    samples = []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise SystemExit(f"{path}: {exc}") from exc
+    for line in text.splitlines():
+        match = STK_RE.match(line)
+        if not match:
+            continue
+        samples.append((int(match.group(1)), match.group(2),
+                        int(match.group(3), 16),
+                        [int(v, 16) for v in match.group(7).split()]))
+    return samples
+
+
+def stack_report(log: Path, index: Path, tail: int) -> int:
+    """Attribute the guest stack samples to corpus functions.
+
+    The table is ordered by when each function was last seen, so a function
+    that only runs before the disconnect sorts to the top: that is the
+    difference between a fixed timeout and a game-logic end state.
+    """
+    addrs, entries = load_function_index(index)
+    samples = read_stack_samples(log)
+    if not samples:
+        print(f"{log}: no [net:stk] samples -- the APK predates the stack "
+              "sampler, or the run never opened a LAN socket")
+        return 1
+    base = samples[0][0]
+    end = samples[-1][0]
+    span = (end - base) / 1000.0
+    print(f"stack samples: {len(samples)} over {span:.1f}s, "
+          f"{len(entries)} corpus functions, "
+          f"{sum(1 for s in samples if s[1] == 'close')} at close")
+    stats: dict[str, list] = {}
+    for t_ms, _what, _handle, frames in samples:
+        seen: set[str] = set()
+        for ra in frames:
+            fn, text = function_frame(addrs, entries, ra)
+            if fn in seen:
+                continue
+            seen.add(fn)
+            entry = stats.setdefault(fn, [0, t_ms, t_ms, text])
+            entry[0] += 1
+            entry[1] = min(entry[1], t_ms)
+            entry[2] = max(entry[2], t_ms)
+    print(f"{'first':>8} {'last':>8} {'count':>6}  function")
+    for _fn, (count, first, last, text) in sorted(
+            stats.items(), key=lambda kv: (-kv[1][2], -kv[1][0], kv[0])):
+        late = "  <- only in the last 5s" if last == end and first > end - 5000 \
+            else ""
+        print(f"{(first - base) / 1000:>8.1f} {(last - base) / 1000:>8.1f} "
+              f"{count:>6}  {text}{late}")
+    if tail:
+        print()
+        for t_ms, what, handle, frames in samples[-tail:]:
+            print(f"{(t_ms - base) / 1000:>8.1f}s {what:<8} {handle:08X}")
+            for ra in frames:
+                print(f"          {ra:08X} {function_frame(addrs, entries, ra)[1]}")
+    return 0
 
 
 def read_pcap(path: Path) -> list[tuple[int, bytes]]:
@@ -724,6 +848,14 @@ def main(argv: list[str]) -> int:
                              "compares the command streams")
     parser.add_argument("--tail", type=int, default=0, metavar="N",
                         help="print the last N records")
+    parser.add_argument("--ra", action="store_true",
+                        help="attribute the [net:stk] guest stack samples to "
+                             "corpus functions")
+    parser.add_argument("--index", type=Path,
+                        default=Path("build/corpus-full/wc3_all_funcs.txt"),
+                        help="corpus function table used by --ra")
+    parser.add_argument("--stk-tail", type=int, default=0, metavar="N",
+                        help="with --ra: expand the last N samples")
     parser.add_argument("--selftest", action="store_true")
     parser.add_argument("--tmp", type=Path, default=Path("./build/net_trace_selftest"))
     args = parser.parse_args(argv)
@@ -732,6 +864,8 @@ def main(argv: list[str]) -> int:
         return selftest(args.tmp)
     if not args.log:
         parser.error("--log is required unless --selftest")
+    if args.ra:
+        return stack_report(args.log, args.index, args.stk_tail)
     sockets = parse_log(args.log)
     if args.check:
         status = check(sockets)
