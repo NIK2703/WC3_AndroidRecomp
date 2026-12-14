@@ -7,7 +7,7 @@ stderr, three families that the CP-0 sampler cannot give:
   [perf] periodic                                   <- dump trigger
   [perf] disp hle=.. lifted=.. dyn=.. pending=.. chain=../../../../..
   [perf] guest_ok calls=.. static=.. scan=.. range=.. miss=.. fast=../..
-  [perf] qsort calls=.. elems=.. cmps=..
+  [perf] qsort calls=.. elems=.. cmps=.. merge=.. merge_elems=..
   [perf] frames=512 fps=.. p50=.. p95=.. p99=.. max=..   <- per 512 presents
   <prefix>setstream rs=../.. ss=../.. tex=../.. stream=../.. idx=../.. vs=../.. ps=../..
   [wc3audio] mix xruns=.. buffer=.. burst=.. active=.. peak=.. clipped=.. callbackPeak=..
@@ -29,7 +29,12 @@ each W-item needs:
     only `wc3_guest_ok()` and the inline `wc3_guest_ok_fast()` reach the rule
     counters (only the tests call `wc3_guest_ok_scan()` directly).  A mismatch
     therefore means the instrumentation drifted, not that a hot path exists;
-  * qsort: elements per call and comparisons per element (W1b input);
+  * qsort: elements per call and comparisons per element, plus the split by
+    path (W1b input).  The split is what makes an A/B readable: the gated merge
+    runs only for one comparator and width, so `merge=0` means the A/B measured
+    the insertion path twice, while `merge>0` with the same p50 means the merge
+    is genuinely not faster.  A build without the two fields reports the split
+    as absent, never as zero;
   * frames: the P0.1 frame-time probe — 512 presents per line, so p50/p95 are
     the pair PM-19 asks for and the period W8 tunes; it is a per-window time
     series, not a cumulative counter, and is read as such;
@@ -64,7 +69,9 @@ DISP = re.compile(
 GUEST = re.compile(
     r"\[perf\] guest_ok calls=(\d+) static=(\d+) scan=(\d+) range=(\d+) "
     r"miss=(\d+) fast=(\d+)/(\d+)\s*$")
-QSORT = re.compile(r"\[perf\] qsort calls=(\d+) elems=(\d+) cmps=(\d+)\s*$")
+QSORT = re.compile(
+    r"\[perf\] qsort calls=(\d+) elems=(\d+) cmps=(\d+)"
+    r"(?: merge=(\d+) merge_elems=(\d+))?\s*$")
 FRAMES = re.compile(
     r"\[perf\] frames=(\d+) fps=([0-9.]+) p50=([0-9.]+) p95=([0-9.]+) "
     r"p99=([0-9.]+) max=([0-9.]+)\s*$")
@@ -123,7 +130,10 @@ def parse_text(text: str, source: str, groups: list, setstreams: list,
             if cur is None:
                 cur = new_group("(no marker)", where)
                 groups.append(cur)
-            attach(cur, "qsort", tuple(int(v) for v in m.groups()))
+            # The last two groups are None on a build that predates the W1b
+            # merge split; 0 would claim "the merge ran zero times".
+            attach(cur, "qsort",
+                   tuple(None if v is None else int(v) for v in m.groups()))
             continue
         # A frame window is a time series of its own: it is printed per 512
         # presents, not by wc3_pc_dump(), so it must not join a counter group.
@@ -171,7 +181,8 @@ def resets(done: list) -> list:
     out = []
     for prev, cur in zip(done, done[1:]):
         names = ("disp", "guest", "qsort")
-        if any(any(b < a for a, b in zip(prev[k], cur[k])) for k in names):
+        if any(b is not None and a is not None and b < a
+               for k in names for a, b in zip(prev[k], cur[k])):
             out.append(cur["where"])
     return out
 
@@ -179,7 +190,7 @@ def resets(done: list) -> list:
 def derive(group: dict) -> dict:
     hle, lifted, dyn, pending, c0, c1, c2, c3 = group["disp"]
     calls, static, scan, rng, miss, fast, fast_hit = group["guest"]
-    qcalls, qelems, qcmps = group["qsort"]
+    qcalls, qelems, qcmps, qmerge, qmerge_elems = group["qsort"]
 
     # Only the `else` branch of dispatch_common() resolves a target and bumps
     # one of HLE/LIFTED/DYN; a pending FN tail runs a body with no bump, so
@@ -190,6 +201,9 @@ def derive(group: dict) -> dict:
     lower_bound = c0 + 2 * c1 + 3 * c2 + 4 * c3
 
     answered = static + scan + rng + miss
+    # W1b: merge calls are a subset of the calls and of the elements, so a
+    # split that violates that is two instrumentations mixed, not a hot path.
+    split_known = qmerge is not None and qmerge_elems is not None
     return {
         "resolved_bodies": resolved,
         "entries": entries,
@@ -203,6 +217,18 @@ def derive(group: dict) -> dict:
         "fast_hit_share": (fast_hit / fast) if fast else None,
         "qsort_elems_per_call": (qelems / qcalls) if qcalls else None,
         "qsort_cmps_per_elem": (qcmps / qelems) if qelems else None,
+        "qsort_merge_calls": qmerge,
+        "qsort_merge_elems": qmerge_elems,
+        "qsort_merge_call_share":
+            (qmerge / qcalls) if split_known and qcalls else None,
+        "qsort_merge_elems_share":
+            (qmerge_elems / qelems) if split_known and qelems else None,
+        "qsort_merge_elems_per_call":
+            (qmerge_elems / qmerge) if split_known and qmerge else None,
+        "qsort_insertion_calls": (qcalls - qmerge) if split_known else None,
+        "qsort_insertion_elems": (qelems - qmerge_elems) if split_known else None,
+        "qsort_split_impossible":
+            split_known and (qmerge > qcalls or qmerge_elems > qelems),
     }
 
 
@@ -278,7 +304,8 @@ def summarize(paths: list[Path]) -> tuple[dict, list[str]]:
                              last["disp"])),
             "guest_ok": dict(zip(("calls", "static", "scan", "range", "miss",
                                   "fast_calls", "fast_hit"), last["guest"])),
-            "qsort": dict(zip(("calls", "elems", "cmps"), last["qsort"])),
+            "qsort": dict(zip(("calls", "elems", "cmps", "merge",
+                               "merge_elems"), last["qsort"])),
             "derived": derive(last),
         }
     if setstreams:
@@ -390,8 +417,30 @@ def print_summary(data: dict, notes: list[str]) -> None:
           f" cmps={qsort['cmps']:,}"
           f"  elems/call={fmt(d['qsort_elems_per_call'])}"
           f"  cmps/elem={fmt(d['qsort_cmps_per_elem'])}")
-    print("  use: W1b (introsort) needs both the element distribution and an "
-          "MSVCR80 ordering oracle; this only bounds the average")
+    if d["qsort_split_impossible"]:
+        print(f"  [warn] impossible path split: merge={d['qsort_merge_calls']:,}"
+              f" of {qsort['calls']:,} call(s), {d['qsort_merge_elems']:,} of"
+              f" {qsort['elems']:,} element(s).  The merge is a subset of both,"
+              " so the two bumps do not come from one instrumentation set")
+    elif d["qsort_merge_calls"] is None:
+        print("  path split: absent (this build predates the W1b merge"
+              " counters); W1b cannot be judged from it")
+    else:
+        print(f"  path split: merge={d['qsort_merge_calls']:,} call(s)"
+              f" ({pct(d['qsort_merge_calls'], qsort['calls'])})"
+              f" {d['qsort_merge_elems']:,} element(s)"
+              f" ({pct(d['qsort_merge_elems'], qsort['elems'])})"
+              f"  elems/merge-call={fmt(d['qsort_merge_elems_per_call'])}")
+        print(f"              insertion={d['qsort_insertion_calls']:,}"
+              f" call(s) {d['qsort_insertion_elems']:,} element(s)")
+        if d["qsort_merge_calls"] == 0:
+            print("  [warn] the W1b merge never ran: the gated comparator never"
+                  " arrived, every accepted call had count <= 16, or the width"
+                  " was not 4.  An A/B under this window compares the"
+                  " insertion path with itself")
+    print("  use: W1b's ceiling needs elems/call and cmps/elem on the merge"
+          " path; the split tells whether the run exercised it at all.  The"
+          " MSVCR80 ordering oracle is tools/msvcr80_qsort_oracle.py")
 
     fr = data["frames"]
     if fr:
@@ -479,7 +528,8 @@ def self_test() -> int:
         "chain=10/10/10/10",
         "I/wc3game( 123): [perf] guest_ok calls=180 static=120 scan=30 "
         "range=20 miss=20 fast=70/60",
-        "I/wc3game( 123): [perf] qsort calls=8 elems=800 cmps=4800",
+        "I/wc3game( 123): [perf] qsort calls=8 elems=800 cmps=4800 merge=3 "
+        "merge_elems=600",
         # The P0.1 frame probe prints on its own schedule (per 512 presents),
         # so its lines sit between counter groups and must not join one.
         "I/wc3game( 123): [perf] frames=512 fps=59.68 p50=16.7 p95=16.9 "
@@ -524,6 +574,14 @@ def self_test() -> int:
           abs(derived.get("qsort_elems_per_call", 0) - 100.0) < 1e-9 and
           abs(derived.get("qsort_cmps_per_elem", 0) - 6.0) < 1e-9,
           str(derived))
+    check("qsort path split",
+          derived.get("qsort_merge_calls") == 3 and
+          derived.get("qsort_insertion_calls") == 5 and
+          derived.get("qsort_insertion_elems") == 200 and
+          abs(derived.get("qsort_merge_elems_per_call", 0) - 200.0) < 1e-9,
+          str(derived))
+    check("qsort split not flagged",
+          derived.get("qsort_split_impossible") is False, str(derived))
     ss = data["setstream"]
     check("setstream parsed", ss is not None and
           ss["kinds"]["rs"]["same"] == 9 and ss["kinds"]["rs"]["total"] == 10,
@@ -593,6 +651,32 @@ def self_test() -> int:
     check("FN tail gap stays negative, not an error",
           data3["window"]["derived"]["resolved_minus_bound"] == -98,
           str(data3["window"]["derived"]))
+    # A line without the two W1b fields is an older build, not a zero split.
+    check("legacy qsort line reports the split as absent",
+          data3["window"]["derived"]["qsort_merge_calls"] is None and
+          data3["window"]["derived"]["qsort_insertion_calls"] is None,
+          str(data3["window"]["derived"]))
+
+    # The merge is a subset of the calls and the elements; a split that says
+    # otherwise is two instrumentations mixed and must be named, not averaged.
+    split_log = "\n".join([
+        "[perf] periodic",
+        "[perf] disp hle=0 lifted=10 dyn=0 pending=0 chain=1/0/0/0",
+        "[perf] guest_ok calls=1 static=1 scan=0 range=0 miss=0 fast=0/0",
+        "[perf] qsort calls=1 elems=10 cmps=20 merge=9 merge_elems=4",
+    ])
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "split.log"
+        path.write_text(split_log, encoding="utf-8")
+        data3b, notes3b = summarize([path])
+        buf3b = io.StringIO()
+        with contextlib.redirect_stdout(buf3b):
+            print_summary(data3b, notes3b)
+    check("impossible qsort split named",
+          "impossible path split" in buf3b.getvalue(), buf3b.getvalue())
+    check("impossible split flagged in data",
+          data3b["window"]["derived"]["qsort_split_impossible"] is True,
+          str(data3b["window"]["derived"]))
 
     # A rule hit that came through neither the wrapper nor the fast path is a
     # direct wc3_guest_ok_scan() call site; the summary must name it.

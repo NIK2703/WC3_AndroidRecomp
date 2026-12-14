@@ -8,6 +8,11 @@
  */
 #define _GNU_SOURCE 1
 
+/* BV-5.3: WC3_DEBUG and its tags come from the registry, never from a local
+ * #define.  guest_memory.h reaches the registry through wc3_perf_counters.h;
+ * the direct include keeps that dependency visible and fixes the order before
+ * any tag is evaluated. */
+#include "wc3_debug.h"
 #include "guest_memory.h"
 #include "guest_layout.h"
 
@@ -15,13 +20,6 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-
-#ifndef WC3_DEBUG
-#define WC3_DEBUG 0
-#endif
-#ifndef WC3_DEBUG_PERF
-#define WC3_DEBUG_PERF 0
-#endif
 
 /* Same capacity the as-built HLE table used.  A map load and the direct D3D9
  * path can each publish thousands of distinct staging ranges; a smaller table

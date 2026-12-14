@@ -33,7 +33,15 @@
 # the counters describe the debug build and never replace a timing A/B.
 # --check prints the actual codegen from CMakeCache.txt and warns when a native
 # input is newer than the built library: a capture of a stale build describes
-# older code and would be read as a null result.
+# older code and would be read as a null result.  It also compares the hash of
+# the installed APK with build/android_app/wc3-<variant>.apk, because the tag
+# list and the symbol table both describe the tree while the process runs the
+# install: a stale install prints no [perf] lines and symbolises against a
+# different lib, and both failures look like "the counters never fired".
+#
+# Exit codes: 0 capture ok (or --check ready), 1 capture/check failed,
+# 2 simpleperf data written but no [perf] counter line was captured (the
+# summary says which of the two causes applies).
 #
 # The capture path mirrors profile_app.ps1: the NDK simpleperf binary is
 # pushed to the device, copied into the app's own files/ directory and run
@@ -293,6 +301,34 @@ check() {
         note "codegen: unknown (no $build_dir/cmake/CMakeCache.txt)"
     fi
 
+    # The tag list above comes from the tree's CMakeCache and describes the
+    # library that was built, not the APK that is installed.  A stale install
+    # answers the compile-time question differently: the tags promise [perf]
+    # lines the process cannot print, and the symboliser would attribute
+    # samples with a lib other than the one running.  One hash per side turns
+    # that into a named problem instead of an empty summary.
+    local built_apk="$root/build/android_app/wc3-$variant.apk"
+    if [ -f "$built_apk" ] && have_device; then
+        local inst_path inst_sha built_sha
+        inst_path="$("${adb_cmd[@]}" shell pm path "$package" 2>/dev/null \
+            | tr -d '\r' | awk 'NR == 1 { sub(/^package:/, ""); print }')"
+        if [ -n "$inst_path" ]; then
+            inst_sha="$("${adb_cmd[@]}" shell sha256sum "$inst_path" 2>/dev/null \
+                | tr -d '\r' | awk 'NR == 1 { print $1 }')"
+            built_sha="$(sha256sum "$built_apk" | awk '{print $1}')"
+            if [ -n "$inst_sha" ] && [ "$inst_sha" = "$built_sha" ]; then
+                note "installed APK: matches $built_apk"
+            elif [ -n "$inst_sha" ]; then
+                warn "installed APK is not $built_apk (sha256 differs)"
+                warn "  the capture would symbolise with a different lib than the one running"
+                warn "  reinstall: adb install -r \"$built_apk\""
+                failures=$((failures + 1))
+            else
+                note "installed APK: hash unavailable (shell cannot read $inst_path)"
+            fi
+        fi
+    fi
+
     local pid
     pid="$(pid_of || true)"
     if [ -n "$pid" ]; then
@@ -300,7 +336,6 @@ check() {
     else
         note "running pid: none (start the app in a match before --run)"
     fi
-
     echo
     if [ "$failures" -ne 0 ]; then
         note "CAPTURE BLOCKED ($failures problem(s) above)"
@@ -333,6 +368,7 @@ check() {
 
 capture() {
     local ndk simpleperf pid stamp out perf_data device_tool app_tool device_data
+    local counters_missing=0
     ndk="$(find_ndk)" || die "Android NDK with simpleperf/report.py not found"
     simpleperf="$ndk/simpleperf/bin/android/arm64/simpleperf"
     [ -f "$simpleperf" ] || die "simpleperf binary missing: $simpleperf"
@@ -470,6 +506,27 @@ EOF
             warn "counter summary failed; see $out/counters.txt"
         printf '\ncp0: W0 counter summary (tools/analysis/summarize_perf_log.py)\n'
         sed -n '1,80p' "$out/counters.txt" || true
+
+        # The tags are compile-time, so "no [perf] line" is not a quiet window
+        # that a longer run would fix: either the installed APK predates the
+        # PERF tag or the process never reached 2^26 bumps.  Either way the
+        # run has no counters, and a zero exit would call it a success.
+        local perf_lines
+        perf_lines="$(grep -c '\[perf\]' "$out/logcat.txt" 2>/dev/null || true)"
+        perf_lines="${perf_lines//[!0-9]/}"
+        if [ -z "$perf_lines" ] || [ "$perf_lines" -eq 0 ]; then
+            counters_missing=1
+            case ";$(debug_tags_of || true);" in
+                *";PERF;"*)
+                    warn "no [perf] line in the log although the tree was built with PERF"
+                    warn "  the installed APK is probably older than the build, or the run made fewer than 2^26 bumps"
+                    ;;
+                *)
+                    warn "PERF is off in this build: the [perf] counters were not compiled in"
+                    ;;
+            esac
+            warn "  counters.txt explains what the summary could and could not read"
+        fi
     fi
 
     printf '\ncp0: artifacts\n  %s\n  %s\n  %s\n  %s\n' \
@@ -477,6 +534,13 @@ EOF
         "$out/simpleperf-flat.txt"
     if [ "$want_logcat" -eq 1 ]; then
         printf '  %s\n  %s\n' "$out/logcat.txt" "$out/counters.txt"
+    fi
+    # Exit 2 keeps "the profiler ran but the counters were absent" out of the
+    # same bucket as a clean run: the simpleperf reports are still valid, so
+    # the artifacts stay, but a scripted A/B must not read it as success.
+    if [ "$counters_missing" -eq 1 ]; then
+        note "CAPTURE INCOMPLETE: simpleperf data is valid, counter lines are missing (see above)"
+        exit 2
     fi
 }
 

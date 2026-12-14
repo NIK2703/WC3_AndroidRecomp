@@ -61,7 +61,8 @@ void wc3_pc_dump(const char *why)
         "chain=%llu/%llu/%llu/%llu\n"
         "[perf] guest_ok calls=%llu static=%llu scan=%llu range=%llu "
         "miss=%llu fast=%llu/%llu\n"
-        "[perf] qsort calls=%llu elems=%llu cmps=%llu\n",
+        "[perf] qsort calls=%llu elems=%llu cmps=%llu "
+        "merge=%llu merge_elems=%llu\n",
         why ? why : "dump",
         pc(WC3_PC_DISP_HLE), pc(WC3_PC_DISP_LIFTED),
         pc(WC3_PC_DISP_DYN), pc(WC3_PC_DISP_PENDING),
@@ -72,7 +73,8 @@ void wc3_pc_dump(const char *why)
         pc(WC3_PC_GUEST_OK_MISS), pc(WC3_PC_GUEST_FAST_HIT),
         pc(WC3_PC_GUEST_FAST_CALLS),
         pc(WC3_PC_QSORT_CALLS), pc(WC3_PC_QSORT_ELEMS),
-        pc(WC3_PC_QSORT_CMPS));
+        pc(WC3_PC_QSORT_CMPS), pc(WC3_PC_QSORT_MERGE),
+        pc(WC3_PC_QSORT_MERGE_ELEMS));
     if (n <= 0) return;
     /* A truncated block would print a line the reader calls unknown, which is
      * the honest outcome; it can only happen if a counter row is added

@@ -2,9 +2,13 @@
  * msvcr80_sort_test.c - T0 contract test for the MSVCR80 qsort slice.
  *
  * The fake dispatcher reads the cdecl frame that qsort builds on the guest
- * stack and compares the first 32-bit word of each element.  The test checks
- * the comparison sequence, element movement for a wider record, argument
- * rejection, and that the per-call scratch block is released.
+ * stack and compares the records the way the game's comparator does.  The test
+ * checks the comparison sequence, element movement for a wider record,
+ * argument rejection, that the per-call scratch block is released, and - for
+ * W1b - that the gated merge emits exactly the array the insertion loop
+ * emits: on fixed grids, on run boundaries and on a randomised differential
+ * sweep.  The second width-4 comparator stays out of the merge by gate, and
+ * the test pins that too.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -17,12 +21,21 @@
 
 #define MAX_ROWS 4u
 #define GUEST_BASE 0x20000u
-#define GUEST_SIZE 0x10000u
+#define GUEST_SIZE 0x20000u
 #define ARRAY_ADDR (GUEST_BASE + 0x2000u)
-#define SCRATCH_ADDR (GUEST_BASE + 0x4000u)
-#define STACK_TOP (GUEST_BASE + 0x8000u)
+#define RECORD_ADDR (GUEST_BASE + 0x8000u)
+#define SCRATCH_ADDR (GUEST_BASE + 0x10000u)
+#define STACK_TOP (GUEST_BASE + 0x1C000u)
+/* CMP_VA and CMP_FALLBACK_VA stand for "some other comparator": they are not
+ * in sort_hle.c's verified table, so they sort with the insertion loop.
+ * CMP_GAME_VA is the real address of the hot comparator, which IS in the
+ * table; CMP_PRED_VA is the real address of the binary's other width-4
+ * comparator (0x6F18AF80, a normalised predicate), which must stay out of it
+ * - see the divergence comment in sort_hle.c and the gate test in main(). */
 #define CMP_VA 0x12345678u
 #define CMP_FALLBACK_VA 0x12345679u
+#define CMP_GAME_VA 0x6F18AFA0u
+#define CMP_PRED_VA 0x6F18AF80u
 
 typedef struct Row {
     const char *dll;
@@ -43,6 +56,19 @@ static unsigned g_copy_count;
 static unsigned g_move_count;
 static unsigned g_bad_frame;
 static uint32_t g_scratch_next = SCRATCH_ADDR;
+/* Largest block the stub hands out.  The tests lower it to force the
+ * insertion fallback without touching the production limit. */
+static uint32_t g_alloc_max = 0x3000u;
+/* Every block carries a guard tail; a sort that writes past the block it
+ * asked for is otherwise invisible, because the overrun lands in the arena. */
+#define GUARD_BYTES 64u
+#define GUARD_FILL 0xA5u
+static uint32_t g_alloc_addr;
+static uint32_t g_alloc_size;
+static unsigned g_guard_hits;
+static unsigned g_cmps_merge;
+static unsigned g_cmps_insert;
+static unsigned g_n_merge;
 
 static void *guest_ptr(uint32_t addr, uint32_t size)
 {
@@ -79,10 +105,15 @@ uint32_t wc3_legacy_arg32(const CPU *cpu, unsigned index)
 
 uint32_t wc3_legacy_guest_alloc0(uint32_t size)
 {
-    if (size > 1024u) return 0;
+    if (!size || size > g_alloc_max) return 0;
     const uint32_t p = g_scratch_next;
-    g_scratch_next += (size + 7u) & ~7u;
+    if (p < SCRATCH_ADDR || size + GUARD_BYTES > 0x1C000u + GUEST_BASE - p)
+        return 0;
+    g_scratch_next += (size + GUARD_BYTES + 7u) & ~7u;
     memset(guest_ptr(p, size), 0, size);
+    memset(guest_ptr(p + size, GUARD_BYTES), GUARD_FILL, GUARD_BYTES);
+    g_alloc_addr = p;
+    g_alloc_size = size;
     return p;
 }
 
@@ -90,6 +121,16 @@ void wc3_legacy_guest_free(uint32_t addr)
 {
     (void)addr;
     g_free_count++;
+    if (addr == g_alloc_addr) {
+        const uint8_t *tail = guest_ptr(addr + g_alloc_size, GUARD_BYTES);
+        for (unsigned i = 0; i < GUARD_BYTES; i++)
+            if (tail[i] != GUARD_FILL) {
+                g_guard_hits++;
+                break;
+            }
+    }
+    /* One block is live per sort call, so a LIFO reset keeps the arena flat. */
+    g_scratch_next = SCRATCH_ADDR;
 }
 
 void wc3_legacy_guest_copy(uint32_t dst, uint32_t src, uint32_t size)
@@ -125,8 +166,95 @@ static void fake_compare_body(CPU *c)
     g_dispatch_count++;
 }
 
+/* The real comparator, 0x6F18AFA0, as the corpus lifts it: the array holds
+ * OBJECT POINTERS (width 4), the pointer is dereferenced, [obj+4] is an
+ * integer key and [obj+8] is a float depth.  It returns +1 or -1 only:
+ *   keys differ          -> +1 when a.key > b.key, else -1
+ *   keys equal           -> -1 when a.depth >= b.depth, else +1
+ * so two records with the same key AND the same depth get -1 in BOTH
+ * directions.  That is not an antisymmetric comparator, and both the
+ * insertion loop and the merge have to make the same decision on such twins.
+ * The depth branch mirrors `comiss` + `setae`: unordered (a NaN depth) clears
+ * CF, so `setae` answers 0 and the comparator returns +1 in both directions,
+ * which is why the test writes `a.depth >= b.depth` rather than `<`.  NaN is
+ * not exercised - the game stores real depths in [obj+8] - but the stub keeps
+ * the exact answer instead of the "obvious" one. */
+static void fake_game_compare_body(CPU *c)
+{
+    if (wc3_legacy_rd32g(c->esp) != 0x7EFFFFF1u) g_bad_frame++;
+    const uint32_t arg1 = wc3_legacy_rd32g(c->esp + 4u);
+    const uint32_t arg2 = wc3_legacy_rd32g(c->esp + 8u);
+    if (!wc3_legacy_guest_ok(arg1, 4) || !wc3_legacy_guest_ok(arg2, 4)) {
+        g_bad_frame++;
+        c->eax = 0;
+        return;
+    }
+    const uint32_t a = wc3_legacy_rd32g(arg1);
+    const uint32_t b = wc3_legacy_rd32g(arg2);
+    if (!wc3_legacy_guest_ok(a, 12) || !wc3_legacy_guest_ok(b, 12)) {
+        g_bad_frame++;
+        c->eax = 0;
+        return;
+    }
+    const int32_t ak = (int32_t)wc3_legacy_rd32g(a + 4u);
+    const int32_t bk = (int32_t)wc3_legacy_rd32g(b + 4u);
+    if (ak != bk) {
+        c->eax = ak > bk ? 1u : 0xFFFFFFFFu;
+    } else {
+        const uint32_t abits = wc3_legacy_rd32g(a + 8u);
+        const uint32_t bbits = wc3_legacy_rd32g(b + 8u);
+        float af, bf;
+        memcpy(&af, &abits, 4);
+        memcpy(&bf, &bbits, 4);
+        c->eax = af >= bf ? 0xFFFFFFFFu : 1u;   /* NaN -> +1, like setae */
+    }
+    g_dispatch_count++;
+}
+
+/* The second comparator in the binary, 0x6F18AF80, wraps the predicate
+ * 0x6F18B420 and normalises it the other way round: +1 when the predicate
+ * answers 0, -1 otherwise.  As a comparator that is a boolean test, not an
+ * ordering, so it cannot order anything — but it is what the call site at
+ * 0x6F18B7BE passes, and the order it produces is whatever the sort does.
+ * This stub answers the predicate on the key field, which is enough: the
+ * shape (a boolean normalised to +1/-1) is what makes a merge diverge.
+ * Modelling it here keeps the third possible tie answer (+1) covered: the
+ * first stub answers 0, the game comparator answers -1. */
+static void fake_pred_compare_body(CPU *c)
+{
+    if (wc3_legacy_rd32g(c->esp) != 0x7EFFFFF1u) g_bad_frame++;
+    const uint32_t arg1 = wc3_legacy_rd32g(c->esp + 4u);
+    const uint32_t arg2 = wc3_legacy_rd32g(c->esp + 8u);
+    if (!wc3_legacy_guest_ok(arg1, 4) || !wc3_legacy_guest_ok(arg2, 4)) {
+        g_bad_frame++;
+        c->eax = 0;
+        return;
+    }
+    const uint32_t a = wc3_legacy_rd32g(arg1);
+    const uint32_t b = wc3_legacy_rd32g(arg2);
+    if (!wc3_legacy_guest_ok(a, 8) || !wc3_legacy_guest_ok(b, 8)) {
+        g_bad_frame++;
+        c->eax = 0;
+        return;
+    }
+    const int32_t ak = (int32_t)wc3_legacy_rd32g(a + 4u);
+    const int32_t bk = (int32_t)wc3_legacy_rd32g(b + 4u);
+    c->eax = ak == bk ? 1u : 0xFFFFFFFFu;
+    g_dispatch_count++;
+}
+
 void dispatch(CPU *c, uint32_t target)
 {
+    if (target == CMP_GAME_VA) {
+        g_fallback_count++;
+        fake_game_compare_body(c);
+        return;
+    }
+    if (target == CMP_PRED_VA) {
+        g_fallback_count++;
+        fake_pred_compare_body(c);
+        return;
+    }
     if (target != CMP_VA && target != CMP_FALLBACK_VA) {
         g_bad_frame++;
         c->eax = 0;
@@ -142,8 +270,22 @@ static void fake_compare(CPU *c)
     fake_compare_body(c);
 }
 
+static void fake_game_compare(CPU *c)
+{
+    g_resolved_count++;
+    fake_game_compare_body(c);
+}
+
+static void fake_pred_compare(CPU *c)
+{
+    g_resolved_count++;
+    fake_pred_compare_body(c);
+}
+
 wc3_lifted_fn wc3_dispatch_resolve(uint32_t target)
 {
+    if (target == CMP_GAME_VA) return fake_game_compare;
+    if (target == CMP_PRED_VA) return fake_pred_compare;
     return target == CMP_VA ? fake_compare : NULL;
 }
 
@@ -211,6 +353,107 @@ static uint32_t call_qsort(uint32_t base, uint32_t count, uint32_t width,
     impl(&c);
     check(c.esp == STACK_TOP, "qsort did not restore esp");
     return c.eax;
+}
+
+/* --- the real call shape: pointer array + 24-byte records -----------------
+ * Sort `n` pointers through `compare`, leaving the result in `out`.  The
+ * records are rewritten first, because the insertion path may have moved
+ * pointers around but never touches the records themselves. */
+#define GAME_MAX 256u
+static uint32_t g_game_input[GAME_MAX];
+
+static void build_game_input(unsigned n, unsigned nkeys, unsigned ndepths)
+{
+    for (unsigned i = 0; i < n; i++) {
+        uint8_t rec[24];
+        const int32_t key = (int32_t)((i * 5u) % nkeys);
+        const float depth = (float)((i * 3u) % ndepths);
+        uint32_t bits;
+        memset(rec, 0, sizeof rec);
+        memcpy(&bits, &depth, 4);
+        rec[0] = (uint8_t)(i % 6u);              /* tag */
+        memcpy(rec + 4u, &key, 4);
+        memcpy(rec + 8u, &bits, 4);
+        rec[12] = (uint8_t)i;                    /* payload, not compared */
+        put_bytes(RECORD_ADDR + i * 24u, rec, sizeof rec);
+        g_game_input[i] = RECORD_ADDR + i * 24u;
+    }
+}
+
+static void sort_game(unsigned n, uint32_t cmp, uint32_t *out,
+                      uint32_t alloc_max)
+{
+    g_alloc_max = alloc_max;   /* 4 forces the insertion fallback */
+    put_bytes(ARRAY_ADDR, g_game_input, n * 4u);
+    check(call_qsort(ARRAY_ADDR, n, 4, cmp) == 0u, "qsort game comparator");
+    get_bytes(ARRAY_ADDR, out, n * 4u);
+    g_alloc_max = 0x3000u;
+}
+
+/* Deterministic xorshift32: the randomised sweep has to be the same on every
+ * host, and rand() is not (MSVC and glibc disagree). */
+static uint32_t next_rand(uint32_t *state)
+{
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+/* Random records (keys 0..nkeys-1, depth in 0..ndepths-1, tag 0..5) and a
+ * random pointer order.  The input order is half of what the two paths must
+ * agree on, so it cannot stay the identity. */
+static void build_game_input_random(unsigned n, unsigned nkeys,
+                                    unsigned ndepths, uint32_t *state)
+{
+    for (unsigned i = 0; i < n; i++) {
+        uint8_t rec[24];
+        const int32_t key = (int32_t)(next_rand(state) % nkeys);
+        const float depth = (float)(next_rand(state) % ndepths);
+        uint32_t bits;
+        memset(rec, 0, sizeof rec);
+        memcpy(&bits, &depth, 4);
+        rec[0] = (uint8_t)(next_rand(state) % 6u);   /* tag */
+        memcpy(rec + 4u, &key, 4);
+        memcpy(rec + 8u, &bits, 4);
+        rec[12] = (uint8_t)i;                        /* payload, not compared */
+        put_bytes(RECORD_ADDR + i * 24u, rec, sizeof rec);
+        g_game_input[i] = RECORD_ADDR + i * 24u;
+    }
+    for (unsigned i = n; i > 1u; i--) {              /* Fisher-Yates */
+        const unsigned j = next_rand(state) % i;
+        const uint32_t t = g_game_input[i - 1u];
+        g_game_input[i - 1u] = g_game_input[j];
+        g_game_input[j] = t;
+    }
+}
+
+/* Records with the keys given, all at depth 0, so a comparator that only
+ * looks at [obj+4] sees exactly the key sequence. */
+static void build_game_keys(const int32_t *keys, unsigned n)
+{
+    for (unsigned i = 0; i < n; i++) {
+        uint8_t rec[24];
+        memset(rec, 0, sizeof rec);
+        memcpy(rec + 4u, &keys[i], 4);
+        put_bytes(RECORD_ADDR + i * 24u, rec, sizeof rec);
+        g_game_input[i] = RECORD_ADDR + i * 24u;
+    }
+}
+
+static void read_game_keys(const uint32_t *ptrs, unsigned n, int32_t *out)
+{
+    for (unsigned i = 0; i < n; i++) {
+        const uint32_t rec = ptrs[i];
+        if (!wc3_legacy_guest_ok(rec + 8u, 4u)) {
+            g_bad_frame++;
+            out[i] = -1;
+            continue;
+        }
+        out[i] = (int32_t)wc3_legacy_rd32g(rec + 4u);
+    }
 }
 
 int main(void)
@@ -350,8 +593,10 @@ int main(void)
     }
 
     {
-        /* width == 4 with shifts longer than the word-loop threshold must
-         * take the single overlapping block move. */
+        /* width == 4, unverified comparator, 64 elements: the merge is gated
+         * on the comparator, so this is the insertion loop, and its long
+         * shifts must take the single overlapping block move rather than one
+         * call per element. */
         enum { N = 64 };
         int32_t input[N];
         int32_t output[N];
@@ -368,6 +613,8 @@ int main(void)
         check(bad == 0, "qsort long int order");
         check(g_move_count > moves_before,
               "qsort long int shifts with one block move");
+        check(g_alloc_size == sizeof(int32_t),
+              "qsort long int never asks for a merge buffer");
     }
 
     {
@@ -399,10 +646,199 @@ int main(void)
               "qsort duplicate keys shift with one block move");
     }
 
+    {
+        /* W1b on the verified call shape: 200 pointers, width 4, comparator
+         * 0x6F18AFA0.  The merge must emit the insertion array and compare
+         * far less; the two counts feed the summary line. */
+        enum { N = 200 };
+        static uint32_t merged[GAME_MAX];
+        static uint32_t inserted[GAME_MAX];
+        build_game_input(N, 5u, 3u);
+
+        unsigned before = g_dispatch_count;
+        sort_game(N, CMP_GAME_VA, inserted, 4u);       /* insertion only */
+        const unsigned cmps_insert = g_dispatch_count - before;
+
+        before = g_dispatch_count;
+        sort_game(N, CMP_GAME_VA, merged, 0x3000u);    /* merge */
+        const unsigned cmps_merge = g_dispatch_count - before;
+
+        check(memcmp(merged, inserted, N * 4u) == 0,
+              "game comparator: merge and insertion emit the same array");
+        check(cmps_merge * 3u < cmps_insert,
+              "merge compares far less than the insertion loop");
+        check(g_alloc_size == ((N + 1u) / 2u) * 4u,
+              "verified comparator takes the count/2 buffer");
+        check(g_bad_frame == 0u, "merge comparator frames");
+        g_cmps_merge = cmps_merge;
+        g_cmps_insert = cmps_insert;
+        g_n_merge = N;
+    }
+
+    {
+        /* Run boundaries: every size near a power of two pairs runs of
+         * different lengths, which is where an off-by-one in the merge would
+         * drop or duplicate an element. */
+        static const unsigned sizes[] = { 17, 18, 31, 32, 33, 63, 64, 65,
+                                          100, 127 };
+        static uint32_t merged[GAME_MAX];
+        static uint32_t inserted[GAME_MAX];
+        unsigned bad = 0;
+        for (unsigned s = 0; s < sizeof sizes / sizeof sizes[0]; s++) {
+            const unsigned n = sizes[s];
+            build_game_input(n, 1u + (s % 4u), 1u + (s % 3u));
+            sort_game(n, CMP_GAME_VA, merged, 0x3000u);
+            sort_game(n, CMP_GAME_VA, inserted, 4u);
+            if (memcmp(merged, inserted, n * 4u) != 0) bad++;
+        }
+        check(bad == 0, "merge equals insertion at every run boundary");
+        check(g_bad_frame == 0u, "boundary sweep comparator frames");
+    }
+
+    {
+        /* Randomised differential sweep on the verified call shape: the two
+         * paths must emit the same permutation for arbitrary input, not only
+         * for the fixed grids above.  Twin density is spread deliberately
+         * (1..5 keys over 17..256 records, 1..3 depths), because twins are
+         * where the comparator stops being antisymmetric and where a stable
+         * rule would silently differ.  The game caps the hot call at 10 000
+         * elements; GAME_MAX keeps this sweep at 256. */
+        static uint32_t merged[GAME_MAX];
+        static uint32_t inserted[GAME_MAX];
+        uint32_t state = 0x1D2E3F4Au;
+        unsigned bad = 0, cases = 0, twins = 0;
+        for (unsigned c = 0; c < 240u; c++) {
+            const unsigned n = 17u + next_rand(&state) % (GAME_MAX - 16u);
+            const unsigned nkeys = 1u + next_rand(&state) % 5u;
+            const unsigned ndepths = 1u + next_rand(&state) % 3u;
+            build_game_input_random(n, nkeys, ndepths, &state);
+            sort_game(n, CMP_GAME_VA, merged, 0x3000u);
+            sort_game(n, CMP_GAME_VA, inserted, 4u);
+            cases++;
+            /* A case with fewer key/depth pairs than records must contain a
+             * twin; the count is asserted below so the generator cannot
+             * degenerate into inputs that never reach the tie branch. */
+            if (nkeys * ndepths < n) twins++;
+            if (memcmp(merged, inserted, n * 4u) != 0) bad++;
+        }
+        check(cases == 240u, "random sweep ran every case");
+        check(bad == 0, "random sweep: merge and insertion agree on every input");
+        /* 17 records and at most 5*3 = 15 (key, depth) pairs, so every case
+         * has at least one twin - the tie branch is always exercised. */
+        check(twins == 240u, "random sweep: every case carries equal keys");
+        check(g_bad_frame == 0u, "random sweep comparator frames");
+    }
+
+    {
+        /* The gate itself, and the reason it exists.
+         *
+         * 0x6F18AF80 is the binary's other width-4 comparator.  It calls the
+         * predicate 0x6F18B420 and normalises it to +1/-1: +1 when the
+         * predicate answers 0, -1 otherwise.  That cannot order anything, and
+         * it is not antisymmetric in the direction the merge needs, so a
+         * merge and the insertion loop produce different arrays for the same
+         * input - for the key sequence below, insertion emits
+         * [2,2,1,1,1,1,0,0,0]
+         * while a merge with the same decision rule emits
+         * [0,0,2,2,1,1,1,1,0] (computed from the algorithm, not from this
+         * build: nine elements never reach a merge).  So the comparator stays
+         * out of the table and long arrays it sorts keep the insertion
+         * permutation.
+         *
+         * The next two checks pin that: with the merge buffer available the
+         * result equals the forced-insertion run, and the merge buffer is
+         * never even requested. */
+        static const int32_t keys[9] = { 0, 1, 2, 1, 1, 1, 2, 0, 0 };
+        static const int32_t expected[9] = { 2, 2, 1, 1, 1, 1, 0, 0, 0 };
+        enum { N = 200 };
+        static uint32_t gated[GAME_MAX];
+        static uint32_t forced[GAME_MAX];
+        int32_t got[9];
+
+        build_game_keys(keys, 9u);
+        sort_game(9u, CMP_PRED_VA, forced, 4u);
+        read_game_keys(forced, 9u, got);
+        check(memcmp(got, expected, sizeof expected) == 0,
+              "predicate comparator: insertion emits its own permutation");
+
+        build_game_input(N, 3u, 2u);
+        sort_game(N, CMP_PRED_VA, forced, 4u);
+        sort_game(N, CMP_PRED_VA, gated, 0x3000u);
+        check(memcmp(gated, forced, N * 4u) == 0,
+              "unverified comparator keeps the insertion permutation");
+        check(g_alloc_size == 4u,
+              "unverified comparator never allocates the merge buffer");
+        check(g_bad_frame == 0u, "predicate comparator frames");
+    }
+
+    check(g_guard_hits == 0u, "no sort wrote past its guest block");
+
+    {
+        /* The real call shape, from the lifted corpus: the game sorts the
+         * pointer array at 0x6FD5E2C0 (width 4, count capped at 10 000) with
+         * comparator 0x6F18AFA0, which reads [*arg+4] as an integer key and
+         * [*arg+8] as a float depth and returns +1/-1 only.  Two records
+         * with the same key AND the same depth therefore get -1 in BOTH
+         * directions: the comparator is not antisymmetric, "the stable
+         * order" does not exist, and the merge has to reproduce the
+         * insertion loop's decision rather than a notion of stability.
+         *
+         * The sweep crosses array sizes that split unevenly with duplicate
+         * densities from "one key, one depth" (every element a twin) to
+         * "seven keys, five depths" (few twins). */
+        static const unsigned sizes[] = { 17, 18, 33, 64, 129 };
+        static const unsigned key_counts[] = { 1, 2, 3, 7 };
+        static const unsigned depth_counts[] = { 1, 2, 5 };
+        static uint32_t merged[GAME_MAX];
+        static uint32_t inserted[GAME_MAX];
+        unsigned bad = 0, cases = 0;
+
+        for (unsigned s = 0; s < sizeof sizes / sizeof sizes[0]; s++) {
+            for (unsigned k = 0;
+                 k < sizeof key_counts / sizeof key_counts[0]; k++) {
+                for (unsigned d = 0;
+                     d < sizeof depth_counts / sizeof depth_counts[0]; d++) {
+                    const unsigned n = sizes[s];
+                    build_game_input(n, key_counts[k], depth_counts[d]);
+                    sort_game(n, CMP_GAME_VA, merged, 0x3000u);
+                    sort_game(n, CMP_GAME_VA, inserted, 4u);
+                    if (memcmp(merged, inserted, n * 4u) != 0) bad++;
+                    cases++;
+                }
+            }
+        }
+        check(bad == 0, "game comparator: merge and insertion agree");
+        check(cases == 60u, "game comparator sweep ran every case");
+
+        /* Prove the data really exercises the twin case: every element is a
+         * twin here, and insertion puts each arrival in front of the ones
+         * already placed, so the output must be the reverse of the input.
+         * A merge that keeps the left run on ties ("cmp <= 0") fails this. */
+        {
+            enum { N = 200 };
+            static uint32_t input[N];
+            static uint32_t reversed[N];
+            build_game_input(N, 1u, 1u);
+            memcpy(input, g_game_input, sizeof input);
+            sort_game(N, CMP_GAME_VA, reversed, 4u);
+            unsigned bad_rev = 0;
+            for (unsigned i = 0; i < N; i++)
+                if (reversed[i] != input[N - 1u - i]) bad_rev++;
+            check(bad_rev == 0,
+                  "twin-only input: insertion emits the reverse of the input");
+            sort_game(N, CMP_GAME_VA, merged, 0x3000u);
+            check(memcmp(merged, reversed, N * 4u) == 0,
+                  "twin-only input: merge matches that reversal");
+        }
+        check(g_bad_frame == 0u, "game comparator frames");
+    }
+
     if (g_failures) {
         printf("%d failure(s)\n", g_failures);
         return 1;
     }
-    printf("msvcr80 sort OK (%d handler)\n", installed);
+    printf("msvcr80 sort OK (%d handler; n=%u: merge %u vs insertion %u "
+           "comparisons)\n", installed, g_n_merge, g_cmps_merge,
+           g_cmps_insert);
     return 0;
 }

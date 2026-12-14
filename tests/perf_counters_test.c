@@ -114,6 +114,10 @@ int main(int argc, char **argv)
     CHECK(dump_contains(path, "chain="));
     CHECK(dump_contains(path, "guest_ok calls="));
     CHECK(dump_contains(path, "qsort calls="));
+    /* W1b split: a flat A/B is unreadable without the merge share, because
+     * the gate is per comparator and width. */
+    CHECK(dump_contains(path, "merge="));
+    CHECK(dump_contains(path, "merge_elems="));
     /* One block per dump, short enough for a single atomic pipe write. */
     {
         const size_t block = dump_block_length(path);

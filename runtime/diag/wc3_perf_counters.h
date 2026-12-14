@@ -50,10 +50,18 @@ enum {
     WC3_PC_GUEST_FAST_CALLS,     /* wc3_guest_ok_fast() entries */
     WC3_PC_GUEST_FAST_HIT,       /* answered by the inline page-map test */
     /* h_qsort: elements per call and comparisons, the two numbers that decide
-     * whether the ordering-preserving path is already cheap enough (W1b). */
+     * whether the ordering-preserving path is already cheap enough (W1b).
+     * The last two split the total by path: W1b's merge only runs for the one
+     * comparator (and width) whose tie behaviour was established, so a build
+     * that never enters it would show `merge=0` and an A/B against the
+     * insertion path would measure nothing.  Without this split that failure
+     * is silent: the totals move by ~0 and the reader cannot tell "the gate
+     * never fired" from "the gate fired and the merge is not faster". */
     WC3_PC_QSORT_CALLS,
     WC3_PC_QSORT_ELEMS,
     WC3_PC_QSORT_CMPS,
+    WC3_PC_QSORT_MERGE,          /* calls that took the gated merge path */
+    WC3_PC_QSORT_MERGE_ELEMS,    /* elements those calls sorted */
     WC3_PC_MAX
 };
 

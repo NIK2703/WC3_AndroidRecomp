@@ -1748,8 +1748,13 @@ def test_pass5_build_guards() -> int:
     return 0
 
 def _format_keys(literal: str) -> list[str]:
-    """The `key=` tokens of a printf/regex literal, in order."""
-    return re.findall(r"([A-Za-z][A-Za-z0-9]*)=", literal)
+    """The `key=` tokens of a printf/regex literal, in order.
+
+    The name class has to include `_`: without it `merge_elems=` reads as
+    `elems` on both sides and a drift between `elems` and `merge_elems` would
+    still compare equal.
+    """
+    return re.findall(r"([A-Za-z_][A-Za-z0-9_]*)=", literal)
 
 
 # Emitters live in C/C++ and the reader in Python, so the only thing that can
@@ -1763,6 +1768,12 @@ PROBE_CONTRACTS = (
      '"setstream ', "SETSTREAM = re.compile(", "SET_KINDS = ("),
     ("audio", "runtime/platform/android/platform_android_audio.h",
      '"[wc3audio] mix ', "AUDIO = re.compile(", None),
+    # The qsort line is the only source of the W1b path split.  It sits last in
+    # the dump's format string, so the literal actually ends there and this
+    # scanner can bound it; the disp/guest_ok families share the earlier
+    # literals and would need a different split to be checked the same way.
+    ("qsort", "runtime/diag/wc3_perf_counters.c",
+     '"[perf] qsort calls=', "QSORT = re.compile(", None),
 )
 
 
