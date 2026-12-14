@@ -181,9 +181,12 @@ static void thin_account(uint16_t key)
  * counters are that measurement: per kind, `SET` counts calls and `SAME`
  * counts calls whose arguments equal the previous call of the same kind.
  * The shadow is diagnostic only; it never forwards or suppresses a call.
- * The device is created without D3DCREATE_MULTITHREADED (thin.cpp sets
- * D3DCREATE_HARDWARE_VERTEXPROCESSING), so D3D9 itself requires the guest to
- * serialize device calls; the counters need no atomics. */
+ * Sampling sits at the device boundary, after the object checks and the
+ * layer-AA rewrite, so a rejected call or a call AA answered is not mistaken
+ * for a state change the device saw.  The device is created without
+ * D3DCREATE_MULTITHREADED (thin.cpp sets D3DCREATE_HARDWARE_VERTEXPROCESSING),
+ * so D3D9 itself requires the guest to serialize device calls; the counters
+ * need no atomics. */
 
 #define THIN_RS_MAX      256u
 #define THIN_SAMP_STAGES 16u
@@ -1832,7 +1835,6 @@ static void thin_entry(CPU *c)
     }
 #if WC3_DEBUG && WC3_DEBUG_GRAPHICS
     thin_account(s->key);
-    thin_state_note(c, s->key);
 #endif
     thin_gfx_event(c, s->key);
 
@@ -1904,8 +1906,12 @@ static void thin_entry(CPU *c)
                  (unsigned long)GetCurrentThreadId());
     }
 #endif
-    /* A call the mask protocol answered itself never reaches the device. */
+    /* A call the mask protocol answered itself never reaches the device, so
+     * it cannot change the state the W6 shadow is trying to model. */
     if (!aa_answered) {
+#if WC3_DEBUG && WC3_DEBUG_GRAPHICS
+        thin_state_note(c, s->key);
+#endif
         if (s->hw) thin_hw_call(c, s, o);
         else       thin_gen_call(c, s, o);
     }
