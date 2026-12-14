@@ -87,6 +87,8 @@ static void h_connect(CPU *c)
     if (r == -WC3_NET_ERR_INPROGRESS) status = "pending";
     fprintf(stderr, "[net] connect %s:%u -> %s (%d)\n", text,
             (unsigned)bswap16(port), status, r);
+    ws2_trace_note(wc3_legacy_arg32(c, 0), "connect", (uint32_t)(r < 0),
+                   (uint32_t)r);
 #endif
 #if WC3_DEBUG && WC3_DEBUG_BATTLE_NET
     uint32_t bnet_ip = 0;
@@ -119,6 +121,7 @@ static void h_listen(CPU *c)
 #if WC3_DEBUG && WC3_DEBUG_NET
     fprintf(stderr, "[net] listen handle=%08X backlog=%d -> %s\n",
             (unsigned)handle, backlog, r < 0 ? "failed" : "ok");
+    ws2_trace_note(handle, "listen", (uint32_t)backlog, (uint32_t)(r < 0));
 #endif
     if (r >= 0 && backlog == 0) {
         /* Warcraft parks the listener with listen(..., 0) when a join fails
@@ -170,6 +173,7 @@ static void h_accept(CPU *c)
 #if WC3_DEBUG && WC3_DEBUG_NET
     fprintf(stderr, "[net] accept listener=%08X -> %08X\n",
             (unsigned)wc3_legacy_arg32(c, 0), (unsigned)guest);
+    ws2_trace_note(guest, "accept", wc3_legacy_arg32(c, 0), 0u);
 #endif
     c->eax = guest;
 }
@@ -281,6 +285,12 @@ static void h_recv(CPU *c)
         debug_dump_packet("recv", wc3_legacy_arg32(c, 0),
                           (const void *)(uintptr_t)guest_host_ptr(buf), received);
     }
+#if WC3_DEBUG_NET
+    else if (r >= 0 && len) {
+        /* Successful zero-byte read on a non-empty buffer: the peer sent FIN. */
+        ws2_trace_peer_close(wc3_legacy_arg32(c, 0), len);
+    }
+#endif
 #endif
     c->eax = r < 0 ? fail_net(r) : received;
 }
@@ -382,6 +392,12 @@ static void h_shutdown(CPU *c)
     if (!socket_from_arg(c, 0, &host)) { c->eax = WSA_SOCKET_ERROR; return; }
     int r = g_net->shutdown(g_net->ctx, host, (int)wc3_legacy_arg32(c, 1));
     c->eax = r < 0 ? fail_net(r) : 0;
+#if WC3_DEBUG && WC3_DEBUG_NET
+    /* A deliberate shutdown(SD_SEND) is how a graceful exit starts; it has to
+     * show up in the timeline before the FIN does. */
+    ws2_trace_note(wc3_legacy_arg32(c, 0), "shutdown",
+                   (uint32_t)wc3_legacy_arg32(c, 1), (uint32_t)(r < 0));
+#endif
 #if WC3_DEBUG && WC3_DEBUG_BATTLE_NET
     fprintf(stderr, "[bnet] shutdown h=%08X how=%u -> %s (%d)\n",
             (unsigned)wc3_legacy_arg32(c, 0),

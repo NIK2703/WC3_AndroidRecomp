@@ -11,7 +11,7 @@
 #   tools/android/build_apk.sh [--variant release|debug|perf] [--profile perf]
 #                              [--pgo off|generate|use]
 #                              [--bolt-profile <fdata>] [--no-bolt]
-#                              [--install] [--launch] [--offline] [--skip-native]
+#                              [--install] [--launch] [--offline]
 #                              [--aar <file>] [--ndk <dir>]
 #                              [--serial <adb-serial>]
 #
@@ -31,6 +31,9 @@
 # workers; WC3_DIST_AUTO=0 forces a local build.  There is no --jobs or
 # --no-dist switch.
 #
+# There is deliberately no --skip-native switch: an APK must always come from
+# a fresh native build so the release BOLT post-link pass cannot be bypassed.
+#
 # Exit codes: 0 built, 1 failure, 2 unavailable (SDK/JDK/Gradle/AAR).
 set -euo pipefail
 
@@ -42,7 +45,6 @@ pgo=""
 install=0
 launch=0
 offline=0
-skip_native=0
 serial=""
 aar_arg=""
 ndk_arg=""
@@ -68,7 +70,6 @@ while [ $# -gt 0 ]; do
         --install) install=1; shift ;;
         --launch) launch=1; shift ;;
         --offline) offline=1; shift ;;
-        --skip-native) skip_native=1; shift ;;
         --serial) serial=${2:-}; shift 2 ;;
         --serial=*) serial=${1#*=}; shift ;;
         --aar) aar_arg=${2:-}; shift 2 ;;
@@ -99,6 +100,14 @@ if [ "$is_perf" = 1 ] && [ "$pgo" = generate ]; then
 fi
 is_profile=0; [ "$pgo" = generate ] && is_profile=1
 if [ "$is_profile" = 1 ]; then artifact_variant=release-pgo; else artifact_variant=$variant; fi
+# A release image without BOLT is not the product.  --no-bolt stays usable for
+# an explicit BOLT A/B, but its APK must never occupy the product artifact
+# name, or a later install would ship a non-BOLT image as the product.
+if [ "$variant" = release ] && [ "$is_profile" = 0 ] && [ "$no_bolt" = 1 ]; then
+    artifact_variant=release-nobolt
+    echo '[apk] warning: --no-bolt release is an A/B image, not the product' >&2
+    echo '[apk] warning: writing wc3-release-nobolt.apk' >&2
+fi
 # BOLT is part of the standard release pipeline: the checked-in portable
 # profile is applied without a flag.  --bolt-profile overrides the file;
 # --no-bolt is the explicit escape hatch for A/B or debugging.  The training
@@ -132,8 +141,16 @@ if [ "$WC3_IS_WINDOWS" = 1 ]; then
         echo '[apk] --profile perf is implemented only in the POSIX pipeline; build_apk.ps1 has no perf variant' >&2
         exit 2
     fi
-    if [ "$skip_native" = 1 ]; then
-        echo '[apk] --skip-native is not available through the PowerShell pipeline' >&2
+    # BOLT is a post-link step of the POSIX pipeline; build_app.ps1 and
+    # build_apk.ps1 have none.  A product release built here would be a
+    # non-BOLT image under the product name, so fail; the PGO training pass and
+    # perf never run BOLT by contract and stay allowed.  --bolt-profile is a
+    # request for a BOLT image that this path cannot honour; fail rather than
+    # drop it.
+    if { [ "$variant" = release ] && [ "$is_profile" = 0 ]; } ||
+       [ -n "$bolt_profile" ]; then
+        echo '[apk] release and --bolt-profile/--no-bolt need the POSIX BOLT step; the PowerShell pipeline implements no BOLT' >&2
+        echo '[apk] build release on Termux/Linux, or use --variant debug on this host' >&2
         exit 2
     fi
     if [ -n "${WC3_SDK:-}" ]; then
@@ -210,20 +227,18 @@ jni_dir=$jni_root/arm64-v8a
 mkdir -p "$jni_dir"
 so_src=$out/cmake/libwc3gameactivity.so
 
-if [ "$skip_native" = 0 ]; then
-    app_args=(--variant "$variant" --pgo "$pgo")
-    [ -n "$bolt_profile" ] && app_args+=(--bolt-profile "$bolt_profile")
-    [ "$no_bolt" = 1 ] && app_args+=(--no-bolt)
-    [ -n "$ndk_arg" ] && app_args+=(--ndk "$ndk_arg")
-    [ -n "$aar_arg" ] && app_args+=(--aar "$aar_arg")
-    "$root/tools/android/build_app.sh" "${app_args[@]}" || exit 1
-fi
+app_args=(--variant "$variant" --pgo "$pgo")
+[ -n "$bolt_profile" ] && app_args+=(--bolt-profile "$bolt_profile")
+[ "$no_bolt" = 1 ] && app_args+=(--no-bolt)
+[ -n "$ndk_arg" ] && app_args+=(--ndk "$ndk_arg")
+[ -n "$aar_arg" ] && app_args+=(--aar "$aar_arg")
+"$root/tools/android/build_app.sh" "${app_args[@]}" || exit 1
 [ -f "$so_src" ] || { echo "[apk] native library missing: $so_src" >&2; exit 1; }
 cp "$so_src" "$jni_dir/libwc3gameactivity.so"
 jni_so=$jni_dir/libwc3gameactivity.so
 
-# --skip-native must not package a stale DXVK.  The native build checks the
-# same markers; this also covers APKs assembled from an existing .so.
+# Packaging must not ship a stale DXVK.  The native build checks the same
+# markers; this also covers an APK assembled from a prebuilt .so.
 for m in \
     'WC3 DXVK: createDevice begin' \
     'WC3 DXVK: vkCreateDevice result=' \

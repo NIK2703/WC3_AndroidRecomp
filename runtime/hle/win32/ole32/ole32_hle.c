@@ -177,7 +177,11 @@ static void ds_finish(int status)
                   : status == 2 ? EC_USERABORT
                                 : EC_ERRORABORT;
     atomic_store_explicit(&g_pending_event, code, memory_order_release);
-    atomic_store_explicit(&g_event_posted, 0, memory_order_release);
+    /* The posted latch belongs to the pending event, not to the callback:
+     * a host that reports the same completion twice (ended plus a late state
+     * change) must not queue a second wakeup for an event the guest has not
+     * read yet.  GetEvent and Stop clear the latch when that event is consumed
+     * or dropped, so a genuinely new completion still posts. */
     ds_post_pending();
 
 #if WC3_DEBUG && WC3_DEBUG_HLE

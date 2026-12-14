@@ -802,13 +802,17 @@ static void test_idle_chunk_is_silence(void)
         /* The shortcut skips the conversion stage, which is where `peak` and
          * `clipped` are accumulated.  Zero samples could not have moved them,
          * so the futures must still be at their initial values -- this is the
-         * W8 comment's claim, asserted instead of assumed. */
+         * W8 comment's claim, asserted instead of assumed.  The accumulation
+         * is now debug-only (WC3_DEBUG_AUDIO), so the claim is asserted in the
+         * build that has it; the byte-exact silence checks above hold in both. */
+#if WC3_DEBUG && WC3_DEBUG_AUDIO
         uint32_t active_now = 1u;
         uint64_t clipped_now = 1u;
         float peak_now = 1.0f;
         wc3_mixer_stats(mixer, &active_now, &clipped_now, &peak_now, NULL);
         check(active_now == 0u && clipped_now == 0u && peak_now == 0.0f,
               "idle chunks leave peak and clipped untouched");
+#endif
 
         /* Starting the voice after the shortcut must mix real samples. */
         wc3_voice_control(voice, 1, 0, mixer->rate, 0, 0);
@@ -820,6 +824,28 @@ static void test_idle_chunk_is_silence(void)
             if (loud[i] != 0) nonzero = 1;
         check(got == TEST_CHUNK * bpf && nonzero,
               "a playing voice is still mixed after an idle chunk");
+
+#if WC3_DEBUG && WC3_DEBUG_AUDIO
+        /* Positive control: the accumulation really runs when samples exist.
+         * Without it a compiled-out accumulator and a broken one both read
+         * back as the zeroes the idle check above expects. */
+        uint32_t active_loud = 0u;
+        float peak_loud = 0.0f;
+        wc3_mixer_stats(mixer, &active_loud, NULL, &peak_loud, NULL);
+        check(peak_loud > 0.0f,
+              "a mixed chunk publishes a non-zero peak");
+#else
+        /* Product build: the per-sample accumulators are compiled out, so the
+         * state must stay at zero even though real samples were just mixed.
+         * Asserting the field (not the read-back API) keeps this from passing
+         * vacuously if the accumulation ever came back without a guard. */
+        const uint32_t clipped_bits =
+            atomic_load_explicit(&mixer->clipped, memory_order_relaxed);
+        const uint32_t peak_field = atomic_load_explicit(&mixer->peak_bits,
+                                                         memory_order_relaxed);
+        check(clipped_bits == 0u && peak_field == wc3_float_bits(0.0f),
+              "product build does not accumulate peak or clipped");
+#endif
 
         wc3_mixer_voice_remove(mixer, 1u);
         wc3_mixer_voice_release(voice);

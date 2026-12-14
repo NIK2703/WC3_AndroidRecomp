@@ -60,6 +60,21 @@ static uint32_t invoke(const char *name, uint32_t arg)
     return c.eax;
 }
 
+/* Independent LCG: a 64-bit accumulator masked to 32 bits at every step, which
+ * is the shape the module must have.  Written differently from rand_hle.c on
+ * purpose, so the two are not the same expression.
+ *
+ * Not pinned, on purpose: the width of the module's state word.  rand() observes
+ * only the low 32 bits, and a wider state adds a multiple of 2^32 whose >>16 is a
+ * multiple of 2^16 that `& 0x7FFF` drops, so a uint64_t state returns the same
+ * sequence; a check for it would be a test that cannot fail. */
+static uint32_t lcg_next(uint32_t *state)
+{
+    uint64_t wide = (uint64_t)(*state) * 214013u + 2531011u;
+    *state = (uint32_t)(wide & 0xFFFFFFFFu);
+    return (*state >> 16) & 0x7FFFu;
+}
+
 #define CHECK(condition, message)                                         \
     do {                                                                  \
         if (!(condition)) {                                               \
@@ -87,6 +102,44 @@ int main(void)
 
     CHECK(invoke("srand", 1) == 0u, "srand reset return");
     CHECK(invoke("rand", 0) == 41u, "srand reset first");
+
+    /* The published MSVCRT vector for srand(1), not just its first two terms:
+     * constant, shift or mask-width drift changes every value. */
+    CHECK(invoke("srand", 1) == 0u, "vector srand return");
+    {
+        static const uint32_t vector[10] = {
+            41u, 18467u, 6334u, 26500u, 19169u,
+            15724u, 11478u, 29358u, 26962u, 24464u
+        };
+        for (unsigned i = 0; i < 10u; i++)
+            CHECK(invoke("rand", 0) == vector[i], "published srand(1) vector");
+    }
+
+    /* 64 steps against the independent recomputation. */
+    CHECK(invoke("srand", 1) == 0u, "recompute srand return");
+    {
+        uint32_t state = 1u;
+        for (unsigned i = 0; i < 64u; i++)
+            CHECK(invoke("rand", 0) == lcg_next(&state),
+                  "32-bit LCG recomputation");
+    }
+
+    /* Seeds at both ends of the uint32 range. */
+    CHECK(invoke("srand", 0) == 0u, "srand(0) return");
+    CHECK(invoke("rand", 0) == 38u, "srand(0) first");
+    CHECK(invoke("rand", 0) == 7719u, "srand(0) second");
+    CHECK(invoke("srand", 0xFFFFFFFFu) == 0u, "srand(-1) return");
+    CHECK(invoke("rand", 0) == 35u, "srand(-1) first");
+    CHECK(invoke("rand", 0) == 29739u, "srand(-1) second");
+
+    /* rand() is 15-bit: the top bit of the shifted state is dropped. */
+    CHECK(invoke("srand", 1) == 0u, "range srand return");
+    for (unsigned i = 0; i < 500u; i++)
+        CHECK(invoke("rand", 0) <= 0x7FFFu, "rand result is 15-bit");
+
+    /* Reinstalling is a fresh process: the state returns to the CRT default. */
+    CHECK(wc3_hle_msvcr80_rand_install() == 2, "reinstall count");
+    CHECK(invoke("rand", 0) == 41u, "install resets the state");
 
     printf("msvcr80 rand OK (%d handlers)\n", installed);
     return 0;

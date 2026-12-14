@@ -357,19 +357,26 @@ static void android_audio_service(AndroidAudioStream *st)
 
     /* The voice mixer is the only producer.  It pulls looping voices,
      * resamples to the DEVICE rate and fills the complete callback block. */
-    uint64_t started = android_monotonic_ns(NULL);
+#if WC3_DEBUG && WC3_DEBUG_AUDIO
+    /* Measured only for the WC3_DEBUG_AUDIO log below: two clock reads, a
+     * division and an atomic RMW per callback are debug work, and this is the
+     * realtime callback, where the least work wins. */
+    const uint64_t started = android_monotonic_ns(NULL);
+#endif
     uint32_t got = wc3_mixer_render(&st->mixer, audio_data,
                                    (uint32_t)num_frames);
     if (got < need)
         memset((uint8_t *)audio_data + got, 0, need - got);
-    uint64_t elapsed_ns = android_monotonic_ns(NULL) - started;
-    uint32_t elapsed_us = (uint32_t)(elapsed_ns / 1000u);
+#if WC3_DEBUG && WC3_DEBUG_AUDIO
+    const uint64_t elapsed_ns = android_monotonic_ns(NULL) - started;
+    const uint32_t elapsed_us = (uint32_t)(elapsed_ns / 1000u);
     uint32_t peak = atomic_load_explicit(&st->mixer.callback_peak_us,
                                          memory_order_relaxed);
     while (elapsed_us > peak &&
            !atomic_compare_exchange_weak_explicit(
                &st->mixer.callback_peak_us, &peak, elapsed_us,
                memory_order_relaxed, memory_order_relaxed)) {}
+#endif
 
     /* N-16b: post-mix fixture.  The tap is a preallocated lock-free push;
      * no file I/O happens in the RT callback. */

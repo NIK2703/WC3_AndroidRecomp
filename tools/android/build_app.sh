@@ -158,6 +158,13 @@ is_profile=0; [ "$pgo" = generate ] && is_profile=1
 # The training pass keeps WC3_VARIANT=release but gets its own directory so it
 # can never overwrite the final release product.
 if [ "$is_profile" = 1 ]; then artifact_variant=release-pgo; else artifact_variant=$variant; fi
+# build_apk.sh reads its native library from this directory, so the --no-bolt
+# release rename must match there exactly.  Keeping the A/B image out of the
+# product directory also means a product build never inherits it.
+if [ "$variant" = release ] && [ "$is_profile" = 0 ] && [ "$no_bolt" = 1 ]; then
+    artifact_variant=release-nobolt
+    echo 'build_app.sh: --no-bolt release is an A/B image, not the product' >&2
+fi
 # BOLT is part of the standard release pipeline: release applies the
 # checked-in portable profile without a flag.  --bolt-profile <file> overrides
 # it; --no-bolt is the explicit escape hatch for A/B or debugging.  The
@@ -196,6 +203,16 @@ fi
 if [ "$WC3_IS_WINDOWS" = 1 ]; then
     if [ "$is_perf" = 1 ]; then
         echo "build_app.sh: --profile perf is implemented only in the POSIX pipeline; build_app.ps1 has no perf variant" >&2
+        exit 2
+    fi
+    # BOLT is a post-link step of the POSIX pipeline; build_app.ps1 has none.
+    # A product release must never leave this host without BOLT, so fail; the
+    # PGO training pass and perf never run BOLT by contract and stay allowed.
+    # --bolt-profile requests a BOLT image this path cannot produce.
+    if { [ "$variant" = release ] && [ "$is_profile" = 0 ]; } ||
+       [ -n "$bolt_profile" ]; then
+        echo 'build_app.sh: release and --bolt-profile/--no-bolt need the POSIX BOLT step; build_app.ps1 implements no BOLT' >&2
+        echo 'build_app.sh: build release on Termux/Linux, or use --variant debug on this host' >&2
         exit 2
     fi
     if [ -n "${WC3_SDK:-}" ]; then
@@ -784,7 +801,8 @@ grep -q WC3_SELECTION <<<"$so_strings" || {
 grep -q WC3_SELECTION_CAP <<<"$so_strings" || {
     echo '[app] selection-cap runtime marker absent from the product .so' >&2; exit 1; }
 # The final link must contain the patched DXVK 1.10.3, not a cached archive.
-# This catches --skip-native packaging and any future CMake dependency slip.
+# This catches a prebuilt .so packaged without a fresh native build and any
+# future CMake dependency slip.
 for m in \
     'WC3 DXVK: createDevice begin' \
     'WC3 DXVK: vkCreateDevice result=' \

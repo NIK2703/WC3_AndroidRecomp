@@ -1057,12 +1057,20 @@ static int io_worker_main(void *arg)
         Wc3NetFdSet read_set;
         Wc3NetFdSet write_set;
         int active = 0;
+#if WC3_DEBUG && WC3_DEBUG_NET
+        /* The guest handle whose read was waiting when select() timed out: a
+         * stall is only useful if it names the socket that went silent. */
+        uint32_t pending_read_guest = WS2_TRACE_NO_HANDLE;
+#endif
         memset(&read_set, 0, sizeof read_set);
         memset(&write_set, 0, sizeof write_set);
 
         pthread_mutex_lock(&g_io_lock);
         for (;;) {
             active = 0;
+#if WC3_DEBUG && WC3_DEBUG_NET
+            pending_read_guest = WS2_TRACE_NO_HANDLE;
+#endif
             for (unsigned i = 0; i < WSA_PENDING_IO; i++) {
                 WsaPendingIo *e = &g_pending_ios[i];
                 if (!e->used) continue;
@@ -1073,6 +1081,10 @@ static int io_worker_main(void *arg)
                     continue;
                 }
                 active++;
+#if WC3_DEBUG && WC3_DEBUG_NET
+                if (!e->is_send && pending_read_guest == WS2_TRACE_NO_HANDLE)
+                    pending_read_guest = e->socket_guest;
+#endif
                 Wc3NetFdSet *set = e->is_send ? &write_set : &read_set;
                 if (set->count < WC3_NET_FD_SETSIZE)
                     set->fd[set->count++] = e->socket_host;
@@ -1104,7 +1116,13 @@ static int io_worker_main(void *arg)
             pthread_mutex_unlock(&g_io_lock);
             continue;
         }
-        if (ready == 0) continue;
+        if (ready == 0) {
+            /* The worker polls with a 20 ms timeout (the value passed to the
+             * platform select is microseconds), so a timeout is ordinary and
+             * is not an idle signal; idle time is measured from the traffic in
+             * ws2_trace_xfer instead. */
+            continue;
+        }
 
         unsigned char done[WSA_PENDING_IO];
         memset(done, 0, sizeof done);
@@ -1160,6 +1178,10 @@ static int io_worker_main(void *arg)
                             r == -WC3_NET_ERR_WOULDBLOCK ||
                             r == -WC3_NET_ERR_INTR)
                             continue;
+#if WC3_DEBUG && WC3_DEBUG_NET
+                        ws2_trace_error(guest_handle, 0,
+                                        net_error_result(r));
+#endif
                         pthread_mutex_lock(&g_io_lock);
                         if (e->used)
                             io_finish_locked(e, 0u, 0, net_error_result(r));
@@ -1167,6 +1189,9 @@ static int io_worker_main(void *arg)
                         continue;
                     }
                     if (moved == 0) {
+#if WC3_DEBUG && WC3_DEBUG_NET
+                        ws2_trace_error(guest_handle, 0, WSAECONNRESET);
+#endif
                         pthread_mutex_lock(&g_io_lock);
                         if (e->used)
                             io_finish_locked(e, 0u, 0, WSAECONNRESET);
@@ -1191,6 +1216,9 @@ static int io_worker_main(void *arg)
                         r == -WC3_NET_ERR_WOULDBLOCK ||
                         r == -WC3_NET_ERR_INTR)
                         continue;
+#if WC3_DEBUG && WC3_DEBUG_NET
+                    ws2_trace_error(guest_handle, 1, net_error_result(r));
+#endif
                     pthread_mutex_lock(&g_io_lock);
                     if (e->used)
                         io_finish_locked(e, 0u, 0, net_error_result(r));
@@ -1201,6 +1229,13 @@ static int io_worker_main(void *arg)
                 if (moved > total) moved = total;
                 if (moved)
                     debug_dump_packet("recv", guest_handle, data, moved);
+#if WC3_DEBUG_NET
+                /* A zero-byte completion on a non-empty request is Winsock's
+                 * graceful-close signal (peer FIN), not "nothing arrived".
+                 * Nothing in the build said which of the two it was. */
+                else if (total)
+                    ws2_trace_peer_close(guest_handle, total);
+#endif
 #endif
                 pthread_mutex_lock(&g_io_lock);
                 if (e->used) {
@@ -1552,6 +1587,11 @@ static void socket_file_io(CPU *c, int is_send)
                 debug_dump_packet("recv", handle,
                                   (const void *)(uintptr_t)guest_host_ptr(buffer), moved);
 #endif
+#if WC3_DEBUG && WC3_DEBUG_NET
+            /* A successful zero-byte read into a non-empty buffer is FIN; the
+             * overlapped path reports the same thing from the io worker. */
+            if (!moved && length) ws2_trace_peer_close(handle, length);
+#endif
             c->eax = 1;
         }
         return;
@@ -1882,6 +1922,7 @@ static void h_socket(CPU *c)
     fprintf(stderr, "[net] socket(%u,%u,%u) -> %08X\n",
             (unsigned)family, (unsigned)type, (unsigned)protocol,
             (unsigned)guest);
+    ws2_trace_note(guest, "socket", family, type);
 #endif
 #if WC3_DEBUG && WC3_DEBUG_BATTLE_NET
     fprintf(stderr, "[bnet] socket family=%u type=%u proto=%u -> %08X\n",
@@ -1913,6 +1954,7 @@ static void h_closesocket(CPU *c)
     fprintf(stderr, "[net] closesocket handle=%08X -> %s last=%u ra=%08X\n",
             (unsigned)handle, r < 0 ? "failed" : "ok",
             (unsigned)wc3_legacy_get_last_error(c), (unsigned)ra);
+    ws2_trace_note(handle, "close", r < 0 ? 1u : 0u, 0u);
 #endif
 #if WC3_DEBUG && WC3_DEBUG_BATTLE_NET
     fprintf(stderr, "[bnet] closesocket handle=%08X -> %s last=%u ra=%08X\n",

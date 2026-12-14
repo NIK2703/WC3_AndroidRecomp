@@ -577,8 +577,8 @@ if ($packagedStrings -notmatch 'WC3_SAVE_LIST_STRIP_W3Z') {
     Write-Host '[apk] save-list display fix marker is absent from the packaged .so'
     exit 1
 }
-# -SkipNative must not ship a stale DXVK.  The native build checks the
-# same markers; this also covers APKs assembled from an existing .so.
+# A packaged .so must not carry a stale DXVK.  The native build checks the
+# same markers; this also covers APKs assembled from a prebuilt .so.
 foreach ($marker in @(
     'WC3 DXVK: createDevice begin',
     'WC3 DXVK: vkCreateDevice result=',

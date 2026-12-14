@@ -567,6 +567,97 @@ def test_boot_dispatch_hash() -> int:
     return run_host_tool("gen_boot_dispatch", ["--self-test"])
 
 
+def test_dispatch_product() -> int:
+    """T0: the shipped dispatcher on the ABI scenario set (see test_dispatch).
+
+    Same source, built twice: without the define the scenario runs against the
+    ABI-3.4 reference from tools/gen_dispatch.py, with -DWC3_DISPATCH_PRODUCT=1
+    against runtime/boot/dispatch_boot.c.
+    """
+    cc = gcc()
+    if not cc:
+        print("dispatch product: unavailable (no host C compiler)")
+        return 2
+
+    work = BUILD / "dispatch_product"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+    addresses = (
+        "00401000", "00401010",
+        "00401200", "00401210", "00401220", "00401230", "00401240",
+        "00401300", "00401310", "00401320", "00401400",
+        "00401600", "00401610", "00401620",
+        "00401700", "00401800", "00401810", "00401820",
+    )
+    funcs = work / "funcs.h"
+    funcs.write_text(
+        "#define LIFTED_FUNCS(X) "
+        + " ".join(f"X({va})" for va in addresses) + "\n",
+        encoding="ascii")
+    gen_list = work / "boot_dispatch_list.h"
+    gen_hash = work / "boot_dispatch_hash.h"
+    rc = run_host_tool("gen_boot_dispatch",
+                       ["--list", str(funcs), "--prefix", "004",
+                        "--out", str(gen_list), "--hash-out", str(gen_hash)])
+    if rc != 0:
+        return rc
+
+    # Same include set as test_boot_dispatch_compile: a moved HLE header must
+    # fail here too.
+    include_dirs = [
+        ROOT / "runtime" / "cpu",
+        ROOT / "runtime" / "guest",
+        ROOT / "runtime" / "boot",
+        ROOT / "runtime" / "hle",
+        ROOT / "runtime" / "hle" / "android",
+        ROOT / "runtime" / "platform",
+        ROOT / "runtime" / "platform" / "android",
+        ROOT / "runtime" / "diag",
+    ]
+    include_dirs.extend(
+        path for path in (ROOT / "runtime" / "hle").rglob("*")
+        if path.is_dir())
+    include = ["-I" + str(path) for path in include_dirs]
+    sectioned = ["-ffunction-sections", "-fdata-sections"]
+
+    # The product dispatcher's install chain is not part of this unit: the
+    # test never calls wc3_dispatch_init(), and --gc-sections drops that
+    # function together with the forty install references it carries.
+    # Both preprocessor configurations run: release is what ships, and debug
+    # executes the W3b invariant (`abort` when dispatch_common() is entered with
+    # a non-empty pending slot) on every scenario below.  The only symbol the
+    # debug dispatcher needs is wc3_legacy_note_cpu, whose shipped body is the
+    # same no-op off Android; tests/dispatch_test.c defines it under WC3_DEBUG.
+    for suffix, debug in (("", 0), ("_debug", 1)):
+        obj_disp = work / f"dispatch_boot{suffix}.o"
+        rc = run([cc, "-std=c11", "-O1", f"-DWC3_DEBUG={debug}", *sectioned,
+                  "-I" + str(work), *include, "-c",
+                  str(ROOT / "runtime" / "boot" / "dispatch_boot.c"),
+                  "-o", str(obj_disp)])
+        if rc != 0:
+            return rc
+
+        obj_test = work / f"dispatch_test{suffix}.o"
+        rc = run([cc, "-std=c11", "-O1", f"-DWC3_DEBUG={debug}",
+                  "-DWC3_DISPATCH_PRODUCT=1", "-Wall", "-Wextra", "-Werror",
+                  *sectioned, "-I" + str(work), *include, "-c",
+                  str(ROOT / "tests" / "dispatch_test.c"),
+                  "-o", str(obj_test)])
+        if rc != 0:
+            return rc
+
+        exe = work / f"dispatch_product_test{suffix}.exe"
+        rc = run([cc, str(obj_disp), str(obj_test),
+                  "-Wl,--gc-sections", "-o", str(exe)])
+        if rc != 0:
+            return rc
+        rc = run([str(exe)])
+        if rc != 0:
+            return rc
+    return 0
+
+
 def test_pass9_release_preprocess() -> int:
     """DirectSound audio: the timer and dead-end WINMM guard install in both
     variants."""
@@ -1775,6 +1866,7 @@ TESTS = {
     "profile_corpus": test_profile_corpus,
     "boot_dispatch_hash": test_boot_dispatch_hash,
     "boot_dispatch_compile": test_boot_dispatch_compile,
+    "dispatch_product": test_dispatch_product,
     "boot_dispatch_runtime": test_boot_dispatch_runtime,
     "no_softfloat": test_no_softfloat,
     "splitcorpus_packing": test_splitcorpus_packing,
@@ -1806,6 +1898,10 @@ TESTS = {
     "dxvk_movemask": test_dxvk_movemask,
     "window_settle": test_window_settle,
     "dsound_hle": test_dsound_hle,
+    "ole32_hle": test_ole32_hle,
+    "hle_cursor127": test_hle_cursor127,
+    "hle_widescreen127": test_hle_widescreen127,
+    "bolt_release_contract": test_bolt_release_contract,
     "winmm_guard_timer": test_winmm_guard_timer,
     "ws2_32_hle": test_ws2_32_hle,
     "release_hygiene": test_release_hygiene,

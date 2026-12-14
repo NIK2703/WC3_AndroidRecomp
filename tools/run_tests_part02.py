@@ -1605,3 +1605,229 @@ def test_direct_touch_live_airship() -> int:
     if rc != 0:
         return rc
     return run([str(exe)])
+
+
+def test_ole32_hle() -> int:
+    """T0: DirectShow facade behind the cinematics (COM rows + notify)."""
+    cc = gcc()
+    if not cc:
+        print("ole32 hle: unavailable (no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    include = [
+        "-I" + str(ROOT / "runtime" / "diag"),
+        "-I" + str(ROOT / "runtime" / "hle"),
+        "-I" + str(ROOT / "runtime" / "hle" / "win32" / "ole32"),
+        "-I" + str(ROOT / "runtime" / "cpu"),
+        "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+    ]
+    common = [
+        cc,
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        *include,
+        str(ROOT / "runtime" / "hle" / "win32" / "ole32" / "ole32_hle.c"),
+        str(ROOT / "tests" / "ole32_hle_test.c"),
+    ]
+    for name, debug in (("ole32_hle_test_debug.exe", 1),
+                        ("ole32_hle_test_release.exe", 0)):
+        exe = BUILD / name
+        rc = run([*common, f"-DWC3_DEBUG={debug}",
+                  f"-DWC3_DEBUG_HLE={debug}", "-o", str(exe)])
+        if rc != 0:
+            return rc
+        rc = run([str(exe)])
+        if rc != 0:
+            return rc
+    return 0
+
+
+def test_hle_cursor127() -> int:
+    """T0: the cursor suppression state machine (name lookup -> submission)."""
+    cc = gcc()
+    if not cc:
+        print("hle_cursor127: unavailable (no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    include = [
+        "-I" + str(ROOT / "runtime" / "diag"),
+        "-I" + str(ROOT / "runtime" / "cpu"),
+        "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "hle" / "android"),
+    ]
+    common = [
+        cc,
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        *include,
+        str(ROOT / "runtime" / "hle" / "android" / "hle_cursor127.c"),
+        str(ROOT / "tests" / "hle_cursor127_test.c"),
+    ]
+    # The launch setting is latched once per process, so each configuration
+    # runs the binary in several env modes instead of trying to reset it.
+    for name, debug, graphics in (
+            ("hle_cursor127_test_release.exe", 0, 0),
+            ("hle_cursor127_test_debug.exe", 1, 1)):
+        exe = BUILD / name
+        rc = run([*common, f"-DWC3_DEBUG={debug}",
+                  f"-DWC3_DEBUG_GRAPHICS={graphics}", "-o", str(exe)])
+        if rc != 0:
+            return rc
+        for mode in ("hide", "visible", "zero", "malformed"):
+            rc = run([str(exe), mode])
+            if rc != 0:
+                return rc
+    return 0
+
+
+def test_hle_widescreen127() -> int:
+    """T0: the 1.27 widescreen factor, its guards and its apply order."""
+    cc = gcc()
+    if not cc:
+        print("hle_widescreen127: unavailable (no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    include = [
+        "-I" + str(ROOT / "runtime" / "diag"),
+        "-I" + str(ROOT / "runtime" / "cpu"),
+        "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "hle" / "android"),
+    ]
+    common = [
+        cc,
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        *include,
+        # The file selects its host display query with __ANDROID__.  The test
+        # stubs that query, so force the branch instead of depending on the
+        # build host's target: on Android the predefined value is identical.
+        "-D__ANDROID__=1",
+        str(ROOT / "runtime" / "hle" / "android" / "hle_widescreen127.c"),
+        str(ROOT / "tests" / "hle_widescreen127_test.c"),
+    ]
+    for name, debug, resolution in (
+            ("hle_widescreen127_test_release.exe", 0, 0),
+            ("hle_widescreen127_test_debug.exe", 1, 1)):
+        exe = BUILD / name
+        rc = run([*common, f"-DWC3_DEBUG={debug}",
+                  f"-DWC3_DEBUG_RESOLUTION={resolution}", "-o", str(exe)])
+        if rc != 0:
+            return rc
+        rc = run([str(exe)])
+        if rc != 0:
+            return rc
+    return 0
+
+
+def test_bolt_release_contract() -> int:
+    """T0: the BOLT build policy, evaluated on the scripts' own guard text.
+
+    AGENTS forbids a release without BOLT.  BOLT lives only in the POSIX
+    pipeline: on Windows/MSYS2 both entry points delegate to build_*.ps1, which
+    has no BOLT step, so the delegation must refuse the shipped release and an
+    explicit --bolt-profile request.  The PGO training pass and perf never run
+    BOLT by contract and stay allowed.  A --no-bolt release is an A/B image:
+    both scripts must name its native directory and APK release-nobolt, since
+    build_apk.sh reads the library from the directory build_app.sh wrote.  The
+    real guard text is run through bash, so a weakened condition fails here
+    instead of shipping a silent non-BOLT image.
+    """
+    bash = shutil.which("bash")
+    if not bash:
+        print("bolt release contract: unavailable (no bash)")
+        return 0
+    apk_path = ROOT / "tools" / "android" / "build_apk.sh"
+    app_path = ROOT / "tools" / "android" / "build_app.sh"
+    apk = apk_path.read_text(encoding="utf-8")
+    app = app_path.read_text(encoding="utf-8")
+    failures = []
+
+    if re.search(r'^\s*--skip-native\)', apk, re.M):
+        failures.append("build_apk.sh parses --skip-native")
+
+    profile = "tools/android/bolt/wc3-1.27b-taskclock.profile"
+    for name, text in ((apk_path.name, apk), (app_path.name, app)):
+        if profile not in text:
+            failures.append(f"{name}: release does not default to {profile}")
+
+    guard = re.compile(r'^    if (\{ \[ "\$variant" = [^\]]+ \].*?)\s*; then$',
+                       re.S | re.M)
+    match_apk = guard.search(apk)
+    match_app = guard.search(app)
+    condition = None
+    if not match_apk or not match_app:
+        failures.append("Windows BOLT guard not found")
+    else:
+        condition = " ".join(match_apk.group(1).split())
+        if condition != " ".join(match_app.group(1).split()):
+            failures.append("Windows BOLT guards diverged between entry points")
+    if failures:
+        for message in failures:
+            print(f"bolt release contract: FAILED {message}")
+        return 1
+
+    probe = ("set -u\n"
+             "variant=$1; is_profile=$2; bolt_profile=$3\n"
+             f"if {condition}; then echo 1; else echo 0; fi\n")
+    cases = (
+        # variant, is_profile, bolt_profile, must refuse the build
+        ("release", "0", "", 1),
+        ("release", "0", "profile", 1),
+        ("release", "1", "", 0),
+        ("perf", "0", "", 0),
+        ("debug", "0", "", 0),
+        ("debug", "0", "profile", 1),
+    )
+    for variant, is_profile, bolt_profile, want in cases:
+        result = subprocess.run([bash, "-c", probe, "probe",
+                                 variant, is_profile, bolt_profile],
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            failures.append(f"{variant}/profile={is_profile}: probe failed: "
+                            f"{result.stderr.strip()}")
+            continue
+        got = result.stdout.strip()
+        if got != str(want):
+            failures.append(f"{variant}/profile={is_profile}/"
+                            f"bolt={bool(bolt_profile)}: refuse={got}, "
+                            f"want {want}")
+
+    rename = re.compile(r'^if \[ "\$variant" = release \] && '
+                        r'\[ "\$is_profile" = 0 \] && '
+                        r'\[ "\$no_bolt" = 1 \]; then$.*?^fi$', re.S | re.M)
+    for name, text in ((apk_path.name, apk), (app_path.name, app)):
+        match = rename.search(text)
+        if not match:
+            failures.append(f"{name} lost the --no-bolt artifact rename")
+            continue
+        block = match.group(0)
+        for no_bolt, want in (("1", "release-nobolt"), ("0", "release")):
+            script = ("set -u\n"
+                      f"variant=release; is_profile=0; no_bolt={no_bolt}; "
+                      "artifact_variant=release\n"
+                      f"{block}\n"
+                      'echo "$artifact_variant"\n')
+            result = subprocess.run([bash, "-c", script],
+                                    capture_output=True, text=True)
+            got = (result.stdout.strip().splitlines()[-1]
+                   if result.returncode == 0 else "")
+            if got != want:
+                failures.append(f"{name} --no-bolt={no_bolt}: artifact "
+                                f"{got!r}, want {want!r}")
+
+    if failures:
+        for message in failures:
+            print(f"bolt release contract: FAILED {message}")
+        return 1
+    print("bolt release contract: guard, artifact names and truth table ok")
+    return 0

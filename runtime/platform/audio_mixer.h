@@ -1075,8 +1075,14 @@ static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
      * output stage, not "take only the left channel".  A mono voice is
      * duplicated by the pair decoder, so this is also correct there. */
     uint8_t *out = (uint8_t *)dst;
+#if WC3_DEBUG && WC3_DEBUG_AUDIO
+    /* These two are read only by wc3_mixer_stats(), whose single caller is the
+     * WC3_DEBUG_AUDIO log in platform_android_audio.h.  Keeping the per-sample
+     * accumulation in a product build was debug work inside the realtime
+     * callback; the clamp at the use site is product behaviour and stays. */
     uint64_t clipped = 0u;
     float peak = 0.0f;
+#endif
     uint32_t done = 0u;
 
     while (done < frames) {
@@ -1348,12 +1354,17 @@ static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
                 float x;
                 if (out_ch == 1u) x = (left + right) * 0.5f;
                 else x = ch < 2u ? (ch ? right : left) : 0.0f;
+#if WC3_DEBUG && WC3_DEBUG_AUDIO
                 float ax = x < 0.0f ? -x : x;
                 if (ax > peak) peak = ax;
-                if (ax > 1.0f) {
-                    clipped++;
-                    x = x < 0.0f ? -1.0f : 1.0f;
-                }
+                if (ax > 1.0f) clipped++;
+#endif
+                /* Same saturation, expressed without |x|: `x > 1` and
+                 * `x < -1` select exactly the values the old `|x| > 1` test
+                 * did (NaN and +-0 satisfy neither), and both write the same
+                 * +-1. */
+                if (x > 1.0f) x = 1.0f;
+                else if (x < -1.0f) x = -1.0f;
                 if (float_output) {
                     size_t off = (size_t)(done + f) * out_ch + ch;
                     memcpy(out + off * sizeof x, &x, sizeof x);
@@ -1367,6 +1378,7 @@ static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
         done += n;
     }
 
+#if WC3_DEBUG && WC3_DEBUG_AUDIO
     if (clipped)
         atomic_fetch_add_explicit(&m->clipped, clipped, memory_order_relaxed);
     uint32_t old_peak = atomic_load_explicit(&m->peak_bits,
@@ -1375,6 +1387,7 @@ static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
            !atomic_compare_exchange_weak_explicit(
                &m->peak_bits, &old_peak, wc3_float_bits(peak),
                memory_order_relaxed, memory_order_relaxed)) {}
+#endif
     atomic_fetch_sub_explicit(&m->render_users, 1u, memory_order_acq_rel);
     uint32_t bpf = m->float_output ? out_ch * 4u : out_ch * 2u;
     return frames * bpf;
