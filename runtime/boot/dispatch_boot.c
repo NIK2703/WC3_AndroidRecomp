@@ -224,6 +224,100 @@ static void dispatch_unknown(CPU *c, uint32_t target, int tail)
     abort();
 }
 
+/* The dynamic-page and unknown-target outcomes are rare and both want the
+ * target live across another call, so keep them out of the frame that every
+ * ordinary dispatch pays. */
+static __attribute__((noinline)) void dispatch_dynamic_or_unknown(
+    CPU *c, uint32_t target, int tail)
+{
+    /* ver-IX86-3 compiles CheckRevision's equation into a guest page that
+     * has no lifted C body.  Only ranges registered by VirtualAlloc with an
+     * execute protection reach this path; everything else remains fatal. */
+    if (wc3_dyn_x86_contains(target)) {
+        WC3_PC(WC3_PC_DISP_DYN);
+        wc3_dyn_x86_run(c, target);
+        return;
+    }
+    dispatch_unknown(c, target, tail);
+}
+
+/* The generated map is open-addressed and almost every lookup hits its first
+ * slot.  Empty and colliding slots are cold, so keep the loop and the
+ * dynamic/unknown fallback out of the frame every ordinary dispatch pays. */
+static __attribute__((noinline)) void dispatch_collision(
+    CPU *c, uint32_t target, uint32_t h, uint32_t first_va, int tail)
+{
+    if (!first_va) {
+        dispatch_dynamic_or_unknown(c, target, tail);
+        return;
+    }
+    for (unsigned n = 1; n < LIFT_HASH_SIZE; n++) {
+        h = (h + 1) & (LIFT_HASH_SIZE - 1);
+        const LiftEnt *e = &g_lift_hash[h];
+        if (!e->va) {
+            dispatch_dynamic_or_unknown(c, target, tail);
+            return;
+        }
+        if (e->va == target) {
+            WC3_PC(WC3_PC_DISP_LIFTED);
+            e->fn(c);
+            return;
+        }
+    }
+    dispatch_dynamic_or_unknown(c, target, tail);
+}
+
+/* Resolve and invoke one target.  A tail target deferred by dispatch_jmp()
+ * enters through here too, so the HLE and lifted decisions stay in one
+ * place.  It never loops: dispatch_drain() owns the chain. */
+static void dispatch_target(CPU *c, uint32_t target, int tail)
+{
+#if WC3_DEBUG && WC3_DEBUG_BATTLE_NET
+    wc3_battle_net_dispatch(c, target);
+#endif
+#if WC3_DEBUG && WC3_DEBUG_HLE
+    wc3_watch_dispatch(c, target);
+#endif
+    if (target >= GUEST_HLE_BASE &&
+        target < GUEST_HLE_BASE + WC3_LEGACY_HLE_MAX * WC3_LEGACY_HLE_STRIDE) {
+        WC3_PC(WC3_PC_DISP_HLE);
+        wc3_legacy_hle_call(target, c);
+        return;
+    }
+    uint32_t h = (target * 2654435761u) >> (32 - LIFT_HASH_BITS);
+    const LiftEnt *e = &g_lift_hash[h];
+    uint32_t first_va = e->va;
+    if (first_va && first_va == target) {
+        WC3_PC(WC3_PC_DISP_LIFTED);
+        e->fn(c);
+        return;
+    }
+    dispatch_collision(c, target, h, first_va, tail);
+}
+
+/* W3: one call plus an out-of-line drain.  The old loop kept the current
+ * target, the resolved function, the hash cursor and the HLE bound live
+ * across fn(c), so every dispatch saved seven callee-saved registers.  Only c
+ * survives the call now; a tail chain is the rare path and pays the drain
+ * frame instead. */
+static __attribute__((noinline)) unsigned dispatch_drain(CPU *c)
+{
+    unsigned calls = 0;
+    for (;;) {
+        c->disp_pending_valid = 0;
+        if (c->disp_pending_kind == WC3_DISP_PENDING_FN) {
+            wc3_lifted_fn fn = (wc3_lifted_fn)c->disp_pending_target;
+            fn(c);
+        } else {
+            uint32_t target = (uint32_t)c->disp_pending_target;
+            dispatch_target(c, target, 1);
+        }
+        calls++;
+        if (!c->disp_pending_valid)
+            return calls;
+    }
+}
+
 static void dispatch_common(CPU *c, uint32_t target, int tail,
                             wc3_lifted_fn resolved)
 {
@@ -232,9 +326,6 @@ static void dispatch_common(CPU *c, uint32_t target, int tail,
      * faulting thread has not called an import yet. */
     wc3_legacy_note_cpu(c);
 #endif
-    int chained = 0;
-    int have_fn = resolved != NULL;
-    void (*pending_fn)(CPU *) = resolved;
 #if WC3_DEBUG && WC3_DEBUG_HLE
     uint32_t lt_op = 0, lt_lock = 0, lt_arg = 0;
     uint32_t lt_ra = 0, lt_caller = 0, lt_gid = 0;
@@ -245,59 +336,20 @@ static void dispatch_common(CPU *c, uint32_t target, int tail,
     c->disp_depth++;
 #if WC3_DEBUG && WC3_DEBUG_PERF
     /* W0: chain length per dispatch_common() entry.  `iterations - 1` tail
-     * targets were drained inline; four and above fold into CHAIN3P. */
-    unsigned iterations = 0;
+     * targets were drained; four and above fold into CHAIN3P. */
+    unsigned iterations = 1;
 #endif
-    for (;;) {
-        c->disp_pending_valid = 0;
-        if (have_fn) {
-            void (*fn)(CPU *) = pending_fn;
-            have_fn = 0;
-            pending_fn = NULL;
-            fn(c);
-        } else {
-#if WC3_DEBUG && WC3_DEBUG_BATTLE_NET
-            wc3_battle_net_dispatch(c, target);
-#endif
-#if WC3_DEBUG && WC3_DEBUG_HLE
-            wc3_watch_dispatch(c, target);
-#endif
-            if (target >= GUEST_HLE_BASE &&
-                target < GUEST_HLE_BASE + WC3_LEGACY_HLE_MAX *
-                                          WC3_LEGACY_HLE_STRIDE) {
-                WC3_PC(WC3_PC_DISP_HLE);
-                wc3_legacy_hle_call(target, c);
-            } else {
-                void (*fn)(CPU *) = find_lifted(target);
-                if (!fn) {
-                    /* ver-IX86-3 compiles CheckRevision's equation into a
-                     * guest page that has no lifted C body.  Only ranges
-                     * registered by VirtualAlloc with an execute protection
-                     * reach this path; everything else remains fatal. */
-                    if (wc3_dyn_x86_contains(target)) {
-                        WC3_PC(WC3_PC_DISP_DYN);
-                        wc3_dyn_x86_run(c, target);
-                    } else {
-                        dispatch_unknown(c, target, tail || chained);
-                    }
-                } else {
-                    WC3_PC(WC3_PC_DISP_LIFTED);
-                    fn(c);
-                }
-            }
-        }
+    c->disp_pending_valid = 0;
+    if (resolved)
+        resolved(c);
+    else
+        dispatch_target(c, target, tail);
+    if (c->disp_pending_valid) {
 #if WC3_DEBUG && WC3_DEBUG_PERF
-        iterations++;
+        iterations += dispatch_drain(c);
+#else
+        dispatch_drain(c);
 #endif
-        if (!c->disp_pending_valid)
-            break;
-        chained = 1;
-        if (c->disp_pending_kind == WC3_DISP_PENDING_FN) {
-            pending_fn = (wc3_lifted_fn)c->disp_pending_target;
-            have_fn = 1;
-        } else {
-            target = (uint32_t)c->disp_pending_target;
-        }
     }
 #if WC3_DEBUG && WC3_DEBUG_PERF
     wc3_pc_bump(iterations >= 4u
