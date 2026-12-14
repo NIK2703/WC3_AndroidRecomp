@@ -921,6 +921,42 @@ STORY_ASSET_RE = re.compile(r"^\[asset\] t=(\d+) (open|progress|close|map) (.*)$
 STORY_THR_RE = re.compile(r"^\[thr\] t=(\d+) ([+-]) (.*)$")
 STORY_KV_RE = re.compile(r"([a-z_][a-z0-9_]*)=(-?\d+(?:/\d+)?)")
 STORY_NET_TS_RE = re.compile(r"^\[net\] (\d+) ")
+# Plan §12 drop forensics.  The generic key=value scan only accepts numbers, so
+# the drop records get their own: they carry hex object addresses and a verdict
+# token, and `seq=2>3` style transitions.
+STORY_DROP_KV_RE = re.compile(r"([a-z_][a-z0-9_]*)=(\S+)")
+STORY_DROP_C_RE = re.compile(r"^\[net:drop\] (c(?:-at-end)?) t=(\d+) (.*)$")
+STORY_DROP_Z1_RE = re.compile(r"^\[net:drop\] t=(\d+) z1-hook-cleared (.*)$")
+STORY_DROP_RING_RE = re.compile(r"^\[net:drop\] ring lost (\d+) records")
+STORY_DROP_REC_RE = re.compile(
+    r"^\[net:(bind|dec|state|teardown|closesock)\] t=(\d+) (.*)$")
+
+
+def _drop_record(line: str) -> tuple[str, str, str] | None:
+    """One `[net:...]` drop-forensics line -> (kind, timestamp, payload)."""
+    m = STORY_DROP_RING_RE.match(line)
+    if m:
+        return ("ring", "0", m.group(1))
+    m = STORY_DROP_C_RE.match(line)
+    if m:
+        kind = "drop" if m.group(1) == "c" else "drop-at-end"
+        return (kind, m.group(2), m.group(3))
+    m = STORY_DROP_Z1_RE.match(line)
+    if m:
+        return ("z1", m.group(1), m.group(2))
+    m = STORY_DROP_REC_RE.match(line)
+    if m:
+        return (m.group(1), m.group(2), m.group(3))
+    return None
+
+
+def _drop_chain(text: str, name) -> str:
+    """`chain=6F0A2300,6F09D762` -> `name <- name`, with the entry that took
+    the decision first."""
+    parts = [p for p in text.split(",") if len(p) == 8]
+    if not parts:
+        return "-"
+    return " <- ".join(name(int(p, 16)) for p in parts)
 
 
 def _frame_hist(text: str) -> str:
@@ -970,6 +1006,7 @@ def story(path: Path, index: Path | None, window_ms: int, tail: int) -> int:
     guest_top: list[re.Match] = []
     frames: list[re.Match] = []
     watch: list[re.Match] = []
+    drop: list[tuple[str, str, str]] = []
     last_ts = 0
 
     with path.open("r", encoding="utf-8", errors="replace") as handle:
@@ -1027,6 +1064,13 @@ def story(path: Path, index: Path | None, window_ms: int, tail: int) -> int:
                 if m:
                     thr.append(m)
                     last_ts = max(last_ts, int(m.group(1)))
+            elif line.startswith(("[net:drop]", "[net:dec]", "[net:state]",
+                                  "[net:bind]", "[net:teardown]",
+                                  "[net:closesock]")):
+                d = _drop_record(line)
+                if d:
+                    drop.append(d)
+                    last_ts = max(last_ts, int(d[1]))
             elif line.startswith("[net]"):
                 # A log from before layer 1 still has the byte trace; its last
                 # record is the honest end of the session for window purposes.
@@ -1052,7 +1096,10 @@ def story(path: Path, index: Path | None, window_ms: int, tail: int) -> int:
                   f"since_tx={kv.get('since_tx', '?')} ms")
             print(f"  tx {tx} B / {tx_calls} calls, rx {rx} B / {rx_calls} "
                   f"calls, max gap {kv.get('maxgap', '?')} ms")
-            print(f"  object {kv.get('obj', '?')} changed "
+            # `obj=` is an address, not a decimal: the generic key=value scan
+            # stops at the first hex letter and would print `object 61`.
+            obj = re.search(r"\bobj=([0-9A-F]{8})", m.string)
+            print(f"  object {obj.group(1) if obj else '?'} changed "
                   f"{kv.get('objchg', '?')}x, last error "
                   f"{kv.get('err', '?')}")
     for m in frame_sum:
@@ -1084,6 +1131,68 @@ def story(path: Path, index: Path | None, window_ms: int, tail: int) -> int:
     for m in objchg:
         print(f"  t={m.group(1)} h={m.group(2)} during={m.group(3)} "
               f"obj={m.group(4)}{m.group(5)}")
+
+    print("== drop forensics (plan §12) ==")
+    if not drop:
+        print("  none: this build predates the drop probes, or the session "
+              "ended before the first send")
+    for kind, ts, rest in drop:
+        kv = dict(STORY_DROP_KV_RE.findall(rest))
+        if kind == "ring":
+            print(f"  {rest} records were overwritten before the report ran "
+                  f"(the ring holds the newest 24)")
+        elif kind in ("drop", "drop-at-end"):
+            where = "at [net:end]" if kind == "drop-at-end" else "final"
+            print(f"  t={ts} verdict={kv.get('verdict', '?')} ({where})")
+            print(f"      send={kv.get('send', '?')} b20={kv.get('b20', '?')} "
+                  f"b7b={kv.get('b7b', '?')} bb8={kv.get('bb8', '?')} "
+                  f"dec={kv.get('dec', '?')} dec0={kv.get('dec0', '?')} "
+                  f"tear={kv.get('tear', '?')} close={kv.get('close', '?')} "
+                  f"bind={kv.get('bind', '?')} abort={kv.get('abort', '?')}")
+        elif kind == "z1":
+            print(f"  t={ts} Z1: the connection had no dispatch hook -- the "
+                  f"guest never reached the sink")
+            print(f"      conn={kv.get('conn', '?')} buf={kv.get('buf', '?')} "
+                  f"len={kv.get('len', '?')} "
+                  f"ra={name(int(kv.get('ra', '0'), 16))}")
+        elif kind == "dec":
+            node = kv.get("node", "0")
+            sink = kv.get("sink", "?")
+            if node in ("00000000", "0"):
+                verdict = "Z3: the key was not in the registry 0x6FD77BD8"
+            elif sink != "2":
+                verdict = "Z4: the sink returned a failure"
+            else:
+                verdict = "success"
+            print(f"  t={ts} dec {verdict}")
+            print(f"      ret={kv.get('ret', '?')} sink={sink} "
+                  f"node={node} len={kv.get('len', '?')} "
+                  f"op={kv.get('op', '?')}/{kv.get('olen', '?')}B "
+                  f"abort={kv.get('abort', '?')} "
+                  f"conn={kv.get('conn', '?')} h={kv.get('h', '?')} "
+                  f"hook={kv.get('hook', '?')}")
+            print(f"      chain {_drop_chain(kv.get('chain', ''), name)}")
+        elif kind == "state":
+            fields = re.sub(r"\s*chain=\S+$", "", rest)
+            print(f"  t={ts} state {fields}"
+                  f"  chain {_drop_chain(kv.get('chain', ''), name)}")
+        elif kind == "teardown":
+            hook = kv.get("hook", "?")
+            tail = "  (hook is zero: Z1, the guest never reached the sink)" \
+                if hook in ("00000000", "0") else ""
+            print(f"  t={ts} teardown conn={kv.get('conn', '?')} "
+                  f"vt={kv.get('vt', '?')} close={name(int(kv.get('close', '0'), 16))} "
+                  f"h={kv.get('h', '?')} unsent={kv.get('unsent', '?')} "
+                  f"hook={hook} buf={kv.get('buf', '?')} "
+                  f"want={kv.get('want', '?')} "
+                  f"ra={name(int(kv.get('ra', '0'), 16))}{tail}")
+        elif kind == "closesock":
+            print(f"  t={ts} closesocket conn={kv.get('conn', '?')} "
+                  f"h={kv.get('h', '?')} "
+                  f"ra={name(int(kv.get('ra', '0'), 16))}")
+        elif kind == "bind":
+            print(f"  t={ts} watch bound to conn={kv.get('conn', '?')} "
+                  f"node={kv.get('node', '?')}")
 
     print("== network-down decision (watch/flag) ==")
     if not watch:

@@ -1286,6 +1286,12 @@ static int ws2_net_range(uint32_t va)
 }
 #undef WS2_NET_RANGE
 
+/* §12: the four zero sites, the teardown entry, the socket close and the
+ * change timeline for the objects the send path actually uses.  Included here
+ * because it needs the page map, the ring helpers and CPU.disp_chain above,
+ * and because the two probes below are its only dispatcher-side callers. */
+#include "ws2_32_drop_forensics.h"
+
 /* Entry point from the boot dispatcher.  `tail` is 1 for a drained
  * dispatch_jmp target: such an entry has no return address, and the chain
  * below is what identifies its caller instead. */
@@ -1299,6 +1305,9 @@ void wc3_net_call_probe(CPU *c, uint32_t target, int tail)
     uint32_t before = c->disp_chain[slot];
     c->disp_chain[slot] = target;
     ws2_net_flag_edge(c, target, tail, before, depth);
+    /* §12: counted and recorded before the stop check below, so the teardown
+     * that follows a close still names itself. */
+    ws2_drop_probe_va(c, target);
     if (!target) return;
     /* §11: the ladder and the flip are recorded even after the verdict; the
      * teardown that follows the close is the part worth reading. */
@@ -1347,6 +1356,7 @@ void wc3_net_call_probe_fn(CPU *c, void (*fn)(CPU *), int tail)
     uint32_t before = c->disp_chain[slot];
     c->disp_chain[slot] = 0u;
     ws2_net_flag_edge(c, 0u, tail, before, depth);
+    ws2_drop_probe_fn(c, fn);
     for (unsigned i = 0; i < WS2_NET_LADDER; i++) {
         if (g_net_ladder[i].fn != fn) continue;
         ws2_net_ladder_hit(c, g_net_ladder[i].va, before, depth, tail);
@@ -1464,7 +1474,13 @@ void wc3_net_ws2_call(const CPU *c, uint32_t handle, unsigned call,
      * after the verdict (the teardown that follows a close arrives here). */
     ws2_net_arm();
     ws2_net_dump_pending();
+    /* §12: this is the first HLE boundary after the guest chain that followed
+     * the verdict, so the drop report finally has the teardown records. */
+    if (g_ws2_stopped) ws2_drop_report(1);
     ws2_trace_call_locked(handle, call, result, a0, a1);
+    /* §12: sampled on the HLE side, where the page-map walk that keeps a heap
+     * pointer honest is allowed; the dispatcher never reads these objects. */
+    ws2_drop_sample(c);
     /* Find, never allocate: a select() passes handle 0 and an IOCP passes the
      * port, and allocating a slot for either would evict the game connection's
      * counters.  The session slot already exists from its first send/recv. */
@@ -1804,6 +1820,10 @@ static void ws2_trace_end_locked(uint32_t handle, const char *cause)
                                            memory_order_relaxed),
             (unsigned)hook0, (unsigned)hook1, (unsigned)hook2);
     ws2_net_dump_pending();
+    /* §12: everything the send path recorded up to the verdict.  The teardown
+     * that follows the close is still in the future here, so the final report
+     * is emitted at the next HLE boundary instead. */
+    ws2_drop_report(0);
     ws2_trace_frame_summary(s, handle);
     ws2_trace_calls_dump(handle);
 }
