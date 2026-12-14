@@ -128,6 +128,12 @@ static void battle_net_decode_0x50(const char *direction,
 #endif
 
 #if WC3_DEBUG_NET
+/* §11: game.dll is 0xE6E000 bytes (config/layout.1.27b.json).  The old
+ * +0x800000 bound silently rejected every return address above 0x6F800000,
+ * i.e. the whole 0x6F99 net-object range, and the network-down flag lives in
+ * the same image at 0x6FCFC9FC. */
+#define WS2_GAME_IMAGE_SIZE 0x00E6E000u
+#define WS2_NET_FLAG_OFF    0x00CFC9FCu /* [game+0xCFC9FC] != 0: net service down */
 /* ------------------------------------------------------------------
  * NET trace ring
  *
@@ -773,7 +779,8 @@ static int ws2_guest_readable(uint32_t va, uint32_t n)
 static int ws2_trace_in_code(uint32_t va)
 {
     if (va >= GUEST_IMAGE_WAR3 && va < GUEST_IMAGE_WAR3 + 0x00600000u) return 1;
-    if (va >= GUEST_IMAGE_GAME && va < GUEST_IMAGE_GAME + 0x00800000u) return 1;
+    if (va >= GUEST_IMAGE_GAME && va < GUEST_IMAGE_GAME + WS2_GAME_IMAGE_SIZE)
+        return 1;
     if (va >= GUEST_IMAGE_STORM && va < GUEST_IMAGE_MP3DEC + 0x00100000u) return 1;
     if (va >= GUEST_IMAGE_IJL && va < GUEST_IMAGE_IJL + 0x00100000u) return 1;
     return 0;
@@ -968,11 +975,23 @@ static void ws2_trace_close(CPU *c, uint32_t handle, int failed)
 #define WS2_FRAME_LINES    3000u  /* generic frame lines per process */
 #define WS2_FRAME_WATCH    200u   /* lines for 0E/26/28/23 regardless */
 #define WS2_OBJ_CHANGES    200u   /* object-diff lines per socket */
-#define WS2_GCALL_RING     65536u /* net-module dispatches kept */
+#define WS2_GCALL_RING     32768u /* net-module dispatches kept */
 #define WS2_GCALL_DUMP     1024u  /* of those, printed (newest) */
+#define WS2_GCALL_EDGE_WIN 48u    /* extra records printed before the flip */
+#define WS2_GCALL_EDGE_AFT 16u    /* extra records printed after the flip */
 #define WS2_GCALL_CHAIN    6u     /* logical parents per record */
 #define WS2_GCALL_DEPTH    8u     /* CPU.disp_chain slots; must be a power of 2 */
 #define WS2_GCALL_TOPN     40u    /* distinct targets in the summary */
+
+/* §11: the network-down flag is one global word in game.dll .data.  It is
+ * raised only by L_6F99875D and cleared only by L_6F99884C, so naming the
+ * transition names the decision. */
+#define WS2_NET_WATCH_MAX   16u         /* ladder + flip records, all runs */
+#define WS2_NET_FLAG_MAX    8u          /* value edges of the flag */
+#define WS2_NET_REGS        8u          /* eax ebx ecx edx esi edi ebp esp */
+#define WS2_NET_STK         12u         /* raw words from esp */
+#define WS2_NET_FRAME       8u          /* raw {ebp, [ebp+4]} pairs */
+#define WS2_NET_FRAME_SPAN  0x4000u     /* frames live between esp and esp+16K */
 
 typedef struct {
     uint32_t t_ms;
@@ -980,7 +999,7 @@ typedef struct {
     int32_t  result;
     uint32_t a0, a1;
     uint16_t call;
-    uint16_t pad;
+    uint16_t flag;      /* §11: network-down flag sampled at call time */
 } Ws2CallRec;
 
 typedef struct {
@@ -988,8 +1007,33 @@ typedef struct {
     uint32_t target;
     uint32_t caller;
     uint32_t depth;
+    uint32_t via;       /* same-depth predecessor: the tail caller */
+    uint32_t flag;
     uint32_t chain[WS2_GCALL_CHAIN];
 } Ws2GuestCall;
+
+/* One dispatcher-side observation of the teardown ladder or of a flag edge.
+ * Filled without a lock and without I/O (the dispatcher must not print), and
+ * printed later by the verdict or by the next ws2 call.  Frame words are
+ * stored raw: a return address is only a number, so the call-site test can run
+ * at print time on immutable .text. */
+typedef struct {
+    uint32_t t_ms;                      /* written last: 0 = slot not ready */
+    uint32_t va;                        /* ladder entry, or entry at the edge */
+    uint32_t via;
+    uint32_t ra;
+    uint32_t depth;
+    uint32_t flag;
+    uint32_t tid;
+    uint32_t regs[WS2_NET_REGS];
+    uint32_t stk[WS2_NET_STK];
+    uint32_t frame[WS2_NET_FRAME][2];
+    uint32_t chain[WS2_GCALL_CHAIN];
+    uint8_t  nstk;
+    uint8_t  nframe;
+    uint8_t  tail;
+    uint8_t  is_edge;
+} Ws2NetWatch;
 
 static Ws2CallRec g_ws2_calls[WS2_CALL_RING];
 static unsigned g_ws2_call_head;
@@ -1002,6 +1046,193 @@ static Ws2GuestCall g_ws2_gcall[WS2_GCALL_RING];
 static _Atomic unsigned g_ws2_gcall_pos;
 static _Atomic unsigned g_ws2_gcall_total;
 static _Atomic int g_ws2_gcall_stop;
+
+/* ---------------------------------------------------------------------
+ * §11: naming the writer of the network-down flag
+ *
+ * The product build rewrites every `dispatch_jmp(c, VA)` into
+ * WC3_DIRECT_TAIL, which publishes a *host function pointer*; the drain
+ * therefore calls fn(c) and the guest VA is never seen by the dispatcher.
+ * The ladder below is a closed set of six lifted entry points, so a pointer
+ * comparison names the entry exactly -- no reverse map, no re-lift.
+ *
+ * The flag itself has one writer of 1 (L_6F99875D) and one writer of 0
+ * (L_6F99884C) in the whole corpus; a value edge is therefore a decision,
+ * not a sample.  Both detectors write a bounded record and print nothing:
+ * the dispatcher must not take a host lock or touch stdio.
+ * ------------------------------------------------------------------ */
+#include <sys/syscall.h>
+#include <unistd.h>
+
+/* Weak on purpose: the T0 ws2 unit test links this translation unit without
+ * the corpus, and an undefined weak symbol is 0 there instead of a link error.
+ * The arm step reports the missing ladder once, so a silent no-watch build is
+ * visible in the log. */
+#if defined(__GNUC__) || defined(__clang__)
+#define WS2_NET_WEAK __attribute__((weak))
+#else
+#define WS2_NET_WEAK
+#endif
+WS2_NET_WEAK void L_6F9985D1(CPU *c);
+WS2_NET_WEAK void L_6F998621(CPU *c);
+WS2_NET_WEAK void L_6F9986EF(CPU *c);
+WS2_NET_WEAK void L_6F99872F(CPU *c);
+WS2_NET_WEAK void L_6F99875D(CPU *c);
+WS2_NET_WEAK void L_6F99884C(CPU *c);
+
+typedef struct {
+    uint32_t va;
+    void (*fn)(CPU *);
+} Ws2NetLadder;
+
+static const Ws2NetLadder g_net_ladder[] = {
+    { 0x6F9985D1u, L_6F9985D1 },   /* service/factory entry */
+    { 0x6F998621u, L_6F998621 },   /* after a successful object lookup */
+    { 0x6F9986EFu, L_6F9986EF },   /* reinit branch */
+    { 0x6F99872Fu, L_6F99872F },   /* lookup failed, no lock held */
+    { 0x6F99875Du, L_6F99875D },   /* raises the flag: only writer of 1 */
+    { 0x6F99884Cu, L_6F99884C },   /* clears the flag: only writer of 0 */
+};
+#define WS2_NET_LADDER (sizeof g_net_ladder / sizeof g_net_ladder[0])
+
+static Ws2NetWatch g_net_watch[WS2_NET_WATCH_MAX];
+static _Atomic unsigned g_net_watch_pos;
+static _Atomic unsigned g_net_flag_edges;
+static _Atomic uint32_t g_net_flag_last;
+static _Atomic uint32_t g_net_flag_edge_t;
+static _Atomic int g_net_flag_armed;
+static _Atomic int g_net_flag_ok;
+static _Atomic int g_net_edge_have;
+static _Atomic unsigned g_net_edge_gpos;
+static unsigned g_net_watch_printed;
+
+static void ws2_net_dump_pending(void);
+
+static uint32_t ws2_net_flag_word(void)
+{
+    if (!atomic_load_explicit(&g_net_flag_armed, memory_order_relaxed) ||
+        !atomic_load_explicit(&g_net_flag_ok, memory_order_relaxed))
+        return 0u;
+    return wc3_legacy_rd32g(GUEST_IMAGE_GAME + WS2_NET_FLAG_OFF);
+}
+
+/* One validation makes every later plain read safe: the image and the two
+ * stack windows are mapped for the whole process.  Called from the HLE side,
+ * where a host lock is allowed. */
+static void ws2_net_arm(void)
+{
+    if (atomic_load_explicit(&g_net_flag_armed, memory_order_relaxed)) return;
+    int ok = ws2_guest_readable(GUEST_IMAGE_GAME + WS2_NET_FLAG_OFF, 4u);
+    if (!ws2_guest_readable(GUEST_STACK_BASE, 0x1000u)) ok = 0;
+    if (!ws2_guest_readable(GUEST_THREAD_STACK_BASE, 0x1000u)) ok = 0;
+    atomic_store_explicit(&g_net_flag_last,
+                          ok ? wc3_legacy_rd32g(GUEST_IMAGE_GAME +
+                                                WS2_NET_FLAG_OFF)
+                             : 0u,
+                          memory_order_relaxed);
+    atomic_store_explicit(&g_net_flag_ok, ok, memory_order_relaxed);
+    atomic_store_explicit(&g_net_flag_armed, 1, memory_order_relaxed);
+    /* One bounded line: a build where the corpus is not linked (T0 ws2 unit
+     * test) must say so rather than silently never matching the ladder. */
+    if (!g_net_ladder[4].fn)
+        fprintf(stderr, "[net:note] t=%u ladder=absent flag=%d\n",
+                (unsigned)ws2_trace_now_ms(), ok);
+}
+
+/* Raw capture only: every read is bounded by a live stack window and a
+ * strict increase of the frame pointer, so a stale ebp cannot walk away.
+ * The call-site test runs at print time, on immutable .text. */
+static void ws2_net_capture(Ws2NetWatch *w, const CPU *c)
+{
+    w->tid = (uint32_t)syscall(__NR_gettid);
+    w->regs[0] = c->eax; w->regs[1] = c->ebx; w->regs[2] = c->ecx;
+    w->regs[3] = c->edx; w->regs[4] = c->esi; w->regs[5] = c->edi;
+    w->regs[6] = c->ebp; w->regs[7] = c->esp;
+
+    uint32_t esp = c->esp;
+    if (ws2_trace_in_stack(esp) && !(esp & 3u) &&
+        ws2_trace_in_stack(esp + 4u * (WS2_NET_STK - 1u))) {
+        for (unsigned i = 0; i < WS2_NET_STK; i++)
+            w->stk[i] = wc3_legacy_rd32g(esp + 4u * i);
+        w->nstk = (uint8_t)WS2_NET_STK;
+        /* The immediate return address; for a tail entry the callee shares the
+         * frame, so this is the call that entered the whole tail chain. */
+        w->ra = w->stk[0];
+    }
+    uint32_t fp = c->ebp;
+    if (esp && fp > esp && fp < esp + WS2_NET_FRAME_SPAN && !(fp & 3u) &&
+        ws2_trace_in_stack(fp + 8u)) {
+        for (unsigned i = 0; i < WS2_NET_FRAME; i++) {
+            w->frame[i][0] = wc3_legacy_rd32g(fp);
+            w->frame[i][1] = wc3_legacy_rd32g(fp + 4u);
+            w->nframe = (uint8_t)(i + 1u);
+            uint32_t next = w->frame[i][0];
+            if (next <= fp || next >= esp + WS2_NET_FRAME_SPAN ||
+                (next & 3u))
+                break;
+            fp = next;
+        }
+    }
+}
+
+static void ws2_net_record(CPU *c, uint32_t va, uint32_t via, uint32_t ra,
+                           unsigned depth, int tail, int is_edge)
+{
+    unsigned pos = atomic_fetch_add_explicit(&g_net_watch_pos, 1u,
+                                             memory_order_relaxed);
+    if (pos >= WS2_NET_WATCH_MAX) return;
+    if (is_edge &&
+        atomic_fetch_add_explicit(&g_net_flag_edges, 1u,
+                                  memory_order_relaxed) >= WS2_NET_FLAG_MAX)
+        return;
+    unsigned slot = depth % WS2_GCALL_DEPTH;
+    unsigned have = depth < WS2_GCALL_DEPTH ? depth : WS2_GCALL_DEPTH;
+    Ws2NetWatch *w = &g_net_watch[pos];
+    memset(w, 0, sizeof *w);
+    w->va = va;
+    w->via = via;
+    w->ra = ra;
+    w->depth = depth;
+    w->flag = ws2_net_flag_word();
+    w->tail = tail ? 1u : 0u;
+    w->is_edge = is_edge ? 1u : 0u;
+    for (unsigned i = 0; i < WS2_GCALL_CHAIN && i < have; i++)
+        w->chain[i] = c->disp_chain[(slot + WS2_GCALL_DEPTH - 1u - i) %
+                                    WS2_GCALL_DEPTH];
+    ws2_net_capture(w, c);
+    __atomic_store_n(&w->t_ms, ws2_trace_now_ms(), __ATOMIC_RELEASE);
+}
+
+/* The flag changed while the guest was running: record the boundary that
+ * observed it, the entry being made, and the guest frame chain below it.
+ * `via` is the same-depth predecessor, i.e. the function that tail-jumped
+ * here when the caller was itself dispatched. */
+static void ws2_net_flag_edge(CPU *c, uint32_t target, int tail,
+                              uint32_t before, unsigned depth)
+{
+    uint32_t v = ws2_net_flag_word();
+    uint32_t prev = atomic_load_explicit(&g_net_flag_last,
+                                         memory_order_relaxed);
+    if (v == prev) return;
+    atomic_store_explicit(&g_net_flag_last, v, memory_order_relaxed);
+    uint32_t now = ws2_trace_now_ms();
+    uint32_t zero = 0u;
+    atomic_compare_exchange_strong_explicit(&g_net_flag_edge_t, &zero, now,
+                                            memory_order_relaxed,
+                                            memory_order_relaxed);
+    if (!atomic_exchange_explicit(&g_net_edge_have, 1, memory_order_relaxed))
+        atomic_store_explicit(&g_net_edge_gpos,
+                             atomic_load_explicit(&g_ws2_gcall_pos,
+                                                  memory_order_relaxed),
+                             memory_order_relaxed);
+    ws2_net_record(c, target, before, 0u, depth, tail, 1);
+}
+
+static void ws2_net_ladder_hit(CPU *c, uint32_t va, uint32_t before,
+                               unsigned depth, int tail)
+{
+    ws2_net_record(c, va, before, 0u, depth, tail, 0);
+}
 
 /* The logical chain is CPU.disp_chain, not a _Thread_local: the generated code
  * already owns exactly one CPU per guest thread, and a general-dynamic TLS
@@ -1048,6 +1279,9 @@ static int ws2_net_range(uint32_t va)
     if (WS2_NET_RANGE(GUEST_IMAGE_GAME, 0x0006A000u, 0x00004000u)) return 1;
     if (WS2_NET_RANGE(GUEST_IMAGE_GAME, 0x00098000u, 0x0000E000u)) return 1;
     if (WS2_NET_RANGE(GUEST_IMAGE_GAME, 0x0032E000u, 0x00002000u)) return 1;
+    /* §11: the net object/service ladder at 0x6F998xxx.  Without it the send
+     * path and the teardown entry are probed but never recorded. */
+    if (WS2_NET_RANGE(GUEST_IMAGE_GAME, 0x00998000u, 0x00002000u)) return 1;
     return 0;
 }
 #undef WS2_NET_RANGE
@@ -1060,10 +1294,21 @@ void wc3_net_call_probe(CPU *c, uint32_t target, int tail)
     if (!c) return;
     unsigned depth = (unsigned)c->disp_depth;
     unsigned slot = depth % WS2_GCALL_DEPTH;
-    /* A host function pointer is not a guest VA: clearing the slot keeps a
-     * later child from reading a stale caller. */
+    /* The value the slot held before this entry is the immediate tail caller:
+     * a drained target runs at the caller's depth and overwrites its slot. */
+    uint32_t before = c->disp_chain[slot];
     c->disp_chain[slot] = target;
+    ws2_net_flag_edge(c, target, tail, before, depth);
     if (!target) return;
+    /* §11: the ladder and the flip are recorded even after the verdict; the
+     * teardown that follows the close is the part worth reading. */
+    if (target - 0x6F9985D1u <= 0x0000027Bu) {
+        for (unsigned i = 0; i < WS2_NET_LADDER; i++) {
+            if (g_net_ladder[i].va != target) continue;
+            ws2_net_ladder_hit(c, target, before, depth, tail);
+            break;
+        }
+    }
     if (atomic_load_explicit(&g_ws2_gcall_stop, memory_order_relaxed))
         return;
     unsigned have = depth < WS2_GCALL_DEPTH ? depth : WS2_GCALL_DEPTH;
@@ -1076,6 +1321,8 @@ void wc3_net_call_probe(CPU *c, uint32_t target, int tail)
     r.t_ms = ws2_trace_now_ms();
     r.target = target;
     r.depth = depth;
+    r.via = tail ? before : 0u;
+    r.flag = ws2_net_flag_word() ? 1u : 0u;
     if (!tail && ws2_guest_readable(c->esp, 4u))
         r.caller = wc3_legacy_rd32g(c->esp);
     for (unsigned i = 0; i < WS2_GCALL_CHAIN && i < have; i++)
@@ -1086,6 +1333,25 @@ void wc3_net_call_probe(CPU *c, uint32_t target, int tail)
                                              memory_order_relaxed);
     g_ws2_gcall[pos % WS2_GCALL_RING] = r;
     atomic_fetch_add_explicit(&g_ws2_gcall_total, 1u, memory_order_relaxed);
+}
+
+/* A rewritten tail publishes only a host function pointer.  The six ladder
+ * functions are compared by address, so their entry stays named after the
+ * corpus replaced the VA with a pointer; everything else keeps the old
+ * clearing behaviour. */
+void wc3_net_call_probe_fn(CPU *c, void (*fn)(CPU *), int tail)
+{
+    if (!c || !fn) return;
+    unsigned depth = (unsigned)c->disp_depth;
+    unsigned slot = depth % WS2_GCALL_DEPTH;
+    uint32_t before = c->disp_chain[slot];
+    c->disp_chain[slot] = 0u;
+    ws2_net_flag_edge(c, 0u, tail, before, depth);
+    for (unsigned i = 0; i < WS2_NET_LADDER; i++) {
+        if (g_net_ladder[i].fn != fn) continue;
+        ws2_net_ladder_hit(c, g_net_ladder[i].va, before, depth, tail);
+        break;
+    }
 }
 
 static uint32_t ws2_snap_fnv(const uint8_t *p, uint32_t n)
@@ -1182,6 +1448,7 @@ static void ws2_trace_call_locked(uint32_t handle, unsigned call,
     r->result = result;
     r->a0 = a0;
     r->a1 = a1;
+    r->flag = (uint16_t)(ws2_net_flag_word() ? 1u : 0u);
     g_ws2_call_head = (g_ws2_call_head + 1u) % WS2_CALL_RING;
     if (g_ws2_call_count < WS2_CALL_RING) g_ws2_call_count++;
     g_ws2_call_total++;
@@ -1192,6 +1459,11 @@ void wc3_net_ws2_call(const CPU *c, uint32_t handle, unsigned call,
                       int32_t result, uint32_t a0, uint32_t a1)
 {
     pthread_mutex_lock(&g_ws2_trace_lock);
+    /* §11: arm the lock-free dispatcher probes here, where a host lock and a
+     * page-map walk are allowed, and flush any record the dispatcher captured
+     * after the verdict (the teardown that follows a close arrives here). */
+    ws2_net_arm();
+    ws2_net_dump_pending();
     ws2_trace_call_locked(handle, call, result, a0, a1);
     /* Find, never allocate: a select() passes handle 0 and an IOCP passes the
      * port, and allocating a slot for either would evict the game connection's
@@ -1302,6 +1574,70 @@ static void ws2_trace_frame_summary(const Ws2TraceSlot *s, uint32_t handle)
     }
 }
 
+/* §11: print the records the dispatcher captured.  Called from the verdict
+ * (lock held) and from every ws2 call, so a teardown that runs *after* the
+ * verdict still reaches the log.  O(1) when nothing new arrived. */
+static void ws2_net_dump_pending(void)
+{
+    unsigned pos = atomic_load_explicit(&g_net_watch_pos, memory_order_acquire);
+    if (pos > WS2_NET_WATCH_MAX) pos = WS2_NET_WATCH_MAX;
+    for (unsigned i = g_net_watch_printed; i < pos; i++) {
+        Ws2NetWatch *w = &g_net_watch[i];
+        uint32_t t = __atomic_load_n(&w->t_ms, __ATOMIC_ACQUIRE);
+        if (!t) continue;
+        g_net_watch_printed = i + 1u;
+
+        char buf[560];
+        int n = snprintf(buf, sizeof buf,
+                         "[net:%s] t=%u va=%08X via=%08X ra=%08X depth=%u "
+                         "tail=%u tid=%u flag=%u",
+                         w->is_edge ? "flag" : "watch", (unsigned)t,
+                         (unsigned)w->va, (unsigned)w->via,
+                         (unsigned)w->ra, (unsigned)w->depth,
+                         (unsigned)w->tail, (unsigned)w->tid,
+                         (unsigned)w->flag);
+        if (n < 0) continue;
+        size_t len = (size_t)n < sizeof buf ? (size_t)n : sizeof buf - 1u;
+        static const char *reg_names[WS2_NET_REGS] = {
+            "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp"
+        };
+        for (unsigned k = 0; k < WS2_NET_REGS && len + 16u < sizeof buf; k++) {
+            int m = snprintf(buf + len, sizeof buf - len, " %s=%08X",
+                             reg_names[k], (unsigned)w->regs[k]);
+            if (m < 0) break;
+            len += (size_t)m;
+        }
+        for (unsigned k = 0; k < w->nframe && len + 22u < sizeof buf; k++) {
+            int m = snprintf(buf + len, sizeof buf - len, " fr%d=%08X>%08X%s",
+                             (int)k, (unsigned)w->frame[k][0],
+                             (unsigned)w->frame[k][1],
+                             ws2_trace_is_callsite(w->frame[k][1]) ? "*" : "");
+            if (m < 0) break;
+            len += (size_t)m;
+        }
+        int s = snprintf(buf + len, sizeof buf - len, " stk=");
+        if (s > 0) len += (size_t)s;
+        for (unsigned k = 0; k < w->nstk && len + 16u < sizeof buf; k++) {
+            int m = snprintf(buf + len, sizeof buf - len, "%s%08X%s",
+                             k ? "," : "", (unsigned)w->stk[k],
+                             ws2_trace_is_callsite(w->stk[k]) ? "*" : "");
+            if (m < 0) break;
+            len += (size_t)m;
+        }
+        s = snprintf(buf + len, sizeof buf - len, " chain=");
+        if (s > 0) len += (size_t)s;
+        for (unsigned k = 0; k < WS2_GCALL_CHAIN && len + 12u < sizeof buf; k++) {
+            if (!w->chain[k]) break;
+            int m = snprintf(buf + len, sizeof buf - len, "%s%08X",
+                             k ? " " : "", (unsigned)w->chain[k]);
+            if (m < 0) break;
+            len += (size_t)m;
+        }
+        if (len + 1u < sizeof buf) buf[len++] = '\n';
+        fwrite(buf, 1, len, stderr);
+    }
+}
+
 static void ws2_trace_calls_dump(uint32_t handle)
 {
     unsigned total = g_ws2_call_total;
@@ -1316,10 +1652,10 @@ static void ws2_trace_calls_dump(uint32_t handle)
     for (unsigned i = kept - shown; i < kept; i++) {
         const Ws2CallRec *r = &g_ws2_calls[(start + i) % WS2_CALL_RING];
         fprintf(stderr,
-                "[net:ws2] t=%u h=%08X call=%s res=%d a0=%u a1=%u\n",
+                "[net:ws2] t=%u h=%08X call=%s res=%d a0=%u a1=%u f=%u\n",
                 (unsigned)r->t_ms, (unsigned)r->handle,
                 ws2_call_name(r->call), (int)r->result,
-                (unsigned)r->a0, (unsigned)r->a1);
+                (unsigned)r->a0, (unsigned)r->a1, (unsigned)r->flag);
     }
 
     /* Guest ring: aggregate first (which net functions ran at all), then the
@@ -1364,10 +1700,11 @@ static void ws2_trace_calls_dump(uint32_t handle)
         char buf[320];
         int n = snprintf(buf, sizeof buf,
                          "[net:call] t=%u target=%08X from=%08X ra=%08X "
-                         "depth=%u chain=",
+                         "depth=%u via=%08X f=%u chain=",
                          (unsigned)r->t_ms, (unsigned)r->target,
                          (unsigned)(r->chain[0] ? r->chain[0] : 0u),
-                         (unsigned)r->caller, (unsigned)r->depth);
+                         (unsigned)r->caller, (unsigned)r->depth,
+                         (unsigned)r->via, (unsigned)r->flag);
         if (n < 0) continue;
         size_t bl = (size_t)n < sizeof buf ? (size_t)n : sizeof buf - 1u;
         for (unsigned c = 0; c < WS2_GCALL_CHAIN && bl + 10u < sizeof buf; c++) {
@@ -1379,6 +1716,47 @@ static void ws2_trace_calls_dump(uint32_t handle)
         }
         if (bl + 1u < sizeof buf) buf[bl++] = '\n';
         fwrite(buf, 1, bl, stderr);
+    }
+
+    /* §11: the newest window can be filled by poll traffic long before the
+     * flip, so the records around the first flag edge are printed regardless
+     * of where they sit in the ring. */
+    if (atomic_load_explicit(&g_net_edge_have, memory_order_relaxed)) {
+        unsigned e = atomic_load_explicit(&g_net_edge_gpos, memory_order_relaxed);
+        unsigned from = e > WS2_GCALL_EDGE_WIN ? e - WS2_GCALL_EDGE_WIN : 0u;
+        unsigned to = e + WS2_GCALL_EDGE_AFT;
+        unsigned base = gp - keptg;
+        if (to > gp) to = gp;
+        if (from < base + (gp - keptg)) from = base + (gp - keptg);
+        if (from < to && (to - from) + shown_g < keptg) {
+            fprintf(stderr, "[net:edgewin] from=%u to=%u\n",
+                    (unsigned)from, (unsigned)to);
+            for (unsigned i = from; i < to; i++) {
+                const Ws2GuestCall *r = &g_ws2_gcall[i % WS2_GCALL_RING];
+                if (!r->target) continue;
+                char buf[320];
+                int n = snprintf(buf, sizeof buf,
+                                 "[net:call] t=%u target=%08X from=%08X "
+                                 "ra=%08X depth=%u via=%08X f=%u chain=",
+                                 (unsigned)r->t_ms, (unsigned)r->target,
+                                 (unsigned)(r->chain[0] ? r->chain[0] : 0u),
+                                 (unsigned)r->caller, (unsigned)r->depth,
+                                 (unsigned)r->via, (unsigned)r->flag);
+                if (n < 0) continue;
+                size_t bl = (size_t)n < sizeof buf ? (size_t)n
+                                                   : sizeof buf - 1u;
+                for (unsigned c = 0; c < WS2_GCALL_CHAIN &&
+                                     bl + 10u < sizeof buf; c++) {
+                    if (!r->chain[c]) break;
+                    int m = snprintf(buf + bl, sizeof buf - bl, " %08X",
+                                     (unsigned)r->chain[c]);
+                    if (m < 0) break;
+                    bl += (size_t)m;
+                }
+                if (bl + 1u < sizeof buf) buf[bl++] = '\n';
+                fwrite(buf, 1, bl, stderr);
+            }
+        }
     }
 }
 
@@ -1400,16 +1778,32 @@ static void ws2_trace_end_locked(uint32_t handle, const char *cause)
     uint32_t now = ws2_trace_now_ms();
     uint32_t since_rx = s && s->last_rx_ms ? now - s->last_rx_ms : 0u;
     uint32_t since_tx = s && s->last_tx_ms ? now - s->last_tx_ms : 0u;
+    /* §11: the connection's own dispatch hook, sampled from the object the
+     * trace already validated, and the flag state at the close.  A live hook
+     * plus f=1 is the signature of "the object was fine, the service was
+     * down". */
+    uint32_t hook0 = 0u, hook1 = 0u, hook2 = 0u;
+    if (s && s->obj && ws2_guest_readable(s->obj, WS2_OBJ_SPAN)) {
+        hook0 = wc3_legacy_rd32g(s->obj + 0x38u);
+        hook1 = wc3_legacy_rd32g(s->obj + 0x3Cu);
+        hook2 = wc3_legacy_rd32g(s->obj + 0x40u);
+    }
     fprintf(stderr,
             "[net:end] t=%u h=%08X cause=%s since_rx=%u since_tx=%u "
-            "tx=%u/%u rx=%u/%u maxgap=%u obj=%08X objchg=%u err=%d\n",
+            "tx=%u/%u rx=%u/%u maxgap=%u obj=%08X objchg=%u err=%d "
+            "f=%u edge=%u hook=%08X/%08X/%08X\n",
             (unsigned)now, (unsigned)handle, cause,
             (unsigned)since_rx, (unsigned)since_tx,
             (unsigned)(s ? s->tx_bytes : 0u), (unsigned)(s ? s->tx_calls : 0u),
             (unsigned)(s ? s->rx_bytes : 0u), (unsigned)(s ? s->rx_calls : 0u),
             (unsigned)(s ? s->max_gap_ms : 0u),
             (unsigned)(s ? s->obj : 0u), (unsigned)(s ? s->obj_changes : 0u),
-            (int)(s ? s->last_error : 0));
+            (int)(s ? s->last_error : 0),
+            (unsigned)(ws2_net_flag_word() ? 1u : 0u),
+            (unsigned)atomic_load_explicit(&g_net_flag_edge_t,
+                                           memory_order_relaxed),
+            (unsigned)hook0, (unsigned)hook1, (unsigned)hook2);
+    ws2_net_dump_pending();
     ws2_trace_frame_summary(s, handle);
     ws2_trace_calls_dump(handle);
 }

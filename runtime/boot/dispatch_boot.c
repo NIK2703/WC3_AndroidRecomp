@@ -308,9 +308,10 @@ static __attribute__((noinline)) unsigned dispatch_drain(CPU *c)
         if (c->disp_pending_kind == WC3_DISP_PENDING_FN) {
             wc3_lifted_fn fn = (wc3_lifted_fn)c->disp_pending_target;
 #if WC3_DEBUG && WC3_DEBUG_NET
-            /* A host function pointer is not a guest VA: clear the logical
-             * slot so a later child still reads its real parent. */
-            wc3_net_call_probe(c, 0u, 1);
+            /* §11: a rewritten tail carries a pointer, not a VA; the trace
+             * names the six net-ladder entries by address and clears the
+             * logical slot exactly as the plain probe did. */
+            wc3_net_call_probe_fn(c, fn, 1);
 #endif
             fn(c);
         } else {

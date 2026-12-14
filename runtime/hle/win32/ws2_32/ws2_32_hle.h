@@ -37,6 +37,10 @@ int wc3_hle_ws2_32_install(void);
  * lock.  Compiled out of release: the guard below makes the call a no-op. */
 #if WC3_DEBUG && WC3_DEBUG_NET
 void wc3_net_call_probe(CPU *c, uint32_t target, int tail);
+/* §11: the same seam for a drained tail that published a host pointer instead
+ * of a VA (every rewritten dispatch_jmp in the product corpus).  One pointer
+ * comparison against the net ladder; no lookup, no lock. */
+void wc3_net_call_probe_fn(CPU *c, void (*fn)(CPU *), int tail);
 /* ws2 call ring + object watch; the macro keeps each HLE site one line. */
 void wc3_net_ws2_call(const CPU *c, uint32_t handle, unsigned call,
                       int32_t result, uint32_t a0, uint32_t a1);

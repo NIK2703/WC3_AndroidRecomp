@@ -851,6 +851,14 @@ def selftest(tmp: Path) -> int:
         "+38:00000000>00000001 n=1\n"
         "[net:call] t=37082195 target=6F09D000 from=6F0A22C0 ra=6F0A22C0 "
         "depth=7 chain=6F0A22C0 6F09D000\n"
+        "[net:call] t=37082196 target=6F09CE90 from=00000000 ra=00000000 "
+        "depth=7 via=6F09D730 f=1 chain=6F0A22C0 6F09D000\n"
+        "[net:watch] t=37082190 va=6F99875D via=6F99872F ra=00000000 "
+        "depth=8 tail=1 tid=4321 flag=0 eax=00000000 ebx=00000000 "
+        "ecx=6FCFCA00 edx=00000000 esi=00000000 edi=00000000 "
+        "ebp=6FCFA100 esp=6FCFA0E0 fr0=6FCFA100>6F9986EF* stk=6F998771*\n"
+        "[net:flag] t=37082191 va=6F090780 via=6F99875D ra=00000000 "
+        "depth=9 tail=1 tid=4321 flag=1\n"
         "[net:calls] h=0B000C0C ws2 total=900 kept=512 shown=64 "
         "guest_total=77\n"
         "[net:calls] guest 6F09D000:5 6F0A22C0:2\n"
@@ -866,7 +874,9 @@ def selftest(tmp: Path) -> int:
     text = out.getvalue()
     for needle in ("cause=close", "tx 432 B / 344 calls", "27×343",
                    "L_6F09D000 from=L_6F0A22C0", "during=recv",
-                   "res=0 a0=0 a1=0", '"7j.w3z"', "gid=4096"):
+                   "res=0 a0=0 a1=0", '"7j.w3z"', "gid=4096",
+                   "[watch] t=37082190 va=6F99875D", "RAISES the network-down",
+                   "[flag] t=37082191 va=6F090780"):
         if story_status != 0 or needle not in text:
             print(f"selftest FAILED: --story lost {needle!r}\n" + text)
             return 1
@@ -890,7 +900,21 @@ STORY_OBJCHG_RE = re.compile(
     r"(.*)$")
 STORY_CALL_RE = re.compile(
     r"^\[net:call\] t=(\d+) target=([0-9A-F]{8}) from=([0-9A-F]{8}) "
-    r"ra=([0-9A-F]{8}) depth=(\d+) chain=(.*)$")
+    r"ra=([0-9A-F]{8}) depth=(\d+)(?: via=([0-9A-F]{8}))?(?: f=(\d))? "
+    r"chain=(.*)$")
+# Layer 3 (plan §11): the dispatcher names the net-ladder entry that raised
+# [game+0xCFC9FC] and the boundary that first observed the new value.
+STORY_WATCH_RE = re.compile(
+    r"^\[net:(watch|flag)\] t=(\d+) va=([0-9A-F]{8}) via=([0-9A-F]{8}) "
+    r"ra=([0-9A-F]{8}) depth=(\d+) tail=(\d) tid=(\d+) flag=(\d)")
+STORY_LADDER = {
+    0x6F9985D1: "service/factory entry",
+    0x6F998621: "after successful object lookup",
+    0x6F9986EF: "reinit branch",
+    0x6F99872F: "lookup failed, no lock held",
+    0x6F99875D: "RAISES the network-down flag",
+    0x6F99884C: "clears the network-down flag",
+}
 STORY_CALLS_RE = re.compile(r"^\[net:calls\] h=([0-9A-F]{8})(.*)$")
 STORY_GUEST_RE = re.compile(r"^\[net:calls\] guest((?: [0-9A-F]{8}:\d+)*)")
 STORY_ASSET_RE = re.compile(r"^\[asset\] t=(\d+) (open|progress|close|map) (.*)$")
@@ -945,6 +969,7 @@ def story(path: Path, index: Path | None, window_ms: int, tail: int) -> int:
     calls_hdr: list[re.Match] = []
     guest_top: list[re.Match] = []
     frames: list[re.Match] = []
+    watch: list[re.Match] = []
     last_ts = 0
 
     with path.open("r", encoding="utf-8", errors="replace") as handle:
@@ -987,6 +1012,11 @@ def story(path: Path, index: Path | None, window_ms: int, tail: int) -> int:
                 if m:
                     calls.append(m)
                     last_ts = max(last_ts, int(m.group(1)))
+            elif line.startswith("[net:watch]") or line.startswith("[net:flag]"):
+                m = STORY_WATCH_RE.match(line)
+                if m:
+                    watch.append(m)
+                    last_ts = max(last_ts, int(m.group(2)))
             elif line.startswith("[asset]"):
                 m = STORY_ASSET_RE.match(line)
                 if m:
@@ -1055,6 +1085,23 @@ def story(path: Path, index: Path | None, window_ms: int, tail: int) -> int:
         print(f"  t={m.group(1)} h={m.group(2)} during={m.group(3)} "
               f"obj={m.group(4)}{m.group(5)}")
 
+    print("== network-down decision (watch/flag) ==")
+    if not watch:
+        print("  none: the trace predates layer 3, or the flag never moved")
+    for m in watch:
+        kind, ts, va, via, ra = m.group(1), m.group(2), int(m.group(3), 16), \
+            int(m.group(4), 16), int(m.group(5), 16)
+        role = STORY_LADDER.get(va, "")
+        who = STORY_LADDER.get(via, "")
+        extra = f"  <- {role}" if role else ""
+        if who:
+            extra += f" | via: {who}"
+        if kind == "flag":
+            extra += " | value edge observed at this entry"
+        print(f"  [{kind}] t={ts} va={va:08X} via={via:08X} "
+              f"depth={m.group(6)} tail={m.group(7)} tid={m.group(8)} "
+              f"flag={m.group(9)}{extra}")
+
     print(f"== decision window (last {window_ms} ms before "
           f"t={end_ts}) ==")
     window = [m for m in calls if end_ts - window_ms <= int(m.group(1)) <= end_ts]
@@ -1066,7 +1113,7 @@ def story(path: Path, index: Path | None, window_ms: int, tail: int) -> int:
     else:
         print(f"  {len(window)} of {len(calls)} records")
         for m in window[-tail:]:
-            chain = m.group(6).strip()
+            chain = m.group(8).strip()
             rendered = " ".join(short(int(v, 16)) for v in chain.split())
             print(f"  t={m.group(1)} {name(int(m.group(2), 16))} "
                   f"from={name(int(m.group(3), 16))} "
