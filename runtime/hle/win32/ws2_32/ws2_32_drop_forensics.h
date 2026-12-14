@@ -19,8 +19,21 @@
  * so both probe paths already exist and nothing here needs a probe on ordinary
  * dispatch().  Z1 is the exception and is diagnosed from the teardown record:
  * 6F0A2300 is entered with WC3_DIRECT_TAIL_BARE, which publishes nothing (see
- * the verdict in ws2_drop_report).  A record is taken only on a hit, and
- * everything that could fault (the node and connection objects are heap
+ * the verdict in ws2_drop_report).
+ *
+ * Where Z4 is read matters.  6F998BB8 removes the node from the registry
+ * (6F99DF30) *before* it jumps to 6F998DEC, so a read of [node+0x54] taken at
+ * DEC or at print time reads an object that is already gone: the 2026-12-14
+ * run7 reported abort=49407845, and the same record's op=0/olen=0 cannot both
+ * be true of a live message (the sink dispatches opcodes 0x1D..0x4C and the
+ * failing send carried 9 bytes).  Z4 is therefore sampled at the sink entry
+ * 6F99B870, the last instant the object is alive and unmodified, and the sample
+ * is copied into globals there -- the report prints the copy, not a re-read.
+ * Those reads are no less safe than the guest's own next two instructions: the
+ * sink's first act is to dereference [arg1] and [obj+0x54], so a probe that
+ * does the same cannot fault where the guest would not.
+ *
+ * Everything else that could fault (the node and connection objects are heap
  * pointers) is read at print time, under the HLE lock, through the page map --
  * never in the dispatcher.
  *
@@ -48,6 +61,7 @@ WS2_DROP_WEAK void L_6F998B20(CPU *c);
 WS2_DROP_WEAK void L_6F998B7B(CPU *c);
 WS2_DROP_WEAK void L_6F998BB8(CPU *c);
 WS2_DROP_WEAK void L_6F998DEC(CPU *c);
+WS2_DROP_WEAK void L_6F99B870(CPU *c);
 WS2_DROP_WEAK void L_6F09D7B3(CPU *c);
 WS2_DROP_WEAK void L_6F09D000(CPU *c);
 
@@ -59,6 +73,7 @@ WS2_DROP_WEAK void L_6F09D000(CPU *c);
 enum {
     WS2_DROP_SEND = 1,   /* Z1 exit, L_6F0A2300 */
     WS2_DROP_DEC,        /* result, L_6F998DEC */
+    WS2_DROP_SINK,       /* message guard, L_6F99B870 */
     WS2_DROP_TEAR,       /* teardown request, L_6F09D7B3 */
     WS2_DROP_CLOSE,      /* closesocket, L_6F09D000 */
     WS2_DROP_STATE,      /* observed change of the bound objects */
@@ -78,8 +93,9 @@ static Ws2DropEvt g_drop_ev[WS2_DROP_EVENTS];
 static _Atomic unsigned g_drop_ev_pos;
 static _Atomic uint32_t g_drop_c_send, g_drop_c_b20, g_drop_c_b7b,
     g_drop_c_bb8, g_drop_c_dec, g_drop_c_dec0, g_drop_c_tear,
-    g_drop_c_close;
+    g_drop_c_close, g_drop_c_sink, g_drop_c_sink_guard;
 static _Atomic uint32_t g_drop_conn_hint, g_drop_node_hint;
+static _Atomic uint32_t g_drop_dec_fail_seq;
 
 typedef struct {
     uint32_t va;
@@ -96,6 +112,7 @@ static const Ws2DropSite g_drop_sites[] = {
     { 0x6F998BB8u, L_6F998BB8, 0, WS2_DROP_CNT_BB8 },
     { 0x6F0A2300u, L_6F0A2300, WS2_DROP_SEND, 0 },
     { 0x6F998DECu, L_6F998DEC, WS2_DROP_DEC, 0 },
+    { 0x6F99B870u, L_6F99B870, WS2_DROP_SINK, 0 },
     { 0x6F09D7B3u, L_6F09D7B3, WS2_DROP_TEAR, 0 },
     { 0x6F09D000u, L_6F09D000, WS2_DROP_CLOSE, 0 },
 };
@@ -139,13 +156,22 @@ static void ws2_drop_send(CPU *c)
                   c->esp);
 }
 
+/* Defined with the sink probe below; the failing DEC latches that sample. */
+static void ws2_drop_sink_latch(uint32_t conn);
+
 /* Result of the send hook.  `[ebp+0x14]` holds the registry node on a hit and
- * 0 on a miss (6F998BB8 overwrites its own argument), `esi` the sink result. */
+ * 0 on a miss (6F998BB8 overwrites its own argument), `esi` the sink result.
+ * The node has already been removed from the registry by the time this frame
+ * runs, so nothing here may use it as an object -- only its address. */
 static void ws2_drop_dec(CPU *c)
 {
-    atomic_fetch_add_explicit(&g_drop_c_dec, 1u, memory_order_relaxed);
-    if (c->ebx == 0u)
+    uint32_t dec_no = atomic_fetch_add_explicit(&g_drop_c_dec, 1u,
+                                                memory_order_relaxed) + 1u;
+    if (c->ebx == 0u) {
         atomic_fetch_add_explicit(&g_drop_c_dec0, 1u, memory_order_relaxed);
+        atomic_store_explicit(&g_drop_dec_fail_seq, dec_no,
+                              memory_order_release);
+    }
     uint32_t node = 0u, len = 0u, conn = 0u, pbuf = 0u;
     if (ws2_trace_in_stack(c->ebp + 0x24u) && !(c->ebp & 3u)) {
         conn = wc3_legacy_rd32g(c->ebp + 0x08u);
@@ -153,6 +179,7 @@ static void ws2_drop_dec(CPU *c)
         pbuf = wc3_legacy_rd32g(c->ebp + 0x18u);
         len = wc3_legacy_rd32g(c->ebp + 0x1Cu);
     }
+    if (c->ebx == 0u) ws2_drop_sink_latch(conn);
     if (conn)
         atomic_store_explicit(&g_drop_conn_hint, conn, memory_order_relaxed);
     if (node)
@@ -175,6 +202,71 @@ static void ws2_drop_tear(CPU *c)
     }
     ws2_drop_push(WS2_DROP_TEAR, c->esi, buf, want, 0u, 0u, 0u, 0u, c,
                   c->esp);
+}
+
+/* Z4, sampled where it is still true.  The sink is entered by `call [ebp+0x18]`
+ * from 6F96EEC0, so at probe time the frame is still the helper's: the return
+ * address is at [esp] and the sink's five arguments follow it, exactly as the
+ * callee will read them once it has pushed ebp.  arg1 is the slot that holds
+ * the message; the sink itself reads [arg1] and then [msg+0x54], so both reads
+ * here are the guest's own next two instructions. */
+typedef struct {
+    uint32_t ms, obj, vt, f54, f58, op, len, argop, arglen, conn, ch[3];
+    uint32_t seq;
+} Ws2DropSinkSnap;
+
+/* Last sink call of any connection, and the one that belongs to the send
+ * whose [net:dec] returned 0.  Two connections carry traffic in a LAN game,
+ * so the last call globally is not necessarily the failing one: the DEC
+ * latches the sample whose connection matches its own. */
+static Ws2DropSinkSnap g_drop_sink_last, g_drop_sink_fatal;
+static _Atomic uint32_t g_drop_sink_fatal_valid;
+static _Atomic uint32_t g_drop_guard_seq;
+static uint32_t g_drop_guard_f54;
+
+static void ws2_drop_sink(CPU *c)
+{
+    atomic_fetch_add_explicit(&g_drop_c_sink, 1u, memory_order_relaxed);
+    if (!c->esp || (c->esp & 3u) || !ws2_trace_in_stack(c->esp + 0x14u))
+        return;
+    uint32_t slot = wc3_legacy_rd32g(c->esp + 0x04u);
+    uint32_t obj = slot ? wc3_legacy_rd32g(slot) : 0u;
+    if (!obj) return;                 /* a null message skips the guard too */
+    Ws2DropSinkSnap *s = &g_drop_sink_last;
+    s->ms = ws2_trace_now_ms();
+    s->obj = obj;
+    s->vt = wc3_legacy_rd32g(obj);
+    s->f54 = wc3_legacy_rd32g(obj + 0x54u);
+    s->f58 = wc3_legacy_rd32g(obj + 0x58u);
+    s->op = wc3_legacy_rd32g(obj + 0x21u) & 0xFFu;
+    s->len = wc3_legacy_rd32g(obj + 0x22u) & 0xFFFFu;
+    s->argop = wc3_legacy_rd32g(c->esp + 0x08u) & 0xFFu;
+    s->arglen = wc3_legacy_rd32g(c->esp + 0x10u);
+    s->conn = c->ecx;
+    unsigned depth = (unsigned)c->disp_depth;
+    unsigned slotd = depth % WS2_GCALL_DEPTH;
+    for (unsigned i = 0; i < 3u; i++)
+        s->ch[i] = c->disp_chain[(slotd + WS2_GCALL_DEPTH - 1u - i) %
+                                 WS2_GCALL_DEPTH];
+    /* The DEC for this send has not run yet, so it will be number dec+1. */
+    s->seq = atomic_load_explicit(&g_drop_c_dec, memory_order_relaxed) + 1u;
+    /* A guard on any connection is worth reporting: the corpus says the sink
+     * cannot return 0 without one. */
+    if (s->f54) {
+        atomic_fetch_add_explicit(&g_drop_c_sink_guard, 1u,
+                                  memory_order_relaxed);
+        g_drop_guard_f54 = s->f54;
+        atomic_store_explicit(&g_drop_guard_seq, s->seq, memory_order_release);
+    }
+}
+
+/* Called from the failing DEC, before the report runs.  The connection is the
+ * only key both sides share, and it is exactly what the report binds on. */
+static void ws2_drop_sink_latch(uint32_t conn)
+{
+    if (!conn || g_drop_sink_last.conn != conn) return;
+    g_drop_sink_fatal = g_drop_sink_last;
+    atomic_store_explicit(&g_drop_sink_fatal_valid, 1u, memory_order_release);
 }
 
 static void ws2_drop_close(CPU *c)
@@ -201,6 +293,7 @@ static void ws2_drop_site(CPU *c, uint32_t va, void (*fn)(CPU *), int by_fn)
         switch (s->kind) {
         case WS2_DROP_SEND:  ws2_drop_send(c);  break;
         case WS2_DROP_DEC:   ws2_drop_dec(c);   break;
+        case WS2_DROP_SINK:  ws2_drop_sink(c);  break;
         case WS2_DROP_TEAR:  ws2_drop_tear(c);  break;
         case WS2_DROP_CLOSE: ws2_drop_close(c); break;
         default: break;
@@ -405,25 +498,21 @@ static void ws2_drop_print_events(void)
         case WS2_DROP_DEC: {
             int ok = 1;
             uint32_t node = e->c, conn = e->e;
-            uint32_t op = 0u, olen = 0u, abort = 0u;
             uint32_t hook = 0u, hkey = 0u, handle = 0u;
-            if (node) {
-                op = ws2_drop_rd_safe(node + 0x21u, 4u, &ok) & 0xFFu;
-                olen = ws2_drop_rd_safe(node + 0x22u, 4u, &ok) & 0xFFFFu;
-                abort = ws2_drop_rd_safe(node + 0x54u, 4u, &ok);
-            }
+            /* node is an address by now, not an object: 6F998BB8 removed it
+             * from the registry before jumping here.  The message's own fields
+             * come from the sink sample instead. */
             if (conn) {
                 hook = ws2_drop_rd_safe(conn + 0x3Cu, 4u, &ok);
                 hkey = ws2_drop_rd_safe(conn + 0x40u, 4u, &ok);
                 handle = ws2_drop_rd_safe(conn + 0x04u, 4u, &ok);
             }
             fprintf(stderr,
-                    "[net:dec] t=%u ret=%u sink=%u node=%08X len=%u op=%u "
-                    "olen=%u abort=%u conn=%08X h=%08X hook=%08X/%u "
+                    "[net:dec] t=%u ret=%u sink=%u node=%08X len=%u "
+                    "conn=%08X h=%08X hook=%08X/%u "
                     "chain=%08X,%08X,%08X\n",
                     (unsigned)t, (unsigned)e->a, (unsigned)e->b,
-                    (unsigned)node, (unsigned)e->d, (unsigned)op,
-                    (unsigned)olen, (unsigned)abort, (unsigned)conn,
+                    (unsigned)node, (unsigned)e->d, (unsigned)conn,
                     (unsigned)handle, (unsigned)hook, (unsigned)hkey,
                     (unsigned)e->ch[0], (unsigned)e->ch[1],
                     (unsigned)e->ch[2]);
@@ -488,11 +577,44 @@ static void ws2_drop_report(int final)
     uint32_t tear = atomic_load_explicit(&g_drop_c_tear, memory_order_relaxed);
     uint32_t close = atomic_load_explicit(&g_drop_c_close,
                                           memory_order_relaxed);
+    uint32_t sink = atomic_load_explicit(&g_drop_c_sink, memory_order_relaxed);
+    uint32_t guard = atomic_load_explicit(&g_drop_c_sink_guard,
+                                          memory_order_relaxed);
+    uint32_t guard_seq =
+        atomic_load_explicit(&g_drop_guard_seq, memory_order_acquire);
+    uint32_t fail_seq =
+        atomic_load_explicit(&g_drop_dec_fail_seq, memory_order_acquire);
+    int trip = guard_seq != 0u;
+    int fatal = trip && guard_seq == fail_seq;
 
     ws2_drop_print_events();
 
+    /* The sample was copied at the sink entry, so it is still valid after the
+     * registry and the connection are gone.  The latched one belongs to the
+     * failing send; the fallback is the last call of any connection. */
+    static int sink_printed;
+    if (!sink_printed && (g_drop_sink_last.seq ||
+                          atomic_load_explicit(&g_drop_sink_fatal_valid,
+                                               memory_order_acquire))) {
+        int latched = atomic_load_explicit(&g_drop_sink_fatal_valid,
+                                           memory_order_acquire) != 0u;
+        const Ws2DropSinkSnap *s = latched ? &g_drop_sink_fatal
+                                           : &g_drop_sink_last;
+        sink_printed = 1;
+        fprintf(stderr,
+                "[net:sink] t=%u obj=%08X vt=%08X f54=%08X f58=%08X op=%u "
+                "len=%u argop=%u arglen=%u conn=%08X seq=%u guard=%u "
+                "fatal=%d latched=%d stale=%d chain=%08X,%08X,%08X\n",
+                (unsigned)s->ms, (unsigned)s->obj, (unsigned)s->vt,
+                (unsigned)s->f54, (unsigned)s->f58, (unsigned)s->op,
+                (unsigned)s->len, (unsigned)s->argop, (unsigned)s->arglen,
+                (unsigned)s->conn, (unsigned)s->seq, (unsigned)guard_seq,
+                fatal, latched, latched ? 0 : 1,
+                (unsigned)s->ch[0], (unsigned)s->ch[1], (unsigned)s->ch[2]);
+    }
+
     const char *verdict = "none";
-    uint32_t sink_reason = 0u;
+    uint32_t sink_reason = fatal ? g_drop_guard_f54 : 0u;
     /* Z1 leaves no [net:dec]: 6F0A2300 is entered with WC3_DIRECT_TAIL_BARE,
      * which publishes no pending target and therefore never reaches the
      * probe.  The teardown record is the first place that state is visible,
@@ -517,10 +639,14 @@ static void ws2_drop_report(int final)
         verdict = "hook-cleared";
     } else if (b20 > b7b) {
         verdict = "flag";
+    } else if (fatal) {
+        /* The sink ran, the guard at [msg+0x54] was set, and the zero that
+         * killed the connection is that one. */
+        verdict = "sink-refused";
     } else if (dec0) {
-        /* The newest zero decides.  Node 0 means the key was not in the
-         * registry; a node means the sink ran and refused, and [node+0x54]
-         * names the refusal bit. */
+        /* No fatal guard sample: either the key was not in the registry, or
+         * the sink returned 0 without the guard -- which the corpus says is
+         * impossible, so it is reported as such rather than smoothed over. */
         unsigned pos = atomic_load_explicit(&g_drop_ev_pos,
                                             memory_order_relaxed);
         unsigned keep = pos < WS2_DROP_EVENTS ? pos : WS2_DROP_EVENTS;
@@ -532,9 +658,7 @@ static void ws2_drop_report(int final)
             if (e->c == 0u) {
                 verdict = "reg-miss";
             } else {
-                int ok = 1;
-                sink_reason = ws2_drop_rd_safe(e->c + 0x54u, 4u, &ok);
-                verdict = sink_reason ? "sink-refused" : "sink-partial";
+                verdict = "sink-partial";
             }
             break;
         }
@@ -543,12 +667,14 @@ static void ws2_drop_report(int final)
     }
     fprintf(stderr,
             "[net:drop] c%s t=%u send=%u b20=%u b7b=%u bb8=%u dec=%u "
-            "dec0=%u tear=%u close=%u bind=%08X/%08X abort=%u verdict=%s\n",
+            "dec0=%u tear=%u close=%u sink=%u guard=%u trip=%d "
+            "bind=%08X/%08X f54=%08X verdict=%s\n",
             final ? "" : "-at-end",
             (unsigned)ws2_trace_now_ms(), (unsigned)send, (unsigned)b20,
             (unsigned)b7b, (unsigned)bb8, (unsigned)dec, (unsigned)dec0,
-            (unsigned)tear, (unsigned)close, (unsigned)g_drop_b_conn,
-            (unsigned)g_drop_b_node, (unsigned)sink_reason, verdict);
+            (unsigned)tear, (unsigned)close, (unsigned)sink, (unsigned)guard,
+            trip, (unsigned)g_drop_b_conn, (unsigned)g_drop_b_node,
+            (unsigned)sink_reason, verdict);
 }
 
 #endif /* WC3_DEBUG && WC3_DEBUG_NET */

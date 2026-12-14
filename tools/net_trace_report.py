@@ -929,7 +929,7 @@ STORY_DROP_C_RE = re.compile(r"^\[net:drop\] (c(?:-at-end)?) t=(\d+) (.*)$")
 STORY_DROP_Z1_RE = re.compile(r"^\[net:drop\] t=(\d+) z1-hook-cleared (.*)$")
 STORY_DROP_RING_RE = re.compile(r"^\[net:drop\] ring lost (\d+) records")
 STORY_DROP_REC_RE = re.compile(
-    r"^\[net:(bind|dec|state|teardown|closesock)\] t=(\d+) (.*)$")
+    r"^\[net:(bind|dec|sink|state|teardown|closesock)\] t=(\d+) (.*)$")
 
 
 def _drop_record(line: str) -> tuple[str, str, str] | None:
@@ -1064,9 +1064,9 @@ def story(path: Path, index: Path | None, window_ms: int, tail: int) -> int:
                 if m:
                     thr.append(m)
                     last_ts = max(last_ts, int(m.group(1)))
-            elif line.startswith(("[net:drop]", "[net:dec]", "[net:state]",
-                                  "[net:bind]", "[net:teardown]",
-                                  "[net:closesock]")):
+            elif line.startswith(("[net:drop]", "[net:dec]", "[net:sink]",
+                                  "[net:state]", "[net:bind]",
+                                  "[net:teardown]", "[net:closesock]")):
                 d = _drop_record(line)
                 if d:
                     drop.append(d)
@@ -1148,13 +1148,26 @@ def story(path: Path, index: Path | None, window_ms: int, tail: int) -> int:
                   f"b7b={kv.get('b7b', '?')} bb8={kv.get('bb8', '?')} "
                   f"dec={kv.get('dec', '?')} dec0={kv.get('dec0', '?')} "
                   f"tear={kv.get('tear', '?')} close={kv.get('close', '?')} "
-                  f"bind={kv.get('bind', '?')} abort={kv.get('abort', '?')}")
+                  f"bind={kv.get('bind', '?')}")
+            print(f"      sink={kv.get('sink', '?')}/{kv.get('guard', '?')} "
+                  f"trip={kv.get('trip', '?')} f54={kv.get('f54', '?')}")
         elif kind == "z1":
             print(f"  t={ts} Z1: the connection had no dispatch hook -- the "
                   f"guest never reached the sink")
             print(f"      conn={kv.get('conn', '?')} buf={kv.get('buf', '?')} "
                   f"len={kv.get('len', '?')} "
                   f"ra={name(int(kv.get('ra', '0'), 16))}")
+        elif kind == "sink":
+            fatal = kv.get("fatal", "?")
+            latched = kv.get("latched", "?")
+            print(f"  t={ts} sink entry: message guard sampled while the "
+                  f"object was still alive (fatal={fatal} latched={latched})")
+            print(f"      obj={kv.get('obj', '?')} vt={kv.get('vt', '?')} "
+                  f"f54={kv.get('f54', '?')} f58={kv.get('f58', '?')} "
+                  f"op={kv.get('op', '?')} len={kv.get('len', '?')} "
+                  f"argop={kv.get('argop', '?')} arglen={kv.get('arglen', '?')}")
+            print(f"      conn={kv.get('conn', '?')} seq={kv.get('seq', '?')} "
+                  f"chain {_drop_chain(kv.get('chain', ''), name)}")
         elif kind == "dec":
             node = kv.get("node", "0")
             sink = kv.get("sink", "?")
@@ -1167,8 +1180,6 @@ def story(path: Path, index: Path | None, window_ms: int, tail: int) -> int:
             print(f"  t={ts} dec {verdict}")
             print(f"      ret={kv.get('ret', '?')} sink={sink} "
                   f"node={node} len={kv.get('len', '?')} "
-                  f"op={kv.get('op', '?')}/{kv.get('olen', '?')}B "
-                  f"abort={kv.get('abort', '?')} "
                   f"conn={kv.get('conn', '?')} h={kv.get('h', '?')} "
                   f"hook={kv.get('hook', '?')}")
             print(f"      chain {_drop_chain(kv.get('chain', ''), name)}")
@@ -1178,14 +1189,14 @@ def story(path: Path, index: Path | None, window_ms: int, tail: int) -> int:
                   f"  chain {_drop_chain(kv.get('chain', ''), name)}")
         elif kind == "teardown":
             hook = kv.get("hook", "?")
-            tail = "  (hook is zero: Z1, the guest never reached the sink)" \
+            note = "  (hook is zero: Z1, the guest never reached the sink)" \
                 if hook in ("00000000", "0") else ""
             print(f"  t={ts} teardown conn={kv.get('conn', '?')} "
                   f"vt={kv.get('vt', '?')} close={name(int(kv.get('close', '0'), 16))} "
                   f"h={kv.get('h', '?')} unsent={kv.get('unsent', '?')} "
                   f"hook={hook} buf={kv.get('buf', '?')} "
                   f"want={kv.get('want', '?')} "
-                  f"ra={name(int(kv.get('ra', '0'), 16))}{tail}")
+                  f"ra={name(int(kv.get('ra', '0'), 16))}{note}")
         elif kind == "closesock":
             print(f"  t={ts} closesocket conn={kv.get('conn', '?')} "
                   f"h={kv.get('h', '?')} "
