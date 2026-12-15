@@ -32,17 +32,23 @@
 #include "cpu.h"
 #include "hle_bridge.h"
 
-/* The guest x87 register file stores a native double.  This is the same
- * narrowing the as-built HLE used, so moving the handler does not add a second
- * rounding step. */
+/* The guest x87 register file is an exact 80-bit SoftFloat value.  Conversion
+ * to a host double is the ABI boundary for these CRT imports, not the internal
+ * x87 model.  The conversion goes through the guest control word so a pending
+ * FLDCW is honoured, and its precision flags are published like a store. */
 static double pop_f64(CPU *c)
 {
-    return fpop(c);
+    x87_begin(c);
+    const wc3_f64 f = X87_EXTF80_TO_F64(c, fpop(c));
+    x87_end(c);
+    double d;
+    memcpy(&d, &f.v, sizeof d);
+    return d;
 }
 
 static void push_f64(CPU *c, double value)
 {
-    fpush(c, x87_from_f64(value));
+    fpush(c, x87_from_f64(c, value));
 }
 
 /* cdecl double argument.  Each double occupies two 32-bit stack words, low

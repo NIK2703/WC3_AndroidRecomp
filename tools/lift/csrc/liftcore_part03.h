@@ -997,7 +997,7 @@ char *lf_lift_function(Lifter *L, uint32_t start, uint32_t size)
     }
     if (has_x87) {
         append_str(&out, &out_len, &out_cap,
-                   "    double st[8]; int x87_base; uint16_t x87_tag;\n");
+                   "    x87_ext st[8]; int x87_base; uint16_t x87_tag;\n");
         L->x87_top = 0;
         L->x87_dirty = 0;
         /* The CPU always owns the architectural x87 state on entry.  Defer

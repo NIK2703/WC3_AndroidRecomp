@@ -35,7 +35,10 @@
     "w3l_compat.json",
     "selection.json",
     "leaf_call.json",
-    "x87_fpsr.json",
+    {
+      "manifest": "x87_fpsr.json",
+      "enabled": false
+    },
     {
       "manifest": "x87_invalid_outline.json",
       "enabled": false
@@ -77,7 +80,6 @@
       "w3l_compat",
       "selection",
       "leaf_call",
-      "x87_fpsr",
       "parallel_raycast"
     ],
     "post_save": [
@@ -90,7 +92,6 @@
       "w3l_compat",
       "selection",
       "leaf_call",
-      "x87_fpsr",
       "parallel_raycast",
       "af_prune"
     ],
@@ -105,7 +106,6 @@
       "w3l_compat",
       "selection",
       "leaf_call",
-      "x87_fpsr",
       "parallel_raycast",
       "af_prune"
     ]

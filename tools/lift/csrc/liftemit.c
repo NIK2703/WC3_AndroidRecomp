@@ -329,7 +329,7 @@ Emit lf_fpu(Lifter *L, cs_insn *insn)
         else if (!strcmp(m, "fpatan")) lf_push(&e, "*fst(c, 1) = x87_fpatan(c, *fst(c, 1), *fst(c, 0)); fpop(c);");
         else if (!strcmp(m, "fyl2x")) lf_push(&e, "*fst(c, 1) = x87_fyl2x(c, *fst(c, 0), *fst(c, 1)); fpop(c);");
         else if (!strcmp(m, "fyl2xp1")) lf_push(&e, "*fst(c, 1) = x87_fyl2xp1(c, *fst(c, 0), *fst(c, 1)); fpop(c);");
-        else lf_push(&e, "{ double _x = *fst(c, 0); *fst(c, 0) = x87_fsin(c, _x); fpush(c, x87_fcos(c, _x)); }");
+        else lf_push(&e, "{ x87_ext _x = *fst(c, 0); *fst(c, 0) = x87_fsin(c, _x); fpush(c, x87_fcos(c, _x)); }");
         lf_push(&e, "VS_LOAD(c, st, x87_tag, x87_base);");
         return e;
     }
@@ -440,6 +440,13 @@ Emit lf_mmx(Lifter *L, cs_insn *insn)
     const char *m = insn->mnemonic;
     int nops = NOPS(insn);
     size_t i;
+
+    /* Intel SDM Vol. 1 9.5.1: every MMX instruction marks the whole x87 tag
+     * word valid and sets TOP to 0, including instructions that only read an
+     * MMX register.  Register-writing instructions additionally force the
+     * exponent half of that register to all ones in mmx_mark(). */
+    if (strcmp(m, "emms"))
+        lf_push(&e, "mmx_touch(c);");
 
     for (i = 0; i < sizeof MMX_BIN / sizeof MMX_BIN[0]; i++) {
         if (!strcmp(m, MMX_BIN[i].m)) {

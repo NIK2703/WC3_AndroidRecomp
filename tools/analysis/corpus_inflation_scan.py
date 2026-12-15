@@ -53,7 +53,7 @@ PATTERNS = {
     "x87_st": r"x87_st_(?:f32|f64)\(",
     "x87_ld": r"x87_ld_(?:f32|f64)\(",
     "x87_arith": r"x87_(?:add|sub|mul|div)_fpsr\(",
-    "x87_decl": r"double st\[8\]",
+    "x87_decl": r"x87_ext st\[8\]",
     "return": r"return;",
     "label": r"^L_[0-9A-F]{8}:",
 }

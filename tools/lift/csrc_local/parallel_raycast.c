@@ -664,7 +664,7 @@ static int phase_chain_split_one(const char *text, size_t n, Buf *out,
             buf_str(&res, "    XMM _wc3_xmm_local[8];\n");
         if (needs_x87)
             buf_str(&res,
-                    "    double st[8]; int x87_base; uint16_t x87_tag;\n");
+                    "    x87_ext st[8]; int x87_base; uint16_t x87_tag;\n");
         if (spec->restore_after_apply)
             buf_str(&res, "    CPU _post;\n");
         buf_str(&res,

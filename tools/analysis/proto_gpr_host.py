@@ -4,7 +4,7 @@
 Rewrites direct constant-displacement accesses through eax/ebx/ecx/edx/esi/edi
 to a host pointer, the same transform `ebp_host` already applies to ebp:
 
-    x87_ld_f32((esi + 0x8b8))   -> g_x87_ld_f32(h_esi, 0x8b8)
+    x87_ld_f32((esi + 0x8b8))   -> g_x87_ld_f32(c, h_esi, 0x8b8)
     rd32((edx + 0x1c))          -> g_rd32(h_edx, 0x1c)
 
 A register is transformed only when it has at least three direct accesses and
@@ -41,17 +41,19 @@ static inline void g_wr64(uint8_t *p, long o, uint64_t v) { __builtin_memcpy(p +
 static inline void g_wrss(uint8_t *p, long o, float v) { __builtin_memcpy(p + o, &v, 4); }
 static inline void g_wrsd(uint8_t *p, long o, double v) { __builtin_memcpy(p + o, &v, 8); }
 static inline void g_wrxm(uint8_t *p, long o, XMM v) { __builtin_memcpy(p + o, &v, 16); }
-static inline double g_x87_ld_f32(const uint8_t *p, long o) {
-    float f; __builtin_memcpy(&f, p + o, 4); return x87_from_f64((double)f);
+static inline x87_ext g_x87_ld_f32(CPU *c, const uint8_t *p, long o) {
+    wc3_f32 f; __builtin_memcpy(&f.v, p + o, 4);
+    x87_ext v = X87_F32_TO_EXTF80(c, f); x87_end(c); return v;
 }
-static inline double g_x87_ld_f64(const uint8_t *p, long o) {
-    double d; __builtin_memcpy(&d, p + o, 8); return x87_from_f64(d);
+static inline x87_ext g_x87_ld_f64(CPU *c, const uint8_t *p, long o) {
+    wc3_f64 f; __builtin_memcpy(&f.v, p + o, 8);
+    x87_ext v = X87_F64_TO_EXTF80(c, f); x87_end(c); return v;
 }
-static inline void g_x87_st_f32(CPU *c, uint8_t *p, long o, double v) {
-    (void)c; float f = (float)v; __builtin_memcpy(p + o, &f, 4);
+static inline void g_x87_st_f32(CPU *c, uint8_t *p, long o, x87_ext v) {
+    wc3_f32 f = X87_EXTF80_TO_F32(c, v); __builtin_memcpy(p + o, &f.v, 4);
 }
-static inline void g_x87_st_f64(CPU *c, uint8_t *p, long o, double v) {
-    (void)c; __builtin_memcpy(p + o, &v, 8);
+static inline void g_x87_st_f64(CPU *c, uint8_t *p, long o, x87_ext v) {
+    wc3_f64 f = X87_EXTF80_TO_F64(c, v); __builtin_memcpy(p + o, &f.v, 8);
 }
 """
 
@@ -85,9 +87,14 @@ def rewrite(body: str, regs: list[str]) -> tuple[str, int]:
         for op in READS:
             body = re.sub(rf"\b{op}\s*\({pat}\)",
                           lambda m, op=op: read_sub(m, op), body)
+        def x87_read_sub(m: re.Match, op: str) -> str:
+            nonlocal changed
+            off = signed32(int(m.group(1), 16)) if m.group(1) else 0
+            changed += 1
+            return f"g_{op}(c, h_{reg}, {off})"
         for op in X87_READS:
             body = re.sub(rf"\b{op}\s*\({pat}\)",
-                          lambda m, op=op: read_sub(m, op), body)
+                          lambda m, op=op: x87_read_sub(m, op), body)
         def write_sub(m: re.Match, op: str) -> str:
             nonlocal changed
             off = signed32(int(m.group(1), 16)) if m.group(1) else 0

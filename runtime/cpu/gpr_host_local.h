@@ -9,7 +9,7 @@
  * and rewrites direct constant-displacement accesses:
  *
  *     rd32((eax + 0x1c))            ->  rd32_h(h_eax, 0x1c)
- *     x87_ld_f32((esi + 0x8b8))     ->  x87_ld_f32_h(h_esi, 0x8b8)
+ *     x87_ld_f32((esi + 0x8b8))     ->  x87_ld_f32_h(c, h_esi, 0x8b8)
  *     x87_st_f32(c, (edi + 0x4c), v) -> x87_st_f32_h(c, h_edi, 0x4c, v)
  *
  * The regular read/write helpers come from ebp_host_local.h.  The x87 helpers
@@ -29,31 +29,42 @@
 
 #include "ebp_host_local.h"
 
-static inline double x87_ld_f32_h(const uint8_t *p, int32_t off)
+static inline extFloat80_t x87_ld_f32_h(CPU *c, const uint8_t *p, int32_t off)
 {
-    float f;
-    memcpy(&f, p + off, 4);
-    return x87_from_f64((double)f);
+    wc3_f32 f;
+    memcpy(&f.v, p + off, 4);
+    x87_begin(c);
+    extFloat80_t v = X87_F32_TO_EXTF80(c, f);
+    x87_end(c);
+    return v;
 }
 
-static inline double x87_ld_f64_h(const uint8_t *p, int32_t off)
+static inline extFloat80_t x87_ld_f64_h(CPU *c, const uint8_t *p, int32_t off)
 {
-    double d;
-    memcpy(&d, p + off, 8);
-    return x87_from_f64(d);
+    wc3_f64 f;
+    memcpy(&f.v, p + off, 8);
+    x87_begin(c);
+    extFloat80_t v = X87_F64_TO_EXTF80(c, f);
+    x87_end(c);
+    return v;
 }
 
-static inline void x87_st_f32_h(CPU *c, uint8_t *p, int32_t off, double v)
+static inline void x87_st_f32_h(CPU *c, uint8_t *p, int32_t off,
+                                extFloat80_t v)
 {
-    (void)c;   /* SNaN handling at the m32 boundary is the cpu.h behaviour */
-    float f = (float)v;
-    memcpy(p + off, &f, 4);
+    x87_begin(c);
+    const wc3_f32 f = X87_EXTF80_TO_F32(c, v);
+    memcpy(p + off, &f.v, 4);
+    x87_end(c);
 }
 
-static inline void x87_st_f64_h(CPU *c, uint8_t *p, int32_t off, double v)
+static inline void x87_st_f64_h(CPU *c, uint8_t *p, int32_t off,
+                                extFloat80_t v)
 {
-    (void)c;
-    memcpy(p + off, &v, 8);
+    x87_begin(c);
+    const wc3_f64 f = X87_EXTF80_TO_F64(c, v);
+    memcpy(p + off, &f.v, 8);
+    x87_end(c);
 }
 
 #endif /* WC3_GPR_HOST_LOCAL_H */

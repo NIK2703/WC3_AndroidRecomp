@@ -26,16 +26,24 @@
 
 #include "guest_host.h"
 
-/* x87/MMX register slot.  The low 64 bits are the x87 double or the MMX
- * integer register; the upper 64 bits are padding so the slot keeps the
- * 16-byte stride the frozen CPU layout expects.  See x87.h. */
-typedef struct {
-    union {
-        double   d;
-        uint64_t mm;
-    } v;
-    uint64_t reserved;
-} x87_ext;
+/* Exact 80-bit x87 arithmetic.  The SoftFloat configuration macros must match
+ * the SoftFloat objects built from third_party/softfloat. */
+#ifndef LITTLEENDIAN
+#define LITTLEENDIAN 1
+#endif
+#ifndef SOFTFLOAT_FAST_INT64
+#define SOFTFLOAT_FAST_INT64 1
+#endif
+#ifndef THREAD_LOCAL
+#define THREAD_LOCAL _Thread_local
+#endif
+#include "softfloat_wc3.h"
+#include "softfloat_state.h"
+
+/* x87/MMX register slot.  extFloat80_t is 16 bytes: the 64-bit significand
+ * overlaps the MMX integer register, the sign/exponent word follows, and the
+ * remaining bytes are padding that keeps the frozen CPU stride.  See x87.h. */
+typedef extFloat80_t x87_ext;
 
 _Static_assert(sizeof(x87_ext) == 16, "x87 slot must stay 16 bytes");
 
@@ -90,9 +98,9 @@ typedef struct {
     uint32_t eip;
     /* flags as discrete bits (0/1) */
     uint32_t cf, zf, sf, of, pf, af;
-    /* x87/MMX register stack.  Each slot is 16 bytes; x87 stores a native
-     * double in the low 64 bits, MMX uses the same bits as an integer register.
-     * st0 == st[fpu_top]; push pre-decrements.  See x87.h. */
+    /* x87/MMX register stack.  Each slot is 16 bytes; x87 stores a complete
+     * 80-bit SoftFloat value, and MMX aliases the low 64 bits as an integer
+     * register.  st0 == st[fpu_top]; push pre-decrements.  See x87.h. */
     x87_ext  st[8];
     int      fpu_top;
     uint16_t fpu_cw;   /* control word: rounding, precision, exception masks */
@@ -136,10 +144,12 @@ typedef struct {
     uint32_t disp_pending_kind;
     uintptr_t disp_pending_target;
     uint32_t disp_draining;
-    /* Reserved four-byte slot kept for layout stability.  Native x87 state is
-     * the st/fpu_* block above; this field is appended after the frozen ABI
-     * fields and is not read. */
-    uint32_t x87_reserved;
+    /* Per-thread SoftFloat state (rounding mode, tininess, exception flags,
+     * extF80 precision).  WC3_SOFTFLOAT_CONTEXT passes this object explicitly
+     * to the x87 arithmetic path instead of paying a TLS resolver per access.
+     * Appended after the frozen ABI fields; the same four bytes the native
+     * model used for padding, so existing offsets do not move. */
+    softfloat_state sf_state;
     /* HLE-owned per-thread state.  A guest thread already owns exactly one CPU,
      * so Win32 last-error and Tls* values belong here instead of in host
      * emutls.  This removes the resolver from every kernel32 HLE call without
@@ -1258,8 +1268,8 @@ static inline uint8_t shr8(CPU *c, uint8_t v, uint32_t cnt) {
 }
 
 /* ---- x87 FPU ----
- * The native double model lives in x87.h.  It must be included after CPU is
- * complete.  cpu_x87_init() is the architectural FNINIT/FNSAVE reset;
+ * The exact 80-bit SoftFloat model lives in x87.h.  It must be included after
+ * CPU is complete.  cpu_x87_init() is the architectural FNINIT/FNSAVE reset;
  * cpu_x87_init_thread() is the Windows/MSVC default used when the runtime
  * creates a guest thread. */
 static inline void cpu_x87_init(CPU *c);
@@ -1276,56 +1286,58 @@ static inline void cpu_x87_init_thread(CPU *c) {
 /* The C lifter keeps the x87 stack in local st[8]/x87_top/x87_tag within a
  * basic block and flushes to CPU at labels, branches, calls and observation
  * points. These are the local-stack primitives; the generated C declares the
- * locals and calls vs_load/vs_flush around the block. */
+ * locals and calls vs_load/vs_flush around the block.  The local values are
+ * full extFloat80_t slots, not host doubles. */
 #define VS_TAG(tag, i)   (((tag) >> (((i) & 7) * 2)) & 3u)
 #define VS_SET_TAG(tag, i, t) \
     ((tag) = (uint16_t)(((tag) & ~(3u << (((i) & 7) * 2))) | \
                         (((t) & 3u) << (((i) & 7) * 2))))
 
-static inline void vs_flush(CPU *c, double *st, int top, uint16_t tag) {
+static inline void vs_flush(CPU *c, x87_ext *st, int top, uint16_t tag) {
     c->fpu_top = top;
     x87_set_top(c);
     c->fpu_tag = tag;
     for (int i = 0; i < 8; i++)
-        c->st[i].v.d = st[i];
+        c->st[i] = st[i];
 }
-static inline void vs_load(CPU *c, double *st, int *top, uint16_t *tag) {
+static inline void vs_load(CPU *c, x87_ext *st, int *top, uint16_t *tag) {
     *top = c->fpu_top;
     *tag = c->fpu_tag;
     for (int i = 0; i < 8; i++)
-        st[i] = c->st[i].v.d;
+        st[i] = c->st[i];
 }
-static inline void vs_push(CPU *c, double *st, int *top, uint16_t *tag, double v) {
+static inline void vs_push(CPU *c, x87_ext *st, int *top, uint16_t *tag,
+                           x87_ext v) {
     const int p = (*top - 1) & 7;
     if (VS_TAG(*tag, p) != 3) x87_stack_fault(c);
     *top = p;
     st[p] = v;
     VS_SET_TAG(*tag, p, x87_tag_for(v));
 }
-static inline double vs_pop(CPU *c, double *st, int *top, uint16_t *tag) {
+static inline x87_ext vs_pop(CPU *c, x87_ext *st, int *top, uint16_t *tag) {
     const int p = *top;
-    const double v = st[p];
+    const x87_ext v = st[p];
     if (VS_TAG(*tag, p) == 3) x87_stack_fault(c);
     VS_SET_TAG(*tag, p, 3);
     *top = (*top + 1) & 7;
     return v;
 }
-static inline double *vs_fst(double *st, int top, int i) {
+static inline x87_ext *vs_fst(x87_ext *st, int top, int i) {
     return &st[(top + i) & 7];
 }
-static inline void vs_fst_reg(double *st, int top, uint16_t *tag, int i) {
+static inline void vs_fst_reg(x87_ext *st, int top, uint16_t *tag, int i) {
     const int d = (top + i) & 7, s = top;
     st[d] = st[s];
     VS_SET_TAG(*tag, d, VS_TAG(*tag, s));
 }
-static inline void vs_fxch(double *st, int top, uint16_t *tag, int i) {
+static inline void vs_fxch(x87_ext *st, int top, uint16_t *tag, int i) {
     const int a = top, b = (top + i) & 7;
-    const double t = st[a];
+    const x87_ext t = st[a];
     const uint16_t tt = VS_TAG(*tag, a);
     st[a] = st[b]; VS_SET_TAG(*tag, a, VS_TAG(*tag, b));
     st[b] = t;     VS_SET_TAG(*tag, b, tt);
 }
-static inline void vs_fcmov(CPU *c, double *st, int top, uint16_t *tag,
+static inline void vs_fcmov(CPU *c, x87_ext *st, int top, uint16_t *tag,
                             int cond, int i) {
     if (!cond) return;
     const int s = (top + i) & 7;
@@ -1336,13 +1348,11 @@ static inline void vs_fcmov(CPU *c, double *st, int top, uint16_t *tag,
 static inline void vs_ffree(uint16_t *tag, int top, int i) {
     VS_SET_TAG(*tag, (top + i) & 7, 3);
 }
-static inline void vs_fchs(double *st, int top) {
-    const double d = st[top];
-    st[top] = x87_from_bits(x87_bits(d) ^ UINT64_C(0x8000000000000000));
+static inline void vs_fchs(x87_ext *st, int top) {
+    st[top].signExp ^= 0x8000u;
 }
-static inline void vs_fabs(double *st, int top) {
-    const double d = st[top];
-    st[top] = x87_from_bits(x87_bits(d) & UINT64_C(0x7FFFFFFFFFFFFFFF));
+static inline void vs_fabs(x87_ext *st, int top) {
+    st[top].signExp &= 0x7FFFu;
 }
 
 /* Register-friendly virtual x87 stack (A.6 v2).
@@ -1351,8 +1361,8 @@ static inline void vs_fabs(double *st, int top) {
  * ST(0) at that point and `base` is the physical TOP.  The tag word is
  * rotated into the same virtual order, so every hot access uses a constant
  * index and no pointer to st escapes.  The compiler can keep the eight
- * doubles in registers; only block boundaries copy to/from CPU.  The old
- * vs_* helpers above stay for the corpus lifted before this form. */
+ * extFloat80_t slots in registers; only block boundaries copy to/from CPU.
+ * The old vs_* helpers above stay for the corpus lifted before this form. */
 static inline uint16_t vs_tag_ror(uint16_t tag, int top) {
     uint32_t t = tag;
     return (uint16_t)((t >> (2 * top)) | (t << (16 - 2 * top)));
@@ -1363,25 +1373,25 @@ static inline uint16_t vs_tag_rol(uint16_t tag, int top) {
 }
 #define VS_LOAD(_c, _st, _tag, _base) do { \
     (_base) = (_c)->fpu_top; \
-    (_st)[0] = (_c)->st[((_base) + 0) & 7].v.d; \
-    (_st)[1] = (_c)->st[((_base) + 1) & 7].v.d; \
-    (_st)[2] = (_c)->st[((_base) + 2) & 7].v.d; \
-    (_st)[3] = (_c)->st[((_base) + 3) & 7].v.d; \
-    (_st)[4] = (_c)->st[((_base) + 4) & 7].v.d; \
-    (_st)[5] = (_c)->st[((_base) + 5) & 7].v.d; \
-    (_st)[6] = (_c)->st[((_base) + 6) & 7].v.d; \
-    (_st)[7] = (_c)->st[((_base) + 7) & 7].v.d; \
+    (_st)[0] = (_c)->st[((_base) + 0) & 7]; \
+    (_st)[1] = (_c)->st[((_base) + 1) & 7]; \
+    (_st)[2] = (_c)->st[((_base) + 2) & 7]; \
+    (_st)[3] = (_c)->st[((_base) + 3) & 7]; \
+    (_st)[4] = (_c)->st[((_base) + 4) & 7]; \
+    (_st)[5] = (_c)->st[((_base) + 5) & 7]; \
+    (_st)[6] = (_c)->st[((_base) + 6) & 7]; \
+    (_st)[7] = (_c)->st[((_base) + 7) & 7]; \
     (_tag) = vs_tag_ror((_c)->fpu_tag, (_base)); \
 } while (0)
 #define VS_FLUSH(_c, _st, _tag, _base, _top) do { \
-    (_c)->st[((_base) + 0) & 7].v.d = (_st)[0]; \
-    (_c)->st[((_base) + 1) & 7].v.d = (_st)[1]; \
-    (_c)->st[((_base) + 2) & 7].v.d = (_st)[2]; \
-    (_c)->st[((_base) + 3) & 7].v.d = (_st)[3]; \
-    (_c)->st[((_base) + 4) & 7].v.d = (_st)[4]; \
-    (_c)->st[((_base) + 5) & 7].v.d = (_st)[5]; \
-    (_c)->st[((_base) + 6) & 7].v.d = (_st)[6]; \
-    (_c)->st[((_base) + 7) & 7].v.d = (_st)[7]; \
+    (_c)->st[((_base) + 0) & 7] = (_st)[0]; \
+    (_c)->st[((_base) + 1) & 7] = (_st)[1]; \
+    (_c)->st[((_base) + 2) & 7] = (_st)[2]; \
+    (_c)->st[((_base) + 3) & 7] = (_st)[3]; \
+    (_c)->st[((_base) + 4) & 7] = (_st)[4]; \
+    (_c)->st[((_base) + 5) & 7] = (_st)[5]; \
+    (_c)->st[((_base) + 6) & 7] = (_st)[6]; \
+    (_c)->st[((_base) + 7) & 7] = (_st)[7]; \
     (_c)->fpu_top = ((_base) + (_top)) & 7; \
     x87_set_top(_c); \
     (_c)->fpu_tag = vs_tag_rol((_tag), (_base)); \
@@ -1389,7 +1399,7 @@ static inline uint16_t vs_tag_rol(uint16_t tag, int top) {
 #define VS_FST(_st, _top, _i) ((_st)[(((_top) + (_i)) & 7)])
 #define VS_PUSH(_c, _st, _tag, _top, _val) do { \
     const int _p = (((_top) - 1) & 7); \
-    const double _pushv = (_val); \
+    const x87_ext _pushv = (_val); \
     if (VS_TAG((_tag), _p) != 3) x87_stack_fault(_c); \
     (_st)[_p] = _pushv; \
     VS_SET_TAG((_tag), _p, x87_tag_for(_pushv)); \
@@ -1406,7 +1416,7 @@ static inline uint16_t vs_tag_rol(uint16_t tag, int top) {
 } while (0)
 #define VS_FXCH(_st, _tag, _top, _i) do { \
     const int _a = (_top), _b = (((_top) + (_i)) & 7); \
-    const double _x = (_st)[_a]; \
+    const x87_ext _x = (_st)[_a]; \
     const uint16_t _xt = VS_TAG((_tag), _a); \
     (_st)[_a] = (_st)[_b]; \
     VS_SET_TAG((_tag), _a, VS_TAG((_tag), _b)); \
@@ -1428,11 +1438,11 @@ static inline uint16_t vs_tag_rol(uint16_t tag, int top) {
 } while (0)
 #define VS_FCHS(_st, _top) do { \
     const int _d = (_top); \
-    (_st)[_d] = x87_from_bits(x87_bits((_st)[_d]) ^ UINT64_C(0x8000000000000000)); \
+    (_st)[_d].signExp ^= 0x8000u; \
 } while (0)
 #define VS_FABS(_st, _top) do { \
     const int _d = (_top); \
-    (_st)[_d] = x87_from_bits(x87_bits((_st)[_d]) & UINT64_C(0x7FFFFFFFFFFFFFFF)); \
+    (_st)[_d].signExp &= 0x7FFFu; \
 } while (0)
 
 /* Double-precision helpers for SSE/scalar code. These are NOT x87 helpers:
@@ -1452,10 +1462,12 @@ static inline void   wri64(uint32_t a, double v) { int64_t i = (int64_t)nearbyin
  *
  * MMX registers are the low 64 bits of the eight physical x87 registers, not a
  * separate array. `mm_get` exposes that alias without repeating the 16-byte
- * stride of x87_ext. MMX writes share the low 64 bits with the native x87
- * double and mark the physical register valid; EMMS empties all tags. This is
- * the architectural aliasing, so interleaved MMX/x87 code sees one register
- * file.
+ * stride of x87_ext. Per Intel SDM Vol. 1 9.5.1/9.6.2, an MMX instruction
+ * marks the whole x87 tag word valid, sets TOP to 0, and a register-writing
+ * MMX instruction fills bits 64..79 of that register with all ones, so an x87
+ * read sees a NaN/infinity rather than a stale finite exponent. EMMS empties
+ * every tag and leaves TOP 0. This is the architectural aliasing, so
+ * interleaved MMX/x87 code sees one register file.
  */
 #define MM_W(v, i)  ((int16_t)((uint64_t)(v) >> ((i) * 16)))
 #define MM_D(v, i)  ((int32_t)((uint64_t)(v) >> ((i) * 32)))
@@ -1476,14 +1488,28 @@ static inline void   wri64(uint32_t a, double v) { int64_t i = (int64_t)nearbyin
 #endif
 
 static inline uint64_t *mm_get(CPU *c, int i) {
-    return &c->st[i & 7].v.mm;
+    return &c->st[i & 7].signif;
 }
 static inline void mmx_mark(CPU *c, int i) {
-    /* MMX writes make the physical register valid, independently of TOP. */
-    c->fpu_tag &= (uint16_t)~(3u << ((i & 7) * 2));
+    /* Every MMX instruction marks all eight tags valid and sets TOP to 0.
+     * A register-writing instruction also forces the x87 exponent/sign half
+     * to all ones; x87 then sees a NaN/infinity, not a stale finite value. */
+    c->st[i & 7].signExp = 0xFFFFu;
+    c->fpu_tag = 0x0000u;
+    c->fpu_top = 0;
+    x87_set_top(c);
+}
+/* Read-only MMX instructions (pmovmskb, ...) mark the state the same way,
+ * without writing a register. */
+static inline void mmx_touch(CPU *c) {
+    c->fpu_tag = 0x0000u;
+    c->fpu_top = 0;
+    x87_set_top(c);
 }
 static inline void mmx_emms(CPU *c) {
     c->fpu_tag = 0xFFFFu;
+    c->fpu_top = 0;
+    x87_set_top(c);
 }
 static inline int16_t mmx_sat16(int32_t v) {
     return (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);

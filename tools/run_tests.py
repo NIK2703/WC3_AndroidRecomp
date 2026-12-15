@@ -20,6 +20,19 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build" / "host"
 
+# cpu.h includes SoftFloat's public header.  Product targets add these
+# directories explicitly; host tests share one compiler environment so a test
+# that includes an HLE header does not have to repeat the vendor paths.
+_SOFTFLOAT = ROOT / "third_party" / "softfloat"
+_softfloat_paths = [
+    str(_SOFTFLOAT),
+    str(_SOFTFLOAT / "source" / "include"),
+    str(_SOFTFLOAT / "source" / "8086-SSE"),
+]
+_old_include_path = os.environ.get("C_INCLUDE_PATH", "")
+os.environ["C_INCLUDE_PATH"] = os.pathsep.join(
+    [*_softfloat_paths, *([_old_include_path] if _old_include_path else [])])
+
 # The guest executor is split across the routing core and the extracted
 # camera, grid, hero, inventory, command, portrait, field, minimap, geometry
 # and trace units.  Textual architecture gates read the whole executor, not
@@ -101,6 +114,69 @@ def find_ccache() -> str | None:
 _CCACHE = find_ccache()
 
 
+def softfloat_library(cc: str) -> Path | None:
+    """Build and cache the host copy of the pinned SoftFloat sources.
+
+    cpu.h/cpu tests exercise the same extF80 helpers as the product, so a host
+    link has to provide SoftFloat's state and arithmetic objects.  The source
+    set and flags mirror wc3_softfloat in cmake/Wc3LegacyBoot.cmake; the
+    manifest is the single owner of the list, so a host test cannot silently
+    link a different subset.
+    """
+    softfloat = ROOT / "third_party" / "softfloat"
+    manifest = softfloat / "android_sources.txt"
+    if not manifest.is_file():
+        print("softfloat: unavailable (source manifest missing)")
+        return None
+    rels = [
+        line.strip().replace("\\", "/")
+        for line in manifest.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    flags = [
+        "-std=c11", "-O2", "-fno-strict-aliasing", "-fwrapv",
+        "-ffp-contract=off", "-Wno-unused-parameter",
+        "-DSOFTFLOAT_FAST_INT64", "-DLITTLEENDIAN",
+        "-DTHREAD_LOCAL=_Thread_local",
+        "-I" + str(softfloat),
+        "-I" + str(softfloat / "source" / "include"),
+        "-I" + str(softfloat / "source" / "8086-SSE"),
+    ]
+    digest = hashlib.sha256()
+    digest.update(("\0".join([str(cc), *flags])).encode())
+    for rel in rels:
+        digest.update(rel.encode())
+        digest.update((softfloat / rel).read_bytes())
+    digest = digest.hexdigest()[:16]
+    outdir = BUILD / "softfloat"
+    objdir = outdir / f"objects-{digest}"
+    lib = outdir / f"libsoftfloat-{digest}.a"
+    if lib.is_file():
+        return lib
+    ar = (shutil.which("ar") or shutil.which("llvm-ar")
+          or shutil.which("ar.exe"))
+    if not ar:
+        print("softfloat: unavailable (no host archiver)")
+        return None
+    objdir.mkdir(parents=True, exist_ok=True)
+    objects: list[str] = []
+    for index, rel in enumerate(rels):
+        source = softfloat / rel
+        obj = objdir / f"{index:03d}_{source.stem}.o"
+        objects.append(str(obj))
+        if not obj.is_file():
+            rc = run([cc, *flags, "-c", str(source), "-o", str(obj)])
+            if rc != 0:
+                print(f"softfloat: failed to compile {rel}")
+                return None
+    outdir.mkdir(parents=True, exist_ok=True)
+    rc = run([ar, "rcs", str(lib), *objects])
+    if rc != 0 or not lib.is_file():
+        print("softfloat: failed to archive host objects")
+        return None
+    return lib
+
+
 def _is_compiler(path: object) -> bool:
     name = Path(str(path)).name.lower()
     return name in {"gcc", "gcc.exe", "g++", "g++.exe",
@@ -174,7 +250,8 @@ def _compile_and_link(cmd: list[str], cwd: Path) -> int | None:
     # final link instead.
     def is_link_flag(arg: str) -> bool:
         return (arg.startswith("-l") or arg.startswith("-L") or
-                arg.startswith("-Wl,"))
+                arg.startswith("-Wl,") or
+                Path(arg).suffix.lower() in {".a", ".o", ".obj", ".lib"})
 
     link_flags = [arg for arg in base[1:] if is_link_flag(arg)]
     if link_flags:
@@ -234,17 +311,23 @@ def test_cpu_helpers() -> int:
         print("cpu helpers: unavailable (no host C compiler)")
         return 2
     BUILD.mkdir(parents=True, exist_ok=True)
+    lib = softfloat_library(cc)
+    if lib is None:
+        return 2
     exe = BUILD / "cpu_helpers_test.exe"
     obj = BUILD / "cpu_helpers_test.o"
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
+        "-I" + str(ROOT / "third_party" / "softfloat"),
+        "-I" + str(ROOT / "third_party" / "softfloat" / "source" / "include"),
+        "-I" + str(ROOT / "third_party" / "softfloat" / "source" / "8086-SSE"),
     ]
     rc = run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
               *include, "-c", str(ROOT / "tests" / "cpu_helpers_test.c"),
               "-o", str(obj)])
     if rc != 0:
         return rc
-    rc = run([cc, str(obj), "-lm", "-o", str(exe)])
+    rc = run([cc, str(obj), str(lib), "-lm", "-o", str(exe)])
     if rc != 0:
         return rc
     return run([str(exe)])
@@ -450,23 +533,36 @@ def test_present_scale() -> int:
 
 
 def test_cpu_selftest() -> int:
-    """T0: native x87 codec, BCD, environment, tags and rounding."""
+    """T0: SoftFloat x87 codec, BCD, environment, tags and rounding."""
     cc = gcc()
     if not cc:
         print("cpu selftest: unavailable (no host C compiler)")
         return 2
     BUILD.mkdir(parents=True, exist_ok=True)
+    lib = softfloat_library(cc)
+    if lib is None:
+        return 2
     exe = BUILD / "cpu_selftest.exe"
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
+        "-I" + str(ROOT / "third_party" / "softfloat"),
+        "-I" + str(ROOT / "third_party" / "softfloat" / "source" / "include"),
+        "-I" + str(ROOT / "third_party" / "softfloat" / "source" / "8086-SSE"),
     ]
     # cpu.h pulls guest_host.h, whose inline helpers read g_guest_host_base, so
     # the test must link the one-line definition as well.
-    rc = run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-              *include,
-              str(ROOT / "tests" / "cpu_selftest.c"),
-              str(ROOT / "runtime" / "cpu" / "guest_host.c"),
-              "-lm", "-o", str(exe)])
+    objdir = BUILD / "cpu_selftest.objects"
+    objdir.mkdir(parents=True, exist_ok=True)
+    objects: list[str] = []
+    for source in (ROOT / "tests" / "cpu_selftest.c",
+                   ROOT / "runtime" / "cpu" / "guest_host.c"):
+        obj = objdir / f"{source.stem}.o"
+        rc = run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                  *include, "-c", str(source), "-o", str(obj)])
+        if rc != 0:
+            return rc
+        objects.append(str(obj))
+    rc = run([cc, *objects, str(lib), "-lm", "-o", str(exe)])
     if rc != 0:
         return rc
     return run([str(exe)])
@@ -478,10 +574,18 @@ def test_hle_abi() -> int:
         print("hle ABI: unavailable (no host C compiler)")
         return 2
     BUILD.mkdir(parents=True, exist_ok=True)
+    lib = softfloat_library(cc)
+    if lib is None:
+        print("hle ABI: unavailable (SoftFloat host archive missing)")
+        return 2
+    softfloat = ROOT / "third_party" / "softfloat"
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
         "-I" + str(ROOT / "runtime" / "hle" / "abi"),
+        "-I" + str(softfloat),
+        "-I" + str(softfloat / "source" / "include"),
+        "-I" + str(softfloat / "source" / "8086-SSE"),
     ]
     common = [
         cc,
@@ -493,6 +597,7 @@ def test_hle_abi() -> int:
         *include,
         str(ROOT / "runtime" / "hle" / "abi" / "hle_abi.c"),
         str(ROOT / "tests" / "hle_abi_test.c"),
+        str(lib),
     ]
     for name, debug in (("hle_abi_test_debug.exe", 1), ("hle_abi_test_release.exe", 0)):
         exe = BUILD / name
@@ -737,7 +842,7 @@ def test_pass9_release_preprocess() -> int:
 
 
 def test_no_softfloat() -> int:
-    """SoftFloat is absent from the native x87 source and both lifters."""
+    """Exact SoftFloat x87 guard (kept under its historical test name)."""
     return run([sys.executable, str(ROOT / "tools" / "check_x87_guard.py")])
 
 

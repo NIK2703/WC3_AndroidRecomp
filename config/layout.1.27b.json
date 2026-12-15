@@ -218,9 +218,9 @@
     }
   ],
   "corpus_manifest": {
-    "sha256": "46c983d8e7d462dea2ad8e64cb05ce80a3aede2baf4246724ff84f17283fb884", "inputs": 8, "generator": "wc3lift",
+    "sha256": "d60eeef2f8725b36384eb207fd9aa10dad7fca92c4121c2e4bc48b96037bbd73", "inputs": 8, "generator": "wc3lift",
     "status": "generated",
-    "lift_rev": 7,
+    "lift_rev": 8,
     "layout_rev": 2
   }
 }

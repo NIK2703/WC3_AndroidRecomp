@@ -120,7 +120,7 @@ def overhead_kind(text: str) -> str:
         return "x87_vs_flush"
     if "FPSR_BEGIN" in s or "FPSR_END" in s:
         return "x87_fpsr"
-    if re.search(r"\bdouble st\[8\]", s):
+    if re.search(r"\bx87_ext st\[8\]", s):
         return "x87_stack_local"
     if re.search(r"uint32_t esp = c->esp", s) or re.match(r"c->esp = esp;", s):
         return "esp_local"

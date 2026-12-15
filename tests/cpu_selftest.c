@@ -53,9 +53,51 @@ static void eq(const char *what, uint32_t got, uint32_t want)
     }
 }
 
-static double ext_bits(uint64_t bits)
+static void eq64(const char *what, uint64_t got, uint64_t want)
 {
-    return x87_from_f64(x87_from_bits(bits));
+    if (got != want) {
+        printf("FAIL %-28s got 0x%016llX want 0x%016llX\n", what,
+               (unsigned long long)got, (unsigned long long)want);
+        fails++;
+    }
+}
+
+static uint16_t le16(const void *p)
+{
+    uint16_t v;
+    memcpy(&v, p, sizeof v);
+    return v;
+}
+
+static uint32_t le32(const void *p)
+{
+    uint32_t v;
+    memcpy(&v, p, sizeof v);
+    return v;
+}
+
+static extFloat80_t ext_bits(CPU *c, uint64_t bits)
+{
+    double d;
+    memcpy(&d, &bits, sizeof d);
+    return x87_from_f64(c, d);
+}
+
+static double ext_to_double(CPU *c, extFloat80_t v)
+{
+    (void)c;
+    wc3_f64 f = X87_EXTF80_TO_F64(c, v);
+    double d;
+    memcpy(&d, &f.v, sizeof d);
+    return d;
+}
+
+/* A raw extF80 encoding.  Converting an SNaN through f64 would quiet it
+ * before the test sees it, so signaling cases use this constructor. */
+static extFloat80_t ext_f80(uint64_t sig, uint16_t se)
+{
+    extFloat80_t v = { sig, se };
+    return v;
 }
 
 /* x87 memory helpers take a 32-bit guest VA.  Map a page below 4 GiB so the
@@ -306,9 +348,9 @@ int main(void)
      * the ordered answers makes a game take the wrong branch exactly when a
      * value has already gone wrong. The status-word bits are C3|C2|C0 of a
      * 0x4700 mask; the EFLAGS mapping is not the integer one. */
-    double one80 = x87_from_i32(1);
-    double two80 = x87_from_i32(2);
-    double nan80 = x87_div(&c, x87_zero(), x87_zero());
+    extFloat80_t one80 = x87_from_i32(1);
+    extFloat80_t two80 = x87_from_i32(2);
+    extFloat80_t nan80 = x87_div(&c, x87_zero(), x87_zero());
     x87_compare(&c, two80, one80, 1);  eq("fcom greater  -> sw", c.fpu_sw & 0x4700u, 0x0000u);
     x87_compare(&c, one80, two80, 1);  eq("fcom less     -> C0", c.fpu_sw & 0x4700u, 0x0100u);
     x87_compare(&c, one80, one80, 1);  eq("fcom equal    -> C3", c.fpu_sw & 0x4700u, 0x4000u);
@@ -325,13 +367,13 @@ int main(void)
     eq("fcomi clears OF|SF|AF", (uint32_t)(c.of | c.sf | c.af), 0u);
 #undef FLAGS3
 
-    /* ---- native x87 semantics ---- */
+    /* ---- SoftFloat x87 semantics ---- */
     {
-        double qnan = ext_bits(UINT64_C(0x7FF8000000000000));
-        double snan = ext_bits(UINT64_C(0x7FF0000000000001));
-        double inf  = ext_bits(UINT64_C(0x7FF0000000000000));
-        double ninf = ext_bits(UINT64_C(0xFFF0000000000000));
-        double r;
+        extFloat80_t qnan = ext_bits(&c, UINT64_C(0x7FF8000000000000));
+        extFloat80_t snan = ext_f80(UINT64_C(0x8000000000000001), 0x7FFF);
+        extFloat80_t inf  = ext_bits(&c, UINT64_C(0x7FF0000000000000));
+        extFloat80_t ninf = ext_bits(&c, UINT64_C(0xFFF0000000000000));
+        extFloat80_t r;
 
         c.fpu_sw = 0;
         (void)x87_add(&c, qnan, one80);
@@ -342,57 +384,124 @@ int main(void)
         c.fpu_sw = 0;
         r = x87_add(&c, inf, ninf);
         eq("inf + -inf raises IE", c.fpu_sw & X87_IE, X87_IE);
-        eq("inf + -inf is NaN", x87_is_nan_bits(x87_bits(r)), 1u);
+        eq("inf + -inf is NaN", x87_is_nan(r), 1u);
         c.fpu_sw = 0;
         r = x87_mul(&c, x87_zero(), inf);
         eq("0 * inf raises IE", c.fpu_sw & X87_IE, X87_IE);
-        eq("0 * inf is NaN", x87_is_nan_bits(x87_bits(r)), 1u);
+        eq("0 * inf is NaN", x87_is_nan(r), 1u);
         c.fpu_sw = 0;
         r = x87_div(&c, x87_zero(), x87_zero());
         eq("0 / 0 raises IE", c.fpu_sw & X87_IE, X87_IE);
-        eq("0 / 0 is NaN", x87_is_nan_bits(x87_bits(r)), 1u);
+        eq("0 / 0 is NaN", x87_is_nan(r), 1u);
         c.fpu_sw = 0;
         r = x87_div(&c, one80, x87_zero());
         eq("1 / 0 keeps IE clear", c.fpu_sw & X87_IE, 0u);
-        eq("1 / 0 is Inf", x87_is_inf_bits(x87_bits(r)), 1u);
+        eq("1 / 0 is Inf", x87_is_inf(r), 1u);
         c.fpu_sw = 0;
         r = x87_sqrt(&c, x87_from_i32(-1));
         eq("sqrt(-1) raises IE", c.fpu_sw & X87_IE, X87_IE);
-        eq("sqrt(-1) is NaN", x87_is_nan_bits(x87_bits(r)), 1u);
+        eq("sqrt(-1) is NaN", x87_is_nan(r), 1u);
         c.fpu_sw = 0;
         r = x87_fprem1(&c, x87_from_i32(5), x87_from_i32(2));
-        eqd("fprem1 5,2", r, 1.0);
+        eqd("fprem1 5,2", ext_to_double(&c, r), 1.0);
         (void)x87_fprem1(&c, x87_from_i32(5), x87_zero());
         eq("fprem1 x,0 raises IE", c.fpu_sw & X87_IE, X87_IE);
 
         /* FSCALE returns a NaN scale operand, and only an SNaN raises IE. */
         cpu_x87_init(&c);
-        fpush(&c, ext_bits(UINT64_C(0x7FF8000000000123)));
+        fpush(&c, ext_bits(&c, UINT64_C(0x7FF8000000000123)));
         fpush(&c, x87_from_i32(2));
         x87_fscale(&c);
         eq("fscale qnan keeps IE clear", c.fpu_sw & X87_IE, 0u);
-        eq("fscale qnan result is NaN",
-           x87_is_nan_bits(x87_bits(*fst(&c, 0))), 1u);
+        eq("fscale qnan result is NaN", x87_is_nan(*fst(&c, 0)), 1u);
         cpu_x87_init(&c);
-        fpush(&c, ext_bits(UINT64_C(0x7FF0000000000123)));
+        fpush(&c, ext_f80(UINT64_C(0x8000000000000123), 0x7FFF));
         fpush(&c, x87_from_i32(2));
         x87_fscale(&c);
         eq("fscale snan raises IE", c.fpu_sw & X87_IE, X87_IE);
-        eq("fscale snan result is quiet",
-           x87_is_snan_bits(x87_bits(*fst(&c, 0))), 0u);
+        eq("fscale snan result is quiet", x87_is_snan(*fst(&c, 0)), 0u);
+
+        /* An infinite exponent follows the SDM table rather than 0*inf. */
+        cpu_x87_init(&c);
+        fpush(&c, ext_f80(UINT64_C(0x8000000000000000), 0x7FFF));
+        fpush(&c, x87_zero());
+        x87_fscale(&c);
+        eq("fscale +0 * +inf raises IE", c.fpu_sw & X87_IE, X87_IE);
+        eq("fscale +0 * +inf is NaN", x87_is_nan(*fst(&c, 0)), 1u);
+
+        cpu_x87_init(&c);
+        fpush(&c, x87_neg_inf());
+        fpush(&c, x87_zero());
+        x87_fscale(&c);
+        eq("fscale +0 * -inf keeps IE clear", c.fpu_sw & X87_IE, 0u);
+        eq("fscale +0 * -inf is +0", x87_is_zero(*fst(&c, 0)), 1u);
+
+        cpu_x87_init(&c);
+        fpush(&c, x87_neg_inf());
+        fpush(&c, ext_f80(UINT64_C(0x8000000000000000), 0x7FFF));
+        x87_fscale(&c);
+        eq("fscale +inf * -inf raises IE", c.fpu_sw & X87_IE, X87_IE);
+        eq("fscale +inf * -inf is NaN", x87_is_nan(*fst(&c, 0)), 1u);
+
+        cpu_x87_init(&c);
+        fpush(&c, ext_f80(UINT64_C(0x8000000000000000), 0x7FFF));
+        fpush(&c, ext_f80(UINT64_C(0x8000000000000000), 0x7FFF));
+        x87_fscale(&c);
+        eq("fscale +inf * +inf keeps IE clear", c.fpu_sw & X87_IE, 0u);
+        eq("fscale +inf * +inf is +inf", x87_is_inf(*fst(&c, 0)), 1u);
+
+        /* FSCALE changes only the exponent; PC must not round the
+         * significand to 24/53 bits. */
+        cpu_x87_init(&c);
+        c.fpu_cw = 0x007Fu;           /* 24-bit precision, round nearest */
+        fpush(&c, x87_zero());
+        {
+            const extFloat80_t wide = { UINT64_C(0x8000000000000001), 0x3FFF };
+            fpush(&c, wide);
+        }
+        x87_fscale(&c);
+        eq("fscale keeps extended precision (signExp)",
+           (uint32_t)(*fst(&c, 0)).signExp, 0x3FFFu);
+        eq("fscale keeps low significand bit",
+           (uint32_t)((*fst(&c, 0)).signif & 1u), 1u);
 
         cpu_x87_init(&c);
         fpush(&c, x87_from_i32(8));
         x87_fxtract(&c);
         eq("fxtract 8 keeps IE clear", c.fpu_sw & X87_IE, 0u);
-        eqd("fxtract 8 significand", *fst(&c, 0), 1.0);
-        eqd("fxtract 8 exponent", *fst(&c, 1), 3.0);
+        eqd("fxtract 8 significand", ext_to_double(&c, *fst(&c, 0)), 1.0);
+        eqd("fxtract 8 exponent", ext_to_double(&c, *fst(&c, 1)), 3.0);
         cpu_x87_init(&c);
         fpush(&c, x87_zero());
         x87_fxtract(&c);
         eq("fxtract 0 keeps IE clear", c.fpu_sw & X87_IE, 0u);
-        eqd("fxtract 0 significand", *fst(&c, 0), 0.0);
-        eqd("fxtract 0 exponent", *fst(&c, 1), -INFINITY);
+        eq("fxtract 0 raises ZE", c.fpu_sw & X87_ZE, X87_ZE);
+        eqd("fxtract 0 significand", ext_to_double(&c, *fst(&c, 0)), 0.0);
+        eqd("fxtract 0 exponent", ext_to_double(&c, *fst(&c, 1)), -INFINITY);
+        cpu_x87_init(&c);
+        fpush(&c, ext_f80(UINT64_C(0x8000000000000000), 0x7FFF));
+        x87_fxtract(&c);
+        eq("fxtract inf keeps IE clear", c.fpu_sw & X87_IE, 0u);
+        eq("fxtract inf significand is inf", x87_is_inf(*fst(&c, 0)), 1u);
+        eq("fxtract inf exponent is +inf",
+           (uint32_t)(*fst(&c, 1)).signExp, 0x7FFFu);
+        cpu_x87_init(&c);
+        fpush(&c, ext_f80(UINT64_C(0x4000000000000000), 0));
+        x87_fxtract(&c);
+        eq("fxtract denormal raises DE", c.fpu_sw & X87_DE, X87_DE);
+        /* FXTRACT normalizes a denormal: 2^-16383 is 1.0 * 2^-16383. */
+        eqd("fxtract denormal significand",
+            ext_to_double(&c, *fst(&c, 0)), 1.0);
+        eqd("fxtract denormal exponent",
+            ext_to_double(&c, *fst(&c, 1)), -16383.0);
+        cpu_x87_init(&c);
+        fpush(&c, ext_f80(UINT64_C(0x8000000000000123), 0x7FFF));
+        x87_fxtract(&c);
+        eq("fxtract snan raises IE", c.fpu_sw & X87_IE, X87_IE);
+        eq("fxtract snan significand is quiet",
+           x87_is_snan(*fst(&c, 0)), 0u);
+        eq("fxtract snan exponent is quiet",
+           x87_is_snan(*fst(&c, 1)), 0u);
 
         cpu_x87_init(&c);
         fpush(&c, one80);
@@ -406,9 +515,9 @@ int main(void)
 
         eq("x87 slot is 16 bytes", (uint32_t)sizeof(x87_ext), 16u);
         eq("CPU x87 stack is 128 bytes", (uint32_t)sizeof c.st, 128u);
-        c.st[0].v.d = one80;
+        c.st[0] = one80;
         eq("mm aliases x87 low word", (uint32_t)(*mm_get(&c, 0) ==
-                                                 x87_bits(one80)), 1u);
+                                                 one80.signif), 1u);
         mmx_emms(&c);
         c.fpu_cw = 0;
         cpu_x87_init(&c);
@@ -421,96 +530,110 @@ int main(void)
     /* ---- virtual x87 stack (L2) ---- */
     {
         CPU vc = {0};
-        double st[8];
+        x87_ext st[8];
         int top;
         uint16_t tag;
 
         cpu_x87_init(&vc);
         vs_load(&vc, st, &top, &tag);
-        vs_push(&vc, st, &top, &tag, 1.0);
-        vs_push(&vc, st, &top, &tag, 2.0);
-        eqd("vs top is last push", *vs_fst(st, top, 0), 2.0);
-        eqd("vs next is first push", *vs_fst(st, top, 1), 1.0);
-        eqd("vs pop returns top", vs_pop(&vc, st, &top, &tag), 2.0);
-        eqd("vs pop returns next", vs_pop(&vc, st, &top, &tag), 1.0);
+        vs_push(&vc, st, &top, &tag, x87_from_f64(&vc, 1.0));
+        vs_push(&vc, st, &top, &tag, x87_from_f64(&vc, 2.0));
+        eqd("vs top is last push",
+            ext_to_double(&vc, *vs_fst(st, top, 0)), 2.0);
+        eqd("vs next is first push",
+            ext_to_double(&vc, *vs_fst(st, top, 1)), 1.0);
+        eqd("vs pop returns top",
+            ext_to_double(&vc, vs_pop(&vc, st, &top, &tag)), 2.0);
+        eqd("vs pop returns next",
+            ext_to_double(&vc, vs_pop(&vc, st, &top, &tag)), 1.0);
         (void)vs_pop(&vc, st, &top, &tag);
         eq("vs pop empty raises IE", vc.fpu_sw & X87_IE, X87_IE);
 
         cpu_x87_init(&vc);
         vs_load(&vc, st, &top, &tag);
-        vs_push(&vc, st, &top, &tag, 3.0);
+        vs_push(&vc, st, &top, &tag, x87_from_f64(&vc, 3.0));
         vs_flush(&vc, st, top, tag);
-        eqd("vs flush writes st", vc.st[vc.fpu_top].v.d, 3.0);
+        eqd("vs flush writes st",
+            ext_to_double(&vc, vc.st[vc.fpu_top]), 3.0);
         eq("vs flush writes top", (uint32_t)vc.fpu_top, (uint32_t)top);
 
         cpu_x87_init(&vc);
         vs_load(&vc, st, &top, &tag);
-        vs_push(&vc, st, &top, &tag, 1.0);
-        vs_push(&vc, st, &top, &tag, 2.0);
+        vs_push(&vc, st, &top, &tag, x87_from_f64(&vc, 1.0));
+        vs_push(&vc, st, &top, &tag, x87_from_f64(&vc, 2.0));
         vs_fxch(st, top, &tag, 1);
-        eqd("vs fxch top", *vs_fst(st, top, 0), 1.0);
-        eqd("vs fxch next", *vs_fst(st, top, 1), 2.0);
+        eqd("vs fxch top",
+            ext_to_double(&vc, *vs_fst(st, top, 0)), 1.0);
+        eqd("vs fxch next",
+            ext_to_double(&vc, *vs_fst(st, top, 1)), 2.0);
         vs_fst_reg(st, top, &tag, 1);
-        eqd("vs fst_reg copies", *vs_fst(st, top, 1), 1.0);
+        eqd("vs fst_reg copies",
+            ext_to_double(&vc, *vs_fst(st, top, 1)), 1.0);
         vc.cf = 1;
         vs_fcmov(&vc, st, top, &tag, 1, 1);
-        eqd("vs fcmov copies", *vs_fst(st, top, 0), 1.0);
+        eqd("vs fcmov copies",
+            ext_to_double(&vc, *vs_fst(st, top, 0)), 1.0);
         vs_ffree(&tag, top, 0);
         eq("vs ffree marks empty", VS_TAG(tag, top), 3u);
-        vs_push(&vc, st, &top, &tag, -1.0);
+        vs_push(&vc, st, &top, &tag, x87_from_f64(&vc, -1.0));
         vs_fchs(st, top);
-        eqd("vs fchs flips sign", *vs_fst(st, top, 0), 1.0);
+        eqd("vs fchs flips sign",
+            ext_to_double(&vc, *vs_fst(st, top, 0)), 1.0);
         vs_fabs(st, top);
-        eqd("vs fabs clears sign", *vs_fst(st, top, 0), 1.0);
+        eqd("vs fabs clears sign",
+            ext_to_double(&vc, *vs_fst(st, top, 0)), 1.0);
         cpu_x87_init(&vc);
     }
 
     /* ---- x87 f80 memory codec ----
      *
-     * The native register stores a double, so a 64-bit x87 significand cannot
-     * round-trip bit-for-bit.  These checks pin the accepted conversion:
-     * normal values decode to the nearest double, low eleven significand bits
-     * are lost, and unsupported encodings become signed zero. */
+     * The register is a full SoftFloat extFloat80_t, so every 10-byte memory
+     * encoding must survive a load/store unchanged: normals, denormals,
+     * unnormals, infinities and both NaN classes.  This is the property the
+     * old native-double model could not provide. */
     {
-        static const struct { uint64_t sig; uint16_t se; double want; } x87[] = {
-            { UINT64_C(0x8000000000000000), 0x3FFF, 1.0 },
-            { UINT64_C(0x8000000000000000), 0x3FFE, 0.5 },
-            { UINT64_C(0xC90FDAA22168C235), 0x4000, 3.14159265358979323846 },
-            { UINT64_C(0x0000000000000000), 0x0000, 0.0 },
-            { UINT64_C(0x0000000000000000), 0x8000, -0.0 },
-            { UINT64_C(0x8000000000000000), 0x7FFF, INFINITY },
-            { UINT64_C(0x8000000000000000), 0xFFFF, -INFINITY },
-            { UINT64_C(0x8000000000000000), 0x0001, 0.0 },   /* denormal */
-            { UINT64_C(0x7FFFFFFFFFFFFFFF), 0x3FFF, 0.0 },   /* unnormal */
-            { UINT64_C(0x7FFFFFFFFFFFFFFF), 0x7FFF, 0.0 },   /* pseudo-NaN */
+        static const struct { uint64_t sig; uint16_t se; } x87[] = {
+            { UINT64_C(0x8000000000000000), 0x3FFF },  /* 1.0 */
+            { UINT64_C(0x8000000000000000), 0x3FFE },  /* 0.5 */
+            { UINT64_C(0xC90FDAA22168C235), 0x4000 },  /* pi */
+            { UINT64_C(0x0000000000000000), 0x0000 },  /* +0 */
+            { UINT64_C(0x0000000000000000), 0x8000 },  /* -0 */
+            { UINT64_C(0x8000000000000000), 0x7FFF },  /* +inf */
+            { UINT64_C(0x8000000000000000), 0xFFFF },  /* -inf */
+            { UINT64_C(0x8000000000000000), 0x0001 },  /* denormal */
+            { UINT64_C(0x7FFFFFFFFFFFFFFF), 0x3FFF },  /* unnormal */
+            { UINT64_C(0x7FFFFFFFFFFFFFFF), 0x7FFF },  /* pseudo-NaN */
+            { UINT64_C(0x8000000000000001), 0x7FFF },  /* SNaN */
+            { UINT64_C(0xC000000000000001), 0xFFFF },  /* QNaN */
         };
         unsigned k;
         unsigned char *buf = map_low(4096);
         if (!buf) { printf("FAIL low test buffer\n"); fails++; return 1; }
         for (k = 0; k < sizeof(x87) / sizeof(x87[0]); k++) {
+            extFloat80_t want = { x87[k].sig, x87[k].se };
             memcpy(buf,     &x87[k].sig, 8);
             memcpy(buf + 8, &x87[k].se,  2);
-            double v = x87_ld_f80((uint32_t)(uintptr_t)buf);
-            eqd("fld tbyte -> double", v, x87[k].want);
+
+            extFloat80_t v = x87_ld_f80((uint32_t)(uintptr_t)buf);
+            eq64("fld tbyte significand", v.signif, want.signif);
+            eq("fld tbyte sign/exponent", v.signExp, want.signExp);
 
             memset(buf, 0xCC, 16);
             x87_st_f80((uint32_t)(uintptr_t)buf, v);
-            double back = x87_ld_f80((uint32_t)(uintptr_t)buf);
-            eqd("f80 round-trip double", back, v);
+            extFloat80_t back = x87_ld_f80((uint32_t)(uintptr_t)buf);
+            eq64("f80 round-trip significand", back.signif, want.signif);
+            eq("f80 round-trip sign/exponent", back.signExp, want.signExp);
         }
 
-        /* low 11 bits of the source significand are not preserved */
+        /* FLD m32 of an SNaN must publish invalid before the next x87_begin()
+         * clears SoftFloat's global flags. */
         {
-            static const uint64_t sig = UINT64_C(0xC90FDAA22168C235);
-            static const uint16_t se = 0x4000;
-            uint64_t stored;
-            memcpy(buf, &sig, 8);
-            memcpy(buf + 8, &se, 2);
-            double v = x87_ld_f80((uint32_t)(uintptr_t)buf);
-            memset(buf, 0xCC, 16);
-            x87_st_f80((uint32_t)(uintptr_t)buf, v);
-            memcpy(&stored, buf, 8);
-            eq("f80 low 11 bits cleared", (uint32_t)(stored & 0x7FFu), 0u);
+            const uint32_t snan32 = UINT32_C(0x7F800001);
+            memcpy(buf, &snan32, sizeof snan32);
+            c.fpu_sw = 0;
+            extFloat80_t v = x87_ld_f32_ctx(&c, (uint32_t)(uintptr_t)buf);
+            eq("fld sNaN m32 raises IE", c.fpu_sw & X87_IE, X87_IE);
+            eq("fld sNaN m32 is quiet", x87_is_nan(v), 1u);
         }
 
         /* rounding control is applied when the guest writes FCW */
@@ -521,23 +644,23 @@ int main(void)
             *cw = 0x0F7F;           /* round toward zero, 64-bit precision */
             x87_fldcw(&c, (uint32_t)(uintptr_t)cw);
             x87_st_i32(&c, (uint32_t)(uintptr_t)out,
-                       x87_from_f64(two_nine));
+                       x87_from_f64(&c, two_nine));
             eq("fist with RC=truncate", (uint32_t)*out, 2u);
             *cw = 0x037F;
             x87_fldcw(&c, (uint32_t)(uintptr_t)cw);
             x87_st_i32(&c, (uint32_t)(uintptr_t)out,
-                       x87_from_f64(two_nine));
+                       x87_from_f64(&c, two_nine));
             eq("fist with RC=nearest", (uint32_t)*out, 3u);
         }
 
         /* packed BCD uses its own integer codec */
         {
             unsigned char *bcd = buf;
-            double v;
+            extFloat80_t v;
             memset(bcd, 0, 10);
             bcd[0] = 0x23; bcd[1] = 0x01;   /* 123 */
             v = x87_ld_bcd(&c, (uint32_t)(uintptr_t)bcd);
-            eqd("fbld 123", v, 123.0);
+            eqd("fbld 123", ext_to_double(&c, v), 123.0);
             memset(bcd, 0, 10);
             x87_st_bcd(&c, (uint32_t)(uintptr_t)bcd, v);
             eq("fbstp low digit pair", bcd[0], 0x23u);
@@ -552,20 +675,20 @@ int main(void)
             c.fpu_sw = 0;
             v = x87_ld_bcd(&c, (uint32_t)(uintptr_t)bcd);
             eq("fbld invalid digits keep IE clear", c.fpu_sw & X87_IE, 0u);
-            eqd("fbld masks invalid digits", v, 111.0);
+            eqd("fbld masks invalid digits", ext_to_double(&c, v), 111.0);
             c.fpu_sw = 0;
             memset(bcd, 0, 10);
-            x87_st_bcd(&c, (uint32_t)(uintptr_t)bcd, x87_from_f64(INFINITY));
+            x87_st_bcd(&c, (uint32_t)(uintptr_t)bcd, x87_from_f64(&c, INFINITY));
             eq("fbstp inf raises IE", c.fpu_sw & X87_IE, X87_IE);
             eq("fbstp indefinite byte 7", bcd[7], 0xC0u);
             eq("fbstp indefinite byte 8", bcd[8], 0xFFu);
             eq("fbstp indefinite byte 9", bcd[9], 0xFFu);
         }
 
-        /* 32-bit protected-mode environment is seven dword slots, not
-         * packed 16-bit fields.  Mss32 reads FIP/FDP with these offsets. */
+        /* 32-bit protected-mode environment: 16-bit CW/SW/TAG, then a 32-bit
+         * instruction pointer at +6, selector at +10, opcode at +12, data
+         * pointer at +16 and selector at +20.  Mss32 reads FIP/FDP here. */
         {
-            uint32_t e[7];
             CPU d;
             c.fpu_cw = 0x037F;
             c.fpu_sw = 0;
@@ -574,14 +697,14 @@ int main(void)
             c.fpu_dp = 0x33333333u; c.fpu_ds = 0x4444u;
             memset(buf, 0xCC, 32);
             x87_fnstenv(&c, (uint32_t)(uintptr_t)buf);
-            memcpy(e, buf, sizeof e);
-            eq("fnstenv cw slot", e[0], 0x037Fu);
-            eq("fnstenv sw slot", e[1], 0u);
-            eq("fnstenv tag slot", e[2], 0xFFFFu);
-            eq("fnstenv ip slot", e[3], 0x11111111u);
-            eq("fnstenv cs slot", e[4], 0x2222u);
-            eq("fnstenv dp slot", e[5], 0x33333333u);
-            eq("fnstenv ds slot", e[6], 0x4444u);
+            eq("fnstenv cw", le16(buf + 0), 0x037Fu);
+            eq("fnstenv sw", le16(buf + 2), 0u);
+            eq("fnstenv tag", le16(buf + 4), 0xFFFFu);
+            eq("fnstenv ip", le32(buf + 6), 0x11111111u);
+            eq("fnstenv cs", le16(buf + 10), 0x2222u);
+            eq("fnstenv fop", le16(buf + 12), 0u);
+            eq("fnstenv dp", le32(buf + 16), 0x33333333u);
+            eq("fnstenv ds", le16(buf + 20), 0x4444u);
             memset(&d, 0, sizeof d);
             cpu_x87_init(&d);
             x87_fldenv(&d, (uint32_t)(uintptr_t)buf);
@@ -596,14 +719,15 @@ int main(void)
          * registers, and FNSAVE leaves the x87 in the FNINIT state. */
         {
             cpu_x87_init(&c);
-            fpush(&c, x87_from_f64(1.25));
+            fpush(&c, x87_from_f64(&c, 1.25));
             memset(buf, 0, 128);
             x87_fnsave(&c, (uint32_t)(uintptr_t)buf);
             eq("fnsave resets cw", c.fpu_cw, 0x037Fu);
             eq("fnsave clears tags", c.fpu_tag, 0xFFFFu);
             x87_frstor(&c, (uint32_t)(uintptr_t)buf);
             eq("frstor restores cw", c.fpu_cw, 0x037Fu);
-            eqd("frstor restores st0", *fst(&c, 0), 1.25);
+            eqd("frstor restores st0",
+                ext_to_double(&c, *fst(&c, 0)), 1.25);
         }
 
         unmap_low(buf, 4096);

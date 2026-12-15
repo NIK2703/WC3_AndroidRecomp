@@ -63,10 +63,9 @@ if(WC3_RELIFTED_CORPUS_ROOT)
     message(STATUS "relifted corpus: ${_wc3_merged_entries} definitions, list sha256 ${_wc3_list_sha}")
 else()
     message(FATAL_ERROR
-        "SoftFloat was removed from the product.  The prebuilt legacy corpus "
-        "contains SoftFloat calls and cannot be linked; configure with "
+        "the product requires a relifted corpus: configure with "
         "-DWC3_RELIFTED_CORPUS_ROOT=build/corpus-full after relifting with the "
-        "native x87 lifter.")
+        "SoftFloat x87 lifter.")
 endif()
 if(NOT ANDROID)
     message(FATAL_ERROR "the product corpus requires the Android toolchain")
@@ -120,6 +119,50 @@ add_custom_command(
 add_custom_target(wc3_boot_dispatch_gen
     DEPENDS "${WC3_BOOT_DISPATCH_LIST}" "${WC3_BOOT_DISPATCH_HASH}")
 
+# --- exact x87 arithmetic (Berkeley SoftFloat extF80) ---------------------
+# The x87 register file and every arithmetic helper use SoftFloat's 80-bit
+# implementation.  Keep the source set pinned to the 302-object manifest; the
+# product does not silently fall back to a host double or a prebuilt archive.
+set(_wc3_softfloat_manifest
+    "${WC3_ROOT}/third_party/softfloat/android_sources.txt")
+if(NOT EXISTS "${_wc3_softfloat_manifest}")
+    message(FATAL_ERROR
+        "SoftFloat source manifest missing: ${_wc3_softfloat_manifest}")
+endif()
+file(STRINGS "${_wc3_softfloat_manifest}" _wc3_softfloat_rel)
+set(_wc3_softfloat_sources)
+foreach(_rel IN LISTS _wc3_softfloat_rel)
+    string(STRIP "${_rel}" _rel)
+    if(_rel STREQUAL "" OR _rel MATCHES "^#")
+        continue()
+    endif()
+    string(REPLACE "\\" "/" _rel "${_rel}")
+    list(APPEND _wc3_softfloat_sources
+        "${WC3_ROOT}/third_party/softfloat/${_rel}")
+endforeach()
+list(LENGTH _wc3_softfloat_sources _wc3_softfloat_count)
+if(NOT _wc3_softfloat_count EQUAL 302)
+    message(FATAL_ERROR
+        "SoftFloat manifest has ${_wc3_softfloat_count} sources, expected 302")
+endif()
+add_library(wc3_softfloat STATIC ${_wc3_softfloat_sources})
+target_include_directories(wc3_softfloat PUBLIC
+    "${WC3_ROOT}/third_party/softfloat"
+    "${WC3_ROOT}/third_party/softfloat/source/include"
+    "${WC3_ROOT}/third_party/softfloat/source/8086-SSE")
+target_compile_definitions(wc3_softfloat PUBLIC
+    SOFTFLOAT_FAST_INT64
+    LITTLEENDIAN
+    THREAD_LOCAL=_Thread_local)
+target_compile_options(wc3_softfloat PRIVATE
+    -O2
+    -fno-strict-aliasing
+    -fwrapv
+    -ffp-contract=off
+    -Wno-unused-parameter)
+set_target_properties(wc3_softfloat PROPERTIES
+    POSITION_INDEPENDENT_CODE ON)
+
 # --- target-side boot code ------------------------------------------------
 add_library(wc3_boot STATIC
     "${WC3_ROOT}/runtime/boot/app_boot.c"
@@ -170,7 +213,10 @@ target_include_directories(wc3_boot PRIVATE
     "${WC3_ROOT}/runtime/cpu"
     "${WC3_ROOT}/runtime/guest"
     "${WC3_ROOT}/runtime/platform"
-    "${WC3_ROOT}/runtime/platform/android")
+    "${WC3_ROOT}/runtime/platform/android"
+    "${WC3_ROOT}/third_party/softfloat"
+    "${WC3_ROOT}/third_party/softfloat/source/include"
+    "${WC3_ROOT}/third_party/softfloat/source/8086-SSE")
 target_compile_definitions(wc3_boot PRIVATE
     GVA_DELTA=0
     WC3_FLAGS_FAST_PF_AF=${WC3_FLAGS_FAST_PF_AF_DEFINE}
@@ -197,7 +243,10 @@ target_include_directories(wc3_hle_bridge PRIVATE
     "${WC3_ROOT}/runtime/diag"
     "${WC3_ROOT}/runtime/cpu"
     "${WC3_ROOT}/runtime/guest"
-    "${WC3_ROOT}/runtime/platform")
+    "${WC3_ROOT}/runtime/platform"
+    "${WC3_ROOT}/third_party/softfloat"
+    "${WC3_ROOT}/third_party/softfloat/source/include"
+    "${WC3_ROOT}/third_party/softfloat/source/8086-SSE")
 target_compile_definitions(wc3_hle_bridge PRIVATE
     WC3_DEBUG=${WC3_DEBUG_DEFINE})
 target_compile_options(wc3_hle_bridge PRIVATE
@@ -218,7 +267,10 @@ if(WC3_W3L_COMPAT)
     target_include_directories(wc3_compat PRIVATE
         "${WC3_ROOT}/runtime/compat"
         "${WC3_ROOT}/runtime/cpu"
-        "${WC3_ROOT}/runtime/guest")
+        "${WC3_ROOT}/runtime/guest"
+        "${WC3_ROOT}/third_party/softfloat"
+        "${WC3_ROOT}/third_party/softfloat/source/include"
+        "${WC3_ROOT}/third_party/softfloat/source/8086-SSE")
     target_compile_definitions(wc3_compat PRIVATE
         GVA_DELTA=0
         WC3_W3L_LATENCY=${WC3_W3L_LATENCY}
@@ -247,7 +299,10 @@ if(WC3_SELECTION)
         "${WC3_ROOT}/runtime/features"
         "${WC3_ROOT}/runtime/cpu"
         "${WC3_ROOT}/runtime/guest"
-        "${WC3_ROOT}/runtime/diag")
+        "${WC3_ROOT}/runtime/diag"
+        "${WC3_ROOT}/third_party/softfloat"
+        "${WC3_ROOT}/third_party/softfloat/source/include"
+        "${WC3_ROOT}/third_party/softfloat/source/8086-SSE")
     target_compile_definitions(wc3_selection PRIVATE
         GVA_DELTA=0
         WC3_DEBUG=${WC3_DEBUG_DEFINE})
@@ -351,7 +406,10 @@ target_include_directories(wc3_hle_modules PRIVATE
     "${WC3_ROOT}/runtime/hle/win32/ws2_32"
     "${WC3_ROOT}/runtime/cpu"
     "${WC3_ROOT}/runtime/guest"
-    "${WC3_ROOT}/runtime/platform")
+    "${WC3_ROOT}/runtime/platform"
+    "${WC3_ROOT}/third_party/softfloat"
+    "${WC3_ROOT}/third_party/softfloat/source/include"
+    "${WC3_ROOT}/third_party/softfloat/source/8086-SSE")
 target_compile_definitions(wc3_hle_modules PRIVATE
     GVA_DELTA=0
     WC3_FLAGS_FAST_PF_AF=${WC3_FLAGS_FAST_PF_AF_DEFINE}
@@ -401,7 +459,10 @@ target_include_directories(wc3_hle_android PRIVATE
     "${WC3_ROOT}/runtime/diag"
     "${WC3_ROOT}/runtime/cpu"
     "${WC3_ROOT}/runtime/guest"
-    "${WC3_ROOT}/runtime/platform")
+    "${WC3_ROOT}/runtime/platform"
+    "${WC3_ROOT}/third_party/softfloat"
+    "${WC3_ROOT}/third_party/softfloat/source/include"
+    "${WC3_ROOT}/third_party/softfloat/source/8086-SSE")
 # guest_image.c and the D3D9 thin bridge publish committed ranges to the one
 # validator in wc3_guest; this archive has no range table of its own.
 target_link_libraries(wc3_hle_android PUBLIC wc3_platform wc3_guest)
@@ -451,6 +512,9 @@ target_include_directories(wc3_hle_d3d9 PRIVATE
     "${WC3_ROOT}/runtime/cpu"
     "${WC3_ROOT}/runtime/guest"
     "${WC3_ROOT}/runtime/platform"
+    "${WC3_ROOT}/third_party/softfloat"
+    "${WC3_ROOT}/third_party/softfloat/source/include"
+    "${WC3_ROOT}/third_party/softfloat/source/8086-SSE"
     "${WC3_ROOT}/third_party/dxvk/shim"
     "${WC3_ROOT}/third_party/dxvk/3.1.1/include/native/directx")
 target_compile_features(wc3_hle_d3d9 PRIVATE cxx_std_17)
@@ -708,6 +772,7 @@ target_link_libraries(wc3gameactivity PRIVATE
     wc3_guest
     wc3_hle_android
     ${WC3_CORPUS_LIBS}
+    wc3_softfloat
     wc3_dxvk_entry
     wc3_adrenotools
     wc3_linkernsbypass

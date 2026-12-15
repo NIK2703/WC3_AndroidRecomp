@@ -187,7 +187,10 @@ static uint32_t read_u32(uint32_t addr)
 
 static double pop_x87(CPU *c)
 {
-    return fpop(c);
+    wc3_f64 f = X87_EXTF80_TO_F64(c, fpop(c));
+    double d;
+    memcpy(&d, &f.v, sizeof d);
+    return d;
 }
 
 static double call_atof(const char *text)

@@ -33,7 +33,3 @@ GRAPHICS
 RESOLUTION
 GPU_DRIVERS
 AUDIO
-
-# Temporary, for the LAN desync repro only (docs/research/DESYNC_NET_TRACE_PLAN.md).
-# Remove after the run so the packet trace never sits in a product tag set.
-NET

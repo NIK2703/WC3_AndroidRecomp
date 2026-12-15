@@ -14,7 +14,7 @@
  * and rewrites direct constant-displacement accesses:
  *
  *     rd32_h(h_eax, 0x1c)
- *     x87_ld_f32_h(h_esi, 0x8b8)
+ *     x87_ld_f32_h(c, h_esi, 0x8b8)
  *     x87_st_f32_h(c, h_edi, 0x4c, v)
  *
  * A register is selected per function only when it has at least three direct
@@ -388,6 +388,15 @@ static size_t count_assigns(const char *s, size_t n, const char *reg)
     return count;
 }
 
+/* x87 m32/m64 loads take the owning CPU first: the f32/f64 -> extF80
+ * conversion must publish a signaling-NaN invalid flag before the next
+ * x87_begin() clears the global SoftFloat flags. */
+static int x87_load_helper(const char *helper)
+{
+    return !strcmp(helper, "x87_ld_f32_h") ||
+           !strcmp(helper, "x87_ld_f64_h");
+}
+
 /* Rewrite regular accessors and x87 loads in one code fragment. */
 static void emit_memops(const char *s, size_t n, const char *reg,
                         const char *hreg, char **out, size_t *olen,
@@ -420,7 +429,10 @@ static void emit_memops(const char *s, size_t n, const char *reg,
         p = q + 2 + rl;
         if (p < n && s[p] == ')' && p + 1 < n && s[p + 1] == ')') {
             append_n(&dst, &dn, &dcap, s + last, a - last);
-            snprintf(buf, sizeof buf, "%s(%s, 0)", helper, hreg);
+            if (x87_load_helper(helper))
+                snprintf(buf, sizeof buf, "%s(c, %s, 0)", helper, hreg);
+            else
+                snprintf(buf, sizeof buf, "%s(%s, 0)", helper, hreg);
             append_s(&dst, &dn, &dcap, buf);
             last = p + 2;
             i = last;
@@ -434,7 +446,12 @@ static void emit_memops(const char *s, size_t n, const char *reg,
         if (close + 1 >= n) { i = q + 2; continue; }
         if (s[close + 1] == ')') {
             append_n(&dst, &dn, &dcap, s + last, a - last);
-            snprintf(buf, sizeof buf, "%s(%s, %ld)", helper, hreg, (long)off);
+            if (x87_load_helper(helper))
+                snprintf(buf, sizeof buf, "%s(c, %s, %ld)",
+                         helper, hreg, (long)off);
+            else
+                snprintf(buf, sizeof buf, "%s(%s, %ld)",
+                         helper, hreg, (long)off);
             append_s(&dst, &dn, &dcap, buf);
             last = close + 2;
             i = last;
@@ -1009,8 +1026,8 @@ static int self_test(void)
         "    eax = rd32((ebx + 0x00000004u)); wr32((eax + 0x00000030u), ebx);\n"
         "    x87_st_f32(c, (ebx + 0x0000000Cu), 1.0);\n"
         "    x87_st_f64(c, (eax + 0x00000038u), 2.0);\n"
-        "    double d = x87_ld_f32((ebx + 0x0000003Cu));\n"
-        "    double e = x87_ld_f64((eax + 0x00000040u));\n"
+        "    x87_ext d = x87_ld_f32((ebx + 0x0000003Cu));\n"
+        "    x87_ext e = x87_ld_f64((eax + 0x00000040u));\n"
         "    eax = (uint32_t)(WC3_POP_ESP(c, esp));\n"
         "    ebx = rd32((eax));\n"
         "    wr32((ebx + 0x00000010u), eax);\n"
@@ -1030,8 +1047,8 @@ static int self_test(void)
         "eax = rd32_h(h_ebx, 4);\n    h_eax = (uint8_t *)guest_host_ptr(eax);\n wr32_h(h_eax, 48, (uint32_t)(eax + 0x30u), ebx);",
         "x87_st_f32_h(c, h_ebx, 12, 1.0);",
         "x87_st_f64_h(c, h_eax, 56, 2.0);",
-        "double d = x87_ld_f32_h(h_ebx, 60);",
-        "double e = x87_ld_f64_h(h_eax, 64);",
+        "x87_ext d = x87_ld_f32_h(c, h_ebx, 60);",
+        "x87_ext e = x87_ld_f64_h(c, h_eax, 64);",
         "ebx = rd32_h(h_eax, 0);",
         "wr32_h(h_ebx, 16, (uint32_t)(ebx + 0x10u), eax);",
         "esi += 4;\n    h_esi = (uint8_t *)guest_host_ptr(esi);\n wr32_h(h_esi, 80, (uint32_t)(esi + 0x50u), eax);",

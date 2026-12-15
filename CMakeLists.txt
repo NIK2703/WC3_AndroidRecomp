@@ -848,26 +848,29 @@ set(_wc3_clean_helper_generic 1)
 message(STATUS
     "leaf_call clean helper: scope=global, generic=1 (always on, no option)")
 
-# Deferred x87 IE for eligible leaf functions.  The x87_fpsr patch stage
-# rewrites the corpus; on arm64 the hot path uses FPSR.IOC instead of per-op
-# software NaN classification.  Headless/x86 keeps the exact software path.
+# Deferred x87 IE was a native-double optimisation: it rewrites x87_add/... to
+# x87_*_fpsr and relies on the host FP environment.  SoftFloat publishes the
+# flags itself, so the stage is incompatible with the exact model.  Keep the
+# option visible for old build files, but refuse to configure it ON.
 option(WC3_X87_FPSR
        "Defer x87 IE to ARM64 FPSR.IOC in eligible leaf functions"
-       ON)
+       OFF)
 if(WC3_X87_FPSR)
-    add_compile_definitions(WC3_X87_FPSR=1)
-else()
-    add_compile_definitions(WC3_X87_FPSR=0)
+    message(FATAL_ERROR
+        "WC3_X87_FPSR=ON is incompatible with the SoftFloat x87 model")
 endif()
+add_compile_definitions(WC3_X87_FPSR=0)
 
-# Outlined x87 IE classification for non-FPSR x87-heavy functions.  The
-# x87_invalid_outline patch stage runs after x87_fpsr and rewrites only plain
-# x87_add/sub/mul/div calls.  Below the site threshold a call would turn a
-# small leaf function into a non-leaf one and be a net size regression; the
-# measured break-even on the x87-heavy corpus is four sites.
+# Outlined x87 IE classification for non-FPSR x87-heavy functions.  Like
+# x87_fpsr, this stage assumed native doubles and is incompatible with
+# SoftFloat's per-operation flag publication.
 option(WC3_X87_INVALID_OUTLINE
        "Outline x87 IE classification in non-FPSR x87-heavy functions"
-       ON)
+       OFF)
+if(WC3_X87_INVALID_OUTLINE)
+    message(FATAL_ERROR
+        "WC3_X87_INVALID_OUTLINE=ON is incompatible with the SoftFloat x87 model")
+endif()
 set(WC3_X87_INVALID_OUTLINE_MIN_SITES "4" CACHE STRING
     "Minimum x87 add/sub/mul/div sites before outlining IE classification")
 set_property(CACHE WC3_X87_INVALID_OUTLINE_MIN_SITES
@@ -1012,7 +1015,10 @@ set(WC3_INCLUDES
     "${WC3_ROOT}/runtime/hle"
     "${WC3_ROOT}/runtime/ipc"
     "${WC3_ROOT}/runtime/platform"
-    "${WC3_ROOT}/runtime/platform/android")
+    "${WC3_ROOT}/runtime/platform/android"
+    "${WC3_ROOT}/third_party/softfloat"
+    "${WC3_ROOT}/third_party/softfloat/source/include"
+    "${WC3_ROOT}/third_party/softfloat/source/8086-SSE")
 
 add_library(wc3_platform STATIC
     "${WC3_ROOT}/runtime/cpu/guest_host.c"
@@ -1034,7 +1040,10 @@ target_include_directories(wc3_platform PUBLIC
     "${WC3_ROOT}/runtime/diag"
     "${WC3_ROOT}/runtime/platform"
     "${WC3_ROOT}/runtime/platform/android"
-    "${WC3_ROOT}/third_party/dxvk/shim")
+    "${WC3_ROOT}/third_party/dxvk/shim"
+    "${WC3_ROOT}/third_party/softfloat"
+    "${WC3_ROOT}/third_party/softfloat/source/include"
+    "${WC3_ROOT}/third_party/softfloat/source/8086-SSE")
 target_compile_definitions(wc3_platform PUBLIC WC3_DEBUG=${WC3_DEBUG_DEFINE})
 target_compile_definitions(wc3_platform PRIVATE
     WC3_BUILD_VARIANT=${WC3_BUILD_VARIANT})
@@ -1249,19 +1258,6 @@ if(WC3_BUILD_APP)
     # path needs it; a platform-only build can set WC3_WITH_ASBUILT_HLE=OFF.
     if(WC3_WITH_ASBUILT_HLE)
         include("${WC3_ROOT}/cmake/Wc3LegacyBoot.cmake")
-
-        # SoftFloat removal is a product invariant, not a source-review
-        # convention.  Check the final shared object after the link so a stale
-        # prebuilt object or a vendored archive cannot silently reintroduce it.
-        if(CMAKE_NM)
-            add_custom_command(TARGET wc3gameactivity POST_BUILD
-                COMMAND "${CMAKE_COMMAND}"
-                    -DWC3_NM=${CMAKE_NM}
-                    -DWC3_SO=$<TARGET_FILE:wc3gameactivity>
-                    -P "${WC3_ROOT}/cmake/CheckNoSoftFloat.cmake"
-                COMMENT "Auditing the product for SoftFloat symbols"
-                VERBATIM)
-        endif()
     endif()
 
     # O-51/O-52: the TLS A/B is meaningful only if the final .so is audited.

@@ -79,11 +79,17 @@ def test_msvcr80_math() -> int:
         print("msvcr80 math: unavailable (no host C compiler)")
         return 2
     BUILD.mkdir(parents=True, exist_ok=True)
+    lib = softfloat_library(cc)
+    if lib is None:
+        return 2
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "msvcr80" / "math"),
+        "-I" + str(ROOT / "third_party" / "softfloat"),
+        "-I" + str(ROOT / "third_party" / "softfloat" / "source" / "include"),
+        "-I" + str(ROOT / "third_party" / "softfloat" / "source" / "8086-SSE"),
     ]
     sources = [
         ROOT / "runtime" / "hle" / "msvcr80" / "math" / "math_hle.c",
@@ -103,7 +109,7 @@ def test_msvcr80_math() -> int:
                 return rc
             objects.append(str(obj))
         exe = BUILD / name
-        rc = run([cc, *objects, "-lm", "-o", str(exe)])
+        rc = run([cc, *objects, str(lib), "-lm", "-o", str(exe)])
         if rc != 0:
             return rc
         rc = run([str(exe)])
@@ -119,11 +125,17 @@ def test_msvcr80_convert() -> int:
         print("msvcr80 convert: unavailable (no host C compiler)")
         return 2
     BUILD.mkdir(parents=True, exist_ok=True)
+    lib = softfloat_library(cc)
+    if lib is None:
+        return 2
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "msvcr80" / "convert"),
+        "-I" + str(ROOT / "third_party" / "softfloat"),
+        "-I" + str(ROOT / "third_party" / "softfloat" / "source" / "include"),
+        "-I" + str(ROOT / "third_party" / "softfloat" / "source" / "8086-SSE"),
     ]
     sources = [
         ROOT / "runtime" / "hle" / "msvcr80" / "convert" / "convert_hle.c",
@@ -143,7 +155,7 @@ def test_msvcr80_convert() -> int:
                 return rc
             objects.append(str(obj))
         exe = BUILD / name
-        rc = run([cc, *objects, "-lm", "-o", str(exe)])
+        rc = run([cc, *objects, str(lib), "-lm", "-o", str(exe)])
         if rc != 0:
             return rc
         rc = run([str(exe)])
@@ -512,6 +524,11 @@ def test_hle_bridge() -> int:
         print("hle bridge: unavailable (no host C compiler)")
         return 2
     BUILD.mkdir(parents=True, exist_ok=True)
+    lib = softfloat_library(cc)
+    if lib is None:
+        print("hle bridge: unavailable (SoftFloat host archive missing)")
+        return 2
+    softfloat = ROOT / "third_party" / "softfloat"
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
@@ -520,6 +537,9 @@ def test_hle_bridge() -> int:
         "-I" + str(ROOT / "runtime" / "hle" / "android"),
         "-I" + str(ROOT / "runtime" / "platform"),
         "-I" + str(ROOT / "runtime" / "diag"),
+        "-I" + str(softfloat),
+        "-I" + str(softfloat / "source" / "include"),
+        "-I" + str(softfloat / "source" / "8086-SSE"),
     ]
     common = [
         cc,
@@ -536,6 +556,7 @@ def test_hle_bridge() -> int:
         str(ROOT / "runtime" / "hle" / "abi" / "hle_abi.c"),
         str(ROOT / "runtime" / "guest" / "guest_memory.c"),
         str(ROOT / "tests" / "hle_bridge_test.c"),
+        str(lib),
     ]
     for name, debug in (("hle_bridge_test_debug.exe", 1),
                         ("hle_bridge_test_release.exe", 0)):

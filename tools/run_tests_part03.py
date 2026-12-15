@@ -1673,7 +1673,7 @@ def test_group_chord() -> int:
     return 0
 
 def test_pass5_build_guards() -> int:
-    """O-52/O-55: native TLS, mandatory relift, no SoftFloat, hardening on."""
+    """O-52/O-55: native TLS, mandatory relift, SoftFloat x87, hardening on."""
     cmake = (ROOT / "CMakeLists.txt").read_text(
         encoding="utf-8", errors="replace")
     legacy = (ROOT / "cmake" / "Wc3LegacyBoot.cmake").read_text(
@@ -1688,18 +1688,12 @@ def test_pass5_build_guards() -> int:
 
     if "set(_wc3_native_tls_default ON)" not in cmake:
         problems.append("CMake does not default native TLS ON for products")
-    if "WC3_SOFTFLOAT_CONTEXT" in cmake:
-        problems.append("CMake still exposes the SoftFloat context option")
-    if "wc3_softfloat" in legacy:
-        problems.append("Wc3LegacyBoot.cmake still references wc3_softfloat")
-    softfloat_gate = ROOT / "cmake" / "CheckNoSoftFloat.cmake"
-    if ("CheckNoSoftFloat.cmake" not in cmake or
-            not softfloat_gate.is_file() or
-            "no_softfloat_symbols" not in softfloat_gate.read_text(
-                encoding="utf-8", errors="replace")):
-        problems.append("CMake is missing the post-link no_softfloat gate")
-    if "SoftFloat was removed from the product" not in legacy:
-        problems.append("Wc3LegacyBoot.cmake does not reject the legacy corpus")
+    if "add_library(wc3_softfloat STATIC" not in legacy:
+        problems.append("Wc3LegacyBoot.cmake does not build SoftFloat")
+    if "wc3_softfloat" not in legacy:
+        problems.append("Wc3LegacyBoot.cmake does not link SoftFloat")
+    if "SoftFloat was removed from the product" in legacy:
+        problems.append("Wc3LegacyBoot.cmake still rejects SoftFloat")
     hardening = ('option(WC3_HOST_HARDENING\n'
                  '       "Keep NDK stack-protector and Fortify on non-corpus '
                  'targets" ON)')
@@ -1744,7 +1738,7 @@ def test_pass5_build_guards() -> int:
         for problem in problems:
             print(f"pass5_build_guards: {problem}", file=sys.stderr)
         return 1
-    print("pass5_build_guards: native TLS, relift required, no SoftFloat")
+    print("pass5_build_guards: native TLS, relift required, SoftFloat x87")
     return 0
 
 def _format_keys(literal: str) -> list[str]:

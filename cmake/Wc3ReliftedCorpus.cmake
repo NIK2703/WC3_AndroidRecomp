@@ -1375,7 +1375,10 @@ endif()
 add_library(wc3_corpus_relifted STATIC ${WC3_RELIFTED_SOURCES})
 target_include_directories(wc3_corpus_relifted PRIVATE
     "${WC3_ROOT}/runtime/cpu"
-    "${WC3_ROOT}/runtime/guest")
+    "${WC3_ROOT}/runtime/guest"
+    "${WC3_ROOT}/third_party/softfloat"
+    "${WC3_ROOT}/third_party/softfloat/source/include"
+    "${WC3_ROOT}/third_party/softfloat/source/8086-SSE")
 target_compile_definitions(wc3_corpus_relifted PRIVATE
     GVA_DELTA=0
     WC3_FLAGS_FAST_PF_AF=${WC3_FLAGS_FAST_PF_AF_DEFINE}
