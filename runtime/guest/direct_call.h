@@ -55,6 +55,15 @@ extern "C" {
 
 typedef void (*wc3_lifted_fn)(CPU *);
 
+#if WC3_DEBUG && WC3_DEBUG_NET
+/* §11 (DESYNC_NET_TRACE_PLAN): a rewritten tail publishes a function pointer,
+ * so the dispatcher never sees the guest VA.  The trace compares the pointer
+ * against the six net-ladder entries and against the network-down flag; it
+ * writes a bounded record and takes no host lock.  Declared here, defined in
+ * ws2_32_debug_dump.h (WC3_DEBUG_NET only). */
+void wc3_net_call_probe_fn(CPU *c, wc3_lifted_fn fn, int tail);
+#endif
+
 /* The dispatcher resolves a legacy VA pending target.  cpu.h declares the
  * same signature; the redeclaration keeps standalone tests and the generated
  * C include order self-contained. */
@@ -102,6 +111,10 @@ static inline void wc3_guest_drain(CPU *c)
         uintptr_t target = c->disp_pending_target;
         c->disp_pending_valid = 0u;
         if (kind == WC3_DISP_PENDING_FN) {
+#if WC3_DEBUG && WC3_DEBUG_NET
+            /* §11: the tail published a pointer, not a VA; name it here. */
+            wc3_net_call_probe_fn(c, (wc3_lifted_fn)(uintptr_t)target, 1);
+#endif
             ((wc3_lifted_fn)(uintptr_t)target)(c);
         } else {
             /* A VA pending target came from a legacy dispatch_jmp.  Resolve it

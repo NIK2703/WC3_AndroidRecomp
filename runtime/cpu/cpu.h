@@ -160,6 +160,13 @@ typedef struct {
     /* Same idea for a vertex recovery call after a worker setup failure.  A
      * CPU field keeps the hot wrapper free of a general-dynamic TLS lookup. */
     uint32_t parallel_vertex_bypass;
+    /* ABI-5: the last targets dispatched at each logical depth, so a
+     * diagnostic that needs "who called this function" can read the logical
+     * parent without a general-dynamic TLS lookup on every dispatch -- the same
+     * reason as parallel_vertex_bypass above.  Slot `disp_depth % 8` holds the
+     * target dispatched for the current depth.  Generated code never reads it
+     * and release never writes it; appended last, so no existing offset moves. */
+    uint32_t disp_chain[8];
 } CPU;
 
 /* Frozen source-level layout.  Generated C names fields, but these two offsets

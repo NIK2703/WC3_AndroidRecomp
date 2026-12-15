@@ -307,9 +307,18 @@ static __attribute__((noinline)) unsigned dispatch_drain(CPU *c)
         c->disp_pending_valid = 0;
         if (c->disp_pending_kind == WC3_DISP_PENDING_FN) {
             wc3_lifted_fn fn = (wc3_lifted_fn)c->disp_pending_target;
+#if WC3_DEBUG && WC3_DEBUG_NET
+            /* §11: a rewritten tail carries a pointer, not a VA; the trace
+             * names the six net-ladder entries by address and clears the
+             * logical slot exactly as the plain probe did. */
+            wc3_net_call_probe_fn(c, fn, 1);
+#endif
             fn(c);
         } else {
             uint32_t target = (uint32_t)c->disp_pending_target;
+#if WC3_DEBUG && WC3_DEBUG_NET
+            wc3_net_call_probe(c, target, 1);
+#endif
             dispatch_target(c, target, 1);
         }
         calls++;
@@ -334,6 +343,14 @@ static void dispatch_common(CPU *c, uint32_t target, int tail,
                                           &lt_gid);
 #endif
     c->disp_depth++;
+#if WC3_DEBUG && WC3_DEBUG_NET
+    /* Decision attribution (DESYNC_NET_TRACE_PLAN §10.6).  The net module is
+     * entered through dispatch_jmp tail chains, which leave no return address
+     * on the guest stack, so the deciding function can only be named from
+     * here.  One store plus two range checks; the clock read happens only for
+     * the few entries that touch the net module. */
+    wc3_net_call_probe(c, target, tail);
+#endif
 #if WC3_DEBUG && WC3_DEBUG_PERF
     /* W0: chain length per dispatch_common() entry.  `iterations - 1` tail
      * targets were drained; four and above fold into CHAIN3P. */

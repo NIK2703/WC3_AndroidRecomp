@@ -16,6 +16,11 @@
 #include <stddef.h>
 #include "cpu.h"
 #include "pe_format.h"
+/* The single debug-tag registry and wc3_log_ms(): every HLE part logs on the
+ * same monotonic timeline, which is what orders a LAN frame against the file
+ * read that preceded it.  Release pays nothing: wc3_log_ms() is only called
+ * from WC3_DEBUG sites. */
+#include "wc3_debug.h"
 
 #include "guest_layout.h"
 

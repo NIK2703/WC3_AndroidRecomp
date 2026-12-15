@@ -14,10 +14,16 @@ offsets* that the phone reported.
 
 Wire format understood by this tool is the `[net]` / `[net:tail]` subset that
 `runtime/hle/win32/ws2_32/ws2_32_debug_dump.h` emits under WC3_DEBUG_NET.
+
+`--ra` reads the third artifact, `[net:stk]`, which carries the guest call
+chain sampled at every socket call together with the corpus function table
+(`build/corpus-full/wc3_all_funcs.txt`).  It answers the question the byte
+trace cannot: which game function decided to end the session.
 """
 from __future__ import annotations
 
 import argparse
+import bisect
 import io
 import re
 import struct
@@ -37,7 +43,7 @@ TX_RE = re.compile(
     r"^\[net\] (?P<ts>\d+) tx #(?P<seq>\d+) h=(?P<handle>[0-9A-F]{8}) "
     r"len=(?P<len>\d+) cum=(?P<cum>\d+) fnv=(?P<fnv>[0-9A-F]{8}) "
     r"cfnv=(?P<cfnv>[0-9A-F]{8}) id=(?P<id>[0-9A-F]{2})"
-    r"(?: (?P<name>[A-Za-z0-9_?]{0,24}))?")
+    r"(?: (?P<name>[A-Za-z0-9_?]{0,24}))?(?: x=(?P<hex>[0-9A-F]*))?")
 RX_RE = re.compile(
     r"^\[net\] (?P<ts>\d+) rx #(?P<seq>\d+) h=(?P<handle>[0-9A-F]{8}) "
     r"len=(?P<len>\d+) cum=(?P<cum>\d+) gap=(?P<gap>\d+) "
@@ -94,6 +100,10 @@ class SocketTrace:
         self.rx: list[dict] = []
         self.events: list[dict] = []
         self.tails: list[str] = []
+        # Frame ids seen in the ring replay (second byte of a 0xF7 frame).  The
+        # replay is not counted as traffic, but it is the only place that keeps
+        # per-chunk bytes, so the id histogram comes from here.
+        self.ring_ids: dict[int, int] = {}
         # Post-mortem byte windows: {"tx"|"rx": {absolute_offset: byte}}.
         self.stream: dict[str, dict[int, int]] = {"tx": {}, "rx": {}}
 
@@ -133,7 +143,15 @@ def parse_log(path: Path) -> dict[int, SocketTrace]:
                     current_dir = None
                 if RING_RE.match(body) or body.startswith("end "):
                     # The tail reprints the ring; those records already appeared
-                    # live and must not be counted twice.
+                    # live and must not be counted twice.  Its bytes are still
+                    # the only per-chunk copy, so keep the 0xF7 frame id.
+                    ring = RX_RE.match("[net] " + body) or TX_RE.match("[net] " + body)
+                    hexs = ring.groupdict().get("hex") if ring else None
+                    if hexs and len(hexs) >= 4 and hexs[:2] == "F7":
+                        sock = sockets.setdefault(
+                            int(ring.group("handle"), 16), SocketTrace())
+                        fid = int(hexs[2:4], 16)
+                        sock.ring_ids[fid] = sock.ring_ids.get(fid, 0) + 1
                     continue
                 found = re.search(r"h=([0-9A-F]{8})", body)
                 current_handle = int(found.group(1), 16) if found else 0
@@ -159,6 +177,124 @@ def parse_log(path: Path) -> dict[int, SocketTrace]:
                 getattr(sock, attr).append(rec)
                 break
     return sockets
+
+
+STK_RE = re.compile(
+    r"^\[net:stk\] t=(\d+) (\S+) h=([0-9A-F]{8}) a=(\d+) b=(\d+) n=(\d+)"
+    r"((?: [0-9A-F]{8})*)(?: esp=([0-9A-F]{8}) ebp=([0-9A-F]{8}))?")
+FUNC_RE = re.compile(r"^(0x[0-9A-Fa-f]+) (\d+) (\S+)$")
+CORPUS_NAME_RE = re.compile(r"^(?:known|seed)_([0-9A-Fa-f]{8})$")
+
+
+def load_function_index(path: Path):
+    """Read `0xADDR size name` lines into (sorted addrs, entries).
+
+    This table is the only lookup that turns a guest return address into a
+    name: the lifted C is generated, so it is indexed offline and never
+    searched per sample.  The size column is the length of the entry block,
+    not of the function, so it is not used for containment.
+    """
+    entries: list[tuple[int, int, str]] = []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise SystemExit(f"{path}: {exc}") from exc
+    for line in text.splitlines():
+        match = FUNC_RE.match(line.strip())
+        if match:
+            entries.append((int(match.group(1), 16), int(match.group(2)),
+                            match.group(3)))
+    entries.sort()
+    return [entry[0] for entry in entries], entries
+
+
+def corpus_name(name: str) -> str:
+    """`known_6F09D000` and `seed_6f09d000` are `L_6F09D000` in the lifted C."""
+    match = CORPUS_NAME_RE.match(name)
+    return f"L_{match.group(1).upper()}" if match else name
+
+
+def function_frame(addrs, entries, ra: int):
+    """Return (function, rendered frame) for one guest return address.
+
+    The nearest preceding entry is the anchor.  A large offset means the
+    address is in a gap the lift never named (or in a block of a function
+    whose entry was not reached), and the '?' keeps that visible instead of
+    presenting a wrong attribution as fact.
+    """
+    index = bisect.bisect_right(addrs, ra) - 1
+    if index < 0:
+        return f"{ra:08X}", f"{ra:08X} <before first function>"
+    addr, _size, name = entries[index]
+    fn = corpus_name(name)
+    offset = ra - addr
+    if offset == 0:
+        return fn, fn
+    mark = "?" if offset > 0x1000 else ""
+    return fn, f"{fn}+0x{offset:X}{mark}"
+
+
+def read_stack_samples(path: Path):
+    samples = []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise SystemExit(f"{path}: {exc}") from exc
+    for line in text.splitlines():
+        match = STK_RE.match(line)
+        if not match:
+            continue
+        samples.append((int(match.group(1)), match.group(2),
+                        int(match.group(3), 16),
+                        [int(v, 16) for v in match.group(7).split()]))
+    return samples
+
+
+def stack_report(log: Path, index: Path, tail: int) -> int:
+    """Attribute the guest stack samples to corpus functions.
+
+    The table is ordered by when each function was last seen, so a function
+    that only runs before the disconnect sorts to the top: that is the
+    difference between a fixed timeout and a game-logic end state.
+    """
+    addrs, entries = load_function_index(index)
+    samples = read_stack_samples(log)
+    if not samples:
+        print(f"{log}: no [net:stk] samples -- the APK predates the stack "
+              "sampler, or the run never opened a LAN socket")
+        return 1
+    base = samples[0][0]
+    end = samples[-1][0]
+    span = (end - base) / 1000.0
+    print(f"stack samples: {len(samples)} over {span:.1f}s, "
+          f"{len(entries)} corpus functions, "
+          f"{sum(1 for s in samples if s[1] == 'close')} at close")
+    stats: dict[str, list] = {}
+    for t_ms, _what, _handle, frames in samples:
+        seen: set[str] = set()
+        for ra in frames:
+            fn, text = function_frame(addrs, entries, ra)
+            if fn in seen:
+                continue
+            seen.add(fn)
+            entry = stats.setdefault(fn, [0, t_ms, t_ms, text])
+            entry[0] += 1
+            entry[1] = min(entry[1], t_ms)
+            entry[2] = max(entry[2], t_ms)
+    print(f"{'first':>8} {'last':>8} {'count':>6}  function")
+    for _fn, (count, first, last, text) in sorted(
+            stats.items(), key=lambda kv: (-kv[1][2], -kv[1][0], kv[0])):
+        late = "  <- only in the last 5s" if last == end and first > end - 5000 \
+            else ""
+        print(f"{(first - base) / 1000:>8.1f} {(last - base) / 1000:>8.1f} "
+              f"{count:>6}  {text}{late}")
+    if tail:
+        print()
+        for t_ms, what, handle, frames in samples[-tail:]:
+            print(f"{(t_ms - base) / 1000:>8.1f}s {what:<8} {handle:08X}")
+            for ra in frames:
+                print(f"          {ra:08X} {function_frame(addrs, entries, ra)[1]}")
+    return 0
 
 
 def read_pcap(path: Path) -> list[tuple[int, bytes]]:
@@ -417,6 +553,27 @@ def check(sockets: dict[int, SocketTrace]) -> int:
             reason = tail.split("reason=")[1].split()[0] if "reason=" in tail else "?"
             notes.append(f"h={handle:08X}: terminal event '{reason}'")
 
+    # WC3 gameplay frames all start with 0xF7 and carry their own id in the
+    # *second* byte, so the first byte alone says nothing.  The ring keeps the
+    # first 16 bytes of each chunk, which is where the real id is read from.
+    first_bytes: dict[int, int] = {}
+    frame_ids: dict[int, int] = {}
+    for sock in sockets.values():
+        for rec in sock.tx:
+            first_bytes[rec["id"]] = first_bytes.get(rec["id"], 0) + 1
+        for fid, count in sock.ring_ids.items():
+            frame_ids[fid] = frame_ids.get(fid, 0) + count
+    if first_bytes:
+        shown = ", ".join(f"{b:02X}x{n}" for b, n in
+                          sorted(first_bytes.items(), key=lambda kv: (-kv[1], kv[0]))[:8])
+        notes.append(f"tx first bytes: {shown}")
+        if 0xF7 not in first_bytes:
+            notes.append("no 0xF7 frames: this log has no WC3 game-protocol traffic")
+    if frame_ids:
+        shown = ", ".join(f"{i:02X}x{n}" for i, n in
+                          sorted(frame_ids.items(), key=lambda kv: (-kv[1], kv[0]))[:10])
+        notes.append(f"frame ids (second byte of 0xF7 frames): {shown}")
+
     print(f"[check] records={records} sockets={len(sockets)}")
     if records == 0:
         problems.append("no [net] records at all: the binary was built without "
@@ -602,6 +759,29 @@ def selftest(tmp: Path) -> int:
         print("selftest FAILED: duplicated records were accepted\n" + out.getvalue())
         return 1
 
+    # A concurrent writer appends its text to a record before the newline lands
+    # (measured: 5 of 339 rx records in the first LAN repro).  The record must
+    # be recovered, flagged, and reported instead of breaking the cum chain.
+    torn = tmp / "torn.log"
+    torn_lines = list(lines)
+    idx = next(i for i, line in enumerate(torn_lines) if " tx #5 " in line)
+    torn_lines[idx] += "[thin-d3d9] lock kind=2 sub=0"
+    torn_lines.insert(idx, "[net:slot] evict h=00000003 bytes=1/2 calls=3/4")
+    torn.write_text("\n".join(torn_lines) + "\n", encoding="utf-8")
+    sockets = parse_log(torn)
+    if len(sockets[3].tx) != 103 or not sockets[3].tx[4].get("torn"):
+        print(f"selftest FAILED: torn record not recovered "
+              f"({len(sockets[3].tx)} tx records)")
+        return 1
+    out = io.StringIO()
+    with redirect_stdout(out):
+        torn_status = check(sockets)
+    if torn_status != 0 or "torn" not in out.getvalue():
+        print("selftest FAILED: --check did not report the torn record\n"
+              + out.getvalue())
+        return 1
+    print("selftest: torn record recovered and reported")
+
     clean = write_pcap("clean.pcap", pcap_frames(tx_stream, rx_stream))
     streams = tcp_streams(clean, port, phone)
     sizes = sorted(len(s) for s in streams.values())
@@ -650,7 +830,434 @@ def selftest(tmp: Path) -> int:
         return 1
     print(f"selftest: corrupted capture diverges at byte 10000 (cfnv {got:08X}), "
           "phone bytes printed from the tail window")
+
+    # The story parser is the only consumer of the layer 0/1/2 record formats,
+    # so pin one line of every kind.  Without this, a format drift in the C
+    # emitter is discovered by a human squinting at a 12 MB log after a lost
+    # repro, which is exactly how the previous attempt was wasted.
+    funcs = tmp / "funcs.txt"
+    funcs.write_text("0x6F09D000 64 known_6f09d000\n"
+                     "0x6F0A22C0 64 known_6f0a22c0\n", encoding="utf-8")
+    story_log = tmp / "story.log"
+    story_log.write_text(
+        "[asset] t=100 open h=00000001 \"7j.w3z\"\n"
+        "[asset] t=1200 progress h=00000001 \"7j.w3z\" bytes=4096 reads=1 "
+        "req=4096 off=4096 eof=0\n"
+        "[thr] t=150 + gid=4096 start=6F001000 arg=0 h=00000005 "
+        "stk=7D000000-7D100000 tid=1234\n"
+        "[net:frame] t=37082197 dir=tx h=0B000C0C id=0E len=14 of=0 "
+        "x=F70E0E0001020304\n"
+        "[net:objchg] t=37082190 h=0B000C0C during=recv obj=12345000 "
+        "+38:00000000>00000001 n=1\n"
+        "[net:call] t=37082195 target=6F09D000 from=6F0A22C0 ra=6F0A22C0 "
+        "depth=7 chain=6F0A22C0 6F09D000\n"
+        "[net:call] t=37082196 target=6F09CE90 from=00000000 ra=00000000 "
+        "depth=7 via=6F09D730 f=1 chain=6F0A22C0 6F09D000\n"
+        "[net:watch] t=37082190 va=6F99875D via=6F99872F ra=00000000 "
+        "depth=8 tail=1 tid=4321 flag=0 eax=00000000 ebx=00000000 "
+        "ecx=6FCFCA00 edx=00000000 esi=00000000 edi=00000000 "
+        "ebp=6FCFA100 esp=6FCFA0E0 fr0=6FCFA100>6F9986EF* stk=6F998771*\n"
+        "[net:flag] t=37082191 va=6F090780 via=6F99875D ra=00000000 "
+        "depth=9 tail=1 tid=4321 flag=1\n"
+        "[net:calls] h=0B000C0C ws2 total=900 kept=512 shown=64 "
+        "guest_total=77\n"
+        "[net:calls] guest 6F09D000:5 6F0A22C0:2\n"
+        "[net:ws2] t=37082319 h=0B000C0C call=closesocket res=0 a0=0 a1=0\n"
+        "[net:end] t=37082319 h=0B000C0C cause=close since_rx=4 since_tx=20 "
+        "tx=432/344 rx=2064/343 maxgap=234 obj=12345000 objchg=1 err=0\n"
+        "[net:frames] h=0B000C0C tx=0C:344,0E:1 rx=27:343\n"
+        "[thr] t=37082330 - gid=4096 code=0\n",
+        encoding="utf-8")
+    out = io.StringIO()
+    with redirect_stdout(out):
+        story_status = story(story_log, funcs, 2000, 40)
+    text = out.getvalue()
+    for needle in ("cause=close", "tx 432 B / 344 calls", "27×343",
+                   "L_6F09D000 from=L_6F0A22C0", "during=recv",
+                   "res=0 a0=0 a1=0", '"7j.w3z"', "gid=4096",
+                   "[watch] t=37082190 va=6F99875D", "RAISES the network-down",
+                   "[flag] t=37082191 va=6F090780"):
+        if story_status != 0 or needle not in text:
+            print(f"selftest FAILED: --story lost {needle!r}\n" + text)
+            return 1
+    print("selftest: story parser reads every layer 0/1/2 record")
     print("selftest OK")
+    return 0
+
+
+# ---- session story (layer 0/1/2 records) --------------------------------
+
+STORY_END_RE = re.compile(
+    r"^\[net:end\] t=(\d+) h=([0-9A-F]{8}) cause=(\S+)")
+STORY_FRAMES_RE = re.compile(r"^\[net:frames\] h=([0-9A-F]{8})(.*)$")
+STORY_FRAME_RE = re.compile(
+    r"^\[net:frame\] t=(\d+) dir=(tx|rx) h=([0-9A-F]{8}) id=([0-9A-F]{2}) "
+    r"len=(\d+)(?: of=(\d+))?(?: x=([0-9A-F]*))?")
+STORY_WS2_RE = re.compile(
+    r"^\[net:ws2\] t=(\d+) h=([0-9A-F]{8}) call=(\S+)(.*)$")
+STORY_OBJCHG_RE = re.compile(
+    r"^\[net:objchg\] t=(\d+) h=([0-9A-F]{8}) during=(\S+) obj=([0-9A-F]{8})"
+    r"(.*)$")
+STORY_CALL_RE = re.compile(
+    r"^\[net:call\] t=(\d+) target=([0-9A-F]{8}) from=([0-9A-F]{8}) "
+    r"ra=([0-9A-F]{8}) depth=(\d+)(?: via=([0-9A-F]{8}))?(?: f=(\d))? "
+    r"chain=(.*)$")
+# Layer 3 (plan §11): the dispatcher names the net-ladder entry that raised
+# [game+0xCFC9FC] and the boundary that first observed the new value.
+STORY_WATCH_RE = re.compile(
+    r"^\[net:(watch|flag)\] t=(\d+) va=([0-9A-F]{8}) via=([0-9A-F]{8}) "
+    r"ra=([0-9A-F]{8}) depth=(\d+) tail=(\d) tid=(\d+) flag=(\d)")
+STORY_LADDER = {
+    0x6F9985D1: "service/factory entry",
+    0x6F998621: "after successful object lookup",
+    0x6F9986EF: "reinit branch",
+    0x6F99872F: "lookup failed, no lock held",
+    0x6F99875D: "RAISES the network-down flag",
+    0x6F99884C: "clears the network-down flag",
+}
+STORY_CALLS_RE = re.compile(r"^\[net:calls\] h=([0-9A-F]{8})(.*)$")
+STORY_GUEST_RE = re.compile(r"^\[net:calls\] guest((?: [0-9A-F]{8}:\d+)*)")
+STORY_ASSET_RE = re.compile(r"^\[asset\] t=(\d+) (open|progress|close|map) (.*)$")
+STORY_THR_RE = re.compile(r"^\[thr\] t=(\d+) ([+-]) (.*)$")
+STORY_KV_RE = re.compile(r"([a-z_][a-z0-9_]*)=(-?\d+(?:/\d+)?)")
+STORY_NET_TS_RE = re.compile(r"^\[net\] (\d+) ")
+# Plan §12 drop forensics.  The generic key=value scan only accepts numbers, so
+# the drop records get their own: they carry hex object addresses and a verdict
+# token, and `seq=2>3` style transitions.
+STORY_DROP_KV_RE = re.compile(r"([a-z_][a-z0-9_]*)=(\S+)")
+STORY_DROP_C_RE = re.compile(r"^\[net:drop\] (c(?:-at-end)?) t=(\d+) (.*)$")
+STORY_DROP_Z1_RE = re.compile(r"^\[net:drop\] t=(\d+) z1-hook-cleared (.*)$")
+STORY_DROP_RING_RE = re.compile(r"^\[net:drop\] ring lost (\d+) records")
+STORY_DROP_REC_RE = re.compile(
+    r"^\[net:(bind|dec|sink|state|teardown|closesock)\] t=(\d+) (.*)$")
+
+
+def _drop_record(line: str) -> tuple[str, str, str] | None:
+    """One `[net:...]` drop-forensics line -> (kind, timestamp, payload)."""
+    m = STORY_DROP_RING_RE.match(line)
+    if m:
+        return ("ring", "0", m.group(1))
+    m = STORY_DROP_C_RE.match(line)
+    if m:
+        kind = "drop" if m.group(1) == "c" else "drop-at-end"
+        return (kind, m.group(2), m.group(3))
+    m = STORY_DROP_Z1_RE.match(line)
+    if m:
+        return ("z1", m.group(1), m.group(2))
+    m = STORY_DROP_REC_RE.match(line)
+    if m:
+        return (m.group(1), m.group(2), m.group(3))
+    return None
+
+
+def _drop_chain(text: str, name) -> str:
+    """`chain=6F0A2300,6F09D762` -> `name <- name`, with the entry that took
+    the decision first."""
+    parts = [p for p in text.split(",") if len(p) == 8]
+    if not parts:
+        return "-"
+    return " <- ".join(name(int(p, 16)) for p in parts)
+
+
+def _frame_hist(text: str) -> str:
+    """`0C:344,27:343` -> `27×343 0C×344`, busiest first."""
+    items = []
+    for part in text.split(","):
+        if ":" not in part:
+            continue
+        fid, count = part.split(":", 1)
+        items.append((int(count, 10), fid))
+    items.sort(reverse=True)
+    return " ".join(f"{fid}×{count}" for count, fid in items) or "-"
+
+
+def story(path: Path, index: Path | None, window_ms: int, tail: int) -> int:
+    """Print the session story: verdict, load timeline, decision window.
+
+    The four artifacts answer different questions and only together do they
+    name a cause: `[net:end]` says how the session ended, the `[asset]`/`[thr]`
+    timeline says whether the game was loading or playing, `[net:objchg]` dates
+    the internal state change, and `[net:call]` names the guest function that
+    made the decision.  Printing them in one pass avoids re-reading a 12 MB log
+    with four different grep scripts, which is how the previous run was lost.
+    """
+    addrs = entries = None
+    if index and index.exists():
+        addrs, entries = load_function_index(index)
+
+    def name(va: int) -> str:
+        if entries is None:
+            return f"{va:08X}"
+        return function_frame(addrs, entries, va)[1]
+
+    def short(va: int) -> str:
+        if entries is None:
+            return f"{va:08X}"
+        return function_frame(addrs, entries, va)[0]
+
+    ends: list[re.Match] = []
+    frame_sum: list[re.Match] = []
+    asset: list[re.Match] = []
+    thr: list[re.Match] = []
+    objchg: list[re.Match] = []
+    calls: list[re.Match] = []
+    ws2: list[re.Match] = []
+    calls_hdr: list[re.Match] = []
+    guest_top: list[re.Match] = []
+    frames: list[re.Match] = []
+    watch: list[re.Match] = []
+    drop: list[tuple[str, str, str]] = []
+    last_ts = 0
+
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            line = line.rstrip("\n")
+            if line.startswith("[net:end]"):
+                m = STORY_END_RE.match(line)
+                if m:
+                    ends.append(m)
+            elif line.startswith("[net:frames]"):
+                m = STORY_FRAMES_RE.match(line)
+                if m:
+                    frame_sum.append(m)
+                    last_ts = max(last_ts, 0)
+            elif line.startswith("[net:frame]"):
+                m = STORY_FRAME_RE.match(line)
+                if m:
+                    frames.append(m)
+                    last_ts = max(last_ts, int(m.group(1)))
+            elif line.startswith("[net:ws2]"):
+                m = STORY_WS2_RE.match(line)
+                if m:
+                    ws2.append(m)
+                    last_ts = max(last_ts, int(m.group(1)))
+            elif line.startswith("[net:objchg]"):
+                m = STORY_OBJCHG_RE.match(line)
+                if m:
+                    objchg.append(m)
+                    last_ts = max(last_ts, int(m.group(1)))
+            elif line.startswith("[net:calls] guest"):
+                m = STORY_GUEST_RE.match(line)
+                if m:
+                    guest_top.append(m)
+            elif line.startswith("[net:calls]"):
+                m = STORY_CALLS_RE.match(line)
+                if m:
+                    calls_hdr.append(m)
+            elif line.startswith("[net:call]"):
+                m = STORY_CALL_RE.match(line)
+                if m:
+                    calls.append(m)
+                    last_ts = max(last_ts, int(m.group(1)))
+            elif line.startswith("[net:watch]") or line.startswith("[net:flag]"):
+                m = STORY_WATCH_RE.match(line)
+                if m:
+                    watch.append(m)
+                    last_ts = max(last_ts, int(m.group(2)))
+            elif line.startswith("[asset]"):
+                m = STORY_ASSET_RE.match(line)
+                if m:
+                    asset.append(m)
+                    last_ts = max(last_ts, int(m.group(1)))
+            elif line.startswith("[thr]"):
+                m = STORY_THR_RE.match(line)
+                if m:
+                    thr.append(m)
+                    last_ts = max(last_ts, int(m.group(1)))
+            elif line.startswith(("[net:drop]", "[net:dec]", "[net:sink]",
+                                  "[net:state]", "[net:bind]",
+                                  "[net:teardown]", "[net:closesock]")):
+                d = _drop_record(line)
+                if d:
+                    drop.append(d)
+                    last_ts = max(last_ts, int(d[1]))
+            elif line.startswith("[net]"):
+                # A log from before layer 1 still has the byte trace; its last
+                # record is the honest end of the session for window purposes.
+                m = STORY_NET_TS_RE.match(line)
+                if m:
+                    last_ts = max(last_ts, int(m.group(1)))
+
+    print(f"== verdict ==   ({path})")
+    if not ends:
+        print("  no [net:end]: the session never reached a terminal event")
+        end_ts = last_ts
+        print(f"  window anchored at last trace activity t={end_ts}")
+    else:
+        end_ts = int(ends[0].group(1))
+        if len(ends) > 1:
+            print(f"  {len(ends)} verdicts; the first decided the session")
+        for m in ends:
+            kv = dict(STORY_KV_RE.findall(m.string))
+            tx, tx_calls = kv.get("tx", "0/0").split("/")
+            rx, rx_calls = kv.get("rx", "0/0").split("/")
+            print(f"  t={m.group(1)} h={m.group(2)} cause={m.group(3)} "
+                  f"since_rx={kv.get('since_rx', '?')} ms "
+                  f"since_tx={kv.get('since_tx', '?')} ms")
+            print(f"  tx {tx} B / {tx_calls} calls, rx {rx} B / {rx_calls} "
+                  f"calls, max gap {kv.get('maxgap', '?')} ms")
+            # `obj=` is an address, not a decimal: the generic key=value scan
+            # stops at the first hex letter and would print `object 61`.
+            obj = re.search(r"\bobj=([0-9A-F]{8})", m.string)
+            print(f"  object {obj.group(1) if obj else '?'} changed "
+                  f"{kv.get('objchg', '?')}x, last error "
+                  f"{kv.get('err', '?')}")
+    for m in frame_sum:
+        rest = m.group(2)
+        tx = re.search(r"\btx=(\S*)", rest)
+        rx = re.search(r"\brx=(\S*)", rest)
+        print(f"  frames {m.group(1)}: tx {_frame_hist(tx.group(1) if tx else '')}"
+              f" | rx {_frame_hist(rx.group(1) if rx else '')}")
+    if frames:
+        watched = [m for m in frames if m.group(4) in ("0E", "23", "26", "28")]
+        print(f"  frame lines: {len(frames)} total, {len(watched)} on "
+              f"0E/23/26/28")
+
+    print("== load / lifecycle timeline ==")
+    events: list[tuple[int, str]] = []
+    for m in asset:
+        events.append((int(m.group(1)), f"[asset] {m.group(2):8} {m.group(3)}"))
+    for m in thr:
+        events.append((int(m.group(1)), f"[thr]   {m.group(2)} {m.group(3)}"))
+    events.sort(key=lambda item: item[0])
+    if not events:
+        print("  no [asset]/[thr] records (layer 0 not enabled?)")
+    for ts, text in events:
+        print(f"  {ts:>9} {text}")
+
+    print("== connection object changes ==")
+    if not objchg:
+        print("  none (object never bound, or no change during the session)")
+    for m in objchg:
+        print(f"  t={m.group(1)} h={m.group(2)} during={m.group(3)} "
+              f"obj={m.group(4)}{m.group(5)}")
+
+    print("== drop forensics (plan §12) ==")
+    if not drop:
+        print("  none: this build predates the drop probes, or the session "
+              "ended before the first send")
+    for kind, ts, rest in drop:
+        kv = dict(STORY_DROP_KV_RE.findall(rest))
+        if kind == "ring":
+            print(f"  {rest} records were overwritten before the report ran "
+                  f"(the ring holds the newest 24)")
+        elif kind in ("drop", "drop-at-end"):
+            where = "at [net:end]" if kind == "drop-at-end" else "final"
+            print(f"  t={ts} verdict={kv.get('verdict', '?')} ({where})")
+            print(f"      send={kv.get('send', '?')} b20={kv.get('b20', '?')} "
+                  f"b7b={kv.get('b7b', '?')} bb8={kv.get('bb8', '?')} "
+                  f"dec={kv.get('dec', '?')} dec0={kv.get('dec0', '?')} "
+                  f"tear={kv.get('tear', '?')} close={kv.get('close', '?')} "
+                  f"bind={kv.get('bind', '?')}")
+            print(f"      sink={kv.get('sink', '?')}/{kv.get('guard', '?')} "
+                  f"trip={kv.get('trip', '?')} f54={kv.get('f54', '?')}")
+        elif kind == "z1":
+            print(f"  t={ts} Z1: the connection had no dispatch hook -- the "
+                  f"guest never reached the sink")
+            print(f"      conn={kv.get('conn', '?')} buf={kv.get('buf', '?')} "
+                  f"len={kv.get('len', '?')} "
+                  f"ra={name(int(kv.get('ra', '0'), 16))}")
+        elif kind == "sink":
+            fatal = kv.get("fatal", "?")
+            latched = kv.get("latched", "?")
+            print(f"  t={ts} sink entry: message guard sampled while the "
+                  f"object was still alive (fatal={fatal} latched={latched})")
+            print(f"      obj={kv.get('obj', '?')} vt={kv.get('vt', '?')} "
+                  f"f54={kv.get('f54', '?')} f58={kv.get('f58', '?')} "
+                  f"op={kv.get('op', '?')} len={kv.get('len', '?')} "
+                  f"argop={kv.get('argop', '?')} arglen={kv.get('arglen', '?')}")
+            print(f"      conn={kv.get('conn', '?')} seq={kv.get('seq', '?')} "
+                  f"chain {_drop_chain(kv.get('chain', ''), name)}")
+        elif kind == "dec":
+            node = kv.get("node", "0")
+            sink = kv.get("sink", "?")
+            if node in ("00000000", "0"):
+                verdict = "Z3: the key was not in the registry 0x6FD77BD8"
+            elif sink != "2":
+                verdict = "Z4: the sink returned a failure"
+            else:
+                verdict = "success"
+            print(f"  t={ts} dec {verdict}")
+            print(f"      ret={kv.get('ret', '?')} sink={sink} "
+                  f"node={node} len={kv.get('len', '?')} "
+                  f"conn={kv.get('conn', '?')} h={kv.get('h', '?')} "
+                  f"hook={kv.get('hook', '?')}")
+            print(f"      chain {_drop_chain(kv.get('chain', ''), name)}")
+        elif kind == "state":
+            fields = re.sub(r"\s*chain=\S+$", "", rest)
+            print(f"  t={ts} state {fields}"
+                  f"  chain {_drop_chain(kv.get('chain', ''), name)}")
+        elif kind == "teardown":
+            hook = kv.get("hook", "?")
+            note = "  (hook is zero: Z1, the guest never reached the sink)" \
+                if hook in ("00000000", "0") else ""
+            print(f"  t={ts} teardown conn={kv.get('conn', '?')} "
+                  f"vt={kv.get('vt', '?')} close={name(int(kv.get('close', '0'), 16))} "
+                  f"h={kv.get('h', '?')} unsent={kv.get('unsent', '?')} "
+                  f"hook={hook} buf={kv.get('buf', '?')} "
+                  f"want={kv.get('want', '?')} "
+                  f"ra={name(int(kv.get('ra', '0'), 16))}{note}")
+        elif kind == "closesock":
+            print(f"  t={ts} closesocket conn={kv.get('conn', '?')} "
+                  f"h={kv.get('h', '?')} "
+                  f"ra={name(int(kv.get('ra', '0'), 16))}")
+        elif kind == "bind":
+            print(f"  t={ts} watch bound to conn={kv.get('conn', '?')} "
+                  f"node={kv.get('node', '?')}")
+
+    print("== network-down decision (watch/flag) ==")
+    if not watch:
+        print("  none: the trace predates layer 3, or the flag never moved")
+    for m in watch:
+        kind, ts, va, via, ra = m.group(1), m.group(2), int(m.group(3), 16), \
+            int(m.group(4), 16), int(m.group(5), 16)
+        role = STORY_LADDER.get(va, "")
+        who = STORY_LADDER.get(via, "")
+        extra = f"  <- {role}" if role else ""
+        if who:
+            extra += f" | via: {who}"
+        if kind == "flag":
+            extra += " | value edge observed at this entry"
+        print(f"  [{kind}] t={ts} va={va:08X} via={via:08X} "
+              f"depth={m.group(6)} tail={m.group(7)} tid={m.group(8)} "
+              f"flag={m.group(9)}{extra}")
+
+    print(f"== decision window (last {window_ms} ms before "
+          f"t={end_ts}) ==")
+    window = [m for m in calls if end_ts - window_ms <= int(m.group(1)) <= end_ts]
+    if not calls:
+        print("  no [net:call] records (layer 2 not enabled?)")
+    elif not window:
+        print(f"  {len(calls)} records exist but none in the window; "
+              f"newest is t={calls[-1].group(1)}")
+    else:
+        print(f"  {len(window)} of {len(calls)} records")
+        for m in window[-tail:]:
+            chain = m.group(8).strip()
+            rendered = " ".join(short(int(v, 16)) for v in chain.split())
+            print(f"  t={m.group(1)} {name(int(m.group(2), 16))} "
+                  f"from={name(int(m.group(3), 16))} "
+                  f"ra={name(int(m.group(4), 16))} d={m.group(5)} | {rendered}")
+    for m in calls_hdr:
+        kv = dict(STORY_KV_RE.findall(m.group(2)))
+        print(f"  ring h={m.group(1)}: ws2 {kv.get('total', '?')} total, "
+              f"{kv.get('kept', '?')} kept; guest "
+              f"{kv.get('guest_total', '?')} total")
+    for m in guest_top:
+        parts = m.group(1).split()
+        named = " ".join(f"{short(int(p.split(':')[0], 16))}:{p.split(':')[1]}"
+                         for p in parts)
+        print(f"  net-module targets: {named}")
+
+    print(f"== control plane (last {window_ms} ms) ==")
+    plane = [m for m in ws2 if end_ts - window_ms <= int(m.group(1)) <= end_ts]
+    if not plane:
+        print("  none in the window")
+    for m in plane[-tail:]:
+        kv = dict(STORY_KV_RE.findall(m.group(4)))
+        print(f"  t={m.group(1)} h={m.group(2)} {m.group(3)} "
+              f"res={kv.get('res', '?')} a0={kv.get('a0', '?')} "
+              f"a1={kv.get('a1', '?')}")
     return 0
 
 
@@ -668,7 +1275,21 @@ def main(argv: list[str]) -> int:
                              "compares the command streams")
     parser.add_argument("--tail", type=int, default=0, metavar="N",
                         help="print the last N records")
+    parser.add_argument("--ra", action="store_true",
+                        help="attribute the [net:stk] guest stack samples to "
+                             "corpus functions")
+    parser.add_argument("--index", type=Path,
+                        default=Path("build/corpus-full/wc3_all_funcs.txt"),
+                        help="corpus function table used by --ra")
+    parser.add_argument("--stk-tail", type=int, default=0, metavar="N",
+                        help="with --ra: expand the last N samples")
     parser.add_argument("--selftest", action="store_true")
+    parser.add_argument("--story", action="store_true",
+                        help="print the session story: [net:end] verdict, "
+                             "[asset]/[thr] load timeline, [net:objchg], and "
+                             "the [net:call] decision window")
+    parser.add_argument("--window", type=int, default=2000, metavar="MS",
+                        help="with --story: decision window before the end")
     parser.add_argument("--tmp", type=Path, default=Path("./build/net_trace_selftest"))
     args = parser.parse_args(argv)
 
@@ -676,6 +1297,10 @@ def main(argv: list[str]) -> int:
         return selftest(args.tmp)
     if not args.log:
         parser.error("--log is required unless --selftest")
+    if args.ra:
+        return stack_report(args.log, args.index, args.stk_tail)
+    if args.story:
+        return story(args.log, args.index, args.window, args.tail or 40)
     sockets = parse_log(args.log)
     if args.check:
         status = check(sockets)

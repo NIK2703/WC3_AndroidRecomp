@@ -1735,25 +1735,25 @@ static void u_dispatch_message(CPU *c)
     if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
         msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP ||
         msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP)
-        fprintf(stderr, "[input] wndproc %08X hwnd=%08X msg=%04X wp=%08X at %d,%d\n",
-                wndproc, hwnd, msg, wp,
+        fprintf(stderr, "[input] t=%u wndproc %08X hwnd=%08X msg=%04X wp=%08X at %d,%d\n",
+                (unsigned)wc3_log_ms(), wndproc, hwnd, msg, wp,
                 (int)(int16_t)(lp & 0xFFFF),
                 (int)(int16_t)((lp >> 16) & 0xFFFF));
     else if (msg == WM_ACTIVATE || msg == WM_ACTIVATEAPP ||
              msg == WM_SETFOCUS)
-        fprintf(stderr, "[input] wndproc %08X hwnd=%08X msg=%04X wp=%08X\n",
-                wndproc, hwnd, msg, wp);
+        fprintf(stderr, "[input] t=%u wndproc %08X hwnd=%08X msg=%04X wp=%08X\n",
+                (unsigned)wc3_log_ms(), wndproc, hwnd, msg, wp);
     else if (msg == WM_KEYDOWN || msg == WM_KEYUP ||
              msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) {
         static unsigned n;
         if (n++ < 12)
-            fprintf(stderr, "[input] wndproc %08X hwnd=%08X msg=%04X vk=%02X lp=%08X\n",
-                    wndproc, hwnd, msg, wp, lp);
+            fprintf(stderr, "[input] t=%u wndproc %08X hwnd=%08X msg=%04X vk=%02X lp=%08X\n",
+                    (unsigned)wc3_log_ms(), wndproc, hwnd, msg, wp, lp);
     } else {
         static unsigned n;
         if (n++ < 12)
-            fprintf(stderr, "[input] wndproc %08X hwnd=%08X move at %d,%d\n",
-                    wndproc, hwnd,
+            fprintf(stderr, "[input] t=%u wndproc %08X hwnd=%08X move at %d,%d\n",
+                    (unsigned)wc3_log_ms(), wndproc, hwnd,
                     (int)(int16_t)(lp & 0xFFFF),
                     (int)(int16_t)((lp >> 16) & 0xFFFF));
     }

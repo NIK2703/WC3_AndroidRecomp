@@ -1431,6 +1431,12 @@ static void io_submit(CPU *c, int is_send)
     if (is_send && parsed.total_length)
         debug_dump_packet("send", handle, data, parsed.total_length);
 #endif
+#if WC3_DEBUG && WC3_DEBUG_NET
+    /* Whose caller posted this I/O.  The completion runs on the io worker,
+     * where the guest stack is gone, so the attribution has to be taken now. */
+    ws2_trace_chain(is_send ? "wsasend" : "wsarecv", handle, c,
+                    parsed.total_length, 0u);
+#endif
 
     /* Publish the initial zeroes now, while the caller's stack frame is still
      * alive.  Completion must not write these in/out parameters again: the
@@ -1472,6 +1478,8 @@ static void io_submit(CPU *c, int is_send)
             is_send ? "WSASend" : "WSARecv", (unsigned)handle,
             (unsigned)count, (unsigned)parsed.total_length,
             (unsigned)overlapped);
+    WS2_TRACE_CALL(c, handle, is_send ? WS2_CALL_WSASEND : WS2_CALL_WSARECV,
+                   (int32_t)parsed.total_length, count, overlapped);
 #endif
     g_wsa_error = WSA_IO_PENDING;
     c->eax = WSA_SOCKET_ERROR;
@@ -1923,6 +1931,7 @@ static void h_socket(CPU *c)
             (unsigned)family, (unsigned)type, (unsigned)protocol,
             (unsigned)guest);
     ws2_trace_note(guest, "socket", family, type);
+    WS2_TRACE_CALL(c, guest, WS2_CALL_SOCKET, (int32_t)guest, family, type);
 #endif
 #if WC3_DEBUG && WC3_DEBUG_BATTLE_NET
     fprintf(stderr, "[bnet] socket family=%u type=%u proto=%u -> %08X\n",
@@ -1951,10 +1960,12 @@ static void h_closesocket(CPU *c)
     if (r < 0) c->eax = fail_net(r);
     else c->eax = 0;
 #if WC3_DEBUG && WC3_DEBUG_NET
+    WS2_TRACE_CALL(c, handle, WS2_CALL_CLOSE,
+                   r < 0 ? (int32_t)net_error_result(r) : 0, (uint32_t)r, 0u);
     fprintf(stderr, "[net] closesocket handle=%08X -> %s last=%u ra=%08X\n",
             (unsigned)handle, r < 0 ? "failed" : "ok",
             (unsigned)wc3_legacy_get_last_error(c), (unsigned)ra);
-    ws2_trace_note(handle, "close", r < 0 ? 1u : 0u, 0u);
+    ws2_trace_close(c, handle, r < 0);
 #endif
 #if WC3_DEBUG && WC3_DEBUG_BATTLE_NET
     fprintf(stderr, "[bnet] closesocket handle=%08X -> %s last=%u ra=%08X\n",

@@ -136,4 +136,25 @@
 #error "WC3_DEBUG=0 but a WC3_DEBUG_<TAG> is enabled; see BV-5.3"
 #endif
 
+/*
+ * One clock for every diagnostic timeline (plan §10.4).  Before this existed
+ * `[net]` lines carried milliseconds and `[file]`/`[input]`/`[thr]` lines did
+ * not, so a LAN run could not be ordered against the map load or the input
+ * that preceded it: the map-path resolve at log line 56280 of the 2026-12-14
+ * host run could not be dated at all.  Header-only on purpose: every
+ * translation unit that logs gets the same monotonic origin without a link
+ * dependency, and a release build pays nothing because no release site calls
+ * it.
+ */
+#include <stdint.h>
+#include <time.h>
+
+static inline uint32_t wc3_log_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)((uint64_t)ts.tv_sec * 1000u +
+                      (uint64_t)ts.tv_nsec / 1000000u);
+}
+
 #endif /* WC3_DIAG_WC3_DEBUG_H */

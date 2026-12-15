@@ -61,6 +61,15 @@ static void h_map_view_of_file(CPU *c)
     m->file_map_base = base;
     m->file_map_size = want;
 #if WC3_DEBUG
+    /* The archive becomes visible in one pread, so this line is the only
+     * place where "the map data is now in memory" can be dated.  Without it
+     * an MPQ read is invisible to the HLE by construction. */
+    fprintf(stderr,
+            "[asset] t=%u map h=%08X base=%08X size=%X off=%X read=%d\n",
+            (unsigned)wc3_log_ms(), (unsigned)arg32(c, 0), (unsigned)base,
+            (unsigned)want, (unsigned)off_lo, (int)r);
+#endif
+#if WC3_DEBUG
     if (g_va_trace)
         fprintf(stderr, "[va] map view %08X+%X off=%X\n", base, want, off_lo);
 #endif
@@ -1478,6 +1487,13 @@ static void *guest_thread_proc(void *p)
     dispatch(&c, t->start);
     t->exit_code = c.eax;
     guest_thread_signal_exit(t);
+#if WC3_DEBUG
+    /* Thread lifecycle on the timeline: a worker that exits 47 s in is a
+     * different story from one that was never created. */
+    fprintf(stderr, "[thr] t=%u - gid=%u code=%u\n",
+            (unsigned)wc3_log_ms(), (unsigned)t->guest_id,
+            (unsigned)t->exit_code);
+#endif
 #if WC3_DEBUG && WC3_DEBUG_HLE
     t->cpu = NULL;
 #endif
@@ -1543,6 +1559,15 @@ static uint32_t guest_thread_spawn(uint32_t start, uint32_t arg, uint32_t flags,
 #if WC3_DEBUG
     fprintf(stderr, "[hle] %s(start=%08X arg=%08X) -> h=%08X gid=%u tid=%lu\n",
             who, start, arg, h, t->guest_id, (unsigned long)t->host);
+    /* Plan §10.4: the guest thread lifecycle is part of the load timeline.
+     * The stack range is what a later stack scan (or a crash) is read
+     * against, and the host tid is what `[net:stk]` and the profiler use. */
+    fprintf(stderr,
+            "[thr] t=%u + gid=%u start=%08X arg=%08X h=%08X stk=%08X-%08X "
+            "tid=%lu\n",
+            (unsigned)wc3_log_ms(), t->guest_id, start, arg, h,
+            t->stack_base, t->stack_base + t->stack_size,
+            (unsigned long)t->host);
 #endif
     return h;
 }
