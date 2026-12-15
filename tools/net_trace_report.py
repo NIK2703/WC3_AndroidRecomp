@@ -863,6 +863,19 @@ def selftest(tmp: Path) -> int:
         "guest_total=77\n"
         "[net:calls] guest 6F09D000:5 6F0A22C0:2\n"
         "[net:ws2] t=37082319 h=0B000C0C call=closesocket res=0 a0=0 a1=0\n"
+        "[net:arm] t=37082100 ra=6F99A0EB obj=12345000 to=2000 key=0B000C0C "
+        "f54=00000000 f3c=12340088 f50=12345678 esi=12345000 ebx=00000000 "
+        "edi=00000000 e4=00000005 d8=00000005 d0=00000000 dc=00000000 "
+        "e8=00000001 ec=00000000 pre t=37082099 ra=6F99A0D1 ecx=0B000C0C "
+        "edx=12345000 e4=00000005 d8=00000005 d0=00000000\n"
+        "[net:flush] t=37082110 seq=1 caller=6F99DC72 trig=0 tkey=00000000 "
+        "have=1 count=2 "
+        "mgr=12345600 d8=FFFFFFFF d0=00000002 edx=00000007 "
+        "i=0 k=00000000 n=12345000 k2=00000001 c=12340088 a=00000000 arm=0 "
+        "i=1 k=00000001 n=12345400 k2=00000002 c=12340088 a=00000000 arm=1\n"
+        "[net:route] t=37082120 site=2 ra=6F99B996 ctx=12345600 ebx=12345000 "
+        "esi=12345000 head=12345000 dl=07 e80=00000001 eb4=00000001 "
+        "e54=00000000 s80=00000000 sb4=00000001 s54=00000000\n"
         "[net:end] t=37082319 h=0B000C0C cause=close since_rx=4 since_tx=20 "
         "tx=432/344 rx=2064/343 maxgap=234 obj=12345000 objchg=1 err=0\n"
         "[net:frames] h=0B000C0C tx=0C:344,0E:1 rx=27:343\n"
@@ -876,11 +889,32 @@ def selftest(tmp: Path) -> int:
                    "L_6F09D000 from=L_6F0A22C0", "during=recv",
                    "res=0 a0=0 a1=0", '"7j.w3z"', "gid=4096",
                    "[watch] t=37082190 va=6F99875D", "RAISES the network-down",
-                   "[flag] t=37082191 va=6F090780"):
+                   "[flag] t=37082191 va=6F090780",
+                   "[node+0x54] armed", "pre-arm t=37082099",
+                   "flush of 2 pending node(s), trigger entry 0",
+                   "caller=6F99DC72",
+                   "the flush arms this node",
+                   "route site=2 (arm 6F99C48D)"):
         if story_status != 0 or needle not in text:
             print(f"selftest FAILED: --story lost {needle!r}\n" + text)
             return 1
     print("selftest: story parser reads every layer 0/1/2 record")
+    if check_flush_arm(story_log) != 0:
+        print("selftest FAILED: flush arm model rejected a consistent record")
+        return 1
+    bad_log = tmp / "bad_arm.log"
+    bad_log.write_text(
+        story_log.read_text(encoding="utf-8").replace(
+            "a=00000000 arm=1", "a=00000000 arm=0"),
+        encoding="utf-8")
+    out = io.StringIO()
+    with redirect_stdout(out):
+        bad_status = check_flush_arm(bad_log)
+    if bad_status == 0 or "arm model mismatch" not in out.getvalue():
+        print("selftest FAILED: flush arm model accepted a wrong arm\n"
+              + out.getvalue())
+        return 1
+    print("selftest: flush arm model accepts k != tkey and rejects a wrong arm")
     print("selftest OK")
     return 0
 
@@ -929,7 +963,66 @@ STORY_DROP_C_RE = re.compile(r"^\[net:drop\] (c(?:-at-end)?) t=(\d+) (.*)$")
 STORY_DROP_Z1_RE = re.compile(r"^\[net:drop\] t=(\d+) z1-hook-cleared (.*)$")
 STORY_DROP_RING_RE = re.compile(r"^\[net:drop\] ring lost (\d+) records")
 STORY_DROP_REC_RE = re.compile(
-    r"^\[net:(bind|dec|sink|state|teardown|closesock)\] t=(\d+) (.*)$")
+    r"^\[net:(bind|dec|sink|sink-first|sinkfirst|state|teardown|closesock|"
+    r"arm|arm-first|rm|flush|hook|enq|pend|order|route|a170|exq|s27)\] "
+    r"t=(\d+) (.*)$")
+# Plan §12.16: the 0x27 router's exits, one name per probed site.
+STORY_ROUTE_SITE = {
+    "1": "enter 6F99C445",
+    "2": "arm 6F99C48D",
+    "3": "ret1 6F99C4BB",
+    "4": "ret2 6F99C4C0",
+    "5": "skip 6F99C4B4",
+}
+# Plan §12.13.4/§12.17: the flush array, `{key,node}` per entry, resolved at
+# print time.  key is the entry index after pass 2.  The arm branch at
+# 6F99A0D1 compares the *current* entry's key (`[ebp-0x1e4]`, rewritten by
+# 6F999E6C every iteration) with the trigger entry's key (`tkey`), so the model
+# is exactly `arm = have && k != tkey`; `-1` means the trigger key was not
+# captured.  The printed `arm` is re-derived from the same k/tkey below.
+STORY_FLUSH_ENTRY_RE = re.compile(
+    r"i=(\d+) k=([0-9A-F]{8}) n=([0-9A-F]{8}) k2=([0-9A-F]{8}) "
+    r"c=([0-9A-F]{8}) a=([0-9A-F]{8}) arm=(-?\d)")
+
+
+def flush_arm_model(have: bool, key: int, tkey: int) -> int:
+    """T0 model of the flush arm branch (6F99A0D1..DD)."""
+    if not have:
+        return -1
+    return 1 if key != tkey else 0
+
+
+def check_flush_arm(path: Path) -> int:
+    """Validate every printed `[net:flush] arm` against the T0 model."""
+    problems = 0
+    entries = 0
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if "[net:flush]" not in line:
+                continue
+            kv = dict(STORY_KV_RE.findall(line))
+            try:
+                tkey = int(kv.get("tkey", ""), 16)
+            except ValueError:
+                continue
+            have = kv.get("have") == "1"
+            for i, key, _node, _k2, _conn, _f54, arm in \
+                    STORY_FLUSH_ENTRY_RE.findall(line):
+                expected = flush_arm_model(have, int(key, 16), tkey)
+                if int(arm) != expected:
+                    problems += 1
+                    print(
+                        f"[net:flush] arm model mismatch: t={kv.get('t', '?')} "
+                        f"i={i} key={key} tkey={kv.get('tkey', '?')} "
+                        f"have={kv.get('have', '?')} printed arm={arm} "
+                        f"expected={expected}")
+                entries += 1
+    if problems:
+        return 1
+    if entries:
+        print(f"flush arm model: {entries} entries match "
+              "arm = have && (k != tkey)")
+    return 0
 
 
 def _drop_record(line: str) -> tuple[str, str, str] | None:
@@ -1066,7 +1159,11 @@ def story(path: Path, index: Path | None, window_ms: int, tail: int) -> int:
                     last_ts = max(last_ts, int(m.group(1)))
             elif line.startswith(("[net:drop]", "[net:dec]", "[net:sink]",
                                   "[net:state]", "[net:bind]",
-                                  "[net:teardown]", "[net:closesock]")):
+                                  "[net:teardown]", "[net:closesock]",
+                                  "[net:arm]", "[net:arm-first]",
+                                  "[net:rm]", "[net:flush]",
+                                  "[net:hook]", "[net:enq]",
+                                  "[net:pend]", "[net:order]", "[net:route]")):
                 d = _drop_record(line)
                 if d:
                     drop.append(d)
@@ -1151,23 +1248,44 @@ def story(path: Path, index: Path | None, window_ms: int, tail: int) -> int:
                   f"bind={kv.get('bind', '?')}")
             print(f"      sink={kv.get('sink', '?')}/{kv.get('guard', '?')} "
                   f"trip={kv.get('trip', '?')} f54={kv.get('f54', '?')}")
+            if "enq" in kv:
+                print(f"      enqueue calls={kv.get('enq', '?')} "
+                      f"unreadable={kv.get('enqdrop', '?')} "
+                      f"pre-set-marker={kv.get('enqdup', '?')}")
         elif kind == "z1":
             print(f"  t={ts} Z1: the connection had no dispatch hook -- the "
                   f"guest never reached the sink")
             print(f"      conn={kv.get('conn', '?')} buf={kv.get('buf', '?')} "
                   f"len={kv.get('len', '?')} "
                   f"ra={name(int(kv.get('ra', '0'), 16))}")
-        elif kind == "sink":
+        elif kind in ("sink", "sink-first", "sinkfirst"):
             fatal = kv.get("fatal", "?")
             latched = kv.get("latched", "?")
-            print(f"  t={ts} sink entry: message guard sampled while the "
-                  f"object was still alive (fatal={fatal} latched={latched})")
+            if kind in ("sink-first", "sinkfirst"):
+                print(f"  t={ts} first sink entry of the session (baseline for "
+                      f"the op/len comparison)")
+            else:
+                print(f"  t={ts} sink entry: message guard sampled while the "
+                      f"object was still alive (fatal={fatal} "
+                      f"latched={latched})")
             print(f"      obj={kv.get('obj', '?')} vt={kv.get('vt', '?')} "
                   f"f54={kv.get('f54', '?')} f58={kv.get('f58', '?')} "
                   f"op={kv.get('op', '?')} len={kv.get('len', '?')} "
                   f"argop={kv.get('argop', '?')} arglen={kv.get('arglen', '?')}")
+            # The frame proof: without it op/len describe some other object.
+            frame = (f"      r={kv.get('r', '?')} slot={kv.get('slot', '?')} "
+                     f"o20={kv.get('o20', '?')} o24={kv.get('o24', '?')}")
+            print(frame)
             print(f"      conn={kv.get('conn', '?')} seq={kv.get('seq', '?')} "
+                  f"dir={kv.get('dir', '?')} "
                   f"chain {_drop_chain(kv.get('chain', ''), name)}")
+            if kv.get("r", "").upper() not in ("6F96EF8A", ""):
+                print("      ! r is not 6F96EF8A: this probe did not run at the "
+                      "6F96EF87 call, so op/len are not the message 6F96EF0A "
+                      "measured")
+            elif kv.get("op") != kv.get("argop"):
+                print("      ! op != argop: the object [slot] is not the one "
+                      "6F96EF0A read its opcode from")
         elif kind == "dec":
             node = kv.get("node", "0")
             sink = kv.get("sink", "?")
@@ -1183,6 +1301,25 @@ def story(path: Path, index: Path | None, window_ms: int, tail: int) -> int:
                   f"conn={kv.get('conn', '?')} h={kv.get('h', '?')} "
                   f"hook={kv.get('hook', '?')}")
             print(f"      chain {_drop_chain(kv.get('chain', ''), name)}")
+        elif kind == "route":
+            site = kv.get("site", "?")
+            print(f"  t={ts} route site={site} "
+                  f"({STORY_ROUTE_SITE.get(site, '?')}) "
+                  f"ra={name(int(kv.get('ra', '0'), 16))} "
+                  f"ctx={kv.get('ctx', '?')} ebx={kv.get('ebx', '?')} "
+                  f"esi={kv.get('esi', '?')} head={kv.get('head', '?')} "
+                  f"dl={kv.get('dl', '?')}")
+            print(f"      ebx e80={kv.get('e80', '?')} eb4={kv.get('eb4', '?')} "
+                  f"e54={kv.get('e54', '?')} | esi s80={kv.get('s80', '?')} "
+                  f"sb4={kv.get('sb4', '?')} s54={kv.get('s54', '?')}")
+        elif kind == "s27":
+            disp = kv.get("dispatch", "?")
+            note = "" if disp == "1" else "  <- guard refused the frame"
+            print(f"  t={ts} 0x27 sink obj={kv.get('obj', '?')} "
+                  f"key={kv.get('key', '?')} f54={kv.get('f54', '?')} "
+                  f"f60={kv.get('f60', '?')} f64={kv.get('f64', '?')} "
+                  f"len={kv.get('arglen', '?')} dir={kv.get('dir', '?')} "
+                  f"dispatch={disp}{note}")
         elif kind == "state":
             fields = re.sub(r"\s*chain=\S+$", "", rest)
             print(f"  t={ts} state {fields}"
@@ -1201,9 +1338,194 @@ def story(path: Path, index: Path | None, window_ms: int, tail: int) -> int:
             print(f"  t={ts} closesocket conn={kv.get('conn', '?')} "
                   f"h={kv.get('h', '?')} "
                   f"ra={name(int(kv.get('ra', '0'), 16))}")
+        elif kind == "flush":
+            # The flush that can arm, not the arm itself.  The trigger entry
+            # is the pending-list head the flush walked first; every other
+            # entry has its [node+0x54] set 2000 ms ahead, so this line names
+            # the arm set before the deadline writer runs.
+            count = int(kv.get("count", "0"), 10)
+            print(f"  t={ts} flush of {count} pending node(s), trigger entry "
+                  f"{kv.get('trig', '?')} key={kv.get('tkey', '?')} "
+                  f"caller={kv.get('caller', '?')} "
+                  f"enode={kv.get('enode', '?')} tid={kv.get('tid', '?')} "
+                  f"(mgr={kv.get('mgr', '?')} d8={kv.get('d8', '?')} "
+                  f"d0={kv.get('d0', '?')} edx={kv.get('edx', '?')})")
+            flush_entries = STORY_FLUSH_ENTRY_RE.findall(rest)
+            have = kv.get("have") == "1"
+            try:
+                tkey = int(kv.get("tkey", ""), 16)
+            except ValueError:
+                tkey = -1
+            for i, key, node, k2, conn, f54, arm in flush_entries:
+                note = ""
+                if arm == "1":
+                    note = "  <- the flush arms this node"
+                    if f54.upper() not in ("0", "00000000"):
+                        note += "  (f54 read at report time, after the arm)"
+                elif arm == "-1":
+                    note = "  (trigger key not captured)"
+                expected = flush_arm_model(have, int(key, 16), tkey)
+                if int(arm) != expected:
+                    note += (f"  ! arm model mismatch: expected {expected}")
+                print(f"      i={i} key={key} node={node} key@node={k2} "
+                      f"conn={conn} f54={f54} arm={arm}{note}")
+            if len(flush_entries) < count:
+                print(f"      (first {len(flush_entries)} of {count} entries "
+                      f"recorded)")
+        elif kind == "rm":
+            # A node that leaves the registry while its deadline is set.
+            # Its removal time against the fatal sink decides whether the
+            # armed object died before the lookup that refused the frame.
+            print(f"  t={ts} registry removal of an armed node: "
+                  f"ptr={kv.get('ptr', '?')} f54={kv.get('f54', '?')} "
+                  f"key={kv.get('key', '?')} conn={kv.get('conn', '?')}")
+            print(f"      chain {_drop_chain(kv.get('chain', ''), name)}")
+        elif kind == "hook":
+            # Plan §12.14: which registry key the receive hook was entered
+            # with, per connection.  This is the counter that tells the UDP
+            # discovery connection from the TCP 0x27 client.
+            print(f"  t={ts} receive hook key={kv.get('key', '?')} "
+                  f"conn={kv.get('conn', '?')} arg2={kv.get('arg2', '?')} "
+                  f"mode={kv.get('mode', '?')} count={kv.get('count', '?')} "
+                  f"window={kv.get('window', '?')}")
+        elif kind == "enq":
+            # Plan §12.14: the pending-node enqueue.  prev64 is the marker the
+            # enqueue found: 0 means the chain was empty (6F99DA70), non-zero
+            # means it was already queued (6F99DA72).  A node whose first
+            # enqueue happens in the same handler as the fatal flush is the
+            # head that arms every later connection.
+            print(f"  t={ts} enqueue node={kv.get('node', '?')} "
+                  f"conn={kv.get('conn', '?')} handle={kv.get('h', '?')} "
+                  f"key={kv.get('key', '?')} count={kv.get('count', '?')} "
+                  f"window={kv.get('window', '?')}")
+            print(f"      prev64={kv.get('prev64', '?')} "
+                  f"seq={kv.get('seq', '?')} tick={kv.get('tick', '?')} "
+                  f"f54={kv.get('f54', '?')} flag={kv.get('flag', '?')} "
+                  f"ra={kv.get('ra', '?')}")
+            print(f"      msg={kv.get('msg', '?')} "
+                  f"mnext={kv.get('mnext', '?')} mgr={kv.get('mgr', '?')} "
+                  f"head={kv.get('head', '?')} "
+                  f"m1c8={kv.get('m1c8', '?')} me4={kv.get('me4', '?')} "
+                  f"tid={kv.get('tid', '?')}")
+        elif kind == "pend":
+            # Plan §12.14: the pending list as the flush walks it, in list
+            # order, with the post-filter marker f64 per node.  `n=` is
+            # extracted by hand because the entries carry their own `n=`.
+            m = re.search(r"\bn=(\d+)\s", rest)
+            count = m.group(1) if m else "?"
+            print(f"  t={ts} pending list cc={kv.get('cc', '?')} "
+                  f"head={kv.get('head', '?')} n={count} "
+                  f"(flush seq={kv.get('seq', '?')})")
+            for i, node, key, conn, f54, f64, chain in re.findall(
+                    r"(\d+):n=([0-9A-F]{8}) k=([0-9A-F]{8}) "
+                    r"c=([0-9A-F]{8}) f54=([0-9A-F]{8}) "
+                    r"f64=([0-9A-F]{8}) ch=([0-9A-F]{8})", rest):
+                note = ""
+                if f64 in ("00000000", "0"):
+                    note = "  (f64=0: marker cleared by filter before the probe)"
+                print(f"      {i}: node={node} key={key} conn={conn} "
+                      f"f54={f54} f64={f64} chain={chain}{note}")
+        elif kind == "order":
+            # Plan §12.15: the raw interleaving of enqueues and flushes.  The
+            # aggregate rows cannot show whether A was already pending when B's
+            # batch flush ran; these lines carry the millisecond stamps that do.
+            if rest.startswith("f "):
+                print(f"  t={ts} order: flush seq={kv.get('seq', '?')} "
+                      f"count={kv.get('count', '?')} edx={kv.get('edx', '?')} "
+                      f"head={kv.get('head', '?')} e0={kv.get('e0', '?')} "
+                      f"e1={kv.get('e1', '?')} tid={kv.get('tid', '?')}")
+            else:
+                caller = kv.get("caller", "0")
+                caller_s = name(int(caller, 16)) if caller not in ("0", "00000000") else "-"
+                print(f"  t={ts} order: enqueue node={kv.get('node', '?')} "
+                      f"key={kv.get('key', '?')} seq={kv.get('seq', '?')} "
+                      f"prev64={kv.get('prev64', '?')} flag={kv.get('flag', '?')} "
+                      f"conn={kv.get('conn', '?')} f54={kv.get('f54', '?')} "
+                      f"head={kv.get('head', '?')} caller={caller_s} "
+                      f"tid={kv.get('tid', '?')}")
+        elif kind == "a170":
+            # Plan §12.22: 6F99A170 is a clean call, so its entry is not probed.
+            # Its exits carry the node's pending marker and the message chain
+            # the enqueue checks at 6F99DA90.  `h0 == head` means the single
+            # message is still self-linked; anything else means the helper (or
+            # a re-entrant enqueue during it) left another message ahead.
+            site = {"1": "epilogue 6F99A2A6",
+                    "2": "no-handler 6F99A28D",
+                    "3": "slow 6F99A277"}.get(kv.get("site", "?"),
+                                             f"site {kv.get('site', '?')}")
+            head = kv.get("head", "?")
+            h0 = kv.get("h0", "?")
+            note = ""
+            if head not in ("0", "00000000") and h0 == head:
+                note = "  (single message: enqueue should flush)"
+            elif head not in ("0", "00000000"):
+                note = "  (chain non-empty: enqueue skips its flush)"
+            print(f"  t={ts} a170 {site} node={kv.get('node', '?')} "
+                  f"ra={kv.get('ra', '?')} tid={kv.get('tid', '?')}")
+            print(f"      head={head} h0={h0} h1={kv.get('h1', '?')} "
+                  f"m1c8={kv.get('m1c8', '?')} d4={kv.get('d4', '?')} "
+                  f"f54={kv.get('f54', '?')} f5c={kv.get('f5c', '?')} "
+                  f"f60={kv.get('f60', '?')} b4={kv.get('b4', '?')}{note}")
+        elif kind == "exq":
+            # Plan §12.23: the enqueue tail 6F99DABF answers whether the
+            # marker survived the optional flush, and the flush exits answer
+            # whether 6F999B50 ran at all.  `site 1` is the enqueue tail,
+            # `site 2` is the flush early return, `site 3` the continuation.
+            site = {"1": "enq-tail 6F99DABF",
+                    "2": "flush-ret0 6F99A148",
+                    "3": "flush-cont 6F99A11B",
+                    "4": "arm-tail 6F99A073"}.get(kv.get("site", "?"),
+                                                  f"site {kv.get('site', '?')}")
+            note = ""
+            if kv.get("site") == "1":
+                msg = kv.get("msg", "?")
+                head = kv.get("head64", "?")
+                if msg not in ("0", "00000000") and head == msg:
+                    note = "  (marker survived: flush skipped)"
+                elif msg not in ("0", "00000000") and head not in ("0", "00000000"):
+                    note = "  (marker changed: flush ran)"
+                elif msg not in ("0", "00000000") and head in ("0", "00000000"):
+                    note = "  (marker cleared: flush ran)"
+            print(f"  t={ts} exq {site} tid={kv.get('tid', '?')} "
+                  f"ra={kv.get('ra', '?')} node={kv.get('node', '?')} "
+                  f"msg={kv.get('msg', '?')} head64={kv.get('head64', '?')} "
+                  f"msg0={kv.get('msg0', '?')} flag={kv.get('flag', '?')} "
+                  f"mgr={kv.get('mgr', '?')} d4={kv.get('d4', '?')} "
+                  f"f54={kv.get('f54', '?')} count={kv.get('count', '?')} "
+                  f"tkey={kv.get('tkey', '?')} e4={kv.get('e4', '?')} "
+                  f"d0={kv.get('d0', '?')} edx={kv.get('edx', '?')} "
+                  f"enode={kv.get('enode', '?')}{note}")
         elif kind == "bind":
             print(f"  t={ts} watch bound to conn={kv.get('conn', '?')} "
                   f"node={kv.get('node', '?')}")
+        elif kind in ("arm", "arm-first"):
+            # Plan §12.12: the deadline writer, not the state watch.  `ra`
+            # names the arming caller; the caller frame tells whether the
+            # flush queue (`e4`/`d8`) was empty at that moment.
+            tag = " (first of the run)" if kind == "arm-first" else ""
+            print(f"  t={ts} [node+0x54] armed{tag}: "
+                  f"ra={name(int(kv.get('ra', '0'), 16))}")
+            print(f"      obj={kv.get('obj', '?')} to={kv.get('to', '?')} "
+                  f"key={kv.get('key', '?')} f54={kv.get('f54', '?')} "
+                  f"f3c={kv.get('f3c', '?')} f50={kv.get('f50', '?')}")
+            print(f"      esi={kv.get('esi', '?')} ebx={kv.get('ebx', '?')} "
+                  f"edi={kv.get('edi', '?')}")
+            print(f"      frame e4={kv.get('e4', '?')} d8={kv.get('d8', '?')} "
+                  f"d0={kv.get('d0', '?')} dc={kv.get('dc', '?')} "
+                  f"e8={kv.get('e8', '?')} ec={kv.get('ec', '?')}")
+            # `pre.*` keys carry dots, so they are read with their own regex.
+            pm = re.search(r"pre t=(\d+) ra=([0-9A-F]{8}) ecx=([0-9A-F]{8}) "
+                           r"edx=([0-9A-F]{8}) e4=([0-9A-F]{8}) "
+                           r"d8=([0-9A-F]{8}) d0=([0-9A-F]{8})", rest)
+            if pm:
+                print(f"      pre-arm t={pm.group(1)} "
+                      f"ra={name(int(pm.group(2), 16))} "
+                      f"ecx={pm.group(3)} edx={pm.group(4)}")
+                print(f"      pre-arm frame e4={pm.group(5)} d8={pm.group(6)} "
+                      f"d0={pm.group(7)}")
+            if kv.get("f54", "0").upper() not in ("0", "00000000"):
+                print("      ! f54 was already nonzero: this is a re-arm, "
+                      "not the first one")
 
     print("== network-down decision (watch/flag) ==")
     if not watch:
@@ -1304,6 +1626,9 @@ def main(argv: list[str]) -> int:
     sockets = parse_log(args.log)
     if args.check:
         status = check(sockets)
+        if status:
+            return status
+        status = check_flush_arm(args.log)
         if status:
             return status
     if args.ref:

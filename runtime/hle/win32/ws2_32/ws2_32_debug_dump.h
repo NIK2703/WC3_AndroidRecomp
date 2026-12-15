@@ -769,6 +769,41 @@ static int ws2_host_readable(const void *p, uint32_t n)
     return ok;
 }
 
+/* The one-second cache above is right for an object that outlives the call
+ * (a socket), and wrong for the drop forensics: those read the connection
+ * after teardown and the registry node after removal.  Measured: signal 11 in
+ * wc3_legacy_rd32g called from ws2_drop_rd_safe, on the freed connection
+ * arena 647A0000+0x20000 -- the snapshot still listed it as mapped.  These
+ * callers re-read the map before every probe; the pass variant re-reads once
+ * and then answers several ranges from the same snapshot. */
+static void ws2_host_ranges_refresh_locked(void)
+{
+    ws2_host_ranges_read_locked();
+}
+
+static int ws2_guest_readable_fresh(uint32_t va, uint32_t n)
+{
+    uintptr_t a = (uintptr_t)guest_host_ptr(va);
+    pthread_mutex_lock(&g_ws2_host_lock);
+    ws2_host_ranges_refresh_locked();
+    int ok = ws2_host_lookup_locked(a, a + n);
+    pthread_mutex_unlock(&g_ws2_host_lock);
+    return ok;
+}
+
+static int ws2_guest_readable_fresh2(uint32_t va1, uint32_t n1, uint32_t va2,
+                                     uint32_t n2)
+{
+    uintptr_t a = (uintptr_t)guest_host_ptr(va1);
+    uintptr_t b = (uintptr_t)guest_host_ptr(va2);
+    pthread_mutex_lock(&g_ws2_host_lock);
+    ws2_host_ranges_refresh_locked();
+    int ok = ws2_host_lookup_locked(a, a + n1) &&
+             (!va2 || ws2_host_lookup_locked(b, b + n2));
+    pthread_mutex_unlock(&g_ws2_host_lock);
+    return ok;
+}
+
 /* The guest window is a flat host offset (identity mapping plus the arena
  * base), so the host address is what /proc/self/maps lists. */
 static int ws2_guest_readable(uint32_t va, uint32_t n)
@@ -1356,7 +1391,7 @@ void wc3_net_call_probe_fn(CPU *c, void (*fn)(CPU *), int tail)
     uint32_t before = c->disp_chain[slot];
     c->disp_chain[slot] = 0u;
     ws2_net_flag_edge(c, 0u, tail, before, depth);
-    ws2_drop_probe_fn(c, fn);
+    ws2_drop_probe_fn(c, fn, before);
     for (unsigned i = 0; i < WS2_NET_LADDER; i++) {
         if (g_net_ladder[i].fn != fn) continue;
         ws2_net_ladder_hit(c, g_net_ladder[i].va, before, depth, tail);
