@@ -460,6 +460,11 @@ wc3_lift_tools_stale() {
     local probe
     probe=$(wc3_lift_tool dxvk_android_probe)
     [ -f "$probe" ] || return 0
+    # On POSIX the probe is a compatibility symlink created once by
+    # build_tools.sh.  `find -newer` compares the symlink's own mtime, not the
+    # executable it points at, so an old link would mark the whole toolchain
+    # stale on every build.  Resolve it before comparing timestamps.
+    probe=$(readlink -f "$probe" 2>/dev/null || printf '%s' "$probe")
     [ -n "$(find "$WC3_ROOT/tools/lift/csrc" "$WC3_ROOT/tools/lift/csrc_local" \
         "$WC3_ROOT/tools/lift/posix_shim" "$WC3_ROOT/tools/lift/build_tools.sh" \
         "$WC3_ROOT/tools/lift/gen_state_hooks.py" "$WC3_ROOT/tools/lib/wc3_env.sh" \

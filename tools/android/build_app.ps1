@@ -75,9 +75,14 @@ param(
     [switch]$HiddenVisibility,
     [switch]$NoSemanticInterposition,
     [string]$SymbolOrderFile = '',
-    # Product builds require the relifted corpus.  SoftFloat was removed, so
-    # the prebuilt legacy corpus is not a linkable product input.
+    # Product builds require the relifted corpus.  The prebuilt legacy corpus
+    # predates the current CPU ABI and is not a linkable product input.
     [string]$CorpusRoot = 'build/corpus-full',
+    # Default: reuse the corpus while its sealed identity and lifter stamp
+    # match; relift the default corpus when they do not.  A custom -CorpusRoot
+    # is never deleted unless -Relift is explicit.
+    [switch]$Relift,
+    [switch]$NoRelift,
     # O-52: initial-exec is rejected by bionic for a dlopen'ed app library.
     # Only global-dynamic is accepted; the switch remains so old A/B commands
     # fail loudly instead of silently changing TLS models.
@@ -391,17 +396,46 @@ if (-not $isDebug) {
     Write-Host "[app] debug_tags '$DebugTags' (from $tagPath)"
 }
 
+if ($Relift -and $NoRelift) {
+    throw '-Relift and -NoRelift are mutually exclusive'
+}
 if ($CorpusRoot) {
     $corpusPath = if ([IO.Path]::IsPathRooted($CorpusRoot)) {
         $CorpusRoot
     } else {
         Join-Path $root $CorpusRoot
     }
-    if (-not (Test-Path -LiteralPath $corpusPath)) {
-        Write-Host "[app] corpus root not found: $corpusPath"
-        exit 1
+    if (Test-Path -LiteralPath $corpusPath) {
+        $CorpusRoot = (Resolve-Path -LiteralPath $corpusPath).Path
+    } else {
+        # corpus_ensure.py creates the default corpus when it is stale or
+        # missing; a custom path still has to be supplied by the caller.
+        $CorpusRoot = [IO.Path]::GetFullPath($corpusPath)
     }
-    $CorpusRoot = (Resolve-Path -LiteralPath $corpusPath).Path
+    $python = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $python) {
+        $python = Get-Command python3 -ErrorAction SilentlyContinue
+    }
+    if (-not $python) {
+        throw 'python not found (needed for the corpus lifecycle check)'
+    }
+    $ensureMode = if ($Relift) {
+        '--relift'
+    } elseif ($NoRelift) {
+        '--no-relift'
+    } else {
+        $defaultCorpus = [IO.Path]::GetFullPath((Join-Path $root 'build/corpus-full'))
+        if ([IO.Path]::GetFullPath($CorpusRoot) -ieq $defaultCorpus) {
+            '--ensure'
+        } else {
+            '--no-relift'
+        }
+    }
+    & $python.Source (Join-Path $root 'tools/lift/corpus_ensure.py') `
+        --root $root --corpus $CorpusRoot $ensureMode
+    if ($LASTEXITCODE -ne 0) {
+        throw 'corpus ensure failed'
+    }
 }
 
 # The compat profile edits generated C, so it needs the relifted corpus.  An
@@ -755,7 +789,7 @@ if ($adrenotools) {
     $configure += '-DWC3_ADRENOTOOLS_TRUST_MANIFEST=OFF'
 }
 if (-not $CorpusRoot) {
-    throw 'SoftFloat was removed; a corpus-less legacy product build is not supported. Pass -CorpusRoot build/corpus-full.'
+    throw 'A product build requires the relifted corpus. Pass -CorpusRoot build/corpus-full.'
 }
 $configure += "-DWC3_RELIFTED_CORPUS_ROOT=$CorpusRoot"
 # Pass the compat mode on every configure: a cached ON from an earlier

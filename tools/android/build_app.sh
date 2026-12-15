@@ -16,7 +16,8 @@
 #                              [--pgo-profile <file>] [--pgo-raw-dir <dir>]
 #                              [--bolt-profile <file>]
 #                              [--bolt-mode lite|full] [--no-bolt]
-#                              [--corpus build/corpus-full] [--aar <file>]
+#                              [--corpus build/corpus-full]
+#                              [--relift | --no-relift] [--aar <file>]
 #                              [--ndk <dir>] [--cmake-args "<args>"] [--no-deps]
 #
 # --bolt-profile links with --emit-relocs and runs llvm-bolt on the unstripped
@@ -80,6 +81,7 @@ bolt_mode=full
 no_bolt=0
 jobs=""
 corpus=build/corpus-full
+corpus_mode=auto
 aar=""
 ndk_arg=""
 no_deps=0
@@ -111,6 +113,8 @@ while [ $# -gt 0 ]; do
         --no-bolt) no_bolt=1; shift ;;
         --corpus) corpus=${2:-}; shift 2 ;;
         --corpus=*) corpus=${1#*=}; shift ;;
+        --relift) corpus_mode=relift; shift ;;
+        --no-relift) corpus_mode=no-relift; shift ;;
         --aar) aar=${2:-}; shift 2 ;;
         --aar=*) aar=${1#*=}; shift ;;
         --ndk) ndk_arg=${2:-}; shift 2 ;;
@@ -272,10 +276,6 @@ toolchain=$ndk/build/cmake/android.toolchain.cmake
 [ -f "$toolchain" ] || { echo "[app] unavailable: $toolchain" >&2; exit 2; }
 
 corpus_abs=$(wc3_abs "$corpus")
-[ -f "$corpus_abs/corpus_manifest.json" ] || {
-    echo "[app] corpus manifest missing: $corpus_abs/corpus_manifest.json" >&2; exit 1; }
-[ -f "$corpus_abs/wc3_all_list.h" ] || {
-    echo "[app] merged corpus list missing: $corpus_abs/wc3_all_list.h" >&2; exit 1; }
 
 out=$root/build/android_app/$artifact_variant
 cmake_dir=$out/cmake
@@ -358,6 +358,28 @@ if [ "$no_deps" = 0 ]; then
         "$root/tools/android/build_adrenotools.sh"
     fi
 fi
+
+# Reuse the relifted corpus while its sealed identity and the local lifter
+# stamp match.  The default corpus is rebuilt cleanly when a lift input
+# changed; a custom --corpus is never deleted implicitly.  The helper removes
+# corpus-full-work and the per-variant generated C copies before a relift, so
+# a stale corpus cannot accumulate beside the new one.
+case "$corpus_mode" in
+    relift) corpus_ensure_mode=--relift ;;
+    no-relift) corpus_ensure_mode=--no-relift ;;
+    *)
+        if [ "$corpus" = build/corpus-full ]; then
+            corpus_ensure_mode=--ensure
+        else
+            corpus_ensure_mode=--no-relift
+        fi ;;
+esac
+"$python" "$root/tools/lift/corpus_ensure.py" --root "$root" \
+    --corpus "$corpus_abs" "$corpus_ensure_mode" || exit 1
+# --ensure can create the default corpus.  Resolve the path again so the
+# configure step never receives a relative path from before the relift.
+corpus_abs=$(wc3_abs "$corpus")
+
 # DXVK is target code, not a bootstrap dependency.  Keep this outside the
 # --no-deps block: otherwise a stale libdxvk1_iso.a silently links old D3D9
 # code and the Mali feature negotiation never reaches the APK.
