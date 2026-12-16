@@ -447,19 +447,38 @@ static void ime_visibility(GameActivity *activity, bool visible)
     ime_read_insets(activity);
 }
 
-static void ime_install(struct android_app *app)
+static void ime_text_event(void *context, const GameTextInputState *state)
 {
-    if (!app || !app->activity || !app->activity->callbacks) {
+    ime_text_changed((GameActivity *)context, state);
+}
+
+/* Called from Wc3GameActivity.onCreate() after super.onCreate() returns.
+ * GameActivity starts android_main inside GameActivity_onCreate() and then
+ * copies callbacks->onTextInputEvent into its GameTextInput object in
+ * initializeNativeCode.  Writing that field from android_main races with the
+ * one-time copy and can leave GameTextInput holding the default glue callback,
+ * which only raises app->textInputState and never forwards text.  By the time
+ * onCreate resumes, initializeNativeCode has finished, so this bind is
+ * deterministic. */
+static void ime_install(GameActivity *activity)
+{
+    if (!activity || !activity->callbacks) {
         LOGE("GameActivity callbacks are NULL; IME bridge unavailable");
         return;
     }
 
-    GameActivityCallbacks *callbacks = app->activity->callbacks;
+    GameActivityCallbacks *callbacks = activity->callbacks;
     callbacks->onTextInputEvent = ime_text_changed;
     callbacks->onEditorAction = ime_editor_action;
     callbacks->onSoftwareKeyboardVisibilityChanged = ime_visibility;
     callbacks->onWindowInsetsChanged = ime_window_insets;
     wc3_legacy_set_keyboard_bridge(ime_show, ime_hide);
+
+    GameTextInput *input = GameActivity_getTextInput(activity);
+    if (input)
+        GameTextInput_setEventCallback(input, ime_text_event, activity);
+    else
+        LOGE("GameTextInput is NULL; IME text callback not bound");
     LOGI("IME callbacks installed");
 }
 
@@ -490,6 +509,17 @@ static void ime_shutdown(struct android_app *app)
 
     if (app && app->activity)
         ime_request_pan_refresh(app->activity);
+}
+
+/* Deterministic IME callback registration from Wc3GameActivity.onCreate(),
+ * after GameActivity's initializeNativeCode has installed its own callback. */
+JNIEXPORT void JNICALL
+Java_wc3_recomp_Wc3GameActivity_nativeImeInstall(
+    JNIEnv *env, jclass clazz, jlong handle)
+{
+    (void)env;
+    (void)clazz;
+    ime_install((GameActivity *)(uintptr_t)handle);
 }
 
 /* The GameActivity input connection handles Backspace while its editor has
@@ -1800,8 +1830,6 @@ JNIEXPORT void android_main(struct android_app *app)
     GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_RELATIVE_Y);
     GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_VSCROLL);
     GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_HSCROLL);
-
-    ime_install(app);
 
     /* Exact guest state is process-lifetime state.  The wake consumer is
      * registered only while the overlay input thread exists. */
