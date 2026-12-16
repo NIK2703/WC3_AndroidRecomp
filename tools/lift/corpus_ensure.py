@@ -72,10 +72,18 @@ def rel(root: Path, path: Path) -> str:
 def generator_files(root: Path) -> list[Path]:
     """Files that can change the generated corpus outside its sealed hash."""
     files: list[Path] = []
+    # Two local tools are DXVK-only build helpers: they consume the corpus
+    # archives, never produce them.  Hashing them would relift the whole
+    # corpus (tens of minutes and gigabytes) on every DXVK codegen change.
+    dxvk_only = {
+        root / "tools" / "lift" / "csrc_local" / "dxvk_android_probe.c",
+        root / "tools" / "lift" / "csrc_local" / "dxvk_isolate_archive_elf.c",
+    }
     for name in ("csrc", "csrc_local", "patches", "posix_shim"):
         base = root / "tools" / "lift" / name
         if base.is_dir():
-            files.extend(p for p in base.rglob("*") if p.is_file())
+            files.extend(p for p in base.rglob("*")
+                         if p.is_file() and p not in dxvk_only)
     for name in (
         "build_tools.sh",
         "build_tools.ps1",

@@ -34,6 +34,81 @@ NDK clang, links the Win32 shim into the 1.10.3 archive, and runs
 `build/android/dxvk/<variant>/libdxvk{1,3,ll}_iso.a`.  Every compiler
 invocation goes through ccache.  `build_app.ps1` runs this script before CMake.
 
+### Codegen policy
+
+The replayed Meson recipe is the upstream Windows debug recipe, so the Android
+build appends its own codegen policy after it.  The policy is introduced **one
+subproject at a time** (`--opt-stage 0..3`), because a codegen regression has
+to be attributable to a single renderer build:
+
+| Stage | `1.10.3` | `3.1.1` | `low-latency` |
+|---|---|---|---|
+| `0` (default) | baseline | baseline | baseline |
+| `1` | policy level | baseline | baseline |
+| `2` | policy level | policy level | baseline |
+| `3` | policy level | policy level | policy level |
+
+`baseline` is the historical `-O0` replay.  The policy level is `-O2` for both
+`release` and `debug`.  It used to be `-O3` for `release`; every `-O3` DXVK
+build so far killed the product during startup (`EXIT_SELF 139` at the first
+frames), and the PGO profile is trained and consumed at `-O2`, so the release
+level was lowered to the profile level rather than to a level that still has to
+be bisected.  A `-O3` build now prints a warning and remains available only for
+an explicit A/B run.  `--opt-level O0|O1|O2|O3` forces all three
+trees; the per-tree spelling `--opt-level 1=O0,3=O2,ll=O2` moves one renderer
+without taking the fallback backend off baseline.  Both exist for A/B and
+profiling runs only, never as an implicit product default.
+
+The pipeline has two orthogonal codegen axes on top of the level: profile-guided
+codegen and per-tree LTO.  Profile-guided codegen is a compile-time flag pair:
+
+| `--pgo` | flags appended per tree | used by |
+|---|---|---|
+| `off` (default) | none | product baseline |
+| `generate` | `-fprofile-generate` + `-fprofile-update=atomic` (`-fprofile-instr-generate` for `--pgo-kind instr`) | training build |
+| `use` | `-fprofile-use=<hash-named .profdata>` | product with renderer profile |
+
+`--lto off|thin|full` (default `off`, trees `--lto-trees 3,ll`) cannot be a plain
+`-flto` on the translation units: symbol isolation renames every global through
+`llvm-objcopy`, and objcopy only reads native ELF, not LLVM bitcode.  The selected
+trees are therefore compiled to bitcode, merged into one native object by
+`ld.lld -r --lto-O2` — that merge is where the inlining happens — and only the
+merged object is isolated and archived.  LTO stays inside one tree; linking the
+two versions together would defeat the version prefix invariant.  The merge
+rejects a non-ELF result, so a bitcode object can never reach isolation.  The
+merged object then loses its `SHT_LLVM_ADDRSIG` section: `llvm-objcopy` cannot
+remap that section's symbol indices when it applies the version prefix, and the
+resulting `sh_link=0` is a fatal error for `--icf=safe` at the product link.
+Without addrsig the renderer symbols are simply treated as address-significant,
+which is the conservative side of safe ICF.
+
+`--pgo-trees 1,3,ll` (default `all`) selects which trees are instrumented, so a
+renderer can be trained without moving the others.  The kind must match the
+rest of the product, because one process writes one `.profraw` set through the
+LLVM profile runtime and `llvm-profdata` does not merge IRPGO with front-end
+profiles.
+
+Stage `0` is the default so `build_app.sh`/`.ps1` keep the baseline codegen
+unless a stage is requested.  Both orchestrators forward `--dxvk-opt-stage` /
+`-DxvkOptStage` and `--dxvk-opt-level` / `-DxvkOptLevel`, and the environment
+variables `WC3_DXVK_OPT_STAGE`/`WC3_DXVK_OPT_LEVEL` set the same values.
+`WC3_DXVK_PGO`, `WC3_DXVK_PGO_PROFILE`, `WC3_DXVK_PGO_KIND` and
+`WC3_DXVK_PGO_TREES` set the profile axis; PGO defaults to `off`, so a plain
+build never recompiles the trees for a profile that carries no renderer data.
+
+The object cache is shared across variants and stages, so the codegen policy is
+part of a per-subproject stamp (`build/android/dxvk/obj/<tree>/build-flags.txt`):
+a stage change invalidates only the tree it opens, not all three.  The stamp
+covers every input that changes the object file — optimization level, PGO mode
+and profile hash, TLS model, API level, NDK root, the two WC3 build tools that
+assemble the command line (`dxvk_android_probe.c`,
+`dxvk_isolate_archive_elf.c`) and the replayed `compile_commands.json` of that
+tree — so a toolchain or policy change cannot reuse a stale object.  A source or header newer than the stamp forces a full
+rebuild of that tree: the probe's `--stale-only` only compares a translation
+unit with its own object and would keep a stale object after a header-only
+change.  The Win32 shim has its own stamp (`dxvk_win32.build-flags.txt`) with
+the API level, NDK root, TLS model and the shim/`wc3_lowmem.h` hashes.
+
 ## WC3 D3D9 compatibility patch
 
 `patches/dxvk-3.1.1-wc3-d3d9.patch` makes `storageBuffer8BitAccess` and

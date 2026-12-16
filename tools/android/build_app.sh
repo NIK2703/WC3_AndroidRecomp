@@ -19,6 +19,13 @@
 #                              [--corpus build/corpus-full]
 #                              [--relift | --no-relift] [--aar <file>]
 #                              [--ndk <dir>] [--cmake-args "<args>"] [--no-deps]
+#                              [--dxvk-opt-stage 0..3]
+#                              [--dxvk-opt-level O0|O1|O2|O3]
+#
+# --dxvk-opt-stage/-opt-level select the vendored DXVK codegen policy stage
+# (BP-13.8); the default is stage 0, the historical baseline.  See
+# third_party/dxvk/README.md, "Codegen policy".  WC3_DXVK_OPT_STAGE and
+# WC3_DXVK_OPT_LEVEL set the same values from the environment.
 #
 # --bolt-profile links with --emit-relocs and runs llvm-bolt on the unstripped
 # product .so (release only).  Release applies the checked-in portable profile
@@ -75,7 +82,7 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 variant=debug
 pgo=""
 pgo_profile=build/pgo/wc3.profdata
-pgo_raw_dir=/data/data/wc3.recomp/files/pgo
+pgo_raw_dir=${WC3_PGO_RAW_DIR:-/data/data/wc3.recomp/files/pgo}
 bolt_profile=""
 bolt_mode=full
 no_bolt=0
@@ -86,6 +93,24 @@ aar=""
 ndk_arg=""
 no_deps=0
 cmake_args=()
+# DXVK codegen staging (BP-13.8).  Empty keeps the build_dxvk.sh default, which
+# is the historical baseline stage 0.  See third_party/dxvk/README.md,
+# "Codegen policy".  PGO is a separate axis: WC3_DXVK_PGO=generate instruments
+# the renderer trees for the training build, =use compiles them against the
+# merged profile of the same kind as the product.  Default off, so a plain
+# build never recompiles the trees for a profile that has no renderer data.
+dxvk_opt_stage=${WC3_DXVK_OPT_STAGE:-}
+dxvk_opt_level=${WC3_DXVK_OPT_LEVEL:-}
+dxvk_pgo=${WC3_DXVK_PGO:-off}
+dxvk_pgo_profile=${WC3_DXVK_PGO_PROFILE:-build/pgo/wc3.profdata}
+dxvk_pgo_kind=${WC3_DXVK_PGO_KIND:-ir}
+dxvk_pgo_trees=${WC3_DXVK_PGO_TREES:-all}
+# DXVK LTO is a third, independent axis: the selected trees are compiled to
+# bitcode and merged per tree by ld.lld -r, which is where the inlining runs.
+# It stays inside one tree because symbol isolation renames globals with
+# llvm-objcopy, which cannot read bitcode.  Default off.
+dxvk_lto=${WC3_DXVK_LTO:-off}
+dxvk_lto_trees=${WC3_DXVK_LTO_TREES:-3,ll}
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -122,6 +147,10 @@ while [ $# -gt 0 ]; do
         --cmake-args) read -r -a _extra <<<"${2:-}"; cmake_args+=(${_extra[@]+"${_extra[@]}"}); shift 2 ;;
         --cmake-args=*) read -r -a _extra <<<"${1#*=}"; cmake_args+=(${_extra[@]+"${_extra[@]}"}); shift ;;
         --no-deps) no_deps=1; shift ;;
+        --dxvk-opt-stage) dxvk_opt_stage=${2:-}; shift 2 ;;
+        --dxvk-opt-stage=*) dxvk_opt_stage=${1#*=}; shift ;;
+        --dxvk-opt-level) dxvk_opt_level=${2:-}; shift 2 ;;
+        --dxvk-opt-level=*) dxvk_opt_level=${1#*=}; shift ;;
         -h|--help)
             sed -n '2,/^[^#]/p' "$0" | sed '$d'
             exit 0 ;;
@@ -158,10 +187,29 @@ case "$pgo_profile_path" in
     /*|[A-Za-z]:[\\/]*) ;;
     *) pgo_profile_path=$root/$pgo_profile_path ;;
 esac
-is_profile=0; [ "$pgo" = generate ] && is_profile=1
-# The training pass keeps WC3_VARIANT=release but gets its own directory so it
-# can never overwrite the final release product.
-if [ "$is_profile" = 1 ]; then artifact_variant=release-pgo; else artifact_variant=$variant; fi
+is_profile=0
+if [ "$pgo" = generate ]; then is_profile=1; fi
+if [ "$pgo" = use ] && [ "${WC3_PGO_SCOPE:-all}" = renderer ]; then is_profile=1; fi
+if [ "${WC3_PGO_SCOPE:-all}" = renderer ] && [ "$dxvk_pgo" != generate ]; then
+    echo 'build_app.sh: WC3_PGO_SCOPE=renderer needs WC3_DXVK_PGO=generate' >&2
+    exit 1
+fi
+# The training pass keeps WC3_VARIANT=release.  A full training build gets its
+# own object cache (release-pgo) because every product object carries counters.
+# Renderer-only training instruments nothing in the product: it reuses the
+# product cache and only relinks, so its APK is named separately and can never
+# be taken for the final release product.
+artifact_dir=$variant
+if [ "$is_profile" = 1 ]; then
+    if [ "${WC3_PGO_SCOPE:-all}" = renderer ]; then
+        artifact_variant=release-train
+    else
+        artifact_variant=release-pgo
+        artifact_dir=$artifact_variant
+    fi
+else
+    artifact_variant=$variant
+fi
 # build_apk.sh reads its native library from this directory, so the --no-bolt
 # release rename must match there exactly.  Keeping the A/B image out of the
 # product directory also means a product build never inherits it.
@@ -277,7 +325,7 @@ toolchain=$ndk/build/cmake/android.toolchain.cmake
 
 corpus_abs=$(wc3_abs "$corpus")
 
-out=$root/build/android_app/$artifact_variant
+out=$root/build/android_app/$artifact_dir
 cmake_dir=$out/cmake
 ga=$out/gameactivity-aar
 # The training pass shares the release DXVK archives: only the native profile
@@ -383,7 +431,12 @@ corpus_abs=$(wc3_abs "$corpus")
 # DXVK is target code, not a bootstrap dependency.  Keep this outside the
 # --no-deps block: otherwise a stale libdxvk1_iso.a silently links old D3D9
 # code and the Mali feature negotiation never reaches the APK.
-"$root/tools/android/build_dxvk.sh" --variant "$dxvk_variant"
+"$root/tools/android/build_dxvk.sh" --variant "$dxvk_variant" \
+    ${dxvk_opt_stage:+--opt-stage "$dxvk_opt_stage"} \
+    ${dxvk_opt_level:+--opt-level "$dxvk_opt_level"} \
+    --pgo "$dxvk_pgo" --pgo-profile "$dxvk_pgo_profile" \
+    --pgo-kind "$dxvk_pgo_kind" --pgo-trees "$dxvk_pgo_trees" \
+    --lto "$dxvk_lto" --lto-trees "$dxvk_lto_trees"
 for f in libadrenotools.a liblinkernsbypass.a; do
     [ -f "$adrenotools_dir/$f" ] || {
         echo "[app] unavailable: $adrenotools_dir/$f; run tools/android/build_adrenotools.sh" >&2
@@ -471,7 +524,8 @@ if [ "$variant" = release ] || [ "$is_perf" = 1 ]; then
         lto_whole_program_visibility=OFF
         thinlto_cache=OFF
         call_graph_sort=none
-        pgo_configure+=(-DWC3_PGO_MODE=generate "-DWC3_PGO_RAW_DIR=$pgo_raw_dir")
+        pgo_configure+=(-DWC3_PGO_MODE=generate "-DWC3_PGO_RAW_DIR=$pgo_raw_dir"
+                        "-DWC3_PGO_SCOPE=${WC3_PGO_SCOPE:-all}")
     elif [ "$pgo" = use ]; then
         split_machine_functions=ON
         profile_abs=$(wc3_abs "$pgo_profile_path")
@@ -492,7 +546,14 @@ if [ "$variant" = release ] || [ "$is_perf" = 1 ]; then
         [ "$actual_pgo_kind" = "$pgo_kind" ] || {
             echo "[app] PGO profile kind '$actual_pgo_kind' does not match '$pgo_kind'" >&2
             exit 1; }
-        pgo_configure+=(-DWC3_PGO_MODE=use "-DWC3_PGO_PROFILE=$profile_abs")
+        pgo_configure+=(-DWC3_PGO_MODE=use "-DWC3_PGO_PROFILE=$profile_abs"
+                        "-DWC3_PGO_SCOPE=${WC3_PGO_SCOPE:-all}")
+        if [ "${WC3_PGO_SCOPE:-all}" = renderer ]; then
+            # The product codegen stays profile-use; only the runtime is linked
+            # so the renderer counters collected by the training APK are
+            # written to the device.
+            pgo_configure+=("-DWC3_PGO_RAW_DIR=$pgo_raw_dir")
+        fi
     else
         pgo_configure+=(-DWC3_PGO_MODE=off)
     fi
@@ -589,30 +650,66 @@ configure+=(-DWC3_PARALLEL_RAYCAST=OFF)
 
 echo "[app] ndk     $ndk"
 echo "[app] linker  ${ld_path:-$bin/ld.lld (NDK default)}"
-echo "[app] variant $variant output $artifact_variant pgo $pgo kind $pgo_kind"
+echo "[app] variant $variant output $artifact_variant dir $artifact_dir pgo $pgo kind $pgo_kind scope ${WC3_PGO_SCOPE:-all}"
 echo "[app] debug_tags '$debug_tags'"
 echo "[app] corpus  $corpus_abs"
 echo "[app] patch   registry pipeline (default ON; --cmake-args can override)"
 echo "[app] jobs    $jobs"
 echo "[app] opt     $opt_level corpus $corpus_opt_level lto $lto polly $polly machine_outliner $machine_outliner"
 "$cmake" "${configure[@]}" || { echo '[app] configure failed' >&2; exit 1; }
+# BOLT cache.  The post-link pass is a pure function of the image it rewrites
+# (already patched by patch_eh_frame), the aggregated profile, the BOLT binary,
+# the relocation patcher and the argument list; two runs on the same input
+# produced byte-identical images (link product 2e8f583d..., BOLT 6da11fcc...
+# twice), so an input already in the cache cannot yield different bytes.  A hit
+# is proven by hashing the stored image, never by size or timestamp; a miss, a
+# corrupt entry or WC3_BOLT_CACHE=verify runs BOLT.  The product handed to
+# packaging remains a BOLT image: `.bolt-output` records the input/output pair,
+# so "this is our BOLT product" is decided by sha256 rather than by size.
+bolt_cache_mode=${WC3_BOLT_CACHE:-1}
+case "$bolt_cache_mode" in
+    1|yes|on|verify) ;;
+    0|no|off) bolt_cache_mode=0 ;;
+    *) echo "[app] bad WC3_BOLT_CACHE: $bolt_cache_mode" >&2; exit 1 ;;
+esac
+bolt_cache_dir=$root/build/android_app/.bolt-cache
+bolt_cache_budget_mb=${WC3_BOLT_CACHE_MB:-1024}
+bolt_cache_used=
+bolt_key=
+bolt_input_sha=
+bolt_output_sha=
+bolt_profile_sha=
+bolt_tool_id=
+bolt_relocs_id=
+bolt_arg_pa=
+
 # BOLT rewrites the linked .so in place (mv), so a tree left over from an
 # earlier release build holds a BOLT image, not a link product.  Ninja compares
 # timestamps only: the BOLT output is newer than every input, so it would be
 # treated as up to date and the next run would feed an already rewritten,
 # relocation-consumed image back into BOLT.  Drop the recorded BOLT product to
-# force the link; a plain link output never carries the recorded size.  The
-# same rule keeps --no-bolt and debug builds from silently shipping the stale
-# BOLT image.
+# force the link (ninja stays the authority on whether a link is needed at
+# all).  The v2 marker names the output by sha256; an older size-only marker
+# still falls back to the .bolt.* section heuristic.  The same rule keeps
+# --no-bolt and debug builds from silently shipping a stale BOLT image.
 bolt_marker=$cmake_dir/.bolt-output
 bolt_linked=$cmake_dir/libwc3gameactivity.so
 if [ -f "$bolt_linked" ]; then
     bolt_stale=0
-    if [ -f "$bolt_marker" ] &&
-       [ "$(wc3_file_size "$bolt_linked")" = "$(cat "$bolt_marker")" ]; then
-        bolt_stale=1
-    else
-        # A tree written before the marker existed has no recorded size; BOLT
+    if [ -f "$bolt_marker" ]; then
+        bolt_mark_v=
+        bolt_mark_out=
+        read -r bolt_mark_v bolt_mark_out _ < "$bolt_marker" || true
+        case "$bolt_mark_out" in
+            output=*) bolt_mark_out=${bolt_mark_out#output=} ;;
+        esac
+        if [ "$bolt_mark_v" = v2 ] && [ -n "$bolt_mark_out" ] &&
+           [ "$(wc3_sha256 "$bolt_linked")" = "$bolt_mark_out" ]; then
+            bolt_stale=1
+        fi
+    fi
+    if [ "$bolt_stale" = 0 ]; then
+        # A tree written before the marker existed has no recorded sha; BOLT
         # output is still recognisable by its .bolt.* sections.
         bolt_sections=$("$(wc3_ndk_tool "$ndk" llvm-readelf)" -SW "$bolt_linked" 2>/dev/null || true)
         case "$bolt_sections" in *".bolt."*) bolt_stale=1 ;; esac
@@ -685,11 +782,14 @@ if [ -n "$bolt_profile" ]; then
         # keeping the whole old text as .bolt.org.text (226 824 160 B output).
         # 4 bytes is the AArch64 instruction size, so it costs no padding; the
         # check below fails the build if BOLT ever has to fall back again.
+        # -align-text=16384 matches the 16 KB max-page-size of the link: the
+        # 64 KB default wasted up to 64 KB of the old .text at its start and
+        # left the full rewrite no room for the PGO image.
         bolt_mode_args=(-use-old-text -no-huge-pages -split-functions=0
-                        -align-functions=4)
+                        -align-functions=4 -align-text=16384)
     fi
     case "$bolt_profile" in
-        *.pa) bolt_args=(-data="$bolt_profile" -pa) ;;
+        *.pa) bolt_args=(-data="$bolt_profile" -pa); bolt_arg_pa=$bolt_profile ;;
         *)
             # Portable profile: "<function name> <samples>" per line.  The
             # names are resolved to entry addresses in the binary that is
@@ -714,10 +814,39 @@ if [ -n "$bolt_profile" ]; then
             [ -s "$bolt_pa" ] || {
                 echo "[app] BOLT profile matched no function: $bolt_profile" >&2
                 exit 1; }
-            bolt_args=(-data="$bolt_pa" -pa)
+            bolt_args=(-data="$bolt_pa" -pa); bolt_arg_pa=$bolt_pa
             ;;
     esac
     echo "[app] bolt     $bolt mode=$bolt_mode ${bolt_args[*]}"
+    # The key hashes exactly what BOLT consumes: the image after patch_eh_frame
+    # (already applied above), the aggregated .pa, the BOLT binary and the
+    # relocation patcher.  Everything else (DXVK flags, corpus, PGO) reaches the
+    # key through the image hash, so no second place can drift out of date.
+    bolt_input_sha=$(wc3_sha256 "$so")
+    bolt_profile_sha=$(wc3_sha256 "$bolt_arg_pa")
+    bolt_tool_id=$(wc3_sha256 "$bolt")
+    bolt_relocs_id=$(wc3_sha256 "$bolt_relocs_src")
+    bolt_key=$("$python" "$root/tools/android/bolt_cache.py" key \
+        --input-sha "$bolt_input_sha" --profile-sha "$bolt_profile_sha" \
+        --tool-id "$bolt_tool_id" --relocs-id "$bolt_relocs_id" \
+        --mode "$bolt_mode" --variant "$variant" --name "$artifact_variant")
+    if [ "$bolt_cache_mode" = 0 ]; then
+        echo "[app] bolt cache off  key=${bolt_key:0:12}"
+    elif [ "$bolt_cache_mode" = verify ]; then
+        echo "[app] bolt cache verify key=${bolt_key:0:12} (BOLT runs, result compared)"
+    elif "$python" "$root/tools/android/bolt_cache.py" lookup \
+            --dir "$bolt_cache_dir" --key "$bolt_key" \
+            --input-sha "$bolt_input_sha" >/dev/null; then
+        mv -f "$so" "$so.prebolt"
+        cp -f "$bolt_cache_dir/$bolt_key.so" "$so"
+        bolt_cache_used=$bolt_key
+        echo "[app] bolt cache hit  key=${bolt_key:0:12} source=link input=${bolt_input_sha:0:12}"
+    else
+        echo "[app] bolt cache miss key=${bolt_key:0:12} input=${bolt_input_sha:0:12}"
+    fi
+    # Non-zero only when the cache missed or was disabled; the body below is
+    # left at its original indentation so the diff stays a structural one.
+    if [ -z "$bolt_cache_used" ]; then
     "$bolt" "$so" -o "$bolt_out" "${bolt_args[@]}" \
         ${bolt_mode_args[@]+"${bolt_mode_args[@]}"} \
         -reorder-functions=cdsort -reorder-blocks=none \
@@ -775,9 +904,60 @@ if [ -n "$bolt_profile" ]; then
     mv "$so" "$so.prebolt"
     mv "$bolt_out" "$so"
     rm -f "$bolt_out.reloc-patched"
-    # Remember that this .so is a BOLT image: the next build must not treat it
-    # as an up-to-date link output (see the check before cmake --build).
-    wc3_file_size "$so" > "$cmake_dir/.bolt-output"
+    fi
+    if [ -n "$bolt_cache_used" ]; then
+        # A cached image must satisfy the same post-conditions as a fresh one.
+        # Cheap structural checks first, then the relocation table, which is
+        # re-derived from the freshly linked input: that proves the cached
+        # bytes belong to *this* input and not merely to a similar one.
+        bolt_left=$("$bolt_readelf" -SW "$so" 2>/dev/null |
+            awk '$2 == ".bolt.org.text" { v=$6 } END { print v }')
+        if [ -n "$bolt_left" ] && [ $((0x$bolt_left)) -gt 8388608 ]; then
+            echo "[app] cached BOLT image kept $((0x$bolt_left)) bytes of the old .text" >&2
+            "$python" "$root/tools/android/bolt_cache.py" drop \
+                --dir "$bolt_cache_dir" --key "$bolt_cache_used" || true
+            echo '[app] bolt cache entry dropped; rerun the build' >&2
+            exit 1
+        fi
+        bolt_align=$("$bolt_readelf" -lW "$so" |
+            awk '/LOAD/{print $NF}' | sort -u | tr '\n' ' ')
+        case " $bolt_align " in
+            *" 0x4000 "*|*" 0x10000 "*) ;;
+            *) echo "[app] cached BOLT image lost 16 KB page alignment: $bolt_align" >&2
+               exit 1 ;;
+        esac
+        "$bolt_relocs_bin" "$so.prebolt" "$so" \
+            || { echo '[app] cached BOLT image has stale code relocations' >&2; exit 1; }
+    fi
+    bolt_output_sha=$(wc3_sha256 "$so")
+    if [ "$bolt_cache_mode" = verify ]; then
+        bolt_cached=$("$python" "$root/tools/android/bolt_cache.py" lookup \
+            --dir "$bolt_cache_dir" --key "$bolt_key" \
+            --input-sha "$bolt_input_sha" || true)
+        if [ -n "$bolt_cached" ] && [ "$bolt_cached" != "$bolt_output_sha" ]; then
+            echo "[app] bolt cache verify: fresh ${bolt_output_sha:0:12} != cached ${bolt_cached:0:12}" >&2
+            echo '[app] BOLT is not reproducible on this toolchain; the cache is unsafe' >&2
+            exit 1
+        fi
+        echo "[app] bolt cache verify: ${bolt_output_sha:0:12} reproduced"
+    fi
+    if [ -z "$bolt_cache_used" ] && [ "$bolt_cache_mode" != 0 ]; then
+        "$python" "$root/tools/android/bolt_cache.py" store \
+            --dir "$bolt_cache_dir" --key "$bolt_key" \
+            --input-sha "$bolt_input_sha" --output-sha "$bolt_output_sha" \
+            --profile-sha "$bolt_profile_sha" --tool-id "$bolt_tool_id" \
+            --relocs-id "$bolt_relocs_id" --mode "$bolt_mode" \
+            --variant "$variant" --name "$artifact_variant" \
+            --image "$so" --link "$so.prebolt" \
+            --budget-mb "$bolt_cache_budget_mb" >/dev/null \
+            || echo '[app] bolt cache store failed (build continues)' >&2
+    fi
+    # Name the product by content, together with the input that produced it:
+    # the next build must neither feed this image back into BOLT nor mistake it
+    # for another build's output.
+    printf 'v2 output=%s input=%s key=%s profile=%s tool=%s mode=%s\n' \
+        "$bolt_output_sha" "$bolt_input_sha" "$bolt_key" \
+        "$bolt_profile_sha" "$bolt_tool_id" "$bolt_mode" > "$bolt_marker"
     echo "[app] bolt     $(wc3_file_size "$so") bytes (pre-BOLT copy: libwc3gameactivity.so.prebolt)"
 fi
 

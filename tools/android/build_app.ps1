@@ -107,7 +107,14 @@ param(
     [ValidateSet('auto', 'on', 'off')]
     [string]$Selection = 'auto',
     [string]$CMakeArgs = '',
-    [string]$NativeBuildArgs = ''
+    [string]$NativeBuildArgs = '',
+    # DXVK codegen staging (BP-13.8).  Empty keeps the build_dxvk.ps1 default,
+    # which is the historical baseline stage 0.  See
+    # third_party/dxvk/README.md, "Codegen policy".
+    [ValidateSet('', '0', '1', '2', '3')]
+    [string]$DxvkOptStage = '',
+    [ValidateSet('', 'O0', 'O1', 'O2', 'O3')]
+    [string]$DxvkOptLevel = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -674,7 +681,21 @@ if ($env:WC3_DIST_ACTIVE -ne '1' -and $env:WC3_DIST -ne '1') {
 $dxvkScript = Join-Path $PSScriptRoot 'build_dxvk.ps1'
 $dxvkVariant = if ($isDebug) { 'debug' } else { 'release' }
 $dxvkJobs = Get-Wc3BuildJobCount
-& $dxvkScript -Variant $dxvkVariant -Api 26 -Ndk $ndk.Root -Jobs $dxvkJobs
+$dxvkArgs = @{
+    Variant = $dxvkVariant
+    Api = 26
+    Ndk = $ndk.Root
+    Jobs = $dxvkJobs
+}
+if (-not $DxvkOptStage -and $env:WC3_DXVK_OPT_STAGE) {
+    $DxvkOptStage = $env:WC3_DXVK_OPT_STAGE
+}
+if (-not $DxvkOptLevel -and $env:WC3_DXVK_OPT_LEVEL) {
+    $DxvkOptLevel = $env:WC3_DXVK_OPT_LEVEL
+}
+if ($DxvkOptStage) { $dxvkArgs.OptStage = $DxvkOptStage }
+if ($DxvkOptLevel) { $dxvkArgs.OptLevel = $DxvkOptLevel }
+& $dxvkScript @dxvkArgs
 
 if (-not $GamesActivityAar -and $env:WC3_GAMEACTIVITY_AAR) {
     $GamesActivityAar = $env:WC3_GAMEACTIVITY_AAR
@@ -852,6 +873,10 @@ if ($isRelease -and $Pgo -eq 'use') {
     }
     $configure += '-DWC3_PGO_MODE=use'
     $configure += "-DWC3_PGO_PROFILE=$PgoProfile"
+    # This script builds the canonical product, never the renderer-only training
+    # image, so pin the scope instead of inheriting a cached 'renderer' value
+    # from an earlier training configure.
+    $configure += '-DWC3_PGO_SCOPE=all'
 } elseif ($isRelease -and $Pgo -eq 'generate') {
     if (-not $PgoRawDir) {
         throw '-PgoRawDir is required for profile generation'

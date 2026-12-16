@@ -12,7 +12,28 @@
 #
 # Usage:
 #   tools/android/build_dxvk.sh --variant debug [--api 26] [--jobs N] [--full]
+#                               [--opt-stage 0..3] [--opt-level O0|O1|O2|O3]
+#                               [--pgo off|generate|use] [--pgo-profile FILE]
+#                               [--pgo-kind ir|instr] [--pgo-trees 1,3,ll]
+#                               [--lto off|thin|full] [--lto-trees 3,ll]
 #                               [--no-deps] [--no-dist]
+#
+# --opt-level also takes a per-tree list (1=O0,3=O2,ll=O2); a bare level
+# applies to all three trees.  --pgo selects profile-guided codegen for the
+# trees named by --pgo-trees (default all): `generate` instruments, `use`
+# consumes a merged .profdata from the same --pgo-kind as the rest of the
+# product.  PGO is orthogonal to --opt-stage.
+#
+# --opt-stage selects which vendored renderer receives the release codegen
+# policy (0 = baseline everywhere, 3 = all three).  The default is 0; see
+# third_party/dxvk/README.md, "Codegen policy".
+#
+# --lto merges the selected trees into one native object with ld.lld -r, which
+# is where ThinLTO (or full LTO) actually runs.  It cannot be a plain -flto on
+# the translation units: symbol isolation renames every global through
+# llvm-objcopy, and objcopy cannot rewrite LLVM bitcode.  The merge therefore
+# happens per tree, before isolation and before archiving, so the two vendored
+# DXVK versions stay separately prefixed.  The default is off.
 #
 # Exit codes: 0 built, 1 failure, 2 unavailable (SDK/NDK/ccache missing).
 set -euo pipefail
@@ -28,6 +49,14 @@ full=0
 no_deps=0
 no_dist=0
 ndk_arg=""
+opt_stage=""
+opt_all=""
+pgo=off
+pgo_profile=build/pgo/wc3.profdata
+pgo_kind=ir
+pgo_trees="all"
+lto="off"
+lto_trees="3,ll"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -38,15 +67,101 @@ while [ $# -gt 0 ]; do
         --jobs) jobs=${2:-}; jobs_explicit=1; shift 2 ;;
         --jobs=*) jobs=${1#*=}; jobs_explicit=1; shift ;;
         --full) full=1; shift ;;
+        --opt-stage) opt_stage=${2:-}; shift 2 ;;
+        --opt-stage=*) opt_stage=${1#*=}; shift ;;
+        --opt-level) opt_all=${2:-}; shift 2 ;;
+        --opt-level=*) opt_all=${1#*=}; shift ;;
+        --pgo) pgo=${2:-}; shift 2 ;;
+        --pgo=*) pgo=${1#*=}; shift ;;
+        --pgo-profile) pgo_profile=${2:-}; shift 2 ;;
+        --pgo-profile=*) pgo_profile=${1#*=}; shift ;;
+        --pgo-kind) pgo_kind=${2:-}; shift 2 ;;
+        --pgo-kind=*) pgo_kind=${1#*=}; shift ;;
+        --pgo-trees) pgo_trees=${2:-}; shift 2 ;;
+        --pgo-trees=*) pgo_trees=${1#*=}; shift ;;
+        --lto) lto=${2:-}; shift 2 ;;
+        --lto=*) lto=${1#*=}; shift ;;
+        --lto-trees) lto_trees=${2:-}; shift 2 ;;
+        --lto-trees=*) lto_trees=${1#*=}; shift ;;
         --no-deps) no_deps=1; shift ;;
         --no-dist) no_dist=1; shift ;;
         --ndk) ndk_arg=${2:-}; shift 2 ;;
         --ndk=*) ndk_arg=${1#*=}; shift ;;
-        -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
         *) echo "build_dxvk.sh: unknown argument: $1" >&2; exit 1 ;;
     esac
 done
 case "$variant" in release|debug) ;; *) echo "build_dxvk.sh: bad variant: $variant" >&2; exit 1 ;; esac
+case "$opt_stage" in
+    ''|0|1|2|3) ;;
+    *) echo "build_dxvk.sh: bad --opt-stage: $opt_stage" >&2; exit 1 ;;
+esac
+opt1_set=""; opt3_set=""; optll_set=""
+case "$opt_all" in
+    '') ;;
+    O0|O1|O2|O3)
+        # One level for all three trees: the A/B and profiling spelling.
+        opt1_set=$opt_all; opt3_set=$opt_all; optll_set=$opt_all ;;
+    *)
+        # Per-tree list ("1=O0,3=O2,ll=O2"): the product build lifts the
+        # renderer under test without moving the fallback backend off baseline.
+        opt1_set=""; opt3_set=""; optll_set=""
+        IFS=',' read -r -a _pairs <<< "$opt_all"
+        for _p in "${_pairs[@]}"; do
+            case "$_p" in
+                1=O[0-3]) opt1_set=${_p#1=} ;;
+                3=O[0-3]) opt3_set=${_p#3=} ;;
+                ll=O[0-3]) optll_set=${_p#ll=} ;;
+                *) echo "build_dxvk.sh: bad --opt-level: $opt_all" >&2; exit 1 ;;
+            esac
+        done
+        ;;
+esac
+case "$pgo" in
+    off|generate|use) ;;
+    *) echo "build_dxvk.sh: bad --pgo: $pgo" >&2; exit 1 ;;
+esac
+case "$pgo_kind" in
+    ir|instr) ;;
+    *) echo "build_dxvk.sh: bad --pgo-kind: $pgo_kind" >&2; exit 1 ;;
+esac
+case "$pgo_trees" in
+    all|'') pgo_on1=1; pgo_on3=1; pgo_onll=1 ;;
+    *)
+        pgo_on1=0; pgo_on3=0; pgo_onll=0
+        IFS=',' read -r -a _trees <<< "$pgo_trees"
+        for _t in "${_trees[@]}"; do
+            case "$_t" in
+                1) pgo_on1=1 ;;
+                3) pgo_on3=1 ;;
+                ll) pgo_onll=1 ;;
+                *) echo "build_dxvk.sh: bad --pgo-trees: $pgo_trees" >&2; exit 1 ;;
+            esac
+        done
+        ;;
+esac
+case "$lto" in
+    off|thin|full) ;;
+    *) echo "build_dxvk.sh: bad --lto: $lto (off|thin|full)" >&2; exit 1 ;;
+esac
+case "$lto_trees" in
+    all|'') lto_on1=1; lto_on3=1; lto_onll=1 ;;
+    *)
+        lto_on1=0; lto_on3=0; lto_onll=0
+        IFS=',' read -r -a _ltrees <<< "$lto_trees"
+        for _t in "${_ltrees[@]}"; do
+            case "$_t" in
+                1) lto_on1=1 ;;
+                3) lto_on3=1 ;;
+                ll) lto_onll=1 ;;
+                *) echo "build_dxvk.sh: bad --lto-trees: $lto_trees" >&2; exit 1 ;;
+            esac
+        done
+        ;;
+esac
+if [ "$lto" = off ]; then
+    lto_on1=0; lto_on3=0; lto_onll=0
+fi
 if [ "$no_dist" = 1 ]; then
     export WC3_DIST_AUTO=0
 fi
@@ -64,6 +179,8 @@ if [ "$WC3_IS_WINDOWS" = 1 ]; then
     ps_args=(-Variant "$variant" -Api "$api")
     [ "$jobs_explicit" = 1 ] && ps_args+=(-Jobs "$jobs")
     [ "$full" = 1 ] && ps_args+=(-Full)
+    [ -n "$opt_stage" ] && ps_args+=(-OptStage "$opt_stage")
+    [ -n "$opt_all" ] && ps_args+=(-OptLevel "$opt_all")
     [ -n "$ndk_arg" ] && ps_args+=(-Ndk "$(wc3_win_arg_path "$(wc3_abs "$ndk_arg")")")
     wc3_delegate_ps1 tools/android/build_dxvk.ps1 "${ps_args[@]}"
     exit $?
@@ -357,31 +474,219 @@ mkdir -p "$obj1" "$obj3" "$objll" "$out" "$build_root/tmp"
 # invalidate them, otherwise cached emutls objects survive a native-TLS build.
 tls_flags=(-fno-emulated-tls -ftls-model=global-dynamic)
 tls_stamp="${tls_flags[*]}"
-for obj_dir in "$obj1" "$obj3" "$objll"; do
-    stamp_file=$obj_dir/tls-flags.txt
-    if [ ! -f "$stamp_file" ] || [ "$(cat "$stamp_file")" != "$tls_stamp" ]; then
-        echo '[dxvk] TLS flags changed; forcing full object rebuild'
-        full=1
+
+# ---- DXVK optimization stages ---------------------------------------------
+# The DXVK codegen parameters are introduced one subproject at a time so a
+# codegen regression is attributed to a single renderer build.  Stage 0 is the
+# historical baseline: every translation unit replays the Windows recipe at
+# -O0.  Each later stage opens exactly one more tree and leaves the rest at
+# baseline.  --opt-level overrides all three (A/B and profiling runs only).
+# The default is stage 0 so a plain product build keeps the baseline codegen
+# until a stage is requested explicitly.
+#
+# The policy level is -O2 for every variant.  -O3 was the historical release
+# level, but every -O3 DXVK build so far kills the product during startup
+# (EXIT_SELF 139), and the PGO profile is trained and consumed at -O2, so a
+# level change would silently invalidate the profile.  A level other than the
+# default is therefore always explicit, and -O3 is called out on the console.
+stage_level=O2
+dxvk_opt_stage=${opt_stage:-0}
+case "$dxvk_opt_stage" in
+    0) opt1=O0; opt3=O0; optll=O0 ;;
+    1) opt1=$stage_level; opt3=O0; optll=O0 ;;
+    2) opt1=$stage_level; opt3=$stage_level; optll=O0 ;;
+    3) opt1=$stage_level; opt3=$stage_level; optll=$stage_level ;;
+esac
+if [ -n "$opt1_set" ]; then opt1=$opt1_set; fi
+if [ -n "$opt3_set" ]; then opt3=$opt3_set; fi
+if [ -n "$optll_set" ]; then optll=$optll_set; fi
+for _lvl in "$opt1" "$opt3" "$optll"; do
+    if [ "$_lvl" = O3 ]; then
+        echo "[dxvk] warning: -O3 is the level that killed every startup attempt so far; use it only for an explicit A/B run" >&2
+        break
     fi
 done
 
+# Every input that changes the object file belongs in the stamp, otherwise a
+# cached object is silently reused under a different policy.  Besides the
+# optimization level and the TLS model that means the API level, the NDK (it
+# supplies clang and sysroot), the two WC3-local build tools that build the
+# command line, and the replayed Meson recipe of that tree.
+file_sha() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d' ' -f1
+    else
+        python3 -c 'import hashlib,sys
+print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"
+    fi
+}
+probe_sha=$(file_sha "$root/tools/lift/csrc_local/dxvk_android_probe.c")
+isolate_sha=$(file_sha "$root/tools/lift/csrc_local/dxvk_isolate_archive_elf.c")
+
+# The Windows shim and the DirectX headers live outside the vendored trees but
+# are force-included into every DXVK translation unit, so their content is part
+# of the compiler input just like the recipe.  tree_stale() only watches paths
+# under the tree, therefore an edit to shim/windows.h used to leave objects
+# compiled against the old header in place.  Hash the contents instead of
+# trusting a timestamp: the header set is small and this runs once per build.
+dirs_sha() {
+    ( cd "$1" && find . -type f -name '*.h' -print0 2>/dev/null |
+      LC_ALL=C sort -z | xargs -0 cat ) |
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1
+    else python3 -c 'import hashlib,sys
+print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+    fi
+}
+shim_sha=$(dirs_sha "$shim")
+directx_sha=$(dirs_sha "$directx")
+
+# ---- PGO for the renderer trees -------------------------------------------
+# Every DXVK translation unit is compiled straight to a native object (no LTO
+# in this pipeline), so profile-guided codegen is a compile-time flag pair:
+# instrument in the training build, consume the merged profile in the product
+# build.  The kind must match the rest of the product, because a single process
+# writes one .profraw set through the LLVM profile runtime the app links and
+# llvm-profdata does not merge IRPGO and front-end profiles together.
+pgo_flag1=(); pgo_flag3=(); pgo_flagll=()
+pgo_id=off
+if [ "$pgo" != off ]; then
+    pgo_flags=()
+    case "$pgo" in
+        generate)
+            if [ "$pgo_kind" = instr ]; then
+                pgo_flags=(-fprofile-instr-generate)
+            else
+                pgo_flags=(-fprofile-generate)
+            fi
+            # The renderer runs on several guest threads; non-atomic counters
+            # lose increments under that contention.
+            pgo_flags+=(-fprofile-update=atomic)
+            pgo_id="gen:$pgo_kind"
+            ;;
+        use)
+            profile_abs=$(wc3_abs "$pgo_profile")
+            [ -f "$profile_abs" ] || {
+                echo "[dxvk] PGO profile not found: $profile_abs" >&2
+                echo "[dxvk] run the training build (--pgo generate) first" >&2
+                exit 1; }
+            # ccache keys on the command line, not on the file a -fprofile-use
+            # path points at.  A hash-named copy makes the key content-addressed:
+            # a new profile invalidates the trees instead of mixing two
+            # ProfileSummary revisions in one cache.
+            pgo_sha=$(file_sha "$profile_abs")
+            mkdir -p "$build_root/pgo"
+            pgo_copy=$build_root/pgo/wc3-$pgo_sha.profdata
+            [ -f "$pgo_copy" ] || cp "$profile_abs" "$pgo_copy"
+            if [ "$pgo_kind" = instr ]; then
+                pgo_flags=("-fprofile-instr-use=$pgo_copy")
+            else
+                pgo_flags=("-fprofile-use=$pgo_copy")
+            fi
+            # A device training run never covers every function; keep the
+            # unprofiled/out-of-date chatter out of the log without hiding a
+            # real profile-read error.
+            pgo_flags+=(-Wno-profile-instr-unprofiled
+                        -Wno-profile-instr-out-of-date)
+            pgo_id="use:$pgo_kind:${pgo_sha:0:12}"
+            ;;
+    esac
+    if [ "$pgo_on1" = 1 ]; then pgo_flag1=("${pgo_flags[@]}"); fi
+    if [ "$pgo_on3" = 1 ]; then pgo_flag3=("${pgo_flags[@]}"); fi
+    if [ "$pgo_onll" = 1 ]; then pgo_flagll=("${pgo_flags[@]}"); fi
+fi
+tree_pgo_id() {
+    if [ "$1" = 1 ]; then printf '%s' "$pgo_id"; else printf 'off'; fi
+}
+
+# ---- LTO for the renderer trees -------------------------------------------
+# LTO runs inside one tree, at the ld.lld -r merge below, and never across
+# trees: version isolation renames every global with llvm-objcopy, which only
+# accepts native ELF.  The compile step therefore emits bitcode, the merge
+# produces one native object per tree, and only that object is isolated.  This
+# keeps the version prefix invariant and still lets the optimizer inline across
+# translation units within d3d9/dxvk.
+lto_flags=()
+lto_flag1=(); lto_flag3=(); lto_flagll=()
+if [ "$lto" = thin ]; then
+    lto_flags=(-flto=thin)
+elif [ "$lto" = full ]; then
+    lto_flags=(-flto)
+fi
+if [ "$lto_on1" = 1 ]; then lto_flag1=("${lto_flags[@]}"); fi
+if [ "$lto_on3" = 1 ]; then lto_flag3=("${lto_flags[@]}"); fi
+if [ "$lto_onll" = 1 ]; then lto_flagll=("${lto_flags[@]}"); fi
+tree_lto_id() {
+    if [ "$1" = 1 ]; then printf '%s' "$lto"; else printf 'off'; fi
+}
+
+stamp_base="api=$api ndk=$ndk probe=$probe_sha isolate=$isolate_sha shim=$shim_sha directx=$directx_sha $tls_stamp"
+stamp1="opt=$opt1 pgo=$(tree_pgo_id "$pgo_on1") lto=$(tree_lto_id "$lto_on1") recipe=$(file_sha "$dxvk1/build-win64-ucrt/compile_commands.json") $stamp_base"
+stamp3="opt=$opt3 pgo=$(tree_pgo_id "$pgo_on3") lto=$(tree_lto_id "$lto_on3") recipe=$(file_sha "$dxvk3/build-win64-ucrt/compile_commands.json") $stamp_base"
+stampll="opt=$optll pgo=$(tree_pgo_id "$pgo_onll") lto=$(tree_lto_id "$lto_onll") recipe=$(file_sha "$dxvk_ll/build-win64-ucrt/compile_commands.json") $stamp_base"
+full1=$full
+full3=$full
+fullll=$full
+# Objects and their cache are shared across variants and stages, so the
+# codegen policy (optimization level and TLS model) is part of a per-tree
+# stamp.  A stamp change invalidates only that tree, not all three.
+stage_stale() {
+    local obj_dir=$1 stamp=$2 name=$3
+    local f=$obj_dir/build-flags.txt
+    if [ ! -f "$f" ] || [ "$(cat "$f")" != "$stamp" ]; then
+        echo "[dxvk] $name codegen policy changed or object cache is new; forcing full rebuild"
+        return 0
+    fi
+    rm -f "$obj_dir/tls-flags.txt"
+    return 1
+}
+if stage_stale "$obj1" "$stamp1" '1.10.3'; then full1=1; fi
+if stage_stale "$obj3" "$stamp3" '3.1.1'; then full3=1; fi
+if stage_stale "$objll" "$stampll" 'low-latency'; then fullll=1; fi
+
+# The probe's --stale-only compares a translation unit with its own object, so a
+# header-only change would keep the stale object.  Any source or generated
+# header in the tree that is newer than the last successful codegen stamp
+# therefore forces a full rebuild of that tree.
+tree_stale() {
+    local tree=$1 obj_dir=$2 name=$3
+    local stamp_file=$obj_dir/build-flags.txt
+    [ -f "$stamp_file" ] || return 0
+    if [ -n "$(find "$tree" -type f \
+        \( -name '*.c' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \
+           -o -name '*.inl' \) -newer "$stamp_file" -print -quit 2>/dev/null)" ]; then
+        echo "[dxvk] $name source or header newer than cached objects; forcing full rebuild"
+        return 0
+    fi
+    return 1
+}
+if [ "$full1" != 1 ] && tree_stale "$dxvk1" "$obj1" '1.10.3'; then full1=1; fi
+if [ "$full3" != 1 ] && tree_stale "$dxvk3" "$obj3" '3.1.1'; then full3=1; fi
+if [ "$fullll" != 1 ] && tree_stale "$dxvk_ll" "$objll" 'low-latency'; then fullll=1; fi
+
 echo "[dxvk] variant $variant api $api -> $out"
+echo "[dxvk] opt stage $dxvk_opt_stage: 1.10.3=-$opt1 3.1.1=-$opt3 low-latency=-$optll"
+echo "[dxvk] pgo ${pgo_id} trees 1.10.3=$pgo_on1 3.1.1=$pgo_on3 low-latency=$pgo_onll kind $pgo_kind"
+echo "[dxvk] lto $lto trees 1.10.3=$lto_on1 3.1.1=$lto_on3 low-latency=$lto_onll"
 echo "[dxvk] ndk $ndk"
 echo "[dxvk] ccache $ccache"
 echo "[dxvk] jobs $jobs full $full"
 
 run_probe() {
-    local tree=$1 objdir=$2 name=$3
+    local tree=$1 objdir=$2 name=$3 level=$4 force=$5
+    shift 5
     local args=(--dxvk "$tree" --ndk "$ndk" --api "$api" --objdir "$objdir"
-                --codegen --jobs "$jobs" --ccache "$ccache")
-    if [ "$full" != 1 ]; then args+=(--stale-only); fi
-    echo "[dxvk] compiling $name objects"
+                --codegen --jobs "$jobs" --ccache "$ccache"
+                --opt-level "$level")
+    local f
+    for f in "$@"; do args+=(--extra-flag "$f"); done
+    if [ "$force" != 1 ]; then args+=(--stale-only); fi
+    echo "[dxvk] compiling $name objects (-$level${*:+ $*})"
     "$probe" "${args[@]}"
 }
 
-run_probe "$dxvk1" "$obj1" '1.10.3'
-run_probe "$dxvk3" "$obj3" '3.1.1'
-run_probe "$dxvk_ll" "$objll" 'low-latency'
+run_probe "$dxvk1" "$obj1" '1.10.3' "$opt1" "$full1" ${pgo_flag1[@]+"${pgo_flag1[@]}"} ${lto_flag1[@]+"${lto_flag1[@]}"}
+run_probe "$dxvk3" "$obj3" '3.1.1' "$opt3" "$full3" ${pgo_flag3[@]+"${pgo_flag3[@]}"} ${lto_flag3[@]+"${lto_flag3[@]}"}
+run_probe "$dxvk_ll" "$objll" 'low-latency' "$optll" "$fullll" ${pgo_flagll[@]+"${pgo_flagll[@]}"} ${lto_flagll[@]+"${lto_flagll[@]}"}
 
 objects1=(); objects3=(); objectsll=()
 while IFS= read -r f; do objects1+=("$f"); done < <(find "$obj1" -type f -name '*.o' | LC_ALL=C sort)
@@ -390,17 +695,87 @@ while IFS= read -r f; do objectsll+=("$f"); done < <(find "$objll" -type f -name
 [ "${#objects1[@]}" -ge 100 ] || { echo "[dxvk] only ${#objects1[@]} 1.10.3 objects; rerun with --full" >&2; exit 1; }
 [ "${#objects3[@]}" -ge 190 ] || { echo "[dxvk] only ${#objects3[@]} 3.1.1 objects; rerun with --full" >&2; exit 1; }
 [ "${#objectsll[@]}" -ge 201 ] || { echo "[dxvk] only ${#objectsll[@]} low-latency objects; rerun with --full" >&2; exit 1; }
-for obj_dir in "$obj1" "$obj3" "$objll"; do
-    printf '%s' "$tls_stamp" > "$obj_dir/tls-flags.txt"
-done
+
+# ---- intra-tree LTO merge -------------------------------------------------
+# ld.lld -r is the step that turns the bitcode into native code and performs the
+# inlining; -r keeps every global, so isolation still sees and renames the full
+# API surface.  The merged object lives outside the object directory, so the
+# per-tree object cache stays a plain list of translation units.
+ldlld=$(wc3_ndk_tool "$ndk" ld.lld)
+objcopy_lto=$(wc3_ndk_tool "$ndk" llvm-objcopy)
+readobj_lto=$(wc3_ndk_tool "$ndk" llvm-readobj)
+lto_merge() {
+    local obj_dir=$1 out_obj=$2 name=$3
+    local newest
+    local -a inputs=()
+    if [ -f "$out_obj" ]; then
+        newest=$(find "$obj_dir" -type f -name '*.o' -newer "$out_obj" \
+            -print -quit 2>/dev/null || true)
+        if [ -z "$newest" ]; then
+            echo "[dxvk] lto $name up to date"
+            return 0
+        fi
+    fi
+    while IFS= read -r f; do inputs+=("$f"); done \
+        < <(find "$obj_dir" -type f -name '*.o' | LC_ALL=C sort)
+    echo "[dxvk] lto $name: merging ${#inputs[@]} objects ($lto)"
+    rm -f "$out_obj"
+    "$ldlld" -r --lto-O2 -o "$out_obj" "${inputs[@]}"
+    [ -f "$out_obj" ] || {
+        echo "[dxvk] lto merge produced no object: $out_obj" >&2; exit 1; }
+    # Fail closed if the merge left bitcode: llvm-objcopy cannot prefix a
+    # bitcode object, and symbol isolation is not optional.
+    magic=$(head -c 4 "$out_obj" | od -An -tx1 | tr -d ' \n')
+    if [ "$magic" != "7f454c46" ]; then
+        echo "[dxvk] lto merge left non-ELF object: $out_obj" >&2
+        exit 1
+    fi
+    # ThinLTO emits SHT_LLVM_ADDRSIG so --icf=safe can fold address-untaken
+    # functions.  llvm-objcopy cannot remap that section's symbol indices when
+    # it applies the version prefix, which leaves sh_link=0 and makes the
+    # product link fail on a fatal warning.  The section only carries ICF
+    # guidance and is marked SHF_EXCLUDE, so dropping it here is safe: without
+    # it lld treats the renderer symbols as address-significant, which is the
+    # conservative choice, and LTO has already run its own optimizations.
+    "$objcopy_lto" --remove-section=.llvm_addrsig "$out_obj"
+    if "$readobj_lto" --sections "$out_obj" 2>/dev/null |
+        grep -q 'SHT_LLVM_ADDRSIG'; then
+        echo "[dxvk] lto merge kept SHT_LLVM_ADDRSIG: $out_obj" >&2
+        exit 1
+    fi
+    echo "[dxvk] lto $name $(wc3_file_size "$out_obj") bytes"
+}
+if [ "$lto_on1" = 1 ]; then
+    lto_merge "$obj1" "$out/lto-1.10.3.o" '1.10.3'
+    objects1=("$out/lto-1.10.3.o")
+fi
+if [ "$lto_on3" = 1 ]; then
+    lto_merge "$obj3" "$out/lto-3.1.1.o" '3.1.1'
+    objects3=("$out/lto-3.1.1.o")
+fi
+if [ "$lto_onll" = 1 ]; then
+    lto_merge "$objll" "$out/lto-low-latency.o" 'low-latency'
+    objectsll=("$out/lto-low-latency.o")
+fi
+printf '%s' "$stamp1" > "$obj1/build-flags.txt"
+printf '%s' "$stamp3" > "$obj3/build-flags.txt"
+printf '%s' "$stampll" > "$objll/build-flags.txt"
 
 # ---- Win32 surface --------------------------------------------------------
 win32_src=$shim/dxvk_win32.cpp
 win32_obj=$out/dxvk_win32.o
-shim_stamp=$out/dxvk_win32.tls-flags.txt
+shim_stamp=$out/dxvk_win32.build-flags.txt
+# The shim is the one TU that is never replayed through the probe, so its own
+# codegen flags belong in the stamp: without them a change of this line would
+# keep the cached object.  -O0 is deliberate here; the shim is a thin Win32
+# surface and its optimization is not part of the renderer policy.
+shim_opts=(-std=c++17 -O0 -fPIC -fshort-wchar -fdeclspec
+           -DNOMINMAX -D_WIN32_WINNT=0xa00)
+shim_stamp_value="api=$api ndk=$ndk shim=$(file_sha "$shim/dxvk_win32.cpp") hdrs=$shim_sha directx=$directx_sha opts=${shim_opts[*]} $tls_stamp"
 needs_shim=0
 if [ "$full" = 1 ] || [ ! -f "$win32_obj" ] ||
-   [ ! -f "$shim_stamp" ] || [ "$(cat "$shim_stamp")" != "$tls_stamp" ] ||
+   [ ! -f "$shim_stamp" ] ||
+   [ "$(cat "$shim_stamp")" != "$shim_stamp_value" ] ||
    [ "$win32_src" -nt "$win32_obj" ] ||
    [ "$shim/wc3_lowmem.h" -nt "$win32_obj" ]; then
     needs_shim=1
@@ -409,12 +784,11 @@ if [ "$needs_shim" = 1 ]; then
     echo "[dxvk] compiling dxvk_win32.cpp ($variant)"
     "$ccache" "$bin/clang++" \
         "--target=aarch64-linux-android$api" "--sysroot=$sysroot" \
-        -std=c++17 -O0 -fPIC -fshort-wchar -fdeclspec \
-        -DNOMINMAX -D_WIN32_WINNT=0xa00 \
+        "${shim_opts[@]}" \
         -I "$shim" -I "$directx" ${debug_flags[@]+"${debug_flags[@]}"} \
         -fno-emulated-tls -ftls-model=global-dynamic \
         -c "$win32_src" -o "$win32_obj"
-    printf '%s' "$tls_stamp" > "$shim_stamp"
+    printf '%s' "$shim_stamp_value" > "$shim_stamp"
 fi
 
 # ---- archives and symbol isolation ---------------------------------------

@@ -98,8 +98,23 @@ if [ "$is_perf" = 1 ] && [ "$pgo" = generate ]; then
     echo "build_apk.sh: --pgo generate is the release training pass, not a perf build" >&2
     exit 1
 fi
-is_profile=0; [ "$pgo" = generate ] && is_profile=1
-if [ "$is_profile" = 1 ]; then artifact_variant=release-pgo; else artifact_variant=$variant; fi
+is_profile=0
+if [ "$pgo" = generate ]; then is_profile=1; fi
+if [ "$pgo" = use ] && [ "${WC3_PGO_SCOPE:-all}" = renderer ]; then is_profile=1; fi
+# Mirror build_app.sh: a full training pass has its own object cache and APK
+# name (release-pgo); renderer-only training reuses the product cache, so only
+# the APK name is distinct (release-train).
+artifact_dir=$variant
+if [ "$is_profile" = 1 ]; then
+    if [ "${WC3_PGO_SCOPE:-all}" = renderer ]; then
+        artifact_variant=release-train
+    else
+        artifact_variant=release-pgo
+        artifact_dir=$artifact_variant
+    fi
+else
+    artifact_variant=$variant
+fi
 # A release image without BOLT is not the product.  --no-bolt stays usable for
 # an explicit BOLT A/B, but its APK must never occupy the product artifact
 # name, or a later install would ship a non-BOLT image as the product.
@@ -114,7 +129,7 @@ fi
 # pass (--pgo generate) and perf builds never run BOLT.
 if [ "$no_bolt" = 1 ]; then
     bolt_profile=""
-elif [ "$variant" = release ] && [ "$pgo" != generate ] &&
+elif [ "$variant" = release ] && [ "$is_profile" = 0 ] &&
      [ -z "$bolt_profile" ]; then
     bolt_profile=tools/android/bolt/wc3-1.27b-taskclock.profile
 fi
@@ -221,7 +236,7 @@ python=$(wc3_find_python) || { echo '[apk] unavailable: python3 not found' >&2; 
 [ -f "$zipalign" ] || { echo "[apk] unavailable: $zipalign" >&2; exit 2; }
 [ -f "$libcxx" ] || { echo "[apk] unavailable: $libcxx" >&2; exit 2; }
 
-out=$root/build/android_app/$artifact_variant
+out=$root/build/android_app/$artifact_dir
 jni_root=$out/jniLibs
 jni_dir=$jni_root/arm64-v8a
 mkdir -p "$jni_dir"

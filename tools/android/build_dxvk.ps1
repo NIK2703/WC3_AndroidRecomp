@@ -25,6 +25,10 @@ param(
     [int]$Api = 26,
     [int]$Jobs = 0,
     [switch]$Full,
+    [ValidateSet('0', '1', '2', '3')]
+    [string]$OptStage = '0',
+    [ValidateSet('', 'O0', 'O1', 'O2', 'O3')]
+    [string]$OptLevel = '',
     [string]$Ndk = ''
 )
 
@@ -473,26 +477,77 @@ function Test-DxvkSourcesNewerThanObjects {
 
 $tlsFlags = @('-fno-emulated-tls', '-ftls-model=global-dynamic')
 $tlsStamp = $tlsFlags -join ' '
-$forceFull = [bool]$Full
-# DXVK object files are shared across variants.  A flag change must invalidate
-# them, otherwise a cached emutls object silently survives a native-TLS build.
-foreach ($objDir in @($obj1, $obj3, $objLL)) {
-    $stampPath = Join-Path $objDir 'tls-flags.txt'
-    $stamp = if (Test-Path -LiteralPath $stampPath) {
+
+# The DXVK codegen parameters are introduced one subproject at a time so a
+# codegen regression is attributed to a single renderer build.  Stage 0 is the
+# historical baseline: every replayed translation unit is compiled at -O0.
+# Each later stage opens exactly one more tree and leaves the rest at
+# baseline; -OptLevel overrides all three (A/B and profiling runs only).  The
+# default is stage 0 so a plain product build keeps the baseline codegen until
+# a stage is requested explicitly.
+#
+# The policy level is -O2 for every variant: every -O3 DXVK build so far killed
+# the product during startup (EXIT_SELF 139), and the PGO profile is trained and
+# consumed at -O2.
+$stageLevel = 'O2'
+$stage = if ($OptStage) { $OptStage } else { '0' }
+switch ($stage) {
+    '0' { $opt1 = 'O0'; $opt3 = 'O0'; $optLL = 'O0' }
+    '1' { $opt1 = $stageLevel; $opt3 = 'O0'; $optLL = 'O0' }
+    '2' { $opt1 = $stageLevel; $opt3 = $stageLevel; $optLL = 'O0' }
+    '3' { $opt1 = $stageLevel; $opt3 = $stageLevel; $optLL = $stageLevel }
+    default { throw "bad optimization stage: $stage" }
+}
+if ($OptLevel) { $opt1 = $OptLevel; $opt3 = $OptLevel; $optLL = $OptLevel }
+# Every input that changes the object file belongs in the stamp, otherwise a
+# cached object is silently reused under a different policy.  Besides the
+# optimization level and the TLS model that means the API level, the NDK (it
+# supplies clang and sysroot), the two WC3-local build tools that build the
+# command line, and the replayed Meson recipe of that tree.
+function Get-FileSha256 {
+    param([string]$Path)
+    (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLower()
+}
+$probeSha = Get-FileSha256 (Join-Path $root 'tools\lift\csrc_local\dxvk_android_probe.c')
+$isolateSha = Get-FileSha256 (Join-Path $root 'tools\lift\csrc_local\dxvk_isolate_archive_elf.c')
+$stampBase = "api=$Api ndk=$($ndkInfo.Root) probe=$probeSha isolate=$isolateSha $tlsStamp"
+$stamp1 = "opt=$opt1 recipe=$(Get-FileSha256 (Join-Path $dxvk1 'build-win64-ucrt\compile_commands.json')) $stampBase"
+$stamp3 = "opt=$opt3 recipe=$(Get-FileSha256 (Join-Path $dxvk3 'build-win64-ucrt\compile_commands.json')) $stampBase"
+$stampLL = "opt=$optLL recipe=$(Get-FileSha256 (Join-Path $dxvkLL 'build-win64-ucrt\compile_commands.json')) $stampBase"
+
+# Objects and their cache are shared across variants and stages, so the
+# codegen policy (optimization level and TLS model) is part of a per-tree
+# stamp.  A stamp change invalidates only that tree, not all three.
+function Test-DxvkStageStale {
+    param([string]$ObjDir, [string]$Stamp, [string]$Name)
+    $stampPath = Join-Path $ObjDir 'build-flags.txt'
+    $current = if (Test-Path -LiteralPath $stampPath) {
         (Get-Content -LiteralPath $stampPath -Raw).Trim()
     } else { '' }
-    if ($stamp -ne $tlsStamp) {
-        Write-Host '[dxvk] TLS flags changed; forcing full object rebuild'
-        $forceFull = $true
+    if ($current -ne $Stamp) {
+        Write-Host "[dxvk] $Name codegen policy changed or object cache is new; forcing full rebuild"
+        return $true
     }
+    Remove-Item -LiteralPath (Join-Path $ObjDir 'tls-flags.txt') -ErrorAction SilentlyContinue
+    return $false
 }
-if (-not $forceFull) {
-    $stale1 = Test-DxvkSourcesNewerThanObjects -SourceRoots @((Join-Path $dxvk1 'src'), $shim) -ObjDir $obj1
-    $stale3 = Test-DxvkSourcesNewerThanObjects -SourceRoots @((Join-Path $dxvk3 'src'), $shim) -ObjDir $obj3
-    $staleLL = Test-DxvkSourcesNewerThanObjects -SourceRoots @((Join-Path $dxvkLL 'src'), $shim) -ObjDir $objLL
-    if ($stale1 -or $stale3 -or $staleLL) {
-        Write-Host '[dxvk] source or header newer than cached objects; forcing full rebuild'
-        $forceFull = $true
+
+$full1 = [bool]$Full
+$full3 = [bool]$Full
+$fullLL = [bool]$Full
+if (Test-DxvkStageStale -ObjDir $obj1 -Stamp $stamp1 -Name '1.10.3') { $full1 = $true }
+if (Test-DxvkStageStale -ObjDir $obj3 -Stamp $stamp3 -Name '3.1.1') { $full3 = $true }
+if (Test-DxvkStageStale -ObjDir $objLL -Stamp $stampLL -Name 'low-latency') { $fullLL = $true }
+foreach ($tree in @(
+        @{ Name = '1.10.3'; Root = $dxvk1; Obj = $obj1; Full = $full1 },
+        @{ Name = '3.1.1'; Root = $dxvk3; Obj = $obj3; Full = $full3 },
+        @{ Name = 'low-latency'; Root = $dxvkLL; Obj = $objLL; Full = $fullLL })) {
+    if ($tree.Full) { continue }
+    if (Test-DxvkSourcesNewerThanObjects -SourceRoots @($tree.Root, $shim) -ObjDir $tree.Obj) {
+        Write-Host "[dxvk] $($tree.Name) source or header newer than cached objects; forcing full rebuild"
+        if ($tree.Name -eq '1.10.3') { $full1 = $true }
+        elseif ($tree.Name -eq '3.1.1') { $full3 = $true }
+        else { $fullLL = $true }
     }
 }
 
@@ -517,6 +572,7 @@ if ($graphicsDebug) { $debugFlags += '-DWC3_DEBUG_GRAPHICS=1' }
 if ($dxvkDebug) { $debugFlags += '-DWC3_DEBUG_DXVK_DEBUG=1' }
 
 Write-Host "[dxvk] variant $Variant api $Api -> $outDir"
+Write-Host "[dxvk] opt stage $stage`: 1.10.3=-$opt1 3.1.1=-$opt3 low-latency=-$optLL"
 Write-Host "[dxvk] ndk $($ndkInfo.Root)"
 Write-Host "[dxvk] ccache $ccache"
 
@@ -526,25 +582,25 @@ if (-not (Test-Path $probe)) {
 }
 $probeArgs = @('--dxvk', $dxvk1, '--ndk', $ndkInfo.Root,
     '--api', $Api, '--objdir', $obj1, '--codegen', '--jobs', $Jobs,
-    '--ccache', $ccache)
-if (-not $forceFull) { $probeArgs += '--stale-only' }
-Write-Host '[dxvk] compiling 1.10.3 objects'
+    '--ccache', $ccache, '--opt-level', $opt1)
+if (-not $full1) { $probeArgs += '--stale-only' }
+Write-Host "[dxvk] compiling 1.10.3 objects (-$opt1)"
 Invoke-Native $probe $probeArgs 'dxvk-1.10.3-compile'
 if ($script:LastNativeExit -ne 0) { throw "DXVK 1.10.3 object build failed: $script:LastNativeExit" }
 
 $probeArgs3 = @('--dxvk', $dxvk3, '--ndk', $ndkInfo.Root,
     '--api', $Api, '--objdir', $obj3, '--codegen', '--jobs', $Jobs,
-    '--ccache', $ccache)
-if (-not $forceFull) { $probeArgs3 += '--stale-only' }
-Write-Host '[dxvk] compiling 3.1.1 objects'
+    '--ccache', $ccache, '--opt-level', $opt3)
+if (-not $full3) { $probeArgs3 += '--stale-only' }
+Write-Host "[dxvk] compiling 3.1.1 objects (-$opt3)"
 Invoke-Native $probe $probeArgs3 'dxvk-3.1.1-compile'
 if ($script:LastNativeExit -ne 0) { throw "DXVK 3.1.1 object build failed: $script:LastNativeExit" }
 
 $probeArgsLL = @('--dxvk', $dxvkLL, '--ndk', $ndkInfo.Root,
     '--api', $Api, '--objdir', $objLL, '--codegen', '--jobs', $Jobs,
-    '--ccache', $ccache)
-if (-not $forceFull) { $probeArgsLL += '--stale-only' }
-Write-Host '[dxvk] compiling low-latency objects'
+    '--ccache', $ccache, '--opt-level', $optLL)
+if (-not $fullLL) { $probeArgsLL += '--stale-only' }
+Write-Host "[dxvk] compiling low-latency objects (-$optLL)"
 Invoke-Native $probe $probeArgsLL 'dxvk-low-latency-compile'
 if ($script:LastNativeExit -ne 0) { throw "DXVK low-latency object build failed: $script:LastNativeExit" }
 
@@ -554,9 +610,9 @@ $objectsLL = @(Get-ChildItem $objLL -File -Filter '*.o' | ForEach-Object { $_.Fu
 if ($objects1.Count -lt 100) { throw "only $($objects1.Count) DXVK 1.10.3 objects; run with -Full" }
 if ($objects3.Count -lt 190) { throw "only $($objects3.Count) DXVK 3.1.1 objects; run with -Full" }
 if ($objectsLL.Count -lt 201) { throw "only $($objectsLL.Count) DXVK low-latency objects; run with -Full" }
-foreach ($objDir in @($obj1, $obj3, $objLL)) {
-    Set-Content -LiteralPath (Join-Path $objDir 'tls-flags.txt') -Value $tlsStamp -NoNewline
-}
+Set-Content -LiteralPath (Join-Path $obj1 'build-flags.txt') -Value $stamp1 -NoNewline
+Set-Content -LiteralPath (Join-Path $obj3 'build-flags.txt') -Value $stamp3 -NoNewline
+Set-Content -LiteralPath (Join-Path $objLL 'build-flags.txt') -Value $stampLL -NoNewline
 
 # ---- Win32 surface -------------------------------------------------------
 $win32Src = Join-Path $shim 'dxvk_win32.cpp'
@@ -573,7 +629,15 @@ $wrapper = Join-Path $root 'build\lift-tools\ccache_wrapper.exe'
 if (-not (Test-Path $wrapper)) {
     throw "ccache_wrapper.exe missing; run tools/lift/build_tools.ps1"
 }
-$needsShim = $forceFull -or -not (Test-Path $win32Obj) -or
+# The shim object is per variant (it carries the WC3_DEBUG tags), but the API
+# level, the NDK and the sources are not in the variant path.  Record them so a
+# changed toolchain or shim source cannot silently reuse an old object.
+$shimStamp = Join-Path $outDir 'dxvk_win32.build-flags.txt'
+$shimStampValue = "api=$Api ndk=$($ndkInfo.Root) " +
+    "shim=$(Get-FileSha256 $win32Src) lowmem=$(Get-FileSha256 $lowmemHeader) $tlsStamp"
+$needsShim = [bool]$Full -or -not (Test-Path $win32Obj) -or
+    -not (Test-Path $shimStamp) -or
+    ((Get-Content -LiteralPath $shimStamp -Raw).Trim() -ne $shimStampValue) -or
     ((Get-Item $win32Src).LastWriteTimeUtc -gt (Get-Item $win32Obj).LastWriteTimeUtc) -or
     ((Get-Item $lowmemHeader).LastWriteTimeUtc -gt (Get-Item $win32Obj).LastWriteTimeUtc)
 if ($needsShim) {
@@ -581,6 +645,7 @@ if ($needsShim) {
     Invoke-Native $wrapper (@($ccache, $ndkInfo.ClangXX) + $commonFlags + @('-c', $win32Src, '-o', $win32Obj)) 'dxvk-win32'
 
     if ($script:LastNativeExit -ne 0) { throw "dxvk_win32.cpp failed: $script:LastNativeExit" }
+    Set-Content -LiteralPath $shimStamp -Value $shimStampValue -NoNewline
 }
 
 # ---- static archives and symbol isolation --------------------------------

@@ -48,6 +48,7 @@
 #else
 #  include <dirent.h>
 #  include <unistd.h>
+#  include <pthread.h>
 #  define WC3_MKDIR(p) mkdir((p), 0777)
 #endif
 
@@ -774,6 +775,24 @@ static char *object_path(const char *objdir, const char *file)
     return out;
 }
 
+/* Codegen policy for the replayed DXVK translation units.  The upstream Meson
+ * recipe is the Windows debug recipe, so the historical Android build forced
+ * -O0 after it.  The optimization level is now a per-invocation switch: one
+ * invocation builds one DXVK tree, and the trees are opened one subproject at
+ * a time (third_party/dxvk/README.md, "Codegen policy").  The value is
+ * resolved before any worker starts, so a plain file-scope pointer is enough.
+ * Self-test and diagnostics keep the -O0 default. */
+static const char *g_opt_level = "-O0";
+
+/* Extra codegen policy flags, appended after the replayed recipe next to the
+ * level: PGO instrumentation (-fprofile-generate) or profile use
+ * (-fprofile-use=<profdata>).  Resolved before the workers start, like the
+ * level above.  A change in these flags is a stamp change in build_dxvk.sh, so
+ * a cached object is never reused under a different profile. */
+#define WC3_EXTRA_FLAG_MAX 16
+static const char *g_extra_flag[WC3_EXTRA_FLAG_MAX];
+static int g_extra_flag_n;
+
 static void build_command_argv(const char *clang, const char *sysroot,
                                const char *shim, const char *directx,
                                entry *e, int api, const char *ccache_wrapper,
@@ -803,10 +822,15 @@ static void build_command_argv(const char *clang, const char *sysroot,
     } else {
         sv_push_copy(cmd, "-std=c++17");
     }
-    sv_push_copy(cmd, "-O0");
     sv_push_copy(cmd, "-fPIC");
+    /* wchar_t is 2 bytes on the Windows target this recipe replays.  The flag
+     * used to be C++-only, which left the C units at 4 bytes: invisible in
+     * native objects, but the LTO merge rejects a tree whose modules disagree
+     * on wchar_size, and any header shared between the languages would give
+     * them different ABIs.  None of the vendored C units uses wide characters,
+     * so the uniform value is the faithful one. */
+    sv_push_copy(cmd, "-fshort-wchar");
     if (!is_c) {
-        sv_push_copy(cmd, "-fshort-wchar");
         sv_push_copy(cmd, "-fdeclspec");
     }
     sv_push_copy(cmd, "-I");
@@ -817,6 +841,15 @@ static void build_command_argv(const char *clang, const char *sysroot,
     {
         size_t i;
         for (i = 0; i < args.n; i++) sv_push_copy(cmd, args.v[i]);
+    }
+    /* The replayed recipe carries no -O flag, so the policy level is the only
+     * optimization flag in the line.  It is still appended after the replay so
+     * that a future recipe cannot silently outvote the per-stage policy, and
+     * the DXVK build is attributed to exactly one level. */
+    sv_push_copy(cmd, g_opt_level);
+    {
+        int k;
+        for (k = 0; k < g_extra_flag_n; k++) sv_push_copy(cmd, g_extra_flag[k]);
     }
     /* DXVK is a target-owned Android build product.  The upstream Meson
      * command line is a Windows recipe and does not select an Android TLS
@@ -1193,7 +1226,9 @@ static char *find_build_dir(const char *dxvk)
 /* ------------------------------------------------------------------------- */
 /* Parallel compile driver. */
 
-#if defined(_WIN32) && !defined(WC3_FORCE_POSIX)
+/* The pool is host-neutral; only the thread primitive and the work counter
+ * differ.  compile_one touches nothing but its arguments and heap copies, so
+ * the counter is the only shared state and no further lock is needed. */
 typedef struct {
     entry *entries;
     size_t n;
@@ -1206,20 +1241,36 @@ typedef struct {
     const char *ccache_wrapper;
     const char *ccache;
     const char *objdir;
-    volatile LONG next;
+    volatile long next;
 } job_pool;
 
-static unsigned __stdcall worker(void *arg)
+static void pool_worker(job_pool *p)
 {
-    job_pool *p = (job_pool *)arg;
     for (;;) {
-        LONG i = InterlockedIncrement(&p->next) - 1;
+        long i;
+#if defined(_WIN32) && !defined(WC3_FORCE_POSIX)
+        i = InterlockedIncrement(&p->next) - 1;
+#else
+        i = __atomic_fetch_add(&p->next, 1, __ATOMIC_SEQ_CST);
+#endif
         if ((size_t)i >= p->n) break;
         p->results[i] = compile_one(&p->entries[i], p->clang, p->sysroot,
                                     p->shim, p->directx, p->api,
                                     p->ccache_wrapper, p->ccache, p->objdir);
     }
+}
+
+#if defined(_WIN32) && !defined(WC3_FORCE_POSIX)
+static unsigned __stdcall worker(void *arg)
+{
+    pool_worker((job_pool *)arg);
     return 0;
+}
+#else
+static void *worker(void *arg)
+{
+    pool_worker((job_pool *)arg);
+    return NULL;
 }
 #endif
 
@@ -1232,6 +1283,7 @@ static void run_jobs(entry_list *entries, int jobs, const char *clang,
     compile_result *results = (compile_result *)calloc(
         entries->n ? entries->n : 1, sizeof(*results));
     size_t i;
+    long j;
     if (!results) {
         fprintf(stderr, "dxvk_android_probe: out of memory\n");
         exit(2);
@@ -1265,6 +1317,41 @@ static void run_jobs(entry_list *entries, int jobs, const char *clang,
         }
         WaitForMultipleObjects((DWORD)nthreads, threads, TRUE, INFINITE);
         for (i = 0; i < (size_t)nthreads; i++) CloseHandle(threads[i]);
+        free(threads);
+    } else
+#else
+    /* POSIX hosts run the same pool.  The caller is the last worker so that a
+     * refused thread still leaves the queue draining instead of stalling. */
+    if (jobs > 1 && entries->n > 0) {
+        job_pool p;
+        pthread_t *threads;
+        long nthreads = jobs;
+        long started;
+        if ((size_t)nthreads > entries->n) nthreads = (long)entries->n;
+        threads = (pthread_t *)xmalloc((size_t)nthreads * sizeof(*threads));
+        p.entries = entries->v;
+        p.n = entries->n;
+        p.results = results;
+        p.clang = clang;
+        p.sysroot = sysroot;
+        p.shim = shim;
+        p.directx = directx;
+        p.api = api;
+        p.ccache_wrapper = ccache_wrapper;
+        p.ccache = ccache;
+        p.objdir = objdir;
+        p.next = 0;
+        for (started = 0; started + 1 < nthreads; started++) {
+            if (pthread_create(&threads[started], NULL, worker, &p) != 0) {
+                fprintf(stderr,
+                        "dxvk_android_probe: worker %ld of %ld refused, "
+                        "continuing with %ld\n",
+                        started + 1, nthreads, started + 1);
+                break;
+            }
+        }
+        pool_worker(&p);
+        for (j = 0; j < started; j++) pthread_join(threads[j], NULL);
         free(threads);
     } else
 #endif
@@ -1316,9 +1403,9 @@ static void usage(void)
             "usage: dxvk_android_probe --dxvk DIR [--ndk DIR] [--api N] "
             "[--jobs N] [--limit N]\n"
             "       [--verbose] [--exclude SUBSTR]... [--only SUBSTR]... "
-            "[--codegen] [--objdir DIR]\n"
-            "       [--dump SUBSTR] [--stale-only] [--ccache FILE] "
-            "[--root DIR]\n"
+            "[--codegen] [--objdir DIR] [--opt-level O0|O1|O2|O3]\n"
+            "       [--extra-flag FLAG]... [--dump SUBSTR] [--stale-only] "
+            "[--ccache FILE] [--root DIR]\n"
             "       dxvk_android_probe --self-test\n");
 }
 
@@ -1337,6 +1424,7 @@ int main(int argc, char **argv)
     int verbose = 0;
     int codegen = 0;
     int stale_only = 0;
+    const char *opt_level = NULL;
     int i;
     char *root;
     char *build;
@@ -1371,6 +1459,22 @@ int main(int argc, char **argv)
         else if (strcmp(a, "--stale-only") == 0) stale_only = 1;
         else if (strcmp(a, "--objdir") == 0 && i + 1 < argc) objdir_arg = argv[++i];
         else if (strncmp(a, "--objdir=", 9) == 0) objdir_arg = a + 9;
+        else if (strcmp(a, "--opt-level") == 0 && i + 1 < argc) opt_level = argv[++i];
+        else if (strncmp(a, "--opt-level=", 12) == 0) opt_level = a + 12;
+        else if (strcmp(a, "--extra-flag") == 0 && i + 1 < argc) {
+            if (g_extra_flag_n >= WC3_EXTRA_FLAG_MAX) {
+                fprintf(stderr, "dxvk_android_probe: too many --extra-flag\n");
+                return 1;
+            }
+            g_extra_flag[g_extra_flag_n++] = argv[++i];
+        }
+        else if (strncmp(a, "--extra-flag=", 13) == 0) {
+            if (g_extra_flag_n >= WC3_EXTRA_FLAG_MAX) {
+                fprintf(stderr, "dxvk_android_probe: too many --extra-flag\n");
+                return 1;
+            }
+            g_extra_flag[g_extra_flag_n++] = a + 13;
+        }
         else if (strcmp(a, "--dump") == 0 && i + 1 < argc) dump = argv[++i];
         else if (strncmp(a, "--dump=", 7) == 0) dump = a + 7;
         else if (strcmp(a, "--ccache") == 0 && i + 1 < argc) ccache = argv[++i];
@@ -1393,6 +1497,30 @@ int main(int argc, char **argv)
     if (!dxvk) {
         usage();
         return 2;
+    }
+    if (opt_level) {
+        static const char *const allowed[] = {
+            "O0", "O1", "O2", "O3", "Os", "Oz"
+        };
+        size_t k;
+        int known = 0;
+        for (k = 0; k < sizeof(allowed) / sizeof(allowed[0]); k++) {
+            if (strcmp(opt_level, allowed[k]) == 0) {
+                known = 1;
+                break;
+            }
+        }
+        if (!known) {
+            fprintf(stderr, "dxvk_android_probe: bad --opt-level: %s\n",
+                    opt_level);
+            return 2;
+        }
+        {
+            size_t n = strlen(opt_level) + 2;
+            char *flag = (char *)xmalloc(n);
+            snprintf(flag, n, "-%s", opt_level);
+            g_opt_level = flag;
+        }
     }
     if (!ndk) {
         ndk = getenv("WC3_NDK");

@@ -296,6 +296,9 @@ set(WC3_PGO_PROFILE "" CACHE FILEPATH
     "Path to the merged .profdata for WC3_PGO_MODE=use")
 set(WC3_PGO_RAW_DIR "" CACHE STRING
     "On-device directory for .profraw files when WC3_PGO_MODE=generate")
+set(WC3_PGO_SCOPE "all" CACHE STRING
+    "Training instrumentation scope: all (product objects too) or renderer (link the runtime only)")
+set_property(CACHE WC3_PGO_SCOPE PROPERTY STRINGS all renderer)
 set(WC3_PGO_INTERVAL_SEC "30" CACHE STRING
     "Profile snapshot interval in seconds for the training writer")
 set(WC3_OPT_LEVEL "O2" CACHE STRING
@@ -594,6 +597,21 @@ if(NOT _wc3_corpus_opt_upper STREQUAL "O2" OR
 endif()
 
 string(TOLOWER "${WC3_PGO_MODE}" _wc3_pgo_lower)
+string(TOLOWER "${WC3_PGO_SCOPE}" _wc3_pgo_scope_lower)
+if(NOT _wc3_pgo_scope_lower MATCHES "^(all|renderer)$")
+    message(FATAL_ERROR
+        "WC3_PGO_SCOPE must be all or renderer, got '${WC3_PGO_SCOPE}'")
+endif()
+# Renderer-only training is not a codegen mode of its own: the product objects
+# keep their profile-use codegen and only the profiling runtime is linked, so
+# the counters of the renderer archives (built by build_dxvk.sh --pgo generate)
+# are written by pgo_profile.c.  It therefore requires a profile to compile
+# against and must not be combined with WC3_PGO_MODE=generate.
+if(_wc3_pgo_scope_lower STREQUAL "renderer" AND
+   NOT _wc3_pgo_lower STREQUAL "use")
+    message(FATAL_ERROR
+        "WC3_PGO_SCOPE=renderer requires WC3_PGO_MODE=use (dummy profile not needed)")
+endif()
 if(_wc3_pgo_lower STREQUAL "generate")
     if(NOT WC3_PGO_RAW_DIR)
         message(FATAL_ERROR
@@ -654,6 +672,24 @@ elseif(_wc3_pgo_lower STREQUAL "use")
     add_compile_options(
         -Wno-profile-instr-unprofiled
         -Wno-profile-instr-out-of-date)
+    if(_wc3_pgo_scope_lower STREQUAL "renderer")
+        # Renderer-only training: product codegen stays exactly the product's
+        # (same profile-use flags, so no object is recompiled), and only the
+        # profiling runtime is linked so the counters of the DXVK archives
+        # built by build_dxvk.sh --pgo generate can be written to the device.
+        if(NOT WC3_PGO_RAW_DIR)
+            message(FATAL_ERROR
+                "WC3_PGO_SCOPE=renderer requires WC3_PGO_RAW_DIR")
+        endif()
+        if(_wc3_pgo_kind_lower STREQUAL "instr")
+            set(_wc3_profraw_file "${WC3_PGO_RAW_DIR}/wc3-%p.profraw")
+            add_link_options("-fprofile-instr-generate=${_wc3_profraw_file}")
+        else()
+            add_link_options("-fprofile-generate=${WC3_PGO_RAW_DIR}")
+        endif()
+        message(STATUS
+            "release: ${WC3_PGO_KIND} renderer-only training <- ${WC3_PGO_RAW_DIR}")
+    endif()
 elseif(NOT _wc3_pgo_lower STREQUAL "off")
     message(FATAL_ERROR
         "WC3_PGO_MODE must be off, generate, or use, got '${WC3_PGO_MODE}'")
@@ -1152,7 +1188,9 @@ if(WC3_BUILD_APP)
         "${WC3_ROOT}/apps/android_gameactivity/src/main/cpp/host_shell.c"
         "${WC3_ROOT}/apps/android_gameactivity/src/main/cpp/movie_ffmpeg.c"
         "${WC3_ROOT}/runtime/diag/wc3_log_tee.c")
-    if(_wc3_pgo_lower STREQUAL "generate")
+    if(_wc3_pgo_lower STREQUAL "generate" OR
+       (_wc3_pgo_lower STREQUAL "use" AND
+        _wc3_pgo_scope_lower STREQUAL "renderer"))
         # The Android process has no reliable atexit on a force-stop.  This
         # training-only writer snapshots the counters after startup so the
         # final profile-use build can be produced from a real device run.

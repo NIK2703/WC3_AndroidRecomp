@@ -1386,7 +1386,19 @@ def _run_per_chunk(
             allow_idempotent,
         )
         work.replace(chunk.chunk, output_path)
+        # The stage output is already copied into the work tree.  Keeping it
+        # would retain another full corpus copy per stage until configure
+        # ends (gigabytes of regenerable data).
+        try:
+            output_path.unlink()
+        except FileNotFoundError:
+            pass
         reports.append(report)
+    stage_dir = work_root / "stages" / patch.id
+    try:
+        stage_dir.rmdir()
+    except OSError:
+        pass
     return reports
 def _run_batch(
     stage: StageWork,
@@ -1460,6 +1472,9 @@ def _run_batch(
                 f"{patch.id}: batch output is missing for {chunk.chunk}"
             )
         work.replace(chunk.chunk, candidate)
+    # All batch outputs are now in the work tree; release the stage copy so
+    # consecutive stages do not stack full corpora on disk.
+    retire_dir(stage_dir, keep=False)
     return [report]
 def _run_once(
     stage: StageWork,
@@ -1566,6 +1581,14 @@ def reusable_overlay(out: Path, *, base: Path, index_path: Path,
             return None
     return data
 def apply_pipeline(args: argparse.Namespace) -> dict[str, Any]:
+    out = Path(args.out).resolve()
+    try:
+        return _apply_pipeline_impl(args)
+    except BaseException:
+        if not getattr(args, "keep_work", False):
+            retire_dir(out / ".work", keep=False)
+        raise
+def _apply_pipeline_impl(args: argparse.Namespace) -> dict[str, Any]:
     base = Path(args.base).resolve()
     index_path = Path(args.index).resolve()
     out = Path(args.out).resolve()
@@ -1641,6 +1664,8 @@ def apply_pipeline(args: argparse.Namespace) -> dict[str, Any]:
                     flat=args.flat,
                 )
             if cached is not None:
+                if not args.keep_work:
+                    retire_dir(out / ".work", keep=False)
                 print(f"patch_pipeline: reused {out}")
                 return cached
             if not args.force:
@@ -1651,6 +1676,10 @@ def apply_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     out.mkdir(parents=True, exist_ok=True)
     work_root = out / ".work"
     report_dir = out / "reports"
+    # A previous interrupted configure may have left a multi-gigabyte work
+    # tree behind; it is always regenerable and never an input here.
+    if not args.keep_work:
+        retire_dir(work_root, keep=False)
     work_root.mkdir(parents=True, exist_ok=True)
     report_dir.mkdir(parents=True, exist_ok=True)
     (work_root / "state").mkdir(parents=True, exist_ok=True)
