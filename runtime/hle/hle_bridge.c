@@ -50,7 +50,10 @@ static void legacy_call_direct(uint32_t slot, uint32_t thunk, CPU *c)
 }
 #endif
 
-void wc3_legacy_hle_call(uint32_t thunk, CPU *c)
+/* Keep the HLE bridge out of the dispatcher's stack frame.  LTO inlined this
+ * into dispatch_common(), making every nested lifted call pay the full HLE
+ * register save area (0x40 instead of 0x10 bytes on arm64). */
+__attribute__((noinline)) void wc3_legacy_hle_call(uint32_t thunk, CPU *c)
 {
 #if !WC3_DEBUG
     if (c && thunk >= GUEST_HLE_BASE) {

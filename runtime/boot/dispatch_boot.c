@@ -318,8 +318,12 @@ static __attribute__((noinline)) unsigned dispatch_drain(CPU *c)
     }
 }
 
-static void dispatch_common(CPU *c, uint32_t target, int tail,
-                            wc3_lifted_fn resolved)
+/* Keep the dispatcher entry frame small: ThinLTO/PGO otherwise inlines the
+ * whole release HLE fast path into dispatch(), growing the per-recursion
+ * frame by 16 bytes and pushing deep guest recursions (Dota map loading)
+ * over the 1 MiB worker stack while debug still fits. */
+static __attribute__((noinline)) void dispatch_common(
+    CPU *c, uint32_t target, int tail, wc3_lifted_fn resolved)
 {
 #if WC3_DEBUG
     /* Keep the guest register file visible to the crash handler even when the
