@@ -86,9 +86,8 @@ public class Wc3GameActivity extends GameActivity {
      * darken percent and cycle seconds, the presentation scale string, the
      * screen present mode string and buffering count, the comma-separated
      * worker CPU list, the main-thread CPU id, the direct-upload toggle, the
-     * D-pad visibility toggle, and finally the direct-touch pan speed percent).
-     * Several values are strings, so a swap compiles and fails only at
-     * runtime. */
+     * D-pad visibility toggle, the direct-touch pan speed percent, the guest
+     * frame-rate cap (0..1000, 0 = off), and finally the AA mode. */
     private static native void nativeApplyLaunchSettings(
             String gameDir, int width, int height, boolean sound,
             String extraArgs, String driverId, String driverRoot,
@@ -102,7 +101,7 @@ public class Wc3GameActivity extends GameActivity {
             int gridDarkenPercent, int gridCycleSeconds, String presentScale,
             String presentMode, int presentBuffers, String workerCpus,
             int mainCpu, boolean directUpload, boolean showDpad,
-            int panSpeedPercent, int aaMode);
+            int panSpeedPercent, int maxFps, int aaMode);
 
     private native void nativeSetOverlaySurface(Surface surface, int width,
                                                 int height);
@@ -435,6 +434,9 @@ public class Wc3GameActivity extends GameActivity {
         final int aaMode = LaunchContract.AA_MODES.indexOf(
                 settings.getString(LaunchContract.KEY_AA_MODE,
                         LaunchContract.DEFAULT_AA_MODE));
+        final int maxFps = LaunchContract.normalizeMaxFps(
+                settings.getInt(LaunchContract.KEY_MAX_FPS,
+                        LaunchContract.DEFAULT_MAX_FPS));
         /* A negative preference is the "auto" OLED default; resolve it once
          * here so the native grid layer only sees a concrete interval. */
         final int gridCycleSeconds = DisplayCapabilities.gridCycleSeconds(
@@ -524,6 +526,7 @@ public class Wc3GameActivity extends GameActivity {
                 settings.getInt(
                         LaunchContract.KEY_PAN_SPEED_PERCENT,
                         LaunchContract.DEFAULT_PAN_SPEED_PERCENT),
+                maxFps,
                 aaMode);
     }
 
@@ -553,7 +556,17 @@ public class Wc3GameActivity extends GameActivity {
     private String writeDxvkConfig(final String config) {
         final File target = new File(getFilesDir(), "dxvk.conf");
         final File temporary = new File(getFilesDir(), "dxvk.conf.tmp");
-        final StringBuilder text = new StringBuilder(config == null ? "" : config);
+        /* The frame-rate cap belongs to the HLE Present pacer.  Drop any
+         * active frame-rate row and force both keys off: 1.10.3 limits only
+         * when maxFrameRate > 0, while 3.1.1/low-latency would engage their
+         * own limiter for 0 (auto refresh) and rank dxvk.maxFrameRate above
+         * d3d9.maxFrameRate; -1 disables both versions. */
+        final StringBuilder text = new StringBuilder(
+                LaunchContract.stripDxvkFrameRateOptions(config));
+        if (text.length() > 0 && text.charAt(text.length() - 1) != '\n')
+            text.append('\n');
+        text.append("d3d9.maxFrameRate = -1\n");
+        text.append("dxvk.maxFrameRate = -1\n");
 
         try (FileOutputStream out = new FileOutputStream(temporary)) {
             out.write(text.toString().getBytes(StandardCharsets.UTF_8));

@@ -441,6 +441,7 @@ set_target_properties(wc3_hle_android PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_library(wc3_hle_d3d9 OBJECT
     "${WC3_ROOT}/runtime/hle/d3d9/d3d9_thin.cpp"
     "${WC3_ROOT}/runtime/hle/d3d9/d3d9_thin_lock.cpp"
+    "${WC3_ROOT}/runtime/hle/d3d9/frame_pacer.cpp"
     "${WC3_ROOT}/runtime/hle/d3d9/d3d9_thin_gen.cpp"
     "${WC3_ROOT}/runtime/hle/d3d9/d3d9_thin_gen_hw.cpp"
     "${WC3_ROOT}/runtime/hle/d3d9/layer_aa.cpp")

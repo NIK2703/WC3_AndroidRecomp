@@ -1592,3 +1592,54 @@ def test_registry_hle() -> int:
         if rc != 0:
             return rc
     return 0
+
+
+def test_frame_pacer() -> int:
+    """T0: Present frame pacer core, parser, stall and sleep failures."""
+    cx = cxx()
+    cc = gcc()
+    if not cx or not cc:
+        print("frame pacer: unavailable (no host C/C++ compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    includes = [
+        "-I" + str(ROOT / "runtime" / "hle" / "d3d9"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+    ]
+    for name, debug in (("frame_pacer_test_debug.exe", 1),
+                        ("frame_pacer_test_release.exe", 0)):
+        exe = BUILD / name
+        pacer_obj = BUILD / (name + ".pacer.o")
+        platform_obj = BUILD / (name + ".platform.o")
+        test_obj = BUILD / (name + ".test.o")
+        common = ["-O2", "-Wall", "-Wextra", "-Werror",
+                  *includes, f"-DWC3_DEBUG={debug}"]
+        rc = run([cx, "-std=c++17", *common, "-c",
+                  str(ROOT / "runtime" / "hle" / "d3d9" / "frame_pacer.cpp"),
+                  "-o", str(pacer_obj)])
+        if rc != 0:
+            return rc
+        rc = run([cc, "-std=c11", *common, "-c",
+                  str(ROOT / "runtime" / "platform" / "platform.c"),
+                  "-o", str(platform_obj)])
+        if rc != 0:
+            return rc
+        rc = run([cc, "-std=c11", *common, "-c",
+                  str(ROOT / "tests" / "frame_pacer_test.c"),
+                  "-o", str(test_obj)])
+        if rc != 0:
+            return rc
+        rc = run([cx, str(pacer_obj), str(platform_obj), str(test_obj),
+                  "-o", str(exe)])
+        if rc != 0:
+            return rc
+        rc = run([str(exe)])
+        if rc != 0:
+            return rc
+    return 0
+
+
+def test_frame_limit() -> int:
+    """T0: frame-rate cap contract from settings/JNI to the Present pacer."""
+    return run([sys.executable,
+                str(ROOT / "tools" / "analysis" / "check_frame_limit.py")])

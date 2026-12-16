@@ -58,6 +58,8 @@
     <string name="launch_grid_cycle_label">Grid cycle interval (OLED)</string>
     <string name="launch_grid_cycle_value">%1$d s</string>
     <string name="launch_grid_cycle_off">Off</string>
+    <string name="launch_max_fps_label">Ограничение частоты кадров</string>
+    <string name="launch_max_fps_value">%1$d FPS</string>
     <string name="launch_aa_mode_label">Antialiasing</string>
     <string name="launch_aa_mode_off">Off</string>
     <string name="launch_aa_mode_fxaa">FXAA</string>
@@ -101,8 +103,8 @@
     <string name="launch_dxvk_config_label">DXVK configuration</string>
     <string name="launch_dxvk_config_key">Key</string>
     <string name="launch_dxvk_config_value">Value</string>
-    <string name="launch_dxvk_config_key_hint" translatable="false">d3d9.maxFrameRate</string>
-    <string name="launch_dxvk_config_value_hint" translatable="false">60</string>
+    <string name="launch_dxvk_config_key_hint" translatable="false">d3d9.samplerAnisotropy</string>
+    <string name="launch_dxvk_config_value_hint" translatable="false">16</string>
     <string name="launch_dxvk_config_add">Add variable</string>
     <string name="launch_dxvk_config_remove">Remove variable</string>
     <string name="launch_dxvk_config_remove_symbol" translatable="false">×</string>

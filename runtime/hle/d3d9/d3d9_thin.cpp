@@ -40,6 +40,7 @@
 
 #include "d3d9_thin.h"
 #include "d3d9_thin_iids.h"
+#include "frame_pacer.h"
 #include "layer_aa.h"
 #include "hle_android_mouse_private.h"
 #include "platform.h"
@@ -1644,6 +1645,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
     }
     case 0x0111: { /* Present */
         HRESULT hr;
+        wc3_frame_pace_present();
         try {
             hr = g_dev ? g_dev->Present(NULL, NULL, NULL, NULL)
                        : D3DERR_INVALIDCALL;
@@ -1683,6 +1685,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
         const RGNDATA *dirty =
             (const RGNDATA *)thin_gptr(c, 4, sizeof(RGNDATA));
         HRESULT hr;
+        wc3_frame_pace_present();
         try {
             hr = ((IDirect3DSwapChain9 *)o->host)->Present(
                 src, dst, NULL, dirty, (DWORD)thin_arg(c, 5));

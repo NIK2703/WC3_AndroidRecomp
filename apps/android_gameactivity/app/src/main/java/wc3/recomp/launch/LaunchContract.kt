@@ -94,6 +94,55 @@ object LaunchContract {
     const val KEY_PRESENT_SCALE = "present_scale"
     const val KEY_PRESENT_MODE = "present_mode"
     const val KEY_PRESENT_BUFFERS = "present_buffers"
+    /* Guest frame-rate cap enforced by the HLE D3D9 Present boundary, not by
+     * DXVK.  The settings slider exposes 20..240 FPS with 60 as the default;
+     * the native parser also accepts 0 as "no cap" and 0..1000, falling back
+     * to 60 for anything else.  Applied on the next game launch. */
+    const val KEY_MAX_FPS = "max_fps"
+    const val DEFAULT_MAX_FPS = 60
+    const val MIN_MAX_FPS = 20
+    const val MAX_MAX_FPS = 240
+
+    /** Clamp a persisted or intent-supplied frame cap to the slider range. */
+    @JvmStatic
+    fun normalizeMaxFps(value: Int): Int =
+        if (value in MIN_MAX_FPS..MAX_MAX_FPS) value else DEFAULT_MAX_FPS
+
+    /* DXVK's frame-rate limiter is forced off: the HLE Present pacer owns the
+     * cadence.  These are the two keys that can still enable a DXVK limiter
+     * across the vendored versions (`dxvk.maxFrameRate` takes priority over
+     * `d3d9.maxFrameRate` in 3.1.1/low-latency). */
+    @JvmStatic
+    fun isDxvkFrameRateKey(key: String): Boolean =
+        key.equals("d3d9.maxFrameRate", ignoreCase = true) ||
+            key.equals("dxvk.maxFrameRate", ignoreCase = true)
+
+    /** Remove active DXVK frame-rate rows from a dxvk.conf-syntax string. */
+    @JvmStatic
+    fun stripDxvkFrameRateOptions(config: String?): String {
+        if (config == null || config.isEmpty()) return ""
+        return config.lines().filterNot { line ->
+            val equals = line.indexOf('=')
+            if (equals <= 0) false
+            else isDxvkFrameRateKey(line.substring(0, equals).trim())
+        }.joinToString("\n")
+    }
+
+    /* A preference saved by a build that still wrote the DXVK limiter row is
+     * migrated once into KEY_MAX_FPS: the last matching active row wins. */
+    @JvmStatic
+    fun legacyDxvkMaxFps(config: String?): Int? {
+        if (config == null) return null
+        var result: Int? = null
+        for (line in config.lines()) {
+            val equals = line.indexOf('=')
+            if (equals <= 0) continue
+            if (!isDxvkFrameRateKey(line.substring(0, equals).trim())) continue
+            val raw = line.substring(equals + 1).trim().trim('"')
+            result = raw.toIntOrNull()?.takeIf { it in MIN_MAX_FPS..MAX_MAX_FPS }
+        }
+        return result
+    }
 
     /* The authored .icp profile uses 120 ms for both gesture timers.  The
      * settings screen exposes only the product range 50..200 ms, step 10. */
@@ -228,8 +277,9 @@ object LaunchContract {
     const val DEFAULT_DXVK_VERSION = "1"
     const val DXVK_VERSION_LOW_LATENCY = "ll"
 
-    /* DXVK defaults to an uncapped D3D9 swapchain.  The product starts with a
-     * 60 FPS cap so the first launch is not a battery/thermal stress test; the
-     * settings table can remove or override this row. */
-    const val DEFAULT_DXVK_CONFIG = "d3d9.maxFrameRate = 60"
+    /* No DXVK overrides by default.  The 60 FPS product default belongs to
+     * the HLE Present frame pacer (KEY_MAX_FPS), and the host writes
+     * `d3d9.maxFrameRate = -1`/`dxvk.maxFrameRate = -1` to keep DXVK's own
+     * limiter off for every backend. */
+    const val DEFAULT_DXVK_CONFIG = ""
 }

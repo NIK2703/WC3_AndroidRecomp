@@ -104,6 +104,8 @@ class LaunchSettingsActivity : AppCompatActivity() {
     private lateinit var gridCycleSlider: SeekBar
     private lateinit var gridCycleValue: TextView
     private lateinit var presentModeSpinner: Spinner
+    private lateinit var maxFpsSlider: SeekBar
+    private lateinit var maxFpsValue: TextView
     private lateinit var aaModeSpinner: Spinner
     private lateinit var presentBuffersSpinner: Spinner
     private lateinit var directUploadSwitch: SwitchCompat
@@ -338,6 +340,8 @@ class LaunchSettingsActivity : AppCompatActivity() {
         gridCycleSlider = videoPage.findViewById(R.id.grid_cycle_slider)
         gridCycleValue = videoPage.findViewById(R.id.grid_cycle_value)
         presentModeSpinner = videoPage.findViewById(R.id.present_mode_spinner)
+        maxFpsSlider = videoPage.findViewById(R.id.max_fps_slider)
+        maxFpsValue = videoPage.findViewById(R.id.max_fps_value)
         aaModeSpinner = videoPage.findViewById(R.id.aa_mode_spinner)
         presentBuffersSpinner = videoPage.findViewById(R.id.present_buffers_spinner)
         directUploadSwitch = videoPage.findViewById(R.id.direct_upload_switch)
@@ -535,6 +539,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
             if (presentModeIndex >= 0) presentModeIndex else 0,
             false
         )
+        bindMaxFpsSlider(settings.maxFps)
         val aaModeIndex = aaModeOptions.indexOfFirst {
             it.value == settings.aaMode
         }
@@ -755,12 +760,14 @@ class LaunchSettingsActivity : AppCompatActivity() {
             doubleTapDelaySlider,
             longPressDelaySlider,
             overlayOpacitySlider,
-            panSpeedSlider
+            panSpeedSlider,
+            maxFpsSlider
         ).forEach(::guardFromPager)
         wireDelaySlider(doubleTapDelaySlider, doubleTapDelayValue)
         wireDelaySlider(longPressDelaySlider, longPressDelayValue)
         wireOverlayOpacitySlider()
         wirePanSpeedSlider()
+        wireMaxFpsSlider()
         wireGridDarkenSlider()
         wireGridCycleSlider()
         wireSettingsSpinner(presentModeSpinner)
@@ -1669,7 +1676,13 @@ class LaunchSettingsActivity : AppCompatActivity() {
                 presentBuffersSpinner.selectedItemPosition
             )?.value?.toIntOrNull()
                 ?: LaunchContract.DEFAULT_PRESENT_BUFFERS,
-            directUpload = directUploadSwitch.isChecked
+            directUpload = directUploadSwitch.isChecked,
+            maxFps = LaunchContract.normalizeMaxFps(
+                LaunchContract.MIN_MAX_FPS + maxFpsSlider.progress.coerceIn(
+                    0,
+                    LaunchContract.MAX_MAX_FPS - LaunchContract.MIN_MAX_FPS
+                )
+            )
         )
     }
 
@@ -1860,6 +1873,43 @@ class LaunchSettingsActivity : AppCompatActivity() {
                 LaunchContract.MIN_PAN_SPEED_PERCENT) /
             LaunchContract.PAN_SPEED_STEP_PERCENT
         ) * LaunchContract.PAN_SPEED_STEP_PERCENT
+
+    private fun bindMaxFpsSlider(fps: Int) {
+        maxFpsSlider.max = LaunchContract.MAX_MAX_FPS - LaunchContract.MIN_MAX_FPS
+        val value = LaunchContract.normalizeMaxFps(fps)
+        val progress = value - LaunchContract.MIN_MAX_FPS
+        maxFpsSlider.progress = progress
+        maxFpsValue.text = getString(R.string.launch_max_fps_value, value)
+    }
+
+    private fun wireMaxFpsSlider() {
+        maxFpsSlider.setOnSeekBarChangeListener(
+            object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(
+                    seekBar: SeekBar?,
+                    progress: Int,
+                    fromUser: Boolean
+                ) {
+                    val value = LaunchContract.MIN_MAX_FPS + progress.coerceIn(
+                        0,
+                        LaunchContract.MAX_MAX_FPS - LaunchContract.MIN_MAX_FPS
+                    )
+                    maxFpsValue.text = getString(
+                        R.string.launch_max_fps_value,
+                        value
+                    )
+                    if (fromUser && !binding) {
+                        refreshValidation()
+                        saveIfValid()
+                    }
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            }
+        )
+    }
 
     /*
      * The grid darken slider is the source 0..100 percent value; the native

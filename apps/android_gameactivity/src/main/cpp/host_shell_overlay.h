@@ -621,7 +621,7 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
     jint grid_darken_percent, jint grid_cycle_seconds, jstring present_scale,
     jstring present_mode, jint present_buffers, jstring worker_cpus,
     jint main_cpu, jboolean direct_upload, jboolean show_dpad,
-    jint pan_speed_percent, jint aa_mode)
+    jint pan_speed_percent, jint max_fps, jint aa_mode)
 {
     /* JNI has no type checking between two jstring parameters.  Keep this
      * order identical to Wc3GameActivity.nativeApplyLaunchSettings: id before
@@ -632,8 +632,9 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
      * and cycle seconds, the presentation scale string, the screen present
      * mode string plus buffering count, the comma-separated worker CPU list,
      * the main-thread CPU, the direct-upload toggle, the D-pad visibility
-     * toggle, the direct-touch pan speed percent, and the AA mode last, or
-     * values are copied into the wrong slot. */
+     * toggle, the direct-touch pan speed percent, the guest frame-rate cap
+     * (0..1000, 0 = off), and the AA mode last, or values are copied into the
+     * wrong slot. */
     (void)clazz;
     /* Enable the logcat tee before the first GPU/present log of this process.
      * Those lines arrive before android_main opens the boot log, so the tee
@@ -686,6 +687,17 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
         char pan_speed_value[8];
         snprintf(pan_speed_value, sizeof pan_speed_value, "%d", speed);
         setenv("WC3_PAN_SPEED_PERCENT", pan_speed_value, 1);
+    }
+    /* Guest frame-rate cap enforced at the HLE Present boundary.  Same
+     * 20..240 slider contract as the settings screen; anything out of range
+     * falls back to the 60 FPS product default.  Always written so a saved
+     * value overrides an inherited shell value. */
+    {
+        int fps = (int)max_fps;
+        if (fps < 20 || fps > 240) fps = 60;
+        char max_fps_value[8];
+        snprintf(max_fps_value, sizeof max_fps_value, "%d", fps);
+        setenv("WC3_MAX_FPS", max_fps_value, 1);
     }
     /* CCursorFrame::Render checks this before drawing the guest cursor sprite.
      * The hardware-only scheme needs the cursor on screen, so the stored touch
@@ -781,6 +793,10 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
         GPU_LOG("DXVK config file disabled");
     }
     unsetenv("DXVK_CONFIG");
+    /* DXVK's FpsLimiter overlays DXVK_FRAME_RATE on top of the config file
+     * (1.10.3 marks it as an env override).  The frame cap lives in the HLE
+     * Present pacer, so an inherited variable must not re-enable DXVK's. */
+    unsetenv("DXVK_FRAME_RATE");
 
     /* The package choice is latched before android_main installs the platform
      * table.  A missing/empty root keeps the system loader. */

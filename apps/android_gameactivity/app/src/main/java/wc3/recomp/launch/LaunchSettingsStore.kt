@@ -66,6 +66,21 @@ class LaunchSettingsStore(context: Context) {
                 GestureMode.SINGLE_TAP
             else -> GestureMode.DIRECT_TOUCH
         }
+        val savedDxvkConfig = prefs.getString(KEY_DXVK_CONFIG, null)
+        /* The old default stored `d3d9.maxFrameRate = 60` in the DXVK config.
+         * Migrate that row into the HLE Present frame cap once when the new
+         * key is absent, and always strip it from the returned DXVK text. */
+        val dxvkConfig = LaunchContract.stripDxvkFrameRateOptions(
+            savedDxvkConfig ?: LaunchContract.DEFAULT_DXVK_CONFIG
+        )
+        val maxFps = if (prefs.contains(KEY_MAX_FPS)) {
+            LaunchContract.normalizeMaxFps(
+                prefs.getInt(KEY_MAX_FPS, LaunchContract.DEFAULT_MAX_FPS)
+            )
+        } else {
+            LaunchContract.legacyDxvkMaxFps(savedDxvkConfig)
+                ?: LaunchContract.DEFAULT_MAX_FPS
+        }
         return LaunchSettings(
             mode = mode,
             gameDir = prefs.getString(KEY_GAME_DIR, "").orEmpty().trim(),
@@ -78,11 +93,9 @@ class LaunchSettingsStore(context: Context) {
             dxvkVersion = prefs.getString(
                 KEY_DXVK_VERSION, LaunchContract.DEFAULT_DXVK_VERSION
             ).orEmpty().trim(),
-            /* An absent preference is the first launch and gets the 60 FPS
-             * default.  A present empty string is an explicit "no overrides" and
-             * must stay empty. */
-            dxvkConfig = prefs.getString(KEY_DXVK_CONFIG, null)
-                ?: LaunchContract.DEFAULT_DXVK_CONFIG,
+            /* The frame-rate rows are stripped and migrated above; the cap
+             * belongs to the HLE Present pacer from the next launch. */
+            dxvkConfig = dxvkConfig,
             aaMode = LaunchContract.normalizeAaMode(
                 prefs.getString(KEY_AA_MODE, null)
             ),
@@ -176,7 +189,10 @@ class LaunchSettingsStore(context: Context) {
              * default; the staging fallback is an explicit opt-out. */
             directUpload = prefs.getBoolean(
                 KEY_DIRECT_UPLOAD, LaunchContract.DEFAULT_DIRECT_UPLOAD
-            )
+            ),
+            /* An absent preference is the 60 FPS default; the legacy DXVK row
+             * was already migrated above when present. */
+            maxFps = maxFps
         )
     }
 
@@ -209,7 +225,14 @@ class LaunchSettingsStore(context: Context) {
             .remove(LEGACY_KEY_EXTRA_ARGS)
             .putString(KEY_DRIVER_ID, settings.driverId)
             .putString(KEY_DXVK_VERSION, settings.dxvkVersion)
-            .putString(KEY_DXVK_CONFIG, settings.dxvkConfig)
+            .putString(
+                KEY_DXVK_CONFIG,
+                LaunchContract.stripDxvkFrameRateOptions(settings.dxvkConfig)
+            )
+            .putInt(
+                KEY_MAX_FPS,
+                LaunchContract.normalizeMaxFps(settings.maxFps)
+            )
             .putString(KEY_AA_MODE, settings.aaMode)
             .putString(KEY_GESTURE_MODE, settings.gestureMode.id)
             .putBoolean(
@@ -284,6 +307,7 @@ class LaunchSettingsStore(context: Context) {
         const val KEY_DRIVER_ID = "vulkan_driver_id"
         const val KEY_DXVK_VERSION = "dxvk_version"
         const val KEY_DXVK_CONFIG = "dxvk_config"
+        const val KEY_MAX_FPS = "max_fps"
         private const val KEY_AA_MODE = "aa_mode"
         const val KEY_DOUBLE_TAP_GESTURES = "double_tap_gestures"
         const val KEY_DIRECT_TOUCH_ENABLED = "direct_touch_enabled"

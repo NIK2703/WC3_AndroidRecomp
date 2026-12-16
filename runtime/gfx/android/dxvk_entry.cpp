@@ -291,27 +291,17 @@ extern "C" IDirect3D9 *__real_wc3_dxvk1_Direct3DCreate9(unsigned int sdk);
 extern "C" IDirect3D9 *__real_wc3_dxvk3_Direct3DCreate9(unsigned int sdk);
 extern "C" IDirect3D9 *__real_wc3_dxvkll_Direct3DCreate9(unsigned int sdk);
 
-typedef const void *(*DxvkErrorMessageFn)(const void *);
-
 /*
  * DXVK reports setup failures by throwing dxvk::DxvkError.  That type does not
  * derive from std::exception; it is an ordinary object whose first and only
  * member is a std::string.  The isolated archive prefixes the symbol that
  * defines the type, and the NDK libc++ compares typeinfo by pointer, so a
- * normal catch (const dxvk::DxvkError&) cannot match.  Every archive still
- * exports the accessor under its prefixed mangled name; call the accessor that
- * belongs to the archive that threw.  The declarations stay outside the debug
- * guard because the wrappers pass them to log_current_exception in every
- * build; only the debug definition calls them.
+ * normal catch (const dxvk::DxvkError&) cannot match.  The inline message()
+ * accessor is not emitted as an out-of-line symbol at -O2, so read the member
+ * directly at offset 0 instead of naming an archive-prefixed accessor.
  */
-extern "C" const void *
-wc3_dxvk3__ZNK4dxvk9DxvkError7messageEv(const void *self);
-extern "C" const void *
-wc3_dxvkll__ZNK4dxvk9DxvkError7messageEv(const void *self);
-
 #if WC3_DEBUG && WC3_DEBUG_GPU_DRIVERS
-static void log_current_exception(const char *where,
-                                  DxvkErrorMessageFn messageFn)
+static void log_current_exception(const char *where)
 {
     std::type_info *type = __cxxabiv1::__cxa_current_exception_type();
     const char *name = type ? type->name() : "(unknown)";
@@ -323,10 +313,9 @@ static void log_current_exception(const char *where,
 
     DX_LOG("%s type=%s primary=%p", where, demangled ? demangled : name,
            primary);
-    if (primary && messageFn &&
-        strstr(demangled ? demangled : name, "DxvkError")) {
-        const std::string *message = static_cast<const std::string *>(
-            messageFn(primary));
+    if (primary && strstr(demangled ? demangled : name, "DxvkError")) {
+        const std::string *message =
+            static_cast<const std::string *>(primary);
         DX_LOG("%s message=%s", where,
                message ? message->c_str() : "(null)");
     }
@@ -335,7 +324,7 @@ static void log_current_exception(const char *where,
     std::free(demangled);
 }
 #else
-static void log_current_exception(const char *, DxvkErrorMessageFn) {}
+static void log_current_exception(const char *) {}
 #endif
 
 extern "C" IDirect3D9 *__wrap_wc3_dxvk1_Direct3DCreate9(unsigned int sdk)
@@ -380,8 +369,7 @@ extern "C" IDirect3D9 *__wrap_wc3_dxvk3_Direct3DCreate9(unsigned int sdk)
         DX_LOG("DXVK 3.1.1 threw std::exception: %s", e.what());
         return nullptr;
     } catch (...) {
-        log_current_exception("DXVK 3.1.1 threw",
-                              wc3_dxvk3__ZNK4dxvk9DxvkError7messageEv);
+        log_current_exception("DXVK 3.1.1 threw");
         return nullptr;
     }
 }
@@ -402,8 +390,7 @@ extern "C" IDirect3D9 *__wrap_wc3_dxvkll_Direct3DCreate9(unsigned int sdk)
         DX_LOG("DXVK low-latency threw std::exception: %s", e.what());
         return nullptr;
     } catch (...) {
-        log_current_exception("DXVK low-latency threw",
-                              wc3_dxvkll__ZNK4dxvk9DxvkError7messageEv);
+        log_current_exception("DXVK low-latency threw");
         return nullptr;
     }
 }

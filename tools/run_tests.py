@@ -1917,6 +1917,8 @@ TESTS = {
     "aa_state": test_aa_state,
     "aa_maskflow": test_aa_maskflow,
     "aa_modes": test_aa_modes,
+    "frame_pacer": test_frame_pacer,
+    "frame_limit": test_frame_limit,
     "aa_present_compile": test_aa_present_compile,
 }
 

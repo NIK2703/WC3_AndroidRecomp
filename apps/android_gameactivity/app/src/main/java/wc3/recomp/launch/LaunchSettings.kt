@@ -24,7 +24,8 @@ data class LaunchSettings(
     /* Key-value DXVK options in dxvk.conf syntax.  The host writes this text
      * to an app-private file and points DXVK_CONFIG_FILE at it before
      * android_main; both 1.10.3 and 3.1.1 read that contract.  The default is
-     * the 60 FPS cap; an explicitly empty string means "no DXVK overrides". */
+     * empty; active frame-rate rows are stripped by the store and the host
+     * (the HLE Present pacer owns the 60 FPS default). */
     val dxvkConfig: String = LaunchContract.DEFAULT_DXVK_CONFIG,
     /* Depth-gated AA mode: off (default, exact copy/blit), fxaa or smaa. */
     val aaMode: String = LaunchContract.DEFAULT_AA_MODE,
@@ -88,6 +89,10 @@ data class LaunchSettings(
      * path; off copies through the staging arena.  Applied on the next game
      * launch. */
     val directUpload: Boolean = LaunchContract.DEFAULT_DIRECT_UPLOAD,
+    /* Guest frame-rate cap owned by the HLE Present pacer: 60 by default, 0
+     * disables it.  Applied on the next game launch; DXVK's limiter is always
+     * off. */
+    val maxFps: Int = LaunchContract.DEFAULT_MAX_FPS,
     /* Presentation scaling is not a setting.  The grid needs the exact-2x
      * half-surface path; every other case stays on the compositor. */
 ) {
@@ -160,7 +165,10 @@ data class LaunchSettings(
         putString(LaunchContract.KEY_EXTRA_ARGS, "")
         putString(LaunchContract.KEY_DRIVER_ID, driverId)
         putString(LaunchContract.KEY_DXVK_VERSION, dxvkVersion)
-        putString(LaunchContract.KEY_DXVK_CONFIG, dxvkConfig)
+        putString(
+            LaunchContract.KEY_DXVK_CONFIG,
+            LaunchContract.stripDxvkFrameRateOptions(dxvkConfig)
+        )
         putString(
             LaunchContract.KEY_AA_MODE,
             LaunchContract.normalizeAaMode(aaMode)
@@ -205,6 +213,10 @@ data class LaunchSettings(
         putString(LaunchContract.KEY_PRESENT_MODE, presentMode)
         putInt(LaunchContract.KEY_PRESENT_BUFFERS, presentBuffers)
         putBoolean(LaunchContract.KEY_DIRECT_UPLOAD, directUpload)
+        putInt(
+            LaunchContract.KEY_MAX_FPS,
+            LaunchContract.normalizeMaxFps(maxFps)
+        )
         putString(
             LaunchContract.KEY_PRESENT_SCALE,
             if (gridEnabled) {
