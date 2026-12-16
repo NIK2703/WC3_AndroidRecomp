@@ -27,7 +27,7 @@ param(
     [switch]$Full,
     [ValidateSet('0', '1', '2', '3')]
     [string]$OptStage = '0',
-    [ValidateSet('', 'O0', 'O1', 'O2', 'O3')]
+    [ValidateSet('', 'O2', 'O3')]
     [string]$OptLevel = '',
     [string]$Ndk = ''
 )
@@ -478,13 +478,11 @@ function Test-DxvkSourcesNewerThanObjects {
 $tlsFlags = @('-fno-emulated-tls', '-ftls-model=global-dynamic')
 $tlsStamp = $tlsFlags -join ' '
 
-# The DXVK codegen parameters are introduced one subproject at a time so a
-# codegen regression is attributed to a single renderer build.  Stage 0 is the
-# historical baseline: every replayed translation unit is compiled at -O0.
-# Each later stage opens exactly one more tree and leaves the rest at
-# baseline; -OptLevel overrides all three (A/B and profiling runs only).  The
-# default is stage 0 so a plain product build keeps the baseline codegen until
-# a stage is requested explicitly.
+# Every renderer tree is compiled at -O2 or above; levels below -O2 are not
+# accepted anywhere in the project.  -OptStage 0..3 stays accepted for
+# command-line compatibility, but every value now selects the same -O2 policy
+# for 1.10.3, 3.1.1 and low-latency.  -OptLevel overrides all three (O2 or O3
+# only) for explicit A/B and profiling runs.
 #
 # The policy level is -O2 for every variant: every -O3 DXVK build so far killed
 # the product during startup (EXIT_SELF 139), and the PGO profile is trained and
@@ -492,9 +490,9 @@ $tlsStamp = $tlsFlags -join ' '
 $stageLevel = 'O2'
 $stage = if ($OptStage) { $OptStage } else { '0' }
 switch ($stage) {
-    '0' { $opt1 = 'O0'; $opt3 = 'O0'; $optLL = 'O0' }
-    '1' { $opt1 = $stageLevel; $opt3 = 'O0'; $optLL = 'O0' }
-    '2' { $opt1 = $stageLevel; $opt3 = $stageLevel; $optLL = 'O0' }
+    '0' { $opt1 = $stageLevel; $opt3 = $stageLevel; $optLL = $stageLevel }
+    '1' { $opt1 = $stageLevel; $opt3 = $stageLevel; $optLL = $stageLevel }
+    '2' { $opt1 = $stageLevel; $opt3 = $stageLevel; $optLL = $stageLevel }
     '3' { $opt1 = $stageLevel; $opt3 = $stageLevel; $optLL = $stageLevel }
     default { throw "bad optimization stage: $stage" }
 }
@@ -620,7 +618,7 @@ $win32Obj = Join-Path $outDir 'dxvk_win32.o'
 $commonFlags = @(
     "--target=aarch64-linux-android$Api",
     "--sysroot=$($ndkInfo.Sysroot)",
-    '-std=c++17', '-O0', '-fPIC', '-fshort-wchar', '-fdeclspec',
+    '-std=c++17', '-O2', '-fPIC', '-fshort-wchar', '-fdeclspec',
     '-DNOMINMAX', '-D_WIN32_WINNT=0xa00',
     '-I', $shim, '-I', $directx,
     '-fno-emulated-tls', '-ftls-model=global-dynamic'

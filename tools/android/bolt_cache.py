@@ -84,6 +84,7 @@ def cmd_key(args: argparse.Namespace) -> int:
         ("profile", args.profile_sha),
         ("tool", args.tool_id),
         ("relocs", args.relocs_id),
+        ("args", args.args_id),
         ("mode", args.mode),
         ("variant", args.variant),
         ("name", args.name),
@@ -145,6 +146,7 @@ def cmd_store(args: argparse.Namespace) -> int:
         "profile": args.profile_sha,
         "tool": args.tool_id,
         "relocs": args.relocs_id,
+        "args": args.args_id,
         "mode": args.mode,
         "variant": args.variant,
         "name": args.name,
@@ -239,6 +241,7 @@ def main(argv: list[str]) -> int:
     p.add_argument("--profile-sha", required=True)
     p.add_argument("--tool-id", required=True)
     p.add_argument("--relocs-id", required=True)
+    p.add_argument("--args-id", required=True)
     p.add_argument("--mode", required=True)
     p.add_argument("--variant", required=True)
     p.add_argument("--name", required=True)
@@ -258,6 +261,7 @@ def main(argv: list[str]) -> int:
     p.add_argument("--profile-sha", required=True)
     p.add_argument("--tool-id", required=True)
     p.add_argument("--relocs-id", required=True)
+    p.add_argument("--args-id", required=True)
     p.add_argument("--mode", required=True)
     p.add_argument("--variant", required=True)
     p.add_argument("--name", required=True)

@@ -108,12 +108,12 @@ param(
     [string]$Selection = 'auto',
     [string]$CMakeArgs = '',
     [string]$NativeBuildArgs = '',
-    # DXVK codegen staging (BP-13.8).  Empty keeps the build_dxvk.ps1 default,
-    # which is the historical baseline stage 0.  See
+    # DXVK codegen policy (BP-13.8).  Empty keeps the build_dxvk.ps1 default:
+    # -O2 for every renderer tree; levels below -O2 are rejected.  See
     # third_party/dxvk/README.md, "Codegen policy".
     [ValidateSet('', '0', '1', '2', '3')]
     [string]$DxvkOptStage = '',
-    [ValidateSet('', 'O0', 'O1', 'O2', 'O3')]
+    [ValidateSet('', 'O2', 'O3')]
     [string]$DxvkOptLevel = ''
 )
 

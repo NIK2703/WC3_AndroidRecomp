@@ -631,7 +631,7 @@ def test_dispatch_product() -> int:
     # same no-op off Android; tests/dispatch_test.c defines it under WC3_DEBUG.
     for suffix, debug in (("", 0), ("_debug", 1)):
         obj_disp = work / f"dispatch_boot{suffix}.o"
-        rc = run([cc, "-std=c11", "-O1", f"-DWC3_DEBUG={debug}", *sectioned,
+        rc = run([cc, "-std=c11", "-O2", f"-DWC3_DEBUG={debug}", *sectioned,
                   "-I" + str(work), *include, "-c",
                   str(ROOT / "runtime" / "boot" / "dispatch_boot.c"),
                   "-o", str(obj_disp)])
@@ -639,7 +639,7 @@ def test_dispatch_product() -> int:
             return rc
 
         obj_test = work / f"dispatch_test{suffix}.o"
-        rc = run([cc, "-std=c11", "-O1", f"-DWC3_DEBUG={debug}",
+        rc = run([cc, "-std=c11", "-O2", f"-DWC3_DEBUG={debug}",
                   "-DWC3_DISPATCH_PRODUCT=1", "-Wall", "-Wextra", "-Werror",
                   *sectioned, "-I" + str(work), *include, "-c",
                   str(ROOT / "tests" / "dispatch_test.c"),

@@ -776,13 +776,13 @@ static char *object_path(const char *objdir, const char *file)
 }
 
 /* Codegen policy for the replayed DXVK translation units.  The upstream Meson
- * recipe is the Windows debug recipe, so the historical Android build forced
- * -O0 after it.  The optimization level is now a per-invocation switch: one
- * invocation builds one DXVK tree, and the trees are opened one subproject at
- * a time (third_party/dxvk/README.md, "Codegen policy").  The value is
- * resolved before any worker starts, so a plain file-scope pointer is enough.
- * Self-test and diagnostics keep the -O0 default. */
-static const char *g_opt_level = "-O0";
+ * recipe is the Windows debug recipe, so the Android build appends its own
+ * optimization level after it.  The level is a per-invocation switch (one
+ * invocation builds one DXVK tree) and the project floor is -O2: levels below
+ * -O2 are rejected by both this probe and the DXVK build scripts.  The value
+ * is resolved before any worker starts, so a plain file-scope pointer is
+ * enough.  Self-test and diagnostics also default to -O2. */
+static const char *g_opt_level = "-O2";
 
 /* Extra codegen policy flags, appended after the replayed recipe next to the
  * level: PGO instrumentation (-fprofile-generate) or profile use
@@ -1403,7 +1403,7 @@ static void usage(void)
             "usage: dxvk_android_probe --dxvk DIR [--ndk DIR] [--api N] "
             "[--jobs N] [--limit N]\n"
             "       [--verbose] [--exclude SUBSTR]... [--only SUBSTR]... "
-            "[--codegen] [--objdir DIR] [--opt-level O0|O1|O2|O3]\n"
+            "[--codegen] [--objdir DIR] [--opt-level O2|O3]\n"
             "       [--extra-flag FLAG]... [--dump SUBSTR] [--stale-only] "
             "[--ccache FILE] [--root DIR]\n"
             "       dxvk_android_probe --self-test\n");
@@ -1500,7 +1500,7 @@ int main(int argc, char **argv)
     }
     if (opt_level) {
         static const char *const allowed[] = {
-            "O0", "O1", "O2", "O3", "Os", "Oz"
+            "O2", "O3"
         };
         size_t k;
         int known = 0;
@@ -1511,7 +1511,7 @@ int main(int argc, char **argv)
             }
         }
         if (!known) {
-            fprintf(stderr, "dxvk_android_probe: bad --opt-level: %s\n",
+            fprintf(stderr, "dxvk_android_probe: bad --opt-level (minimum O2): %s\n",
                     opt_level);
             return 2;
         }

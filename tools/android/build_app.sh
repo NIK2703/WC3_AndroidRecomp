@@ -20,7 +20,7 @@
 #                              [--relift | --no-relift] [--aar <file>]
 #                              [--ndk <dir>] [--cmake-args "<args>"] [--no-deps]
 #                              [--dxvk-opt-stage 0..3]
-#                              [--dxvk-opt-level O0|O1|O2|O3]
+#                              [--dxvk-opt-level O2|O3]
 #
 # --dxvk-opt-stage/-opt-level select the vendored DXVK codegen policy stage
 # (BP-13.8); the default is stage 0, the historical baseline.  See
@@ -93,9 +93,9 @@ aar=""
 ndk_arg=""
 no_deps=0
 cmake_args=()
-# DXVK codegen staging (BP-13.8).  Empty keeps the build_dxvk.sh default, which
-# is the historical baseline stage 0.  See third_party/dxvk/README.md,
-# "Codegen policy".  PGO is a separate axis: WC3_DXVK_PGO=generate instruments
+# DXVK codegen policy (BP-13.8).  Empty keeps the build_dxvk.sh default: -O2
+# for every renderer tree; levels below -O2 are rejected.  See
+# third_party/dxvk/README.md, "Codegen policy".  PGO is a separate axis: WC3_DXVK_PGO=generate instruments
 # the renderer trees for the training build, =use compiles them against the
 # merged profile of the same kind as the product.  Default off, so a plain
 # build never recompiles the trees for a profile that has no renderer data.
@@ -103,6 +103,12 @@ dxvk_opt_stage=${WC3_DXVK_OPT_STAGE:-}
 dxvk_opt_level=${WC3_DXVK_OPT_LEVEL:-}
 dxvk_pgo=${WC3_DXVK_PGO:-off}
 dxvk_pgo_profile=${WC3_DXVK_PGO_PROFILE:-build/pgo/wc3.profdata}
+# DXVK 1.10.3 and the 3.x trees have different implementations; never merge
+# their profiles.  Per-tree overrides select the matching profile for each
+# tree; unset trees fall back to WC3_DXVK_PGO_PROFILE.
+dxvk_pgo_profile_1=${WC3_DXVK_PGO_PROFILE_1:-}
+dxvk_pgo_profile_3=${WC3_DXVK_PGO_PROFILE_3:-}
+dxvk_pgo_profile_ll=${WC3_DXVK_PGO_PROFILE_LL:-}
 dxvk_pgo_kind=${WC3_DXVK_PGO_KIND:-ir}
 dxvk_pgo_trees=${WC3_DXVK_PGO_TREES:-all}
 # DXVK LTO is a third, independent axis: the selected trees are compiled to
@@ -431,10 +437,15 @@ corpus_abs=$(wc3_abs "$corpus")
 # DXVK is target code, not a bootstrap dependency.  Keep this outside the
 # --no-deps block: otherwise a stale libdxvk1_iso.a silently links old D3D9
 # code and the Mali feature negotiation never reaches the APK.
+if [ -n "$dxvk_pgo_profile_1$dxvk_pgo_profile_3$dxvk_pgo_profile_ll" ]; then
+    dxvk_pgo_profile_arg="1=${dxvk_pgo_profile_1:-$dxvk_pgo_profile},3=${dxvk_pgo_profile_3:-$dxvk_pgo_profile},ll=${dxvk_pgo_profile_ll:-$dxvk_pgo_profile}"
+else
+    dxvk_pgo_profile_arg=$dxvk_pgo_profile
+fi
 "$root/tools/android/build_dxvk.sh" --variant "$dxvk_variant" \
     ${dxvk_opt_stage:+--opt-stage "$dxvk_opt_stage"} \
     ${dxvk_opt_level:+--opt-level "$dxvk_opt_level"} \
-    --pgo "$dxvk_pgo" --pgo-profile "$dxvk_pgo_profile" \
+    --pgo "$dxvk_pgo" --pgo-profile "$dxvk_pgo_profile_arg" \
     --pgo-kind "$dxvk_pgo_kind" --pgo-trees "$dxvk_pgo_trees" \
     --lto "$dxvk_lto" --lto-trees "$dxvk_lto_trees"
 for f in libadrenotools.a liblinkernsbypass.a; do
@@ -764,6 +775,17 @@ if [ -n "$bolt_profile" ]; then
     "$bolt_cfi_bin" "$so" || { echo '[app] BOLT CFI patch failed' >&2; exit 1; }
     bolt_args=()
     bolt_mode_args=()
+    # The image is ~70 MiB of code and every branch target is within the
+    # AArch64 +/-128 MiB range.  Without -compact-code-model BOLT 21.0.0 still
+    # rewrites some inter-function branches as a long jump through x16
+    # ("b .+4; adrp x16; br x16").  LLD's Cortex-A53 erratum 843419 veneers
+    # are 2-instruction functions (ldr xN,[xM,#off]; b continuation) whose
+    # continuation may use x16 as a live register, so that rewrite corrupts
+    # it (observed as a SIGSEGV in guest code L_6F0A13F8: x16 was csp/esp).
+    # With the compact code model BOLT relaxes those branches to direct b
+    # and all veneers stay 8 bytes; the check below enforces that invariant.
+    bolt_common_args=(-compact-code-model -reorder-functions=cdsort
+                      -reorder-blocks=none -use-gnu-stack)
     if [ "$bolt_mode" = lite ]; then
         bolt_mode_args=(--lite --lite-threshold-pct=0)
     else
@@ -819,16 +841,27 @@ if [ -n "$bolt_profile" ]; then
     esac
     echo "[app] bolt     $bolt mode=$bolt_mode ${bolt_args[*]}"
     # The key hashes exactly what BOLT consumes: the image after patch_eh_frame
-    # (already applied above), the aggregated .pa, the BOLT binary and the
-    # relocation patcher.  Everything else (DXVK flags, corpus, PGO) reaches the
-    # key through the image hash, so no second place can drift out of date.
+    # (already applied above), the aggregated .pa, the BOLT binary, the
+    # relocation patcher and the canonical BOLT flags (without the profile
+    # path, whose content is already covered by profile_sha).  Everything else
+    # (DXVK flags, corpus, PGO) reaches the key through the image hash, so no
+    # second place can drift out of date.
     bolt_input_sha=$(wc3_sha256 "$so")
     bolt_profile_sha=$(wc3_sha256 "$bolt_arg_pa")
     bolt_tool_id=$(wc3_sha256 "$bolt")
     bolt_relocs_id=$(wc3_sha256 "$bolt_relocs_src")
+    bolt_args_id=$("$python" - "${bolt_args[@]}" \
+        ${bolt_mode_args[@]+"${bolt_mode_args[@]}"} \
+        "${bolt_common_args[@]}" <<'PY'
+import hashlib, sys
+args = [a for a in sys.argv[1:] if not a.startswith("-data=")]
+print(hashlib.sha256("\0".join(args).encode("utf-8")).hexdigest())
+PY
+)
     bolt_key=$("$python" "$root/tools/android/bolt_cache.py" key \
         --input-sha "$bolt_input_sha" --profile-sha "$bolt_profile_sha" \
         --tool-id "$bolt_tool_id" --relocs-id "$bolt_relocs_id" \
+        --args-id "$bolt_args_id" \
         --mode "$bolt_mode" --variant "$variant" --name "$artifact_variant")
     if [ "$bolt_cache_mode" = 0 ]; then
         echo "[app] bolt cache off  key=${bolt_key:0:12}"
@@ -849,8 +882,7 @@ if [ -n "$bolt_profile" ]; then
     if [ -z "$bolt_cache_used" ]; then
     "$bolt" "$so" -o "$bolt_out" "${bolt_args[@]}" \
         ${bolt_mode_args[@]+"${bolt_mode_args[@]}"} \
-        -reorder-functions=cdsort -reorder-blocks=none \
-        -use-gnu-stack \
+        "${bolt_common_args[@]}" \
         || { echo '[app] BOLT failed' >&2; exit 1; }
     [ -s "$bolt_out" ] || { echo '[app] BOLT produced no output' >&2; exit 1; }
     if [ "$bolt_mode" = full ]; then
@@ -929,6 +961,70 @@ if [ -n "$bolt_profile" ]; then
         "$bolt_relocs_bin" "$so.prebolt" "$so" \
             || { echo '[app] cached BOLT image has stale code relocations' >&2; exit 1; }
     fi
+    # Guard the exact regression that -compact-code-model prevents: LLD's
+    # Cortex-A53 erratum 843419 veneers are 8-byte `ldr; b` functions and the
+    # branch must remain a direct B.  BOLT's default code model expands some of
+    # these inter-function branches to a 20-byte `b .+4; adrp x16; add x16;
+    # br x16`, clobbering a live x16 in the continuation.
+    if ! "$python" - "$so" <<'PY'
+import struct, sys
+path = sys.argv[1]
+with open(path, "rb") as f:
+    data = f.read()
+if data[:5] != b"\x7fELF\x02":
+    sys.exit("not ELF64")
+e_shoff, = struct.unpack_from("<Q", data, 0x28)
+e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 0x3a)
+if e_shentsize != 64 or e_shnum == 0 or e_shstrndx >= e_shnum:
+    sys.exit("bad ELF section headers")
+shdrs = [struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * 64)
+         for i in range(e_shnum)]
+shstr = data[shdrs[e_shstrndx][4]:shdrs[e_shstrndx][4] + shdrs[e_shstrndx][5]]
+def cname(table, off):
+    if off >= len(table):
+        return ""
+    end = table.find(b"\0", off)
+    return table[off:end].decode("utf-8", "replace")
+total = 0
+bad = []
+for sh in shdrs:
+    if sh[1] != 2:  # SHT_SYMTAB
+        continue
+    sym_off, sym_size, link, entsize = sh[4], sh[5], sh[6], sh[9]
+    if entsize != 24 or link >= e_shnum:
+        sys.exit("bad symtab")
+    str_sh = shdrs[link]
+    strtab = data[str_sh[4]:str_sh[4] + str_sh[5]]
+    for off in range(sym_off, sym_off + sym_size, 24):
+        st_name, _, _, st_shndx, st_value, st_size = \
+            struct.unpack_from("<IBBHQQ", data, off)
+        name = cname(strtab, st_name)
+        if not name.startswith("__CortexA53843419_"):
+            continue
+        total += 1
+        if st_size != 8 or st_shndx >= e_shnum:
+            bad.append(f"{name}: size {st_size} at {st_value:#x}")
+            continue
+        sec = shdrs[st_shndx]
+        foff = sec[4] + (st_value - sec[3])
+        if foff + 8 > len(data):
+            bad.append(f"{name}: outside file")
+            continue
+        w0, w1 = struct.unpack_from("<II", data, foff)
+        if ((w1 & 0xfc000000) != 0x14000000 or
+                (w0 & 0x9f000000) == 0x90000000 or
+                (w0 & 0xfffffc1f) == 0xd61f0000):
+            bad.append(f"{name}: {w0:08x} {w1:08x}")
+if bad:
+    print("unsafe linker veneers after BOLT: " + ", ".join(bad[:4]),
+          file=sys.stderr)
+    sys.exit(1)
+print(f"[app] bolt     {total} cortex-a53 veneers verified 8-byte ldr+b")
+PY
+    then
+        echo '[app] BOLT clobbered a Cortex-A53 linker veneer' >&2
+        exit 1
+    fi
     bolt_output_sha=$(wc3_sha256 "$so")
     if [ "$bolt_cache_mode" = verify ]; then
         bolt_cached=$("$python" "$root/tools/android/bolt_cache.py" lookup \
@@ -946,7 +1042,8 @@ if [ -n "$bolt_profile" ]; then
             --dir "$bolt_cache_dir" --key "$bolt_key" \
             --input-sha "$bolt_input_sha" --output-sha "$bolt_output_sha" \
             --profile-sha "$bolt_profile_sha" --tool-id "$bolt_tool_id" \
-            --relocs-id "$bolt_relocs_id" --mode "$bolt_mode" \
+            --relocs-id "$bolt_relocs_id" --args-id "$bolt_args_id" \
+            --mode "$bolt_mode" \
             --variant "$variant" --name "$artifact_variant" \
             --image "$so" --link "$so.prebolt" \
             --budget-mb "$bolt_cache_budget_mb" >/dev/null \

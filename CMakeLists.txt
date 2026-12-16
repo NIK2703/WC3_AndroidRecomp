@@ -444,14 +444,11 @@ if(WC3_SYMBOL_ORDER_FILE AND NOT EXISTS "${WC3_SYMBOL_ORDER_FILE}")
 endif()
 
 # Product compile options are target-local so vendor archives and the DXVK
-# shim keep their own policy.  Debug leaves every new option at its historical
-# default; the release build script enables this list.  -O2 is not repeated:
-# the release build type already provides it, and repeating it in a debug
-# configure would silently override the debug optimization level.
-set(WC3_PRODUCT_COMPILE_OPTIONS)
-if(NOT _wc3_opt_upper STREQUAL "O2")
-    list(APPEND WC3_PRODUCT_COMPILE_OPTIONS "-${_wc3_opt_upper}")
-endif()
+# shim keep their own policy.  The project floor is -O2 in every variant, so
+# the configured level is always appended explicitly: an empty or Debug build
+# type would otherwise leave the compiler at its -O0 default, and Release
+# spells -O3 before the debug variant's -O2.
+set(WC3_PRODUCT_COMPILE_OPTIONS "-${_wc3_opt_upper}")
 if(WC3_ARCH)
     list(APPEND WC3_PRODUCT_COMPILE_OPTIONS "-march=${WC3_ARCH}")
 endif()

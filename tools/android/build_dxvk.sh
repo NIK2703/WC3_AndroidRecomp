@@ -12,20 +12,26 @@
 #
 # Usage:
 #   tools/android/build_dxvk.sh --variant debug [--api 26] [--jobs N] [--full]
-#                               [--opt-stage 0..3] [--opt-level O0|O1|O2|O3]
-#                               [--pgo off|generate|use] [--pgo-profile FILE]
+#                               [--opt-stage 0..3] [--opt-level O2|O3]
+#                               [--pgo off|generate|use]
+#                               [--pgo-profile FILE|1=FILE,3=FILE,ll=FILE]
 #                               [--pgo-kind ir|instr] [--pgo-trees 1,3,ll]
 #                               [--lto off|thin|full] [--lto-trees 3,ll]
 #                               [--no-deps] [--no-dist]
 #
-# --opt-level also takes a per-tree list (1=O0,3=O2,ll=O2); a bare level
-# applies to all three trees.  --pgo selects profile-guided codegen for the
+# --opt-level also takes a per-tree list (1=O2,3=O2,ll=O3); a bare level
+# applies to all three trees.  No tree may be built below -O2.  --pgo selects
+# profile-guided codegen for the
 # trees named by --pgo-trees (default all): `generate` instruments, `use`
-# consumes a merged .profdata from the same --pgo-kind as the rest of the
-# product.  PGO is orthogonal to --opt-stage.
+# consumes a .profdata from the same --pgo-kind as the rest of the product.
+# --pgo-profile either names one profile for every selected tree or a per-tree
+# list ("1=FILE,3=FILE,ll=FILE").  Profiles from different DXVK trees are not
+# interchangeable: their front-end records were compiled from different
+# sources, and merging them puts two ProfileSummary blocks in one file.
+# PGO is orthogonal to --opt-stage.
 #
-# --opt-stage selects which vendored renderer receives the release codegen
-# policy (0 = baseline everywhere, 3 = all three).  The default is 0; see
+# --opt-stage is kept for command-line compatibility (0..3); every renderer
+# tree is always built at the policy level -O2 or above.  See
 # third_party/dxvk/README.md, "Codegen policy".
 #
 # --lto merges the selected trees into one native object with ld.lld -r, which
@@ -87,7 +93,7 @@ while [ $# -gt 0 ]; do
         --no-dist) no_dist=1; shift ;;
         --ndk) ndk_arg=${2:-}; shift 2 ;;
         --ndk=*) ndk_arg=${1#*=}; shift ;;
-        -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
         *) echo "build_dxvk.sh: unknown argument: $1" >&2; exit 1 ;;
     esac
 done
@@ -99,20 +105,19 @@ esac
 opt1_set=""; opt3_set=""; optll_set=""
 case "$opt_all" in
     '') ;;
-    O0|O1|O2|O3)
+    O2|O3)
         # One level for all three trees: the A/B and profiling spelling.
         opt1_set=$opt_all; opt3_set=$opt_all; optll_set=$opt_all ;;
     *)
-        # Per-tree list ("1=O0,3=O2,ll=O2"): the product build lifts the
-        # renderer under test without moving the fallback backend off baseline.
+        # Per-tree list ("1=O2,3=O2,ll=O3"); levels below O2 are rejected.
         opt1_set=""; opt3_set=""; optll_set=""
         IFS=',' read -r -a _pairs <<< "$opt_all"
         for _p in "${_pairs[@]}"; do
             case "$_p" in
-                1=O[0-3]) opt1_set=${_p#1=} ;;
-                3=O[0-3]) opt3_set=${_p#3=} ;;
-                ll=O[0-3]) optll_set=${_p#ll=} ;;
-                *) echo "build_dxvk.sh: bad --opt-level: $opt_all" >&2; exit 1 ;;
+                1=O[23]) opt1_set=${_p#1=} ;;
+                3=O[23]) opt3_set=${_p#3=} ;;
+                ll=O[23]) optll_set=${_p#ll=} ;;
+                *) echo "build_dxvk.sh: bad --opt-level (minimum O2): $opt_all" >&2; exit 1 ;;
             esac
         done
         ;;
@@ -136,6 +141,21 @@ case "$pgo_trees" in
                 3) pgo_on3=1 ;;
                 ll) pgo_onll=1 ;;
                 *) echo "build_dxvk.sh: bad --pgo-trees: $pgo_trees" >&2; exit 1 ;;
+            esac
+        done
+        ;;
+esac
+pgo_profile_all=$pgo_profile
+pgo_profile_1=""; pgo_profile_3=""; pgo_profile_ll=""
+case "$pgo_profile" in
+    *=*)
+        IFS=',' read -r -a _profiles <<< "$pgo_profile"
+        for _pr in "${_profiles[@]}"; do
+            case "$_pr" in
+                1=*) pgo_profile_1=${_pr#1=} ;;
+                3=*) pgo_profile_3=${_pr#3=} ;;
+                ll=*) pgo_profile_ll=${_pr#ll=} ;;
+                *) echo "build_dxvk.sh: bad --pgo-profile: $pgo_profile" >&2; exit 1 ;;
             esac
         done
         ;;
@@ -475,27 +495,22 @@ mkdir -p "$obj1" "$obj3" "$objll" "$out" "$build_root/tmp"
 tls_flags=(-fno-emulated-tls -ftls-model=global-dynamic)
 tls_stamp="${tls_flags[*]}"
 
-# ---- DXVK optimization stages ---------------------------------------------
-# The DXVK codegen parameters are introduced one subproject at a time so a
-# codegen regression is attributed to a single renderer build.  Stage 0 is the
-# historical baseline: every translation unit replays the Windows recipe at
-# -O0.  Each later stage opens exactly one more tree and leaves the rest at
-# baseline.  --opt-level overrides all three (A/B and profiling runs only).
-# The default is stage 0 so a plain product build keeps the baseline codegen
-# until a stage is requested explicitly.
+# ---- DXVK optimization level ----------------------------------------------
+# Every renderer tree is built at -O2 or above; levels below -O2 are not
+# accepted anywhere in the project.  --opt-stage 0..3 stays accepted for
+# command-line compatibility, but all values now select the same -O2 policy
+# for 1.10.3, 3.1.1 and low-latency.  --opt-level overrides all three or a
+# per-tree list (O2 or O3 only) for explicit A/B and profiling runs.
 #
 # The policy level is -O2 for every variant.  -O3 was the historical release
 # level, but every -O3 DXVK build so far kills the product during startup
 # (EXIT_SELF 139), and the PGO profile is trained and consumed at -O2, so a
-# level change would silently invalidate the profile.  A level other than the
-# default is therefore always explicit, and -O3 is called out on the console.
+# level change would silently invalidate the profile.  A -O3 build is therefore
+# always explicit and is called out on the console.
 stage_level=O2
 dxvk_opt_stage=${opt_stage:-0}
 case "$dxvk_opt_stage" in
-    0) opt1=O0; opt3=O0; optll=O0 ;;
-    1) opt1=$stage_level; opt3=O0; optll=O0 ;;
-    2) opt1=$stage_level; opt3=$stage_level; optll=O0 ;;
-    3) opt1=$stage_level; opt3=$stage_level; optll=$stage_level ;;
+    0|1|2|3) opt1=$stage_level; opt3=$stage_level; optll=$stage_level ;;
 esac
 if [ -n "$opt1_set" ]; then opt1=$opt1_set; fi
 if [ -n "$opt3_set" ]; then opt3=$opt3_set; fi
@@ -548,55 +563,81 @@ directx_sha=$(dirs_sha "$directx")
 # writes one .profraw set through the LLVM profile runtime the app links and
 # llvm-profdata does not merge IRPGO and front-end profiles together.
 pgo_flag1=(); pgo_flag3=(); pgo_flagll=()
-pgo_id=off
+pgo_id1=off; pgo_id3=off; pgo_idll=off
+pgo_abs1=""; pgo_abs3=""; pgo_absll=""
 if [ "$pgo" != off ]; then
     pgo_flags=()
-    case "$pgo" in
-        generate)
-            if [ "$pgo_kind" = instr ]; then
-                pgo_flags=(-fprofile-instr-generate)
-            else
-                pgo_flags=(-fprofile-generate)
-            fi
-            # The renderer runs on several guest threads; non-atomic counters
-            # lose increments under that contention.
-            pgo_flags+=(-fprofile-update=atomic)
-            pgo_id="gen:$pgo_kind"
-            ;;
-        use)
-            profile_abs=$(wc3_abs "$pgo_profile")
-            [ -f "$profile_abs" ] || {
-                echo "[dxvk] PGO profile not found: $profile_abs" >&2
-                echo "[dxvk] run the training build (--pgo generate) first" >&2
-                exit 1; }
-            # ccache keys on the command line, not on the file a -fprofile-use
-            # path points at.  A hash-named copy makes the key content-addressed:
-            # a new profile invalidates the trees instead of mixing two
-            # ProfileSummary revisions in one cache.
-            pgo_sha=$(file_sha "$profile_abs")
-            mkdir -p "$build_root/pgo"
-            pgo_copy=$build_root/pgo/wc3-$pgo_sha.profdata
-            [ -f "$pgo_copy" ] || cp "$profile_abs" "$pgo_copy"
-            if [ "$pgo_kind" = instr ]; then
-                pgo_flags=("-fprofile-instr-use=$pgo_copy")
-            else
-                pgo_flags=("-fprofile-use=$pgo_copy")
-            fi
-            # A device training run never covers every function; keep the
-            # unprofiled/out-of-date chatter out of the log without hiding a
-            # real profile-read error.
-            pgo_flags+=(-Wno-profile-instr-unprofiled
-                        -Wno-profile-instr-out-of-date)
-            pgo_id="use:$pgo_kind:${pgo_sha:0:12}"
-            ;;
-    esac
-    if [ "$pgo_on1" = 1 ]; then pgo_flag1=("${pgo_flags[@]}"); fi
-    if [ "$pgo_on3" = 1 ]; then pgo_flag3=("${pgo_flags[@]}"); fi
-    if [ "$pgo_onll" = 1 ]; then pgo_flagll=("${pgo_flags[@]}"); fi
+    pgo_id=off
+    pgo_abs=""
+    pgo_prepare() {
+        local profile=$1
+        pgo_flags=()
+        pgo_id=off
+        pgo_abs=""
+        case "$pgo" in
+            generate)
+                if [ "$pgo_kind" = instr ]; then
+                    pgo_flags=(-fprofile-instr-generate)
+                else
+                    pgo_flags=(-fprofile-generate)
+                fi
+                # The renderer runs on several guest threads; non-atomic
+                # counters lose increments under that contention.
+                pgo_flags+=(-fprofile-update=atomic)
+                pgo_id="gen:$pgo_kind"
+                ;;
+            use)
+                pgo_abs=$(wc3_abs "$profile")
+                [ -f "$pgo_abs" ] || {
+                    echo "[dxvk] PGO profile not found: $pgo_abs" >&2
+                    echo "[dxvk] run the training build (--pgo generate) first" >&2
+                    exit 1; }
+                # ccache keys on the command line, not on the file a
+                # -fprofile-use path points at.  A hash-named copy makes the
+                # key content-addressed: a new profile invalidates the tree
+                # instead of mixing two ProfileSummary revisions in one cache.
+                local sha
+                sha=$(file_sha "$pgo_abs")
+                mkdir -p "$build_root/pgo"
+                local copy=$build_root/pgo/wc3-$sha.profdata
+                [ -f "$copy" ] || cp "$pgo_abs" "$copy"
+                if [ "$pgo_kind" = instr ]; then
+                    pgo_flags=("-fprofile-instr-use=$copy")
+                else
+                    pgo_flags=("-fprofile-use=$copy")
+                fi
+                # A device training run never covers every function; keep the
+                # unprofiled/out-of-date chatter out of the log without hiding
+                # a real profile-read error.
+                pgo_flags+=(-Wno-profile-instr-unprofiled
+                            -Wno-profile-instr-out-of-date)
+                pgo_id="use:$pgo_kind:${sha:0:12}"
+                ;;
+        esac
+    }
+    if [ "$pgo_on1" = 1 ]; then
+        pgo_prepare "${pgo_profile_1:-$pgo_profile_all}"
+        pgo_flag1=("${pgo_flags[@]}"); pgo_id1=$pgo_id; pgo_abs1=$pgo_abs
+    fi
+    if [ "$pgo_on3" = 1 ]; then
+        pgo_prepare "${pgo_profile_3:-$pgo_profile_all}"
+        pgo_flag3=("${pgo_flags[@]}"); pgo_id3=$pgo_id; pgo_abs3=$pgo_abs
+    fi
+    if [ "$pgo_onll" = 1 ]; then
+        pgo_prepare "${pgo_profile_ll:-$pgo_profile_all}"
+        pgo_flagll=("${pgo_flags[@]}"); pgo_idll=$pgo_id; pgo_absll=$pgo_abs
+    fi
+    # 1.10.3 and the 3.x trees are different implementations.  A profile from
+    # one has no matching counters in the other and a merged file carries both
+    # summaries, so sharing a file across that boundary is a build error.
+    if [ "$pgo" = use ] && [ -n "$pgo_abs1" ]; then
+        if [ "$pgo_abs1" = "$pgo_abs3" ] || [ "$pgo_abs1" = "$pgo_absll" ]; then
+            echo "[dxvk] 1.10.3 and 3.x must not share a PGO profile:" >&2
+            echo "[dxvk] pass per-tree profiles (--pgo-profile 1=FILE,3=FILE,ll=FILE)" >&2
+            exit 1
+        fi
+    fi
 fi
-tree_pgo_id() {
-    if [ "$1" = 1 ]; then printf '%s' "$pgo_id"; else printf 'off'; fi
-}
 
 # ---- LTO for the renderer trees -------------------------------------------
 # LTO runs inside one tree, at the ld.lld -r merge below, and never across
@@ -620,9 +661,9 @@ tree_lto_id() {
 }
 
 stamp_base="api=$api ndk=$ndk probe=$probe_sha isolate=$isolate_sha shim=$shim_sha directx=$directx_sha $tls_stamp"
-stamp1="opt=$opt1 pgo=$(tree_pgo_id "$pgo_on1") lto=$(tree_lto_id "$lto_on1") recipe=$(file_sha "$dxvk1/build-win64-ucrt/compile_commands.json") $stamp_base"
-stamp3="opt=$opt3 pgo=$(tree_pgo_id "$pgo_on3") lto=$(tree_lto_id "$lto_on3") recipe=$(file_sha "$dxvk3/build-win64-ucrt/compile_commands.json") $stamp_base"
-stampll="opt=$optll pgo=$(tree_pgo_id "$pgo_onll") lto=$(tree_lto_id "$lto_onll") recipe=$(file_sha "$dxvk_ll/build-win64-ucrt/compile_commands.json") $stamp_base"
+stamp1="opt=$opt1 pgo=$pgo_id1 lto=$(tree_lto_id "$lto_on1") recipe=$(file_sha "$dxvk1/build-win64-ucrt/compile_commands.json") $stamp_base"
+stamp3="opt=$opt3 pgo=$pgo_id3 lto=$(tree_lto_id "$lto_on3") recipe=$(file_sha "$dxvk3/build-win64-ucrt/compile_commands.json") $stamp_base"
+stampll="opt=$optll pgo=$pgo_idll lto=$(tree_lto_id "$lto_onll") recipe=$(file_sha "$dxvk_ll/build-win64-ucrt/compile_commands.json") $stamp_base"
 full1=$full
 full3=$full
 fullll=$full
@@ -665,7 +706,7 @@ if [ "$fullll" != 1 ] && tree_stale "$dxvk_ll" "$objll" 'low-latency'; then full
 
 echo "[dxvk] variant $variant api $api -> $out"
 echo "[dxvk] opt stage $dxvk_opt_stage: 1.10.3=-$opt1 3.1.1=-$opt3 low-latency=-$optll"
-echo "[dxvk] pgo ${pgo_id} trees 1.10.3=$pgo_on1 3.1.1=$pgo_on3 low-latency=$pgo_onll kind $pgo_kind"
+echo "[dxvk] pgo trees 1.10.3=$pgo_id1 3.1.1=$pgo_id3 low-latency=$pgo_idll kind $pgo_kind"
 echo "[dxvk] lto $lto trees 1.10.3=$lto_on1 3.1.1=$lto_on3 low-latency=$lto_onll"
 echo "[dxvk] ndk $ndk"
 echo "[dxvk] ccache $ccache"
@@ -767,9 +808,9 @@ win32_obj=$out/dxvk_win32.o
 shim_stamp=$out/dxvk_win32.build-flags.txt
 # The shim is the one TU that is never replayed through the probe, so its own
 # codegen flags belong in the stamp: without them a change of this line would
-# keep the cached object.  -O0 is deliberate here; the shim is a thin Win32
-# surface and its optimization is not part of the renderer policy.
-shim_opts=(-std=c++17 -O0 -fPIC -fshort-wchar -fdeclspec
+# keep the cached object.  It follows the project floor of -O2 like every other
+# target translation unit.
+shim_opts=(-std=c++17 -O2 -fPIC -fshort-wchar -fdeclspec
            -DNOMINMAX -D_WIN32_WINNT=0xa00)
 shim_stamp_value="api=$api ndk=$ndk shim=$(file_sha "$shim/dxvk_win32.cpp") hdrs=$shim_sha directx=$directx_sha opts=${shim_opts[*]} $tls_stamp"
 needs_shim=0

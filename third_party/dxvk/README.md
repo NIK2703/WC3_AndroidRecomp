@@ -37,27 +37,30 @@ invocation goes through ccache.  `build_app.ps1` runs this script before CMake.
 ### Codegen policy
 
 The replayed Meson recipe is the upstream Windows debug recipe, so the Android
-build appends its own codegen policy after it.  The policy is introduced **one
-subproject at a time** (`--opt-stage 0..3`), because a codegen regression has
-to be attributable to a single renderer build:
+build appends its own codegen policy after it.  The project floor is `-O2`:
+every renderer tree (`1.10.3`, `3.1.1`, `low-latency`) is compiled at `-O2` in
+all stages and variants, and levels below `-O2` are rejected by
+`build_dxvk.sh`/`.ps1` and by `dxvk_android_probe`.  `--opt-stage 0..3` remains
+accepted for command-line compatibility and selects the same `-O2` policy for
+all three trees:
 
 | Stage | `1.10.3` | `3.1.1` | `low-latency` |
 |---|---|---|---|
-| `0` (default) | baseline | baseline | baseline |
-| `1` | policy level | baseline | baseline |
-| `2` | policy level | policy level | baseline |
-| `3` | policy level | policy level | policy level |
+| `0` (default) | `-O2` | `-O2` | `-O2` |
+| `1` | `-O2` | `-O2` | `-O2` |
+| `2` | `-O2` | `-O2` | `-O2` |
+| `3` | `-O2` | `-O2` | `-O2` |
 
-`baseline` is the historical `-O0` replay.  The policy level is `-O2` for both
-`release` and `debug`.  It used to be `-O3` for `release`; every `-O3` DXVK
-build so far killed the product during startup (`EXIT_SELF 139` at the first
-frames), and the PGO profile is trained and consumed at `-O2`, so the release
-level was lowered to the profile level rather than to a level that still has to
-be bisected.  A `-O3` build now prints a warning and remains available only for
-an explicit A/B run.  `--opt-level O0|O1|O2|O3` forces all three
-trees; the per-tree spelling `--opt-level 1=O0,3=O2,ll=O2` moves one renderer
-without taking the fallback backend off baseline.  Both exist for A/B and
-profiling runs only, never as an implicit product default.
+`-O2` is used for both `release` and `debug`.  It used to be `-O3` for
+`release`; every `-O3` DXVK build so far killed the product during startup
+(`EXIT_SELF 139` at the first frames), and the PGO profile is trained and
+consumed at `-O2`, so the release level was lowered to the profile level rather
+than to a level that still has to be bisected.  A `-O3` build now prints a
+warning and remains available only for an explicit A/B run.  `--opt-level
+O2|O3` forces all three trees; the per-tree spelling `--opt-level
+1=O2,3=O2,ll=O3` raises selected renderers without lowering the others.
+Both exist for A/B and profiling runs only, never as an implicit product
+default.
 
 The pipeline has two orthogonal codegen axes on top of the level: profile-guided
 codegen and per-tree LTO.  Profile-guided codegen is a compile-time flag pair:
@@ -88,13 +91,21 @@ rest of the product, because one process writes one `.profraw` set through the
 LLVM profile runtime and `llvm-profdata` does not merge IRPGO with front-end
 profiles.
 
-Stage `0` is the default so `build_app.sh`/`.ps1` keep the baseline codegen
-unless a stage is requested.  Both orchestrators forward `--dxvk-opt-stage` /
+Every stage and both variants use the `-O2` policy floor.  Both orchestrators
+forward `--dxvk-opt-stage` /
 `-DxvkOptStage` and `--dxvk-opt-level` / `-DxvkOptLevel`, and the environment
 variables `WC3_DXVK_OPT_STAGE`/`WC3_DXVK_OPT_LEVEL` set the same values.
-`WC3_DXVK_PGO`, `WC3_DXVK_PGO_PROFILE`, `WC3_DXVK_PGO_KIND` and
-`WC3_DXVK_PGO_TREES` set the profile axis; PGO defaults to `off`, so a plain
-build never recompiles the trees for a profile that carries no renderer data.
+`WC3_DXVK_PGO`, `WC3_DXVK_PGO_PROFILE`, `WC3_DXVK_PGO_PROFILE_1/_3/_LL`,
+`WC3_DXVK_PGO_KIND` and `WC3_DXVK_PGO_TREES` set the profile axis; PGO defaults
+to `off`, so a plain build never recompiles the trees for a profile that
+carries no renderer data.  `--pgo-profile` accepts a per-tree list
+(`1=FILE,3=FILE,ll=FILE`); the per-tree environment variables build that list.
+Profiles from different DXVK trees must never be merged into one file: 1.10.3
+and the 3.x trees have different sources, so their front-end records do not
+match and a merged profile carries two `ProfileSummary` blocks that skew
+hotness for both.  `build_dxvk.sh` rejects a shared profile across the 1.10.3
+and 3.x boundary.  Current profiles: `build/pgo/wc3-dxvk1.profdata` (1.10.3)
+and `build/pgo/wc3-dxvkll.profdata` (3.1.1 + low-latency).
 
 The object cache is shared across variants and stages, so the codegen policy is
 part of a per-subproject stamp (`build/android/dxvk/obj/<tree>/build-flags.txt`):
