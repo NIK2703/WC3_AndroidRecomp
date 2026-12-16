@@ -16,7 +16,7 @@
 #                               [--pgo off|generate|use]
 #                               [--pgo-profile FILE|1=FILE,3=FILE,ll=FILE]
 #                               [--pgo-kind ir|instr] [--pgo-trees 1,3,ll]
-#                               [--lto off|thin|full] [--lto-trees 3,ll]
+#                               [--lto off|thin|full] [--lto-trees all|1,3,ll]
 #                               [--no-deps] [--no-dist]
 #
 # --opt-level also takes a per-tree list (1=O2,3=O2,ll=O3); a bare level
@@ -62,7 +62,7 @@ pgo_profile=build/pgo/wc3.profdata
 pgo_kind=ir
 pgo_trees="all"
 lto="off"
-lto_trees="3,ll"
+lto_trees="all"
 
 while [ $# -gt 0 ]; do
     case "$1" in

@@ -8,7 +8,10 @@
 # layout/visibility profile.  The PGO training pass is not a variant: use
 # --variant release --pgo generate, which writes build/android_app/release-pgo.
 # Debug keeps the product code generation: Release build type, -O2, WC3_DEBUG=ON
-# and config/debug_tags.txt.
+# and config/debug_tags.txt.  Standard release also compiles vendored DXVK
+# with the checked-in per-tree PGO profiles and ThinLTO; debug keeps -O2 with
+# DXVK PGO/LTO off.  Override with WC3_DXVK_PGO/WC3_DXVK_LTO (for example
+# WC3_DXVK_PGO=off WC3_DXVK_LTO=off for the historical baseline).
 #
 # Usage:
 #   tools/android/build_app.sh [--variant release|debug|perf] [--profile perf]
@@ -95,17 +98,18 @@ no_deps=0
 cmake_args=()
 # DXVK codegen policy (BP-13.8).  Empty keeps the build_dxvk.sh default: -O2
 # for every renderer tree; levels below -O2 are rejected.  See
-# third_party/dxvk/README.md, "Codegen policy".  PGO is a separate axis: WC3_DXVK_PGO=generate instruments
-# the renderer trees for the training build, =use compiles them against the
-# merged profile of the same kind as the product.  Default off, so a plain
-# build never recompiles the trees for a profile that has no renderer data.
+# third_party/dxvk/README.md, "Codegen policy".  PGO is a separate axis:
+# WC3_DXVK_PGO=generate instruments the renderer trees for the training build,
+# =use compiles them against the matching profile.  Standard release/perf
+# enables PGO use and ThinLTO; debug keeps both off.  An explicit environment
+# value always wins (for example WC3_DXVK_PGO=off WC3_DXVK_LTO=off).
 dxvk_opt_stage=${WC3_DXVK_OPT_STAGE:-}
 dxvk_opt_level=${WC3_DXVK_OPT_LEVEL:-}
-dxvk_pgo=${WC3_DXVK_PGO:-off}
-dxvk_pgo_profile=${WC3_DXVK_PGO_PROFILE:-build/pgo/wc3.profdata}
+dxvk_pgo=${WC3_DXVK_PGO:-}
+dxvk_pgo_profile=${WC3_DXVK_PGO_PROFILE:-}
 # DXVK 1.10.3 and the 3.x trees have different implementations; never merge
-# their profiles.  Per-tree overrides select the matching profile for each
-# tree; unset trees fall back to WC3_DXVK_PGO_PROFILE.
+# their profiles.  The checked-in split profiles follow the tree split:
+# 1.10.3 uses wc3-dxvk1.profdata, both 3.x trees use wc3-dxvkll.profdata.
 dxvk_pgo_profile_1=${WC3_DXVK_PGO_PROFILE_1:-}
 dxvk_pgo_profile_3=${WC3_DXVK_PGO_PROFILE_3:-}
 dxvk_pgo_profile_ll=${WC3_DXVK_PGO_PROFILE_LL:-}
@@ -114,9 +118,10 @@ dxvk_pgo_trees=${WC3_DXVK_PGO_TREES:-all}
 # DXVK LTO is a third, independent axis: the selected trees are compiled to
 # bitcode and merged per tree by ld.lld -r, which is where the inlining runs.
 # It stays inside one tree because symbol isolation renames globals with
-# llvm-objcopy, which cannot read bitcode.  Default off.
-dxvk_lto=${WC3_DXVK_LTO:-off}
-dxvk_lto_trees=${WC3_DXVK_LTO_TREES:-3,ll}
+# llvm-objcopy, which cannot read bitcode.  Standard release/perf uses ThinLTO
+# on all three trees; debug keeps it off.
+dxvk_lto=${WC3_DXVK_LTO:-}
+dxvk_lto_trees=${WC3_DXVK_LTO_TREES:-all}
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -171,6 +176,29 @@ case "$bolt_mode" in lite|full) ;;
 esac
 is_debug=0; [ "$variant" = debug ] && is_debug=1
 is_perf=0; [ "$variant" = perf ] && is_perf=1
+# Release-equivalent code generation (release and perf) consumes the DXVK
+# PGO profiles and ThinLTO by default; debug keeps the conservative O2-only
+# renderer.  Explicit WC3_DXVK_PGO/WC3_DXVK_LTO values remain authoritative.
+if [ "$is_debug" = 1 ]; then
+    dxvk_pgo=${dxvk_pgo:-off}
+    dxvk_lto=${dxvk_lto:-off}
+else
+    dxvk_pgo=${dxvk_pgo:-use}
+    dxvk_lto=${dxvk_lto:-thin}
+fi
+if [ "$dxvk_pgo" = use ]; then
+    # WC3_DXVK_PGO_PROFILE is the explicit all-tree override; otherwise use
+    # the checked-in per-tree profiles, filling only the trees left unset.
+    if [ -n "$dxvk_pgo_profile" ]; then
+        dxvk_pgo_profile_1=${dxvk_pgo_profile_1:-$dxvk_pgo_profile}
+        dxvk_pgo_profile_3=${dxvk_pgo_profile_3:-$dxvk_pgo_profile}
+        dxvk_pgo_profile_ll=${dxvk_pgo_profile_ll:-$dxvk_pgo_profile}
+    else
+        dxvk_pgo_profile_1=${dxvk_pgo_profile_1:-build/pgo/wc3-dxvk1.profdata}
+        dxvk_pgo_profile_3=${dxvk_pgo_profile_3:-build/pgo/wc3-dxvkll.profdata}
+        dxvk_pgo_profile_ll=${dxvk_pgo_profile_ll:-build/pgo/wc3-dxvkll.profdata}
+    fi
+fi
 # perf is release-equivalent code generation, so it consumes the same PGO
 # profile as release.  The training pass itself stays a release-only mode.
 case "$pgo" in
@@ -440,7 +468,7 @@ corpus_abs=$(wc3_abs "$corpus")
 if [ -n "$dxvk_pgo_profile_1$dxvk_pgo_profile_3$dxvk_pgo_profile_ll" ]; then
     dxvk_pgo_profile_arg="1=${dxvk_pgo_profile_1:-$dxvk_pgo_profile},3=${dxvk_pgo_profile_3:-$dxvk_pgo_profile},ll=${dxvk_pgo_profile_ll:-$dxvk_pgo_profile}"
 else
-    dxvk_pgo_profile_arg=$dxvk_pgo_profile
+    dxvk_pgo_profile_arg=${dxvk_pgo_profile:-build/pgo/wc3.profdata}
 fi
 "$root/tools/android/build_dxvk.sh" --variant "$dxvk_variant" \
     ${dxvk_opt_stage:+--opt-stage "$dxvk_opt_stage"} \

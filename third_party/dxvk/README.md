@@ -71,7 +71,7 @@ codegen and per-tree LTO.  Profile-guided codegen is a compile-time flag pair:
 | `generate` | `-fprofile-generate` + `-fprofile-update=atomic` (`-fprofile-instr-generate` for `--pgo-kind instr`) | training build |
 | `use` | `-fprofile-use=<hash-named .profdata>` | product with renderer profile |
 
-`--lto off|thin|full` (default `off`, trees `--lto-trees 3,ll`) cannot be a plain
+`--lto off|thin|full` (default `off`, trees `--lto-trees all`) cannot be a plain
 `-flto` on the translation units: symbol isolation renames every global through
 `llvm-objcopy`, and objcopy only reads native ELF, not LLVM bitcode.  The selected
 trees are therefore compiled to bitcode, merged into one native object by
@@ -96,9 +96,16 @@ forward `--dxvk-opt-stage` /
 `-DxvkOptStage` and `--dxvk-opt-level` / `-DxvkOptLevel`, and the environment
 variables `WC3_DXVK_OPT_STAGE`/`WC3_DXVK_OPT_LEVEL` set the same values.
 `WC3_DXVK_PGO`, `WC3_DXVK_PGO_PROFILE`, `WC3_DXVK_PGO_PROFILE_1/_3/_LL`,
-`WC3_DXVK_PGO_KIND` and `WC3_DXVK_PGO_TREES` set the profile axis; PGO defaults
-to `off`, so a plain build never recompiles the trees for a profile that
-carries no renderer data.  `--pgo-profile` accepts a per-tree list
+`WC3_DXVK_PGO_KIND` and `WC3_DXVK_PGO_TREES` set the profile axis and
+`WC3_DXVK_LTO`/`WC3_DXVK_LTO_TREES` set the LTO axis.  `build_dxvk.sh` itself
+defaults to PGO off and LTO off, so a standalone recompute stays the baseline.
+The orchestrator makes the choice for the product variant: `build_app.sh`
+`release` and `perf` default to PGO `use` with the checked-in split profiles
+(`build/pgo/wc3-dxvk1.profdata` for 1.10.3, `build/pgo/wc3-dxvkll.profdata`
+for 3.1.1 and low-latency) and ThinLTO on all three trees; `debug` keeps PGO
+off and LTO off at `-O2`.  An explicit `WC3_DXVK_PGO=off` or
+`WC3_DXVK_LTO=off` overrides the release default for an A/B run.
+`--pgo-profile` accepts a per-tree list
 (`1=FILE,3=FILE,ll=FILE`); the per-tree environment variables build that list.
 Profiles from different DXVK trees must never be merged into one file: 1.10.3
 and the 3.x trees have different sources, so their front-end records do not
