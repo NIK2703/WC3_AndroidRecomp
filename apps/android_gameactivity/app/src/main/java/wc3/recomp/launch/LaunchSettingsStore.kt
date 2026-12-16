@@ -18,18 +18,23 @@ class LaunchSettingsStore(context: Context) {
         val gridEnabled = prefs.getBoolean(
             KEY_GRID_ENABLED, LaunchContract.DEFAULT_GRID_ENABLED
         )
-        /* The product default is the most performant available core: one core
-         * keeps the guest sequential, the main thread is pinned to it, and the
-         * table never starts with every CPU active.  An absent, empty or fully
-         * invalid saved list falls back to it. */
+        /* The product default is the most performant online device core: one
+         * core keeps the guest sequential, and the main thread is pinned to it
+         * once the process cpuset allows it.  Saved choices are filtered
+         * against online CPUs, not the transient current cpuset, so a short
+         * narrow-cpuset window cannot permanently rewrite the preference.  An
+         * absent, empty or fully invalid saved list falls back to the default. */
+        val onlineCores = CpuTopology.onlineCores()
         val availableCores = CpuTopology.availableCores()
-        val availableIds = availableCores.map { it.id }.toSet()
+        val onlineIds = onlineCores.map { it.id }.toSet()
         val savedWorkerCpus = parseWorkerCpus(
             prefs.getString(KEY_WORKER_CPUS, null)
-        ).filter { it in availableIds }
+        ).filter { it in onlineIds }
         val workerCpus = savedWorkerCpus.ifEmpty {
-            CpuTopology.pickBest(availableCores)
+            (CpuTopology.pickBest(onlineCores)
                 ?.let { listOf(it.id) }
+                ?: CpuTopology.pickBest(availableCores)
+                    ?.let { listOf(it.id) })
                 .orEmpty()
         }
         /* The new key is an integer 12/24/40.  A preference saved by a build

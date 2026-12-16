@@ -8,6 +8,7 @@
  */
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "thread_affinity.h"
 
@@ -27,6 +28,35 @@ static void eq_int(const char *what, int got, int want)
     if (got != want) {
         printf("FAIL %-32s got %d want %d\n", what, got, want);
         ++fails;
+    }
+}
+
+static void eq_str(const char *what, const char *got, const char *want)
+{
+    if (strcmp(got, want) != 0) {
+        printf("FAIL %-32s got '%s' want '%s'\n", what, got, want);
+        ++fails;
+    }
+}
+
+static void check_cgroup(const char *what, const char *raw,
+                         int want_ok, int want_version,
+                         const char *want_path)
+{
+    int version = -1;
+    char path[128];
+    int ok;
+
+    path[0] = 'x';
+    path[1] = '\0';
+    ok = wc3_affinity_parse_cgroup(raw, &version, path, sizeof path);
+    eq_int(what, ok, want_ok);
+    if (want_ok) {
+        char label[96];
+        snprintf(label, sizeof label, "%s version", what);
+        eq_int(label, version, want_version);
+        snprintf(label, sizeof label, "%s path", what);
+        eq_str(label, path, want_path);
     }
 }
 
@@ -75,6 +105,49 @@ int main(void)
     /* Main outside the cpuset: the mask is undefined, never all cores. */
     eq_mask("fast main outside",
             wc3_affinity_fast_mask(0xFFull, 8, caps, 8), 0ull);
+
+    /* Linux cpulist ("0-2,4-7"): cgroup cpuset and online files use it. */
+    eq_mask("cpulist 0-7",
+            wc3_affinity_parse_cpu_list("0-7\n"), 0xFFull);
+    eq_mask("cpulist foreground",
+            wc3_affinity_parse_cpu_list("0-2,4-7"), 0xF7ull);
+    eq_mask("cpulist spaces reversed",
+            wc3_affinity_parse_cpu_list(" 5-3 , 7\n"), 0xB8ull);
+    eq_mask("cpulist clamp 63",
+            wc3_affinity_parse_cpu_list("60-99"),
+            0xF000000000000000ull);
+    eq_mask("cpulist clamp huge",
+            wc3_affinity_parse_cpu_list("0-1000"),
+            0xFFFFFFFFFFFFFFFFull);
+    eq_mask("cpulist malformed token",
+            wc3_affinity_parse_cpu_list("abc,1-x,2"), 0x4ull);
+    eq_mask("cpulist empty", wc3_affinity_parse_cpu_list(""), 0ull);
+    eq_mask("cpulist null", wc3_affinity_parse_cpu_list(NULL), 0ull);
+
+    /* /proc/self/cgroup: v1 cpuset path, hybrid, combined controllers and v2. */
+    check_cgroup("cgroup v1", "3:cpuset:/top-app\n",
+                 1, WC3_AFFINITY_CGROUP_V1, "/top-app");
+    check_cgroup("cgroup v1 root", "3:cpuset:/\n",
+                 1, WC3_AFFINITY_CGROUP_V1, "/");
+    check_cgroup("cgroup hybrid prefers v1",
+                 "12:cpu,cpuacct:/background\n"
+                 "3:cpuset:/top-app\n"
+                 "0::/user.slice/uid_1000\n",
+                 1, WC3_AFFINITY_CGROUP_V1, "/top-app");
+    check_cgroup("cgroup combined controllers",
+                 "2:cpu,cpuset:/foreground\n",
+                 1, WC3_AFFINITY_CGROUP_V1, "/foreground");
+    check_cgroup("cgroup v2",
+                 "0::/user.slice/user-0.slice/uid_1000/pid_1234\n",
+                 1, WC3_AFFINITY_CGROUP_V2,
+                 "/user.slice/user-0.slice/uid_1000/pid_1234");
+    check_cgroup("cgroup v2 crlf", "0::/top-app\r\n",
+                 1, WC3_AFFINITY_CGROUP_V2, "/top-app");
+    check_cgroup("cgroup no cpuset",
+                 "12:cpu,cpuacct:/background\n", 0, 0, "");
+    check_cgroup("cgroup non-zero empty controllers",
+                 "5::/background\n", 0, 0, "");
+    check_cgroup("cgroup malformed", "garbage\n", 0, 0, "");
 
     /* count/has boundaries: first, last, out of range, empty. */
     eq_int("count empty", (int)wc3_affinity_count(0ull), 0);

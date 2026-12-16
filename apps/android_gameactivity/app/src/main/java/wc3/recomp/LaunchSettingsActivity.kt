@@ -97,6 +97,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
     private lateinit var hideCursorSwitch: SwitchCompat
     private lateinit var parallelCpuGrid: GridLayout
     private var availableCpuCores: List<CpuCore> = emptyList()
+    private var preservedCpuId: Int? = null
     private val cpuCoreCells = mutableListOf<TextView>()
     private lateinit var gridOptionsGroup: LinearLayout
     private lateinit var gridDarkenSlider: SeekBar
@@ -569,18 +570,26 @@ class LaunchSettingsActivity : AppCompatActivity() {
         parallelCpuGrid.removeAllViews()
         cpuCoreCells.clear()
 
+        val onlineCores = CpuTopology.onlineCores()
+        val onlineIds = onlineCores.map { it.id }.toSet()
         val availableIds = availableCpuCores.map { it.id }.toSet()
-        val savedIds = saved.filter { it in availableIds }.toSet()
+        val savedIds = saved.filter { it in onlineIds }.toSet()
         /* One cell is the main-thread core.  An old multi-core preference is
          * collapsed to its most performant member so the serial product never
          * starts with a worker list. */
-        val selectedId = if (savedIds.isEmpty()) {
-            CpuTopology.pickBest(availableCpuCores)?.id
+        val preferredId = if (savedIds.isEmpty()) {
+            CpuTopology.pickBest(onlineCores)?.id
+                ?: CpuTopology.pickBest(availableCpuCores)?.id
         } else {
             CpuTopology.pickBest(
-                availableCpuCores.filter { it.id in savedIds }
+                onlineCores.filter { it.id in savedIds }
             )?.id ?: savedIds.minOrNull()
         }
+        /* Keep the preferred core even if a transient narrow cpuset hides it
+         * from the cells: readForm publishes it as the desired main core and
+         * the native supervisor retries the pin once the cpuset allows it. */
+        preservedCpuId = preferredId
+        val selectedId = preferredId?.takeIf { it in availableIds }
         val selected = selectedId?.let { setOf(it) }.orEmpty()
 
         /* Two rows, not two columns: all cores fill the first row and spill
@@ -637,6 +646,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
     private fun toggleCpuCore(cell: TextView) {
         /* Single choice: the selected cell is the main-thread affinity.
          * Clicking the current cell keeps it; clicking another moves it. */
+        preservedCpuId = null
         for (other in cpuCoreCells) {
             other.isSelected = other === cell
         }
@@ -1621,7 +1631,9 @@ class LaunchSettingsActivity : AppCompatActivity() {
         val resolution = currentResolutionOption()
             ?: resolutionOptions.lastOrNull()
             ?: ResolutionOption(0, 0, "")
-        val workerCpus = selectedCpuCores()
+        val workerCpus = selectedCpuCores().ifEmpty {
+            listOfNotNull(preservedCpuId)
+        }
 
         return LaunchSettings(
             mode = mode,

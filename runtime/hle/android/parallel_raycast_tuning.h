@@ -4,6 +4,8 @@
 #ifndef WC3_HLE_ANDROID_PARALLEL_RAYCAST_TUNING_H
 #define WC3_HLE_ANDROID_PARALLEL_RAYCAST_TUNING_H
 
+#include "thread_affinity.h"
+
 /* The measured layout (main-last, weighted split, per-chunk timing, spin
  * budget) is one debug facility.  PARALLEL is a superset of HLE/PERF for it:
  * the live tuner needs the same switches even in a build without those tags,
@@ -1196,30 +1198,13 @@ static int perf_notes_enabled(void)
  * counts online CPUs for the whole device, not the cpuset attached to the app;
  * using it can create more workers than the scheduler will ever run.
  *
- * Query the thread-group leader (getpid()), not the calling thread (pid 0):
- * the game main thread is pinned to one selected core, and filtering the
- * worker list through that one-core mask would collapse a multi-core
- * selection to a single worker.  The leader is not pinned by the game. */
+ * The cgroup process cpuset is the authoritative source; a per-thread mask
+ * is only a fallback (see wc3_affinity_process_cpuset).  The game main
+ * thread's own single-core pin and a vendor boost on the leader must not
+ * collapse the worker list or its automatic count. */
 static int read_allowed_cpu_mask(unsigned long long *out)
 {
-#if defined(__NR_sched_getaffinity)
-    unsigned char mask[128];
-    memset(mask, 0, sizeof mask);
-    if (syscall(__NR_sched_getaffinity, getpid(), sizeof mask, mask) == 0) {
-        unsigned long long set = 0;
-        for (unsigned i = 0; i < 64u; i++) {
-            if (mask[i >> 3] & (1u << (i & 7u)))
-                set |= 1ull << i;
-        }
-        if (set) {
-            *out = set;
-            return 1;
-        }
-    }
-#else
-    (void)out;
-#endif
-    return 0;
+    return wc3_affinity_process_cpuset(out);
 }
 
 static unsigned allowed_cpu_count(void)

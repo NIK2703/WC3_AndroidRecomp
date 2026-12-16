@@ -25,9 +25,9 @@ static atomic_int g_process_cpu_mask_valid;
  * 8-byte buffer fails with EINVAL on kernels whose NR_CPUS is above 64. */
 #define WC3_CPU_MASK_BYTES 128
 
-/* Read an affinity mask.  pid 0 is the calling thread; getpid() is the
- * thread-group leader, which carries the process cpuset that the settings
- * screen reads from /proc/self/status. */
+/* Read an affinity mask.  pid 0 is the calling thread; a positive pid is the
+ * target thread.  The process cpuset itself comes from
+ * wc3_affinity_process_cpuset(), never from this per-thread mask. */
 static int read_cpu_mask_for(pid_t pid, unsigned long long *out)
 {
 #if defined(__NR_sched_getaffinity)
@@ -53,20 +53,30 @@ static int read_cpu_mask_for(pid_t pid, unsigned long long *out)
 
 static int read_process_cpu_mask(unsigned long long *out)
 {
-    return read_cpu_mask_for(getpid(), out);
+    return wc3_affinity_process_cpuset(out);
 }
 
-/* Apply a 64-bit mask to the calling thread through a full-size kernel mask. */
+/* Apply a 64-bit mask to the calling thread through a full-size kernel mask.
+ * The kernel can silently intersect a request with the current cpuset, so
+ * read back the applied mask and require the exact requested set. */
 static int set_thread_cpu_mask(unsigned long long set)
 {
 #if defined(__NR_sched_setaffinity)
     unsigned char mask[WC3_CPU_MASK_BYTES];
+    unsigned long long actual = 0;
+
     memset(mask, 0, sizeof mask);
     for (unsigned cpu = 0; cpu < 64u; cpu++) {
         if (set & (1ull << cpu))
             mask[cpu >> 3] |= (unsigned char)(1u << (cpu & 7u));
     }
-    return syscall(__NR_sched_setaffinity, 0, sizeof mask, mask) == 0;
+    if (syscall(__NR_sched_setaffinity, 0, sizeof mask, mask) != 0)
+        return 0;
+    if (read_cpu_mask_for(0, &actual) && actual != set) {
+        errno = EINVAL;
+        return 0;
+    }
+    return 1;
 #else
     (void)set;
     return 0;
@@ -76,8 +86,10 @@ static int set_thread_cpu_mask(unsigned long long set)
 static void capture_process_cpu_mask(void)
 {
     unsigned long long mask = 0;
-    /* android_main is not pinned yet, so its own mask is a safe fallback if
-     * the kernel refuses the leader query. */
+
+    /* The authoritative process cpuset reads cgroupfs first and then the
+     * union of thread masks; the calling thread's own mask is only the last
+     * fallback when the kernel refuses every process query. */
     if (!read_process_cpu_mask(&mask) && !read_cpu_mask_for(0, &mask))
         return;
     atomic_store_explicit(
@@ -103,7 +115,12 @@ static unsigned long long captured_process_cpu_mask(void)
 static void apply_child_cpu_mask(void)
 {
     unsigned long long mask = wc3_affinity_child();
-    if (!mask) mask = captured_process_cpu_mask();
+    if (!mask) {
+        /* Restore the live process cpuset, not the launch snapshot: Android
+         * can widen the cpuset after android_main captured it. */
+        if (!wc3_affinity_process_cpuset(&mask))
+            mask = captured_process_cpu_mask();
+    }
     if (mask) (void)wc3_affinity_apply_current(mask);
 }
 
@@ -184,10 +201,11 @@ static void pin_game_main_thread(void)
     }
 
     unsigned long long set = 1ull << (unsigned)cpu;
-    /* Validate against the process leader, matching the settings table and
-     * the worker filter.  This thread may already be narrowed by the
+    /* Validate against the process cpuset, not the leader's transient
+     * per-thread affinity.  This thread may already be narrowed by the
      * pthread_create trampoline; sched_setaffinity can widen it back to any
-     * CPU in the process cpuset. */
+     * CPU in the process cpuset.  When the cpuset is still narrow, the
+     * supervisor retries this pin after foreground promotion. */
     unsigned long long allowed = 0;
     if (!read_process_cpu_mask(&allowed) &&
         atomic_load_explicit(

@@ -68,7 +68,9 @@ static _Atomic unsigned long long g_fast;
 static _Atomic unsigned long long g_slow;
 static _Atomic unsigned long long g_child;
 static _Atomic int g_main_cpu = -1;
+static _Atomic int g_want_main_cpu = -1;
 static _Atomic int g_main_tid;
+static _Atomic int g_supervisor_started;
 static _Atomic int g_enabled;
 static _Atomic int g_child_enabled;
 static _Atomic int g_scan_enabled;
@@ -117,6 +119,157 @@ static int read_mask_for(pid_t pid, unsigned long long *out)
     return 1;
 }
 
+static int parse_tid(const char *name)
+{
+    char *end = NULL;
+    long value;
+
+    if (!name || !name[0]) return -1;
+    value = strtol(name, &end, 10);
+    if (!end || *end != '\0' || value <= 0 || value > INT_MAX) return -1;
+    return (int)value;
+}
+
+static int read_text_file(const char *path, char *out, size_t cap)
+{
+    FILE *file;
+    size_t got;
+
+    if (!out || cap < 2) return 0;
+    file = fopen(path, "r");
+    if (!file) return 0;
+    got = fread(out, 1, cap - 1, file);
+    fclose(file);
+    out[got] = '\0';
+    return got > 0;
+}
+
+static int read_mask_file(const char *path, unsigned long long *out)
+{
+    char text[512];
+    unsigned long long mask;
+
+    if (!read_text_file(path, text, sizeof text)) return 0;
+    mask = wc3_affinity_parse_cpu_list(text);
+    if (!mask) return 0;
+    *out = mask;
+    return 1;
+}
+
+static int read_online_cpus(unsigned long long *out)
+{
+    return read_mask_file("/sys/devices/system/cpu/online", out);
+}
+
+/* Read the cpuset cgroup itself.  Android uses cgroup v1 for cpuset on
+ * current devices (mounted at /dev/cpuset) or the v2 unified hierarchy;
+ * both layouts are tried before falling back to per-thread masks. */
+static int read_cgroup_cpuset(unsigned long long *out)
+{
+    char cgroup[4096];
+    char path[512];
+    char candidate[1024];
+    int version = WC3_AFFINITY_CGROUP_NONE;
+    int count = 0;
+    const char *paths[4];
+
+    if (!read_text_file("/proc/self/cgroup", cgroup, sizeof cgroup))
+        return 0;
+    if (!wc3_affinity_parse_cgroup(cgroup, &version, path, sizeof path))
+        return 0;
+
+    if (version == WC3_AFFINITY_CGROUP_V1) {
+        paths[count++] = "/dev/cpuset%s/cpuset.effective_cpus";
+        paths[count++] = "/dev/cpuset%s/cpus";
+        paths[count++] = "/sys/fs/cgroup/cpuset%s/cpuset.effective_cpus";
+        paths[count++] = "/sys/fs/cgroup/cpuset%s/cpus";
+    } else if (version == WC3_AFFINITY_CGROUP_V2) {
+        paths[count++] = "/sys/fs/cgroup%s/cpuset.cpus.effective";
+        paths[count++] = "/sys/fs/cgroup%s/cpuset.cpus";
+    }
+    for (int i = 0; i < count; ++i) {
+        unsigned long long mask = 0;
+        int n = snprintf(candidate, sizeof candidate, paths[i], path);
+
+        if (n <= 0 || (size_t)n >= sizeof candidate) continue;
+        if (read_mask_file(candidate, &mask) && mask) {
+            *out = mask;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Fallback when cgroupfs is hidden: the union of all thread masks.  Every
+ * thread mask is already intersected by the kernel with the process cpuset,
+ * while one vendor-pinned leader/RenderThread contributes only its subset;
+ * the other process threads still contribute the rest of the cpuset. */
+static int read_union_thread_masks(unsigned long long *out)
+{
+    DIR *dir = opendir("/proc/self/task");
+    struct dirent *entry;
+    unsigned long long union_mask = 0;
+
+    if (!dir) return 0;
+    while ((entry = readdir(dir)) != NULL) {
+        unsigned long long mask = 0;
+        int tid = parse_tid(entry->d_name);
+
+        if (tid <= 0) continue;
+        if (read_mask_for((pid_t)tid, &mask)) union_mask |= mask;
+    }
+    closedir(dir);
+    if (!union_mask) return 0;
+    *out = union_mask;
+    return 1;
+}
+
+int wc3_affinity_process_cpuset(unsigned long long *out)
+{
+    unsigned long long online = 0;
+    unsigned long long mask = 0;
+    int have_online;
+
+    if (!out) return 0;
+    have_online = read_online_cpus(&online);
+
+    if (read_cgroup_cpuset(&mask) && mask) {
+        if (have_online) mask &= online;
+        if (mask) {
+            *out = mask;
+            return 1;
+        }
+    }
+    mask = 0;
+    if (read_union_thread_masks(&mask) && mask) {
+        if (have_online) mask &= online;
+        if (mask) {
+            *out = mask;
+            return 1;
+        }
+    }
+    if (read_mask_for(getpid(), &mask) && mask) {
+        if (have_online) mask &= online;
+        if (mask) {
+            *out = mask;
+            return 1;
+        }
+    }
+    mask = 0;
+    if (read_mask_for(0, &mask) && mask) {
+        if (have_online) mask &= online;
+        if (mask) {
+            *out = mask;
+            return 1;
+        }
+    }
+    if (have_online && online) {
+        *out = online;
+        return 1;
+    }
+    return 0;
+}
+
 static int apply_mask_to_tid(pid_t tid, unsigned long long mask)
 {
     cpu_set_t set;
@@ -141,9 +294,10 @@ int wc3_affinity_apply_current(unsigned long long mask)
 
     if (!mask) return 0;
     /* The process cpuset can shrink (screen off, thermal policy).  Intersect
-     * with the fresh leader mask so a stale class mask cannot fail with
-     * EINVAL or move a thread outside the cpuset. */
-    if (read_mask_for(getpid(), &allowed)) mask &= allowed;
+     * with the authoritative process cpuset, not the leader's per-thread
+     * mask, so a transient vendor boost of one thread cannot poison the
+     * applied policy mask. */
+    if (wc3_affinity_process_cpuset(&allowed)) mask &= allowed;
     if (!mask) return 0;
     return apply_mask_to_tid(0, mask);
 }
@@ -246,6 +400,8 @@ static void affinity_configure(unsigned long long cpus, int main_cpu,
 
 void wc3_affinity_init(unsigned long long cpus, int main_cpu)
 {
+    if (main_cpu >= 0 && main_cpu < 64)
+        AFF_STORE_INT(g_want_main_cpu, main_cpu);
     affinity_configure(cpus, main_cpu, 0, "init");
 }
 
@@ -261,12 +417,13 @@ void wc3_affinity_refresh(int main_cpu)
     int cur_main;
     int cur_enabled;
 
-    if (main_cpu < 0) return;
-    if (!read_mask_for(getpid(), &live)) return;
+    if (main_cpu < 0 || main_cpu >= 64) return;
+    AFF_STORE_INT(g_want_main_cpu, main_cpu);
+    if (!wc3_affinity_process_cpuset(&live)) return;
 
     /* Still on the narrow starting cpuset: keep the startup decision rather
-     * than disabling an already valid policy.  The pin has its own validation
-     * and reports the same condition. */
+     * than disabling an already valid policy.  The supervisor retries the
+     * pin and refresh when the foreground cpuset widens. */
     if (!wc3_affinity_has(live, main_cpu) ||
         wc3_affinity_count(live) < 2) {
         AFF_LOG("refresh skipped: live=0x%llx main=%d", live, main_cpu);
@@ -354,17 +511,6 @@ static unsigned long long class_mask_for_name(const char *comm)
     return 0ull;
 }
 
-static int parse_tid(const char *name)
-{
-    char *end = NULL;
-    long value;
-
-    if (!name || !name[0]) return -1;
-    value = strtol(name, &end, 10);
-    if (!end || *end != '\0' || value <= 0 || value > INT_MAX) return -1;
-    return (int)value;
-}
-
 static int read_comm(int tid, char *out, size_t cap)
 {
     char path[64];
@@ -406,9 +552,14 @@ static void affinity_scan_once(int self, int leader)
     fast = AFF_LOAD_ULL(g_fast);
     child = AFF_LOAD_ULL(g_child);
 
-    /* Read the leader's cpuset on every scan: it is the live process cpuset,
-     * not the value captured at startup, and it can shrink or grow. */
-    (void)read_mask_for((pid_t)leader, &allowed);
+    /* Read the process cpuset on every scan: it is the live cpuset, not the
+     * value captured at startup, and it can shrink or grow.  Never use the
+     * leader's mask here: a vendor scheduler can pin the leader and
+     * RenderThread to a subset for a short boost window. */
+    {
+        unsigned long long live = 0;
+        if (wc3_affinity_process_cpuset(&live) && live) allowed = live;
+    }
 
     dir = opendir("/proc/self/task");
     if (!dir) {
@@ -455,6 +606,38 @@ static void affinity_scan_once(int self, int leader)
     closedir(dir);
 }
 
+/* Follow the live process cpuset while the game runs.  If the desktop/task
+ * manager temporarily narrows it below the selected main core, keep the
+ * supervisor alive; once the cpuset widens again, recompute the published
+ * masks and pin the guest main thread to the selected core.  This also
+ * recovers a boot that happened before foreground promotion. */
+static void affinity_sync_live_cpuset(void)
+{
+    unsigned long long live = 0;
+    unsigned long long target;
+    int want = AFF_LOAD_INT(g_want_main_cpu);
+    int main_tid = AFF_LOAD_INT(g_main_tid);
+
+    if (want < 0 || want >= 64) return;
+    if (!wc3_affinity_process_cpuset(&live) || !live) return;
+    if (!wc3_affinity_has(live, want) || wc3_affinity_count(live) < 2)
+        return;
+
+    if (AFF_LOAD_INT(g_main_cpu) != want || AFF_LOAD_ULL(g_cpus) != live)
+        affinity_configure(live, want, 1, "live");
+
+    if (main_tid > 0) {
+        unsigned long long current = 0;
+
+        target = 1ull << (unsigned)want;
+        if (!read_mask_for((pid_t)main_tid, &current) ||
+            current != target) {
+            if (apply_mask_to_tid((pid_t)main_tid, target) == 0)
+                AFF_LOG("main tid %d pinned to cpu %d", main_tid, want);
+        }
+    }
+}
+
 static void *affinity_supervisor(void *arg)
 {
     const int self = (int)syscall(__NR_gettid);
@@ -468,6 +651,7 @@ static void *affinity_supervisor(void *arg)
     (void)prctl(PR_SET_NAME, "wc3-affinity", 0, 0, 0);
 #endif
 
+    affinity_sync_live_cpuset();
     affinity_scan_once(self, leader);
     for (unsigned tick = 0;; ++tick) {
         /* First minute: two scans per second catch AAudio and driver threads
@@ -479,6 +663,7 @@ static void *affinity_supervisor(void *arg)
         struct timespec rem;
 
         while (nanosleep(&ts, &rem) != 0 && errno == EINTR) ts = rem;
+        affinity_sync_live_cpuset();
         affinity_scan_once(self, leader);
     }
     return NULL;
@@ -488,10 +673,19 @@ void wc3_affinity_start_supervisor(void)
 {
     pthread_t thread;
 
-    if (!AFF_LOAD_INT(g_enabled) || !AFF_LOAD_INT(g_scan_enabled) ||
-        AFF_LOAD_INT(g_main_tid) <= 0)
+    /* Start whenever a main core was requested, even if init saw a narrow
+     * cpuset and left the policy disabled: the supervisor is what retries
+     * the pin/refresh after foreground promotion.  For WC3_AFFINITY_POLICY=off
+     * it still runs only the main-core sync; the scan remains disabled. */
+    if (AFF_LOAD_INT(g_main_tid) <= 0 ||
+        AFF_LOAD_INT(g_want_main_cpu) < 0)
+        return;
+    if (atomic_exchange_explicit(&g_supervisor_started, 1,
+                                 memory_order_acq_rel))
         return;
     if (pthread_create(&thread, NULL, affinity_supervisor, NULL) != 0) {
+        atomic_store_explicit(&g_supervisor_started, 0,
+                              memory_order_release);
         AFF_LOGE("supervisor start failed");
         return;
     }

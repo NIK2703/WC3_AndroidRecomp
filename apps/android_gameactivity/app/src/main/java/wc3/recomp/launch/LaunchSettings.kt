@@ -107,11 +107,12 @@ data class LaunchSettings(
             .distinct()
             .sorted()
         /* The settings store and the core table already drop CPUs outside the
-         * process cpuset.  Repeat it here because a caller can construct
-         * LaunchSettings directly or the cpuset can change between the
-         * settings screen and the launch.  A saved core that is no longer
-         * allowed is dropped: with no cores left the pool stays off and the
-         * main thread still pins to the best available core. */
+         * online device set.  Repeat the live cpuset filter for the worker
+         * list because a caller can construct LaunchSettings directly or the
+         * cpuset can change between the settings screen and the launch.  The
+         * desired MAIN core is chosen before that filter: a temporarily
+         * unavailable selected core stays requested in WC3_MAIN_CPU and the
+         * native supervisor pins it once the cpuset allows it. */
         val availableCores: List<CpuCore> = if (requestedCpus.isEmpty()) {
             emptyList()
         } else {
@@ -137,16 +138,17 @@ data class LaunchSettings(
         val orderedCores = selectedCores.sortedWith(performanceOrder)
         /* The game's main thread always runs on the most performant selected
          * core.  Capacity/frequency come from sysfs; if topology is hidden,
-         * the highest selected id is the big-core fallback.  A stale selected
-         * id that the game process can no longer use falls back to the best
-         * currently available core instead of leaving the main thread
-         * unpinned. */
+         * the highest selected id is the big-core fallback.  When the selected
+         * core is temporarily outside the live cpuset, keep it as the desired
+         * MAIN core instead of silently downgrading to a slow available core:
+         * the native side validates the cpuset and its supervisor retries the
+         * pin once the foreground cpuset includes the requested core. */
         val mainCpu = if (requestedCpus.isEmpty()) {
             -1
         } else {
-            CpuTopology.pickBest(selectedCores)?.id
-                ?: CpuTopology.pickBest(availableCores)?.id
-                ?: requestedCpus.last()
+            val requestedOnline = CpuTopology.onlineCores()
+                .filter { it.id in requestedCpus }
+            CpuTopology.pickBest(requestedOnline)?.id ?: requestedCpus.last()
         }
         val launchCores = buildList {
             for (core in orderedCores) {
