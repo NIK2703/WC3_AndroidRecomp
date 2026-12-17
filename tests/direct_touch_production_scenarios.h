@@ -937,6 +937,16 @@ static void scenario_ambiguous_undamaged_target(const char *name,
     CHECK(dt_lifted_capacity_calls == 0,
           "%s owner=%u capacity calls=%d, want 0 (HIGH suppresses target)",
           name, target_owner, dt_lifted_capacity_calls);
+    /* Worker-vs-mine harvest resolves to HIGH here.  The neutral-panel
+     * probes and the gold-mine class exclusion must not run on HIGH. */
+    CHECK(dt_lifted_movable_calls == 0 &&
+              dt_lifted_invulnerable_calls == 0 &&
+              dt_lifted_sell_calls == 0 &&
+              dt_lifted_gold_mine_calls == 0,
+          "%s owner=%u neutral probes=%d/%d/%d/%d, want 0/0/0/0",
+          name, target_owner, dt_lifted_movable_calls,
+          dt_lifted_invulnerable_calls, dt_lifted_sell_calls,
+          dt_lifted_gold_mine_calls);
     CHECK(dt_lifted_unknown_calls == 0,
           "%s owner=%u unknown dispatch %08X", name, target_owner,
           dt_lifted_unknown_target);
