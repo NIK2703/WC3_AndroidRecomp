@@ -510,27 +510,30 @@ static void test_neutral_empty_panel_policy(void)
               1, WC3_DT_SELECTION_LOW, 0),
           "non-movable selection must not pass the source gate");
 
-    CHECK(wc3_dt_neutral_empty_panel_intent(1, 12u, 1, 0) ==
+    CHECK(wc3_dt_neutral_empty_panel_intent(1, 12u, 1, 0, 0) ==
               WC3_DT_INTENT_NEUTRAL_EMPTY_PANEL,
           "all native facts must produce the neutral empty-panel intent");
-    CHECK(wc3_dt_neutral_empty_panel_intent(1, 15u, 1, 0) ==
+    CHECK(wc3_dt_neutral_empty_panel_intent(1, 15u, 1, 0, 0) ==
               WC3_DT_INTENT_NEUTRAL_EMPTY_PANEL,
           "owner slot 15 must produce the neutral empty-panel intent");
-    CHECK(wc3_dt_neutral_empty_panel_intent(0, 12u, 1, 0) ==
+    CHECK(wc3_dt_neutral_empty_panel_intent(0, 12u, 1, 0, 0) ==
               WC3_DT_INTENT_NONE,
           "failed source gate must not produce the intent");
-    CHECK(wc3_dt_neutral_empty_panel_intent(1, 11u, 1, 0) ==
+    CHECK(wc3_dt_neutral_empty_panel_intent(1, 11u, 1, 0, 0) ==
               WC3_DT_INTENT_NONE,
           "non-neutral owner must not produce the intent");
-    CHECK(wc3_dt_neutral_empty_panel_intent(1, 16u, 1, 0) ==
+    CHECK(wc3_dt_neutral_empty_panel_intent(1, 16u, 1, 0, 0) ==
               WC3_DT_INTENT_NONE,
           "out-of-range owner must not produce the intent");
-    CHECK(wc3_dt_neutral_empty_panel_intent(1, 12u, 0, 0) ==
+    CHECK(wc3_dt_neutral_empty_panel_intent(1, 12u, 0, 0, 0) ==
               WC3_DT_INTENT_NONE,
           "non-invulnerable target must not produce the intent");
-    CHECK(wc3_dt_neutral_empty_panel_intent(1, 12u, 1, 1) ==
+    CHECK(wc3_dt_neutral_empty_panel_intent(1, 12u, 1, 1, 0) ==
               WC3_DT_INTENT_NONE,
           "selling-capable target must not produce the intent");
+    CHECK(wc3_dt_neutral_empty_panel_intent(1, 12u, 1, 0, 1) ==
+              WC3_DT_INTENT_NONE,
+          "gold-mine target must not produce the neutral empty-panel intent");
 
     const Wc3DtGestureAction tap = wc3_dt_action_for_gesture_intent(
         WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,

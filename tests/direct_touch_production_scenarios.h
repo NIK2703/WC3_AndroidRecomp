@@ -1715,12 +1715,16 @@ static void scenario_cargo_source_gate_reject_owned(const char *name,
  * native Amov query gates the target probes; the target must carry Avul and
  * must not carry any ability in the ASbs selling family.  The intent only
  * swaps tap/long-tap and keeps LOW priority and the REFUSE target verdict.
- * The ability classifier is a per-class recording stub in this host fixture.
+ * A native gold-mine target is excluded from the intent (tap selects the
+ * mine, long tap orders); its CAbilityGoldMineBase query runs only for an
+ * otherwise-applicable intent.  The ability classifier is a per-class
+ * recording stub in this host fixture.
  */
 static int neutral_empty_panel_scene(Scene *s, uint32_t target_owner,
                                      uint32_t movable,
                                      uint32_t invulnerable,
-                                     uint32_t selling)
+                                     uint32_t selling,
+                                     uint32_t gold_mine)
 {
     if (!scene_init(s))
         return 0;
@@ -1738,6 +1742,7 @@ static int neutral_empty_panel_scene(Scene *s, uint32_t target_owner,
     dt_lifted_movable_result = movable;
     dt_lifted_invulnerable_result = invulnerable;
     dt_lifted_sell_result = selling;
+    dt_lifted_gold_mine_result = gold_mine ? s->target_ability : 0u;
     return 1;
 }
 
@@ -1746,12 +1751,13 @@ static void scenario_neutral_empty_panel_case(const char *name,
                                               uint32_t movable,
                                               uint32_t invulnerable,
                                               uint32_t selling,
+                                              uint32_t gold_mine,
                                               uint32_t count,
                                               int want_intent)
 {
     Scene s;
     if (!neutral_empty_panel_scene(&s, target_owner, movable,
-                                   invulnerable, selling))
+                                   invulnerable, selling, gold_mine))
         return;
 
     const uint32_t old_flag = 0x77u;
@@ -1768,6 +1774,10 @@ static void scenario_neutral_empty_panel_case(const char *name,
         neutral && movable != 0u ? 1 : 0;
     const int want_sell_calls =
         neutral && movable != 0u && invulnerable != 0u ? 1 : 0;
+    const int want_gold_mine_calls =
+        neutral && movable != 0u && invulnerable != 0u && selling == 0u
+            ? 1
+            : 0;
 
     CHECK(decision.priority == WC3_DT_SMART_LOW,
           "%s priority=%d, want LOW", name, (int)decision.priority);
@@ -1783,9 +1793,11 @@ static void scenario_neutral_empty_panel_case(const char *name,
     CHECK(dt_lifted_sell_calls == want_sell_calls,
           "%s selling queries=%d, want %d", name, dt_lifted_sell_calls,
           want_sell_calls);
-    CHECK(dt_lifted_gold_mine_calls == 0,
-          "%s gold-mine queries=%d, want 0", name,
-          dt_lifted_gold_mine_calls);
+    CHECK(dt_lifted_gold_mine_calls == want_gold_mine_calls,
+          "%s gold-mine queries=%d, want %d", name,
+          dt_lifted_gold_mine_calls, want_gold_mine_calls);
+    if (want_gold_mine_calls)
+        check_gold_mine_query(name, &s);
 
     if (want_movable_calls) {
         CHECK(dt_lifted_movable_this == s.source,
@@ -1870,28 +1882,31 @@ static void scenario_neutral_empty_panel_matrix(void)
         char name[64];
         snprintf(name, sizeof name, "neutral_empty_owner_%u", owner);
         scenario_neutral_empty_panel_case(name, owner, 0x1111u, 0x1111u,
-                                          0u, 1u, 1);
+                                          0u, 0u, 1u, 1);
     }
     for (uint32_t owner = 0u; owner < 12u; owner++) {
         char name[64];
         snprintf(name, sizeof name, "neutral_empty_non_neutral_%u", owner);
         scenario_neutral_empty_panel_case(name, owner, 0x1111u, 0x1111u,
-                                          0u, 1u, 0);
+                                          0u, 0u, 1u, 0);
     }
     scenario_neutral_empty_panel_case("neutral_empty_not_movable", 12u,
-                                      0u, 0x1111u, 0u, 1u, 0);
+                                      0u, 0x1111u, 0u, 0u, 1u, 0);
     scenario_neutral_empty_panel_case("neutral_empty_not_invulnerable",
-                                      12u, 0x1111u, 0u, 0u, 1u, 0);
+                                      12u, 0x1111u, 0u, 0u, 0u, 1u, 0);
     scenario_neutral_empty_panel_case("neutral_empty_selling_present",
-                                      12u, 0x1111u, 0x1111u, 0x2222u, 1u,
-                                      0);
+                                      12u, 0x1111u, 0x1111u, 0x2222u, 0u,
+                                      1u, 0);
     scenario_neutral_empty_panel_case("neutral_empty_group_two", 15u,
-                                      0x1111u, 0x1111u, 0u, 2u, 1);
+                                      0x1111u, 0x1111u, 0u, 0u, 2u, 1);
+    scenario_neutral_empty_panel_case("neutral_empty_gold_mine_non_worker",
+                                      12u, 0x1111u, 0x1111u, 0u, 0x1111u,
+                                      1u, 0);
 
     /* HIGH selection is final: even with neutral/invulnerable/selling=false
      * fixtures configured, the neutral-panel probes must not run. */
     Scene s;
-    if (!neutral_empty_panel_scene(&s, 12u, 0x1111u, 0x1111u, 0u))
+    if (!neutral_empty_panel_scene(&s, 12u, 0x1111u, 0x1111u, 0u, 0u))
         return;
     dt_lifted_source_answer = 0x10u;
     dt_lifted_source_flag = 1u;
@@ -1918,7 +1933,8 @@ static void scenario_neutral_empty_panel_matrix(void)
     /* An accepted target order is already HIGH; the neutral-panel exception
      * only targets REFUSE/UNKNOWN verdicts and must not probe in this case. */
     Scene accept;
-    if (!neutral_empty_panel_scene(&accept, 12u, 0x1111u, 0x1111u, 0u))
+    if (!neutral_empty_panel_scene(&accept, 12u, 0x1111u, 0x1111u, 0u,
+                                   0u))
         return;
     dt_lifted_probe_target_kind = 1u;
     dt_lifted_target_kind = 0u;

@@ -855,6 +855,12 @@ static inline Wc3DtGestureIntent wc3_dt_rally_to_gold_mine_intent(
  * base class (ASbs).  The normal selection verdict and target verdict are not
  * altered; the intent only swaps tap/long-tap for the exact LOW_ORDER shape.
  *
+ * A native gold-mine target (CAbilityGoldMineBase family) is excluded from
+ * this intent.  A non-worker LOW selection tapping a mine must stay on the
+ * ordinary LOW layout (tap selects the mine, long tap orders); workers
+ * already resolve the mine to HIGH and keep tap-order/long-select.  The
+ * separate Town Hall RALLY_TO_GOLD_MINE intent still runs before this one.
+ *
  * "Empty command panel" is represented on this narrow shape by the absence
  * of the whole native selling family: the lifted class registry registers
  * only Asei and Asel below ASbs, and their descendants are the item, hero and
@@ -877,10 +883,11 @@ static inline int wc3_dt_neutral_empty_panel_source_ok(
 
 static inline Wc3DtGestureIntent wc3_dt_neutral_empty_panel_intent(
     int source_ok, uint32_t target_owner, int target_invulnerable,
-    int target_can_sell)
+    int target_can_sell, int target_gold_mine)
 {
     return source_ok && wc3_dt_neutral_owner_slot(target_owner) &&
-                   target_invulnerable && !target_can_sell
+                   target_invulnerable && !target_can_sell &&
+                   !target_gold_mine
                ? WC3_DT_INTENT_NEUTRAL_EMPTY_PANEL
                : WC3_DT_INTENT_NONE;
 }

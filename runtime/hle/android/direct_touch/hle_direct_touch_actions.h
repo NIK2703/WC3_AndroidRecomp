@@ -874,7 +874,6 @@ static Wc3DtDecision dt_smart_decide(
                    target_gold_mine);
         }
     }
-    target.gold_mine = target_gold_mine;
     Wc3DtGestureIntent intent = wc3_dt_rally_to_gold_mine_intent(
         rally_source_ok, source_townhall, target_gold_mine);
 
@@ -884,8 +883,11 @@ static Wc3DtDecision dt_smart_decide(
      * resolve to a plain hero/unit selection with no useful command panel.
      * The rule leaves selection/target verdicts and priority LOW unchanged
      * and only swaps tap/long-tap.  Probes run in the cheapest order: owner
-     * slot, source Amov, target Avul, and only then the selling-family walk.
-     * Any failed/unreadable query keeps the normal select/order layout. */
+     * slot, source Amov, target Avul, the selling-family walk, and finally
+     * the gold-mine class only for a would-be intent.  A gold-mine target is
+     * excluded so a non-worker tap selects the mine; workers already resolve
+     * the mine to HIGH and keep tap-order/long-select.  Any failed/unreadable
+     * query keeps the normal select/order layout. */
     int target_owner = 0;
     int target_owner_known = 0;
     int source_movable = 0;
@@ -926,17 +928,40 @@ static Wc3DtDecision dt_smart_decide(
                         wc3_dt_neutral_empty_panel_source_ok(
                             selection->controlled, selection_verdict,
                             source_movable),
-                        owner, target_invulnerable, target_can_sell);
+                        owner, target_invulnerable, target_can_sell, 0);
+                    if (intent == WC3_DT_INTENT_NEUTRAL_EMPTY_PANEL) {
+                        /* Gold mine is a selectable interaction target for a
+                         * non-worker; asking the game's gold-mine class only
+                         * for the otherwise-applicable intent keeps every
+                         * other neutral target free of this walk. */
+                        target_gold_mine =
+                            dt_unit_has_gold_mine(c, target_unit);
+                        if (target_gold_mine) {
+                            intent = wc3_dt_neutral_empty_panel_intent(
+                                wc3_dt_neutral_empty_panel_source_ok(
+                                    selection->controlled, selection_verdict,
+                                    source_movable),
+                                owner, target_invulnerable, target_can_sell,
+                                1);
+                            dt_log("smart neutral-panel mine target=%08X "
+                                   "base=%08X answer=%d",
+                                   target_unit,
+                                   DT_CLASS_ABILITY_GOLD_MINE_BASE,
+                                   target_gold_mine);
+                        }
+                    }
                 }
                 dt_log("smart neutral-panel target=%08X owner=%u "
                        "source=%08X movable=%d invulnerable=%d selling=%d "
-                       "sell_known=%d intent=%s",
+                       "sell_known=%d gold_mine=%d intent=%s",
                        target_unit, owner, selection->primary,
                        source_movable, target_invulnerable, target_can_sell,
-                       sell_known, dt_intent_name(intent));
+                       sell_known, target_gold_mine,
+                       dt_intent_name(intent));
             }
         }
     }
+    target.gold_mine = target_gold_mine;
     target.neutral_owner_known = target_owner_known;
     target.owner = (uint32_t)target_owner;
     target.source_movable = source_movable;
@@ -948,7 +973,7 @@ static Wc3DtDecision dt_smart_decide(
     const Wc3DtCargoCapacityState cargo_capacity =
         wc3_dt_cargo_capacity_state(&target.cargo_facts);
 
-    if (target_gold_mine) {
+    if (target_gold_mine && source_townhall) {
         dt_log("smart rally-mine source=%08X townhall=%d target=%08X "
                "gold_mine=%d count=%u concrete=%d/%d move=%08X rally=%08X "
                "patrol=%08X intent=%s",
