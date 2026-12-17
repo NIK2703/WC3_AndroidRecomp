@@ -366,6 +366,27 @@ int main(void)
     CHECK(invoke("GetModuleHandleW", 0xFFFFu) == 0u,
           "GetModuleHandleW bad pointer");
 
+    /* A path longer than the 32-unit validation window checks windowed
+     * basename scanning and case-insensitive leaf comparison. */
+    uint16_t long_path[160];
+    size_t lp = 0;
+    const char *prefix =
+        "C:\\very\\long\\directory\\name\\that\\crosses\\a\\window\\";
+    for (size_t k = 0; prefix[k]; k++) long_path[lp++] = (uint16_t)prefix[k];
+    const char *leaf = "Game.DLL";
+    for (size_t k = 0; leaf[k]; k++) long_path[lp++] = (uint16_t)leaf[k];
+    long_path[lp] = 0;
+    const uint32_t name_long = GUEST_BASE + 0xB80u;
+    put_wide(name_long, long_path);
+    CHECK(invoke("GetModuleHandleW", name_long) == 0x6F000000u,
+          "GetModuleHandleW long path");
+    long_path[lp - 1] = 'X';
+    long_path[lp - 2] = 'X';
+    long_path[lp - 3] = 'X';
+    put_wide(name_long, long_path);
+    CHECK(invoke("GetModuleHandleW", name_long) == 0u,
+          "GetModuleHandleW long unknown");
+
     printf("kernel32 system OK (%d handlers)\n", installed);
     return 0;
 }

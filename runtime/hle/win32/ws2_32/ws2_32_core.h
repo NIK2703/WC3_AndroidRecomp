@@ -387,11 +387,31 @@ static int guest_write(uint32_t addr, const void *src, uint32_t size)
 static int guest_cstr(uint32_t addr, char *dst, uint32_t cap)
 {
     if (!dst || cap == 0u || !addr) return 0;
-    for (uint32_t i = 0; i + 1u < cap; i++) {
-        if (!wc3_guest_ok_fast(addr + i, 1)) return 0;
-        char ch = (char)guest_ld8(addr + i);
-        dst[i] = ch;
-        if (!ch) return 1;
+    uint32_t i = 0;
+    while (i + 1u < cap) {
+        const uint32_t at = addr + i;
+        const uint32_t remaining = (cap - 1u) - i;
+        uint32_t chunk = remaining < 64u ? remaining : 64u;
+        const uint64_t room = 0x100000000ull - (uint64_t)at;
+        if ((uint64_t)chunk > room) chunk = (uint32_t)room;
+        if (wc3_guest_ok_fast(at, chunk)) {
+            const volatile uint8_t *in =
+                (const volatile uint8_t *)(uintptr_t)guest_host_ptr(at);
+            for (uint32_t j = 0; j < chunk; j++) {
+                const char ch = (char)in[j];
+                dst[i + j] = ch;
+                if (!ch) return 1;
+            }
+        } else {
+            for (uint32_t j = 0; j < chunk; j++) {
+                const uint32_t cur = at + j;
+                if (!wc3_guest_ok_fast(cur, 1)) return 0;
+                const char ch = (char)guest_ld8(cur);
+                dst[i + j] = ch;
+                if (!ch) return 1;
+            }
+        }
+        i += chunk;
     }
     dst[cap - 1u] = '\0';
     return 0;

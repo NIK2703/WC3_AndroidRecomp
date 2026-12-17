@@ -647,6 +647,24 @@ static int scenario_render_and_run(void)
         return 1;
     }
 
+    /* A path longer than the 32-UTF-16-unit validation window exercises
+     * multiple windows and preserves the full converted path. */
+    char long_path[160];
+    memset(long_path, 'x', sizeof long_path - 1u);
+    long_path[0] = 'Z';
+    long_path[1] = ':';
+    long_path[2] = '\\';
+    long_path[sizeof long_path - 1u] = '\0';
+    put_wide(G_PATH, long_path);
+    if (call2("DShow_RenderFile", graph, G_PATH) != (int)DS_S_OK)
+        return fail("RenderFile failed on the long path");
+    if (call1("DShow_Run", graph) != (int)DS_S_OK) return fail("Run failed");
+    if (g_play_calls != 3) return fail("long-path Run did not reach the player");
+    if (strcmp(g_play_path, long_path) != 0) {
+        fprintf(stderr, "ole32 hle: long path is '%s'\n", g_play_path);
+        return 1;
+    }
+
     /* A player that refuses the file must produce EC_ERRORABORT, and the
      * facade must not stay "running". */
     g_play_result = -1;
@@ -656,7 +674,7 @@ static int scenario_render_and_run(void)
         return fail("SetNotifyWindow failed");
     if (call1("DShow_Run", graph) != (int)DS_S_OK)
         return fail("Run with a refusing player");
-    if (g_play_calls != 3) return fail("refusing player was not called");
+    if (g_play_calls != 4) return fail("refusing player was not called");
     if (!expect_post(1u, "failed start")) return 1;
     int code = call5x("DShow_GetEvent", graph, G_CODE, G_P1, G_P2, 0u);
     if (code != (int)DS_S_OK) return fail("GetEvent after a failed start");

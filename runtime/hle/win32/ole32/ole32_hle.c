@@ -540,59 +540,87 @@ static void h_co_create_instance(CPU *c)
     c->eax = DS_S_OK;
 }
 
+static uint32_t ole_wide_window(uint32_t at, uint32_t remaining_units)
+{
+    uint32_t units = remaining_units < 32u ? remaining_units : 32u;
+    const uint64_t room = 0x100000000ull - (uint64_t)at;
+    if ((uint64_t)units * 2u > room) units = (uint32_t)(room / 2u);
+    return units;
+}
+
 /* Convert the UTF-16 file name the guest passes to RenderFile into UTF-8.
  * The path is short; the bound keeps a malformed guest string from walking
- * the whole address space. */
+ * the whole address space.  A validated 32-unit window replaces per-unit
+ * validator calls; a rejected window keeps the original per-unit path. */
 static int wide_to_utf8(uint32_t src, char *dst, size_t cap)
 {
     size_t o = 0;
     if (!src) return -1;
 
-    const volatile uint16_t *wide =
-        (const volatile uint16_t *)(uintptr_t)guest_host_ptr(src);
-    for (unsigned i = 0; i < 4096u; i++) {
-        if (!wc3_guest_ok_fast(src + i * 2u, 2u)) return -1;
-        uint32_t u = wide[i];
-        if (!u) break;
+    unsigned i = 0;
+    while (i < 4096u) {
+        const uint32_t at = src + i * 2u;
+        const uint32_t units = ole_wide_window(at, 4096u - i);
+        const int bulk = units && wc3_guest_ok_fast(at, units * 2u);
+        const unsigned step = units ? units : 1u;
+        const unsigned end = i + step;
+        int stop = 0;
 
-        uint32_t cp = u;
-        if (u >= 0xD800u && u <= 0xDBFFu) {
-            if (!wc3_guest_ok_fast(src + (i + 1u) * 2u, 2u)) return -1;
-            uint32_t low = wide[i + 1u];
-            if (low >= 0xDC00u && low <= 0xDFFFu) {
-                cp = 0x10000u + ((u - 0xD800u) << 10) + (low - 0xDC00u);
-                i++;
-            } else {
+        while (i < end && i < 4096u) {
+            const uint32_t unit_at = src + i * 2u;
+            if (!bulk && !wc3_guest_ok_fast(unit_at, 2u)) return -1;
+            const uint32_t u =
+                *(const volatile uint16_t *)(uintptr_t)guest_host_ptr(unit_at);
+            if (!u) { stop = 1; break; }
+
+            uint32_t cp = u;
+            if (u >= 0xD800u && u <= 0xDBFFu) {
+                const uint32_t next_at = src + (i + 1u) * 2u;
+                const int next_bulk = bulk && (i + 1u) < end &&
+                                      (i + 1u) < 4096u;
+                if (!next_bulk && !wc3_guest_ok_fast(next_at, 2u))
+                    return -1;
+                const uint32_t low =
+                    *(const volatile uint16_t *)(uintptr_t)
+                        guest_host_ptr(next_at);
+                if (low >= 0xDC00u && low <= 0xDFFFu) {
+                    cp = 0x10000u + ((u - 0xD800u) << 10) +
+                         (low - 0xDC00u);
+                    i++;
+                } else {
+                    cp = 0xFFFDu;
+                }
+            } else if (u >= 0xDC00u && u <= 0xDFFFu) {
                 cp = 0xFFFDu;
             }
-        } else if (u >= 0xDC00u && u <= 0xDFFFu) {
-            cp = 0xFFFDu;
-        }
 
-        unsigned char enc[4];
-        unsigned n;
-        if (cp < 0x80u) {
-            enc[0] = (unsigned char)cp;
-            n = 1;
-        } else if (cp < 0x800u) {
-            enc[0] = (unsigned char)(0xC0u | (cp >> 6));
-            enc[1] = (unsigned char)(0x80u | (cp & 0x3Fu));
-            n = 2;
-        } else if (cp < 0x10000u) {
-            enc[0] = (unsigned char)(0xE0u | (cp >> 12));
-            enc[1] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
-            enc[2] = (unsigned char)(0x80u | (cp & 0x3Fu));
-            n = 3;
-        } else {
-            enc[0] = (unsigned char)(0xF0u | (cp >> 18));
-            enc[1] = (unsigned char)(0x80u | ((cp >> 12) & 0x3Fu));
-            enc[2] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
-            enc[3] = (unsigned char)(0x80u | (cp & 0x3Fu));
-            n = 4;
+            unsigned char enc[4];
+            unsigned n;
+            if (cp < 0x80u) {
+                enc[0] = (unsigned char)cp;
+                n = 1;
+            } else if (cp < 0x800u) {
+                enc[0] = (unsigned char)(0xC0u | (cp >> 6));
+                enc[1] = (unsigned char)(0x80u | (cp & 0x3Fu));
+                n = 2;
+            } else if (cp < 0x10000u) {
+                enc[0] = (unsigned char)(0xE0u | (cp >> 12));
+                enc[1] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+                enc[2] = (unsigned char)(0x80u | (cp & 0x3Fu));
+                n = 3;
+            } else {
+                enc[0] = (unsigned char)(0xF0u | (cp >> 18));
+                enc[1] = (unsigned char)(0x80u | ((cp >> 12) & 0x3Fu));
+                enc[2] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+                enc[3] = (unsigned char)(0x80u | (cp & 0x3Fu));
+                n = 4;
+            }
+            if (o + n >= cap) { stop = 1; break; }
+            memcpy(dst + o, enc, n);
+            o += n;
+            i++;
         }
-        if (o + n >= cap) break;
-        memcpy(dst + o, enc, n);
-        o += n;
+        if (stop) break;
     }
     dst[o] = '\0';
     return o ? 0 : -1;

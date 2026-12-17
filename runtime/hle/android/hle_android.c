@@ -510,6 +510,18 @@ static const char *gstr(uint32_t a)
     return (const char *)(uintptr_t)guest_host_ptr(a);
 }
 
+/* Clamp a chunked validation window to `remaining` elements and to the end of
+ * the 32-bit guest address space.  A rejected window falls back to the
+ * caller's original per-element check, so only the number of validator calls
+ * changes; guest reads, writes and the accepted range stay identical. */
+static uint32_t guest_validate_window(uint32_t at, uint32_t remaining)
+{
+    uint32_t chunk = remaining < 64u ? remaining : 64u;
+    const uint64_t room = 0x100000000ull - (uint64_t)at;
+    if ((uint64_t)chunk > room) chunk = (uint32_t)room;
+    return chunk;
+}
+
 static void copy_guest_text(uint32_t a, char *out, size_t capacity)
 {
     size_t i = 0;
@@ -520,13 +532,51 @@ static void copy_guest_text(uint32_t a, char *out, size_t capacity)
     if (!a || !guest_ok(a, 1))
         return;
     while (i + 1u < capacity) {
-        if (a > UINT32_MAX - (uint32_t)i)
-            break;
-        if (!guest_ok(a + (uint32_t)i, 1))
-            break;
-        out[i] = (char)rd8g(a + (uint32_t)i);
-        if (!out[i++])
-            return;
+        if (i > UINT32_MAX || a > UINT32_MAX - (uint32_t)i) {
+            /* Preserve the original wrap/truncation rule for capacities past
+             * 32 bits; real callers use small host buffers. */
+            if (a > UINT32_MAX - (uint32_t)i)
+                break;
+            if (!guest_ok(a + (uint32_t)i, 1))
+                break;
+            out[i] = (char)rd8g(a + (uint32_t)i);
+            if (!out[i++])
+                return;
+            continue;
+        }
+
+        const uint32_t at = a + (uint32_t)i;
+        const size_t avail = capacity - 1u - i;
+        const uint32_t want = avail < 64u ? (uint32_t)avail : 64u;
+        const uint32_t chunk = guest_validate_window(at, want);
+
+        if (guest_ok(at, chunk)) {
+            const volatile uint8_t *in =
+                (const volatile uint8_t *)(uintptr_t)guest_host_ptr(at);
+            for (uint32_t j = 0; j < chunk; j++) {
+                const char ch = (char)in[j];
+                out[i] = ch;
+                if (!ch)
+                    return;
+                i++;
+            }
+        } else {
+            int stop = 0;
+            for (uint32_t j = 0; j < chunk; j++) {
+                const uint32_t cur = at + j;
+                if (!guest_ok(cur, 1)) {
+                    stop = 1;
+                    break;
+                }
+                const char ch = (char)rd8g(cur);
+                out[i] = ch;
+                if (!ch)
+                    return;
+                i++;
+            }
+            if (stop)
+                break;
+        }
     }
     out[i] = '\0';
 }

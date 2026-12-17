@@ -1486,9 +1486,29 @@ static void h_multibyte_to_widechar(CPU *c)
     const uint8_t *s = (const uint8_t *)(uintptr_t)guest_host_ptr(src);
     size_t scan = 0;
     if (n == 0xFFFFFFFFu) {
-        while (scan < 0x7FFFFFFFu && guest_ok(src + (uint32_t)scan, 1) &&
-               s[scan] != 0)
-            scan++;
+        while (scan < 0x7FFFFFFFu) {
+            const uint32_t at = src + (uint32_t)scan;
+            const uint32_t remaining = (uint32_t)(0x7FFFFFFFu - scan);
+            const uint32_t chunk = guest_validate_window(at, remaining);
+            if (guest_ok(at, chunk)) {
+                const volatile uint8_t *p =
+                    (const volatile uint8_t *)(uintptr_t)guest_host_ptr(at);
+                uint32_t j = 0;
+                for (; j < chunk; j++) {
+                    if (!p[j]) break;
+                }
+                scan += j;
+                if (j < chunk) break;
+            } else {
+                uint32_t j = 0;
+                for (; j < chunk; j++) {
+                    const uint32_t cur = at + j;
+                    if (!guest_ok(cur, 1) || !rd8g(cur)) break;
+                    scan++;
+                }
+                if (j < chunk) break;
+            }
+        }
         if (scan >= 0x7FFFFFFFu || !guest_ok(src + (uint32_t)scan, 1)) {
             c->eax = 0;
             return;
@@ -1631,9 +1651,22 @@ static void h_widechar_to_multibyte(CPU *c)
 
     uint32_t len = 0;
     if (n == 0xFFFFFFFFu) {
-        while (len < 0x3FFFFFFFu && guest_ok(src + len * 2u, 2u) &&
-               rd16g(src + len * 2u))
-            len++;
+        while (len < 0x3FFFFFFFu) {
+            const uint32_t at = src + len * 2u;
+            uint32_t units = guest_validate_window(at, 64u) / 2u;
+            const uint32_t remaining = 0x3FFFFFFFu - len;
+            if (units > remaining) units = remaining;
+            const int bulk = units && guest_ok(at, units * 2u);
+            const uint32_t step = units ? units : 1u;
+            int stopped = 0;
+            for (uint32_t j = 0; j < step; j++) {
+                const uint32_t unit_at = at + j * 2u;
+                if (!bulk && !guest_ok(unit_at, 2u)) { stopped = 1; break; }
+                if (!rd16g(unit_at)) { stopped = 1; break; }
+                len++;
+            }
+            if (stopped) break;
+        }
         if (len >= 0x3FFFFFFFu || !guest_ok(src + len * 2u, 2u)) {
             c->eax = 0;
             return;

@@ -236,6 +236,23 @@ int main(void)
           "SetPropA null window");
     CHECK(invoke3("GetPropA", window, 0u, 0u) == 0u,
           "GetPropA null name");
+    CHECK(invoke3("GetPropA", window, 0x100u, 0u) == 0u,
+          "GetPropA invalid name");
+
+    /* A property name longer than the 64-byte validation window exercises
+     * multiple windows and the case-insensitive match across them. */
+    char long_name[192];
+    memset(long_name, 'a', sizeof long_name - 1u);
+    long_name[0] = 'L';
+    long_name[sizeof long_name - 1u] = '\0';
+    put_name(0x2100u, long_name);
+    CHECK(invoke3("SetPropA", window, 0x2100u, 0x55AA55AAu) == 1u,
+          "SetPropA long name");
+    long_name[0] = 'l';
+    put_name(0x2200u, long_name);
+    CHECK(invoke3("GetPropA", window, 0x2200u, 0u) == 0x55AA55AAu,
+          "GetPropA long name case-insensitive");
+
     CHECK(invoke3("RemovePropA", window, 0x2080u, 0u) == 0u,
           "RemovePropA missing");
     CHECK(invoke3("RemovePropA", window, 0x2000u, 0u) == 0xABCDEF01u,

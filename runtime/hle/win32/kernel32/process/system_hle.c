@@ -132,34 +132,83 @@ static int wide_unit_ok(uint32_t base, uint32_t index)
            wc3_guest_ok_fast(base + off, 2);
 }
 
-static uint16_t wide_unit(uint32_t base, uint32_t index)
+/* Number of UTF-16 units from `index` that fit in one validation window.
+ * Returns 0 when the index or address is already outside the original bound. */
+static uint32_t wide_window(uint32_t base, uint32_t index, uint32_t *at_out)
 {
-    return wide_unit_ok(base, index)
-        ? *(const volatile uint16_t *)(uintptr_t)guest_host_ptr(
-              base + index * 2u)
-        : 0;
+    if (index > UINT32_MAX / 2u) return 0;
+    const uint32_t off = index * 2u;
+    if (base > UINT32_MAX - off) return 0;
+    const uint32_t at = base + off;
+    uint32_t units = 32u;
+    const uint32_t index_room = UINT32_MAX / 2u - index + 1u;
+    if (units > index_room) units = index_room;
+    const uint64_t addr_room = (0x100000000ull - (uint64_t)at) / 2u;
+    if ((uint64_t)units > addr_room) units = (uint32_t)addr_room;
+    *at_out = at;
+    return units;
 }
 
 static int wide_name_equals(uint32_t name, const char *ascii)
 {
-    for (uint32_t i = 0;; i++) {
-        if (!wide_unit_ok(name, i)) return 0;
-        uint16_t w = wide_unit(name, i);
-        uint8_t a = (uint8_t)ascii[i];
-        if (w >= 'A' && w <= 'Z') w = (uint16_t)(w + 32u);
-        if (a >= 'A' && a <= 'Z') a = (uint8_t)(a + 32u);
-        if (w != a) return 0;
-        if (!w) return 1;
+    for (uint32_t i = 0; i <= UINT32_MAX / 2u;) {
+        uint32_t at = 0;
+        const uint32_t units = wide_window(name, i, &at);
+        if (!units) return 0;
+        if (wc3_guest_ok_fast(at, units * 2u)) {
+            const volatile uint16_t *wide =
+                (const volatile uint16_t *)(uintptr_t)guest_host_ptr(at);
+            for (uint32_t j = 0; j < units; j++) {
+                uint16_t w = wide[j];
+                uint8_t a = (uint8_t)ascii[i + j];
+                if (w >= 'A' && w <= 'Z') w = (uint16_t)(w + 32u);
+                if (a >= 'A' && a <= 'Z') a = (uint8_t)(a + 32u);
+                if (w != a) return 0;
+                if (!w) return 1;
+            }
+            i += units;
+        } else {
+            if (!wc3_guest_ok_fast(at, 2u)) return 0;
+            uint16_t w = *(const volatile uint16_t *)(uintptr_t)
+                guest_host_ptr(at);
+            uint8_t a = (uint8_t)ascii[i];
+            if (w >= 'A' && w <= 'Z') w = (uint16_t)(w + 32u);
+            if (a >= 'A' && a <= 'Z') a = (uint8_t)(a + 32u);
+            if (w != a) return 0;
+            if (!w) return 1;
+            i++;
+        }
     }
+    return 0;
 }
 
 static uint32_t wide_basename(uint32_t name)
 {
     uint32_t base = name;
-    for (uint32_t i = 0; wide_unit_ok(name, i); i++) {
-        const uint16_t ch = wide_unit(name, i);
-        if (!ch) break;
-        if (ch == '\\' || ch == '/') base = name + (i + 1u) * 2u;
+    for (uint32_t i = 0; i <= UINT32_MAX / 2u;) {
+        uint32_t at = 0;
+        const uint32_t units = wide_window(name, i, &at);
+        if (!units) break;
+        if (wc3_guest_ok_fast(at, units * 2u)) {
+            const volatile uint16_t *wide =
+                (const volatile uint16_t *)(uintptr_t)guest_host_ptr(at);
+            int done = 0;
+            for (uint32_t j = 0; j < units; j++) {
+                const uint16_t ch = wide[j];
+                if (!ch) { done = 1; break; }
+                if (ch == '\\' || ch == '/')
+                    base = name + (i + j + 1u) * 2u;
+            }
+            if (done) break;
+            i += units;
+        } else {
+            if (!wc3_guest_ok_fast(at, 2u)) break;
+            const uint16_t ch = *(const volatile uint16_t *)(uintptr_t)
+                guest_host_ptr(at);
+            if (!ch) break;
+            if (ch == '\\' || ch == '/') base = name + (i + 1u) * 2u;
+            i++;
+        }
     }
     return base;
 }

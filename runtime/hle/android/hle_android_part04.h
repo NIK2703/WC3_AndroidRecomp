@@ -16,12 +16,38 @@ static void cr_realloc(CPU *c)
 }
 static void cr_strncpy(CPU *c)
 {
-    uint32_t d = arg32(c, 0), s = arg32(c, 1), n = arg32(c, 2);
-    for (uint32_t i = 0; i < n; i++) {
-        if (!guest_ok(d + i, 1)) break;
-        uint8_t ch = guest_ok(s + i, 1) ? rd8g(s + i) : 0;
-        wr8g(d + i, ch);
-        if (!ch) break;
+    const uint32_t d = arg32(c, 0), s = arg32(c, 1), n = arg32(c, 2);
+    uint32_t i = 0;
+    while (i < n) {
+        const uint32_t dat = d + i;
+        const uint32_t sat = s + i;
+        const uint32_t remaining = n - i;
+        uint32_t chunk = remaining < 64u ? remaining : 64u;
+        const uint32_t dchunk = guest_validate_window(dat, chunk);
+        const uint32_t schunk = guest_validate_window(sat, chunk);
+        if (dchunk < chunk) chunk = dchunk;
+        if (schunk < chunk) chunk = schunk;
+        if (guest_ok(dat, chunk) && guest_ok(sat, chunk)) {
+            const volatile uint8_t *in =
+                (const volatile uint8_t *)(uintptr_t)guest_host_ptr(sat);
+            volatile uint8_t *out =
+                (volatile uint8_t *)(uintptr_t)guest_host_ptr(dat);
+            for (uint32_t j = 0; j < chunk; j++) {
+                const uint8_t ch = in[j];
+                out[j] = ch;
+                if (!ch) { c->eax = d; return; }
+            }
+        } else {
+            for (uint32_t j = 0; j < chunk; j++) {
+                const uint32_t da = dat + j;
+                const uint32_t sa = sat + j;
+                if (!guest_ok(da, 1)) { c->eax = d; return; }
+                const uint8_t ch = guest_ok(sa, 1) ? rd8g(sa) : 0;
+                wr8g(da, ch);
+                if (!ch) { c->eax = d; return; }
+            }
+        }
+        i += chunk;
     }
     c->eax = d;
 }

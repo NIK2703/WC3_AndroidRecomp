@@ -706,28 +706,41 @@ static void cr_strtol(CPU *c)
 static size_t fmt_wide(char *out, size_t cap, uint32_t p)
 {
     size_t o = 0;
+    unsigned i = 0;
     if (cap) out[0] = 0;
     if (!p) return 0;
-    for (unsigned i = 0; i < 4096; i++) {
-        if (!guest_ok(p + i * 2, 2)) break;
-        uint32_t ch = rd16g(p + i * 2);
-        if (!ch) break;
-        char tmp[4];
-        size_t n;
-        if (ch < 0x80) { tmp[0] = (char)ch; n = 1; }
-        else if (ch < 0x800) {
-            tmp[0] = (char)(0xC0 | (ch >> 6));
-            tmp[1] = (char)(0x80 | (ch & 0x3F));
-            n = 2;
-        } else {
-            tmp[0] = (char)(0xE0 | (ch >> 12));
-            tmp[1] = (char)(0x80 | ((ch >> 6) & 0x3F));
-            tmp[2] = (char)(0x80 | (ch & 0x3F));
-            n = 3;
+    while (i < 4096u) {
+        const uint32_t at = p + i * 2u;
+        uint32_t units = guest_validate_window(at, 64u) / 2u;
+        const uint32_t remaining = 4096u - i;
+        if (units > remaining) units = remaining;
+        const int bulk = units && guest_ok(at, units * 2u);
+        const uint32_t step = units ? units : 1u;
+        int stop = 0;
+        for (uint32_t j = 0; j < step; j++) {
+            const uint32_t unit_at = at + j * 2u;
+            if (!bulk && !guest_ok(unit_at, 2)) { stop = 1; break; }
+            uint32_t ch = rd16g(unit_at);
+            if (!ch) { stop = 1; break; }
+            char tmp[4];
+            size_t n;
+            if (ch < 0x80) { tmp[0] = (char)ch; n = 1; }
+            else if (ch < 0x800) {
+                tmp[0] = (char)(0xC0 | (ch >> 6));
+                tmp[1] = (char)(0x80 | (ch & 0x3F));
+                n = 2;
+            } else {
+                tmp[0] = (char)(0xE0 | (ch >> 12));
+                tmp[1] = (char)(0x80 | ((ch >> 6) & 0x3F));
+                tmp[2] = (char)(0x80 | (ch & 0x3F));
+                n = 3;
+            }
+            if (o + n + 1 >= cap) { stop = 1; break; }
+            memcpy(out + o, tmp, n);
+            o += n;
         }
-        if (o + n + 1 >= cap) break;
-        memcpy(out + o, tmp, n);
-        o += n;
+        if (stop) break;
+        i += step;
     }
     if (cap) out[o] = 0;
     return o;

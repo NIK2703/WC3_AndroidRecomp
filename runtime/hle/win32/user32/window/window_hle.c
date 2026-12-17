@@ -64,13 +64,32 @@ static pthread_once_t g_property_shard_locks_once = PTHREAD_ONCE_INIT;
 static int read_property_name(uint32_t address, char *buffer)
 {
     if (!address || !buffer) return 0;
-    for (size_t i = 0; i + 1u < PROPERTY_NAME_SIZE; i++) {
+    size_t i = 0u;
+    while (i + 1u < PROPERTY_NAME_SIZE) {
         if (address > UINT32_MAX - (uint32_t)i) return 0;
-        const uint32_t byte_address = address + (uint32_t)i;
-        if (!wc3_guest_ok_fast(byte_address, 1u)) return 0;
-        const char ch = (char)guest_ld8(byte_address);
-        buffer[i] = ch;
-        if (!ch) return i != 0u;
+        const uint32_t at = address + (uint32_t)i;
+        const size_t remaining = PROPERTY_NAME_SIZE - 1u - i;
+        uint32_t chunk = remaining < 64u ? (uint32_t)remaining : 64u;
+        const uint64_t room = 0x100000000ull - (uint64_t)at;
+        if ((uint64_t)chunk > room) chunk = (uint32_t)room;
+        if (chunk == 0u) return 0;
+        if (wc3_guest_ok_fast(at, chunk)) {
+            const volatile uint8_t *source =
+                (const volatile uint8_t *)(uintptr_t)guest_host_ptr(at);
+            for (uint32_t j = 0; j < chunk; j++) {
+                const char ch = (char)source[j];
+                buffer[i++] = ch;
+                if (!ch) return i != 1u;
+            }
+        } else {
+            for (uint32_t j = 0; j < chunk; j++) {
+                const uint32_t byte_address = at + j;
+                if (!wc3_guest_ok_fast(byte_address, 1u)) return 0;
+                const char ch = (char)guest_ld8(byte_address);
+                buffer[i++] = ch;
+                if (!ch) return i != 1u;
+            }
+        }
     }
     buffer[PROPERTY_NAME_SIZE - 1u] = '\0';
     return 0;
