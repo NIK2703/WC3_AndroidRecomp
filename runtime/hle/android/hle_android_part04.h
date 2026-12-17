@@ -811,6 +811,15 @@ typedef struct {
 
 static UMsg g_uq[UMSG_MAX];
 static int g_uq_head, g_uq_count;
+/* Number of queued button messages, maintained under g_uq_lock and read
+ * lock-free by the applied-input barrier.  Every mutation goes through
+ * u_msg_remove_locked()/u_msg_push_locked(), so the count stays exact. */
+static uint32_t g_uq_button_count;
+/* Number of u_get_message() iterations registered as potential cond waiters.
+ * It is incremented/decremented under g_uq_lock; the lock-free wake request
+ * loads it after a SEQ_CST fence and only pays for the mutex + broadcast when
+ * a waiter can actually be asleep. */
+static uint32_t g_uq_waiters;
 static pthread_mutex_t g_uq_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_uq_cond = PTHREAD_COND_INITIALIZER;
 /* The pump waits on CLOCK_MONOTONIC: a wall-clock step must not turn the
@@ -834,10 +843,12 @@ static void uq_cond_ready(void)
 {
     pthread_once(&g_uq_once, uq_init_cond);
 }
-/* Monotonic user-input epoch.  It advances in the same g_uq_lock critical
- * section that queues a command-starting input, so a deferred click that
- * checks it under the same lock has a strict order against that input.
- * Unsigned wrap is harmless: consumers only compare for inequality. */
+/* Monotonic user-input epoch.  Win32 inputs advance it in the same
+ * g_uq_lock critical section that queues the message, so a deferred click
+ * checking under that lock has a strict order against them.  Direct-touch
+ * inputs bump it atomically before publishing their SPSC event and rely on
+ * the service barrier for the same order.  Unsigned wrap is harmless:
+ * consumers only compare for inequality. */
 static uint32_t g_input_epoch;
 /* 256-bit set of keys whose down transition was already reported.  A held
  * key that auto-repeats must not keep cancelling a deferred click; the bit is
@@ -862,10 +873,21 @@ void hle_android_set_message_wait_slice(uint32_t (*fn)(CPU *c))
     g_msg_wait_slice = fn;
 }
 
+static int u_msg_is_button(uint32_t msg)
+{
+    return msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
+           msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP ||
+           msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP;
+}
+
 /* Remove one queued message by ring index.  The caller holds g_uq_lock. */
 static void u_msg_remove_locked(int index)
 {
     if (index < 0 || index >= g_uq_count) return;
+    const uint32_t removed =
+        g_uq[(g_uq_head + index) % UMSG_MAX].msg;
+    if (u_msg_is_button(removed))
+        __atomic_sub_fetch(&g_uq_button_count, 1u, __ATOMIC_RELEASE);
     for (int i = index; i < g_uq_count - 1; i++) {
         g_uq[(g_uq_head + i) % UMSG_MAX] =
             g_uq[(g_uq_head + i + 1) % UMSG_MAX];
@@ -919,7 +941,6 @@ enum {
 static int u_msg_push_locked(uint32_t hwnd, uint32_t msg, uint32_t wp,
                              uint32_t lp)
 {
-    uq_cond_ready();
     int32_t x = (int16_t)(lp & 0xFFFF);
     int32_t y = (int16_t)((lp >> 16) & 0xFFFF);
     int dropped = 0;
@@ -962,7 +983,16 @@ static int u_msg_push_locked(uint32_t hwnd, uint32_t msg, uint32_t wp,
     m->x = x;
     m->y = y;
     g_uq_count++;
-    pthread_cond_broadcast(&g_uq_cond);
+    if (u_msg_is_button(msg))
+        __atomic_add_fetch(&g_uq_button_count, 1u, __ATOMIC_RELEASE);
+    /* The queue lock is held, so a waiter that incremented g_uq_waiters
+     * cannot be between its pending recheck and pthread_cond_timedwait():
+     * it either already released the lock inside the wait, or has not
+     * acquired it yet.  No waiter means no broadcast syscall is needed. */
+    if (__atomic_load_n(&g_uq_waiters, __ATOMIC_RELAXED) != 0u) {
+        uq_cond_ready();
+        pthread_cond_broadcast(&g_uq_cond);
+    }
     return dropped ? U_MSG_DROPPED : U_MSG_PUSHED;
 }
 
@@ -1020,9 +1050,15 @@ uint32_t hle_android_input_epoch(void)
 
 void hle_android_input_epoch_bump(void)
 {
-    pthread_mutex_lock(&g_uq_lock);
+    /* Direct-touch enqueue advances the epoch before publishing its semantic
+     * event into the lock-free SPSC queue.  No Win32 message enters g_uq
+     * here, so the queue lock is not needed to order it against a deferred
+     * click: hle_android_mouse_click_if_epoch() still checks the epoch and
+     * posts the click under g_uq_lock, while the service loop's applied-input
+     * barrier stops any newly queued direct event from resolving before that
+     * posted click has been applied.  Keeping this lock-free also lets the
+     * input thread publish a touch without ever blocking behind the guest. */
     __atomic_add_fetch(&g_input_epoch, 1u, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&g_uq_lock);
 }
 
 /* PUBLIC: post a Win32 message into the guest queue.  The DirectShow movie
@@ -1474,13 +1510,22 @@ void wc3_android_request_settings_save(void)
 
 /* The producer has already published a direct-touch event.  Wake a blocking
  * GetMessageA so the next iteration reaches the service before the idle
- * timeout; the queue remains the source of truth, so a lost broadcast is only
- * an extra ten milliseconds of latency, not a lost event. */
+ * timeout.  In game the guest pumps PeekMessage and there is no waiter on
+ * g_uq_cond, so the common case only executes a fence and a load and never
+ * takes the guest's message-queue lock or broadcasts.  The SEQ_CST fence
+ * pairs with the waiter's g_uq_waiters increment/fence/pending recheck in
+ * u_get_message(): either this load observes the waiter and wakes it, or the
+ * waiter rechecks after the event push and does not sleep.  The queue remains
+ * the source of truth in either case. */
 void wc3_android_request_direct_touch(void)
 {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_uq_waiters, __ATOMIC_RELAXED) == 0u)
+        return;
     uq_cond_ready();
     pthread_mutex_lock(&g_uq_lock);
-    pthread_cond_broadcast(&g_uq_cond);
+    if (__atomic_load_n(&g_uq_waiters, __ATOMIC_RELAXED) != 0u)
+        pthread_cond_broadcast(&g_uq_cond);
     pthread_mutex_unlock(&g_uq_lock);
 }
 
@@ -1549,31 +1594,53 @@ static void u_get_message(CPU *c)
         int got;
         pthread_mutex_lock(&g_uq_lock);
         got = u_msg_take_locked(out, hwnd, lo, hi, 1);
-        if (!got && (wc3_direct_touch_pending() == 0 ||
-                     !wc3_hle_direct_touch_can_service())) {
-            /* Real GetMessage blocks until a message arrives.  The movie
-             * window's own pump depends on that: a zero return means WM_QUIT,
-             * and returning it for an empty queue made the pump exit before
-             * the graph had played a frame.  Host input and the movie
-             * completion wake the wait immediately through g_uq_cond.
-             *
-             * The slice is the time to the next timer this thread owns (the
-             * Mss32 mixer ticks every 50 ms), capped at 100 ms as a liveness
-             * net for services that have no timer.  A timer that is already
-             * due ticks at once instead of sleeping. */
-            uint32_t slice = g_msg_wait_slice ? g_msg_wait_slice(c) : 100u;
-            if (slice != 0u) {
-                struct timespec ts;
-                if (slice > 100u) slice = 100u;
-                clock_gettime(g_uq_monotonic ? CLOCK_MONOTONIC
-                                             : CLOCK_REALTIME, &ts);
-                ts.tv_sec += (time_t)(slice / 1000u);
-                ts.tv_nsec += (long)(slice % 1000u) * 1000000L;
-                if (ts.tv_nsec >= 1000000000L) {
-                    ts.tv_sec++;
-                    ts.tv_nsec -= 1000000000L;
+        if (!got) {
+            const int can_service = wc3_hle_direct_touch_can_service();
+            if (wc3_direct_touch_pending() == 0 || !can_service) {
+                /* Real GetMessage blocks until a message arrives.  The movie
+                 * window's own pump depends on that: a zero return means
+                 * WM_QUIT, and returning it for an empty queue made the pump
+                 * exit before the graph had played a frame.  Host input and
+                 * the movie completion wake the wait immediately through
+                 * g_uq_cond.
+                 *
+                 * The slice is the time to the next timer this thread owns
+                 * (the Mss32 mixer ticks every 50 ms), capped at 100 ms as a
+                 * liveness net for services that have no timer.  A timer that
+                 * is already due ticks at once instead of sleeping. */
+                uint32_t slice =
+                    g_msg_wait_slice ? g_msg_wait_slice(c) : 100u;
+                if (slice != 0u) {
+                    /* Register before the final pending recheck.  The
+                     * SEQ_CST fence pairs with the producer's fence/load in
+                     * wc3_android_request_direct_touch(): a wake either sees
+                     * g_uq_waiters and broadcasts, or this recheck observes
+                     * the event the producer already published. */
+                    __atomic_add_fetch(&g_uq_waiters, 1u,
+                                       __ATOMIC_RELAXED);
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    if (can_service &&
+                        wc3_direct_touch_pending() != 0) {
+                        __atomic_sub_fetch(&g_uq_waiters, 1u,
+                                           __ATOMIC_RELAXED);
+                    } else {
+                        struct timespec ts;
+                        if (slice > 100u) slice = 100u;
+                        clock_gettime(g_uq_monotonic ? CLOCK_MONOTONIC
+                                                     : CLOCK_REALTIME, &ts);
+                        ts.tv_sec += (time_t)(slice / 1000u);
+                        ts.tv_nsec +=
+                            (long)(slice % 1000u) * 1000000L;
+                        if (ts.tv_nsec >= 1000000000L) {
+                            ts.tv_sec++;
+                            ts.tv_nsec -= 1000000000L;
+                        }
+                        pthread_cond_timedwait(&g_uq_cond, &g_uq_lock,
+                                               &ts);
+                        __atomic_sub_fetch(&g_uq_waiters, 1u,
+                                           __ATOMIC_RELAXED);
+                    }
                 }
-                pthread_cond_timedwait(&g_uq_cond, &g_uq_lock, &ts);
             }
         }
         pthread_mutex_unlock(&g_uq_lock);

@@ -732,13 +732,16 @@ static inline int wc3_dt_event_cancels_field_click(uint32_t kind,
 
 /*
  * Contact-start events advance the input epoch.  The epoch is the
- * deterministic cancellation signal for a deferred field click: it changes in
- * the same g_uq_lock critical section that queues the new input, so the click
- * either wins the lock before the input or is cancelled after it.  Motion,
- * release, hold-release and camera phases continue an existing gesture and
- * must not cancel.  FIELD_CAMERA_BEGIN is excluded because a rejected begin
- * starts no pan; an accepted one cancels on the guest thread through
- * wc3_dt_event_cancels_field_click(..., camera_started=1).
+ * deterministic cancellation signal for a deferred field click: Win32 input
+ * changes it in the same g_uq_lock critical section that queues the input,
+ * while a direct-touch contact bumps it atomically before pushing its event
+ * into the SPSC queue.  A click that checked the epoch before that bump is
+ * linearized first and the service barrier applies its native button before
+ * resolving the queued event; a click armed after the bump is cancelled.
+ * Motion, release, hold-release and camera phases continue an existing
+ * gesture and must not cancel.  FIELD_CAMERA_BEGIN is excluded because a
+ * rejected begin starts no pan; an accepted one cancels on the guest thread
+ * through wc3_dt_event_cancels_field_click(..., camera_started=1).
  *
  * A portrait contact emits FOLLOW_START instead of POINTER_DOWN, and a
  * control-group chord emits GROUP_SIGNAL; both start a new command and are

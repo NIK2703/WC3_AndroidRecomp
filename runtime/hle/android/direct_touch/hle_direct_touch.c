@@ -690,8 +690,10 @@ static void dt_field_click_tick(CPU *c, uint32_t width, uint32_t height)
 
     /* A newer command-starting input supersedes the deferred click.  This is
      * the cheap early check; the authoritative check happens inside
-     * hle_android_mouse_click_if_epoch() under the same g_uq_lock that the
-     * input path uses to advance the epoch. */
+     * hle_android_mouse_click_if_epoch() under g_uq_lock.  Win32 input
+     * advances the epoch under that lock; direct-touch input bumps it
+     * atomically before queueing, and a click that passes this check before
+     * the bump is applied by the service barrier ahead of the queued event. */
     if (hle_android_input_epoch() != g_field_click_input_epoch) {
         dt_trace("field-click-superseded",
                  dt_bits(g_field_click_event.x),
@@ -1246,10 +1248,12 @@ void wc3_hle_direct_touch_enqueue(const Wc3DirectTouchEvent *event, void *user)
 {
     (void)user;
     if (!event) return;
-    /* Advance the input epoch before publishing the event.  The bump takes
-     * g_uq_lock and releases it before the direct-touch push, so a deferred
-     * click either loses to this input or is already queued ahead of it; no
-     * lock is nested across the two queues. */
+    /* Advance the input epoch before publishing the event.  The bump is
+     * lock-free and precedes the direct-touch push; a deferred click that
+     * checked the old epoch under g_uq_lock linearizes before this input,
+     * and the service's applied-input barrier applies that click before it
+     * resolves the queued direct event.  No lock is nested across the two
+     * queues. */
     if (wc3_dt_event_bumps_input_epoch(event->kind))
         hle_android_input_epoch_bump();
     const int pushed = wc3_direct_touch_push(event);

@@ -47,25 +47,16 @@ int hle_android_mouse_is_down(int button)
 
 int hle_android_native_button_pending(void)
 {
-    int pending = 0;
     /* A press that must wait for the idle hover pass is not in the queue
      * yet.  It does not close the applied-input barrier: in a modal loop
      * without GetCursorPos the service has to reach the pointer release,
      * which publishes the armed sequence itself.  Once ready, the press is
      * owned by the queue and the barrier applies as before. */
     if (pending_ready()) return 1;
-    pthread_mutex_lock(&g_uq_lock);
-    for (int i = 0; i < g_uq_count; i++) {
-        const uint32_t msg = g_uq[(g_uq_head + i) % UMSG_MAX].msg;
-        if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
-            msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP ||
-            msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP) {
-            pending = 1;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&g_uq_lock);
-    return pending;
+    /* Exact lock-free count maintained by the message queue under g_uq_lock.
+     * The barrier runs at every event boundary; scanning the up-to-64-entry
+     * ring under the queue lock there was pure guest-thread latency. */
+    return __atomic_load_n(&g_uq_button_count, __ATOMIC_ACQUIRE) != 0u;
 }
 
 static uint32_t mouse_button_mk(int button)

@@ -66,13 +66,27 @@ static DtRectSnapshot g_peon_snapshot;
 static void dt_rect_publish(DtRectSnapshot *snap, float left, float top,
                             float right, float bottom)
 {
+    const uint32_t bl = dt_bits(left);
+    const uint32_t bt = dt_bits(top);
+    const uint32_t br = dt_bits(right);
+    const uint32_t bb = dt_bits(bottom);
     const uint32_t seq = __atomic_load_n(&snap->seq, __ATOMIC_RELAXED);
+    /* The guest thread is the only writer.  Readers never change a slot, so
+     * an unchanged rectangle already has a complete published snapshot and
+     * does not need a new odd/even sequence or cache-line invalidation on the
+     * input thread. */
+    if ((seq & 1u) == 0u &&
+        __atomic_load_n(&snap->rect[0], __ATOMIC_RELAXED) == bl &&
+        __atomic_load_n(&snap->rect[1], __ATOMIC_RELAXED) == bt &&
+        __atomic_load_n(&snap->rect[2], __ATOMIC_RELAXED) == br &&
+        __atomic_load_n(&snap->rect[3], __ATOMIC_RELAXED) == bb)
+        return;
     __atomic_store_n(&snap->seq, seq + 1u, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    __atomic_store_n(&snap->rect[0], dt_bits(left), __ATOMIC_RELAXED);
-    __atomic_store_n(&snap->rect[1], dt_bits(top), __ATOMIC_RELAXED);
-    __atomic_store_n(&snap->rect[2], dt_bits(right), __ATOMIC_RELAXED);
-    __atomic_store_n(&snap->rect[3], dt_bits(bottom), __ATOMIC_RELAXED);
+    __atomic_store_n(&snap->rect[0], bl, __ATOMIC_RELAXED);
+    __atomic_store_n(&snap->rect[1], bt, __ATOMIC_RELAXED);
+    __atomic_store_n(&snap->rect[2], br, __ATOMIC_RELAXED);
+    __atomic_store_n(&snap->rect[3], bb, __ATOMIC_RELAXED);
     __atomic_store_n(&snap->seq, seq + 2u, __ATOMIC_RELEASE);
 }
 
