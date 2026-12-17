@@ -1899,9 +1899,13 @@ static void scenario_neutral_empty_panel_matrix(void)
                                       1u, 0);
     scenario_neutral_empty_panel_case("neutral_empty_group_two", 15u,
                                       0x1111u, 0x1111u, 0u, 0u, 2u, 1);
-    scenario_neutral_empty_panel_case("neutral_empty_gold_mine_non_worker",
-                                      12u, 0x1111u, 0x1111u, 0u, 0x1111u,
-                                      1u, 0);
+    for (uint32_t owner = 12u; owner < 16u; owner++) {
+        char name[64];
+        snprintf(name, sizeof name,
+                 "neutral_empty_gold_mine_non_worker_%u", owner);
+        scenario_neutral_empty_panel_case(name, owner, 0x1111u, 0x1111u,
+                                          0u, 0x1111u, 1u, 0);
+    }
 
     /* HIGH selection is final: even with neutral/invulnerable/selling=false
      * fixtures configured, the neutral-panel probes must not run. */

@@ -933,21 +933,30 @@ static Wc3DtDecision dt_smart_decide(
                         /* Gold mine is a selectable interaction target for a
                          * non-worker; asking the game's gold-mine class only
                          * for the otherwise-applicable intent keeps every
-                         * other neutral target free of this walk. */
-                        target_gold_mine =
-                            dt_unit_has_gold_mine(c, target_unit);
-                        if (target_gold_mine) {
-                            intent = wc3_dt_neutral_empty_panel_intent(
-                                wc3_dt_neutral_empty_panel_source_ok(
-                                    selection->controlled, selection_verdict,
-                                    source_movable),
-                                owner, target_invulnerable, target_can_sell,
-                                1);
-                            dt_log("smart neutral-panel mine target=%08X "
-                                   "base=%08X answer=%d",
-                                   target_unit,
-                                   DT_CLASS_ABILITY_GOLD_MINE_BASE,
-                                   target_gold_mine);
+                         * other neutral target free of this walk.  An
+                         * unreadable/unknown class answer keeps the ordinary
+                         * LOW layout, because the target might be a mine. */
+                        int present = 0;
+                        if (dt_unit_ability_class_query(
+                                c, target_unit,
+                                DT_CLASS_ABILITY_GOLD_MINE_BASE, 1u,
+                                &present)) {
+                            target_gold_mine = present;
+                            if (target_gold_mine) {
+                                intent = wc3_dt_neutral_empty_panel_intent(
+                                    wc3_dt_neutral_empty_panel_source_ok(
+                                        selection->controlled,
+                                        selection_verdict, source_movable),
+                                    owner, target_invulnerable,
+                                    target_can_sell, 1);
+                                dt_log("smart neutral-panel mine target=%08X "
+                                       "base=%08X answer=%d",
+                                       target_unit,
+                                       DT_CLASS_ABILITY_GOLD_MINE_BASE,
+                                       target_gold_mine);
+                            }
+                        } else {
+                            intent = WC3_DT_INTENT_NONE;
                         }
                     }
                 }
