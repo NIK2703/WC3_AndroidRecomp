@@ -1016,6 +1016,21 @@ def test_direct_touch_wiring() -> int:
                 "dt_beacon_signal_rect_in_ui(" not in beacon_public):
             errors.append("public beacon rect lost its UI guards")
 
+    # dt_minimap_camera_apply() resolves the minimap through
+    # dt_minimap_object(), which already validates
+    # [minimap, DT_MINIMAP_MATRIX + DT_MINIMAP_MATRIX_SIZE).  The move helper
+    # must not repeat the nested 0x74C readability query.
+    minimap_move = function_body("static int dt_minimap_camera_move(")
+    minimap_apply = function_body("void dt_minimap_camera_apply(")
+    if not (minimap_move and minimap_apply):
+        errors.append("minimap camera helpers missing")
+    else:
+        if "dt_guest_readable(minimap" in minimap_move:
+            errors.append("minimap camera move repeats the validated matrix guard")
+        if ("dt_minimap_object()" not in minimap_apply or
+                "dt_minimap_camera_move(" not in minimap_apply):
+            errors.append("minimap camera apply lost the matrix-validated lookup")
+
     # Frame snapshots already validated the containing object range must not
     # repeat hle_android_guest_committed() for the +0x44 frame subwindow.  The
     # external readers keep the guard; the in-range helpers only read.

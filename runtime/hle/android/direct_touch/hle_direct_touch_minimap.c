@@ -34,7 +34,6 @@
  * 0x6F3C06DE reads the six coefficients below; 0x734/0x740/0x74C are the
  * unused third column of the same affine matrix. */
 #define DT_MINIMAP_INV_MATRIX 0x0000072Cu
-#define DT_MINIMAP_INV_END    0x0000074Cu
 
 /* Native immediate camera set: 0x6F3BD968 calls it after resolving CGameUI.
  * It performs the native lock check (0x6F360990), map clamp and follow
@@ -234,10 +233,12 @@ static int dt_minimap_camera_move(CPU *c, uint32_t minimap,
                                   float nx, float ny,
                                   uint32_t width, uint32_t height)
 {
-    if (!c || !minimap ||
-        !dt_guest_readable(minimap, DT_MINIMAP_INV_END)) {
-        return 0;
-    }
+    /* Caller dt_minimap_camera_apply() resolved `minimap` through
+     * dt_minimap_object(), which already required the full matrix window
+     * [minimap, DT_MINIMAP_MATRIX + DT_MINIMAP_MATRIX_SIZE).  No guest call
+     * runs between that lookup and these reads, so the nested 0x74C guard is
+     * redundant. */
+    if (!c || !minimap) return 0;
 
     const float m00 = dt_float(wc3_rd32g(minimap + DT_MINIMAP_INV_MATRIX));
     const float m01 = dt_float(wc3_rd32g(minimap + DT_MINIMAP_INV_MATRIX + 4u));
