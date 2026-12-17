@@ -553,22 +553,21 @@ uint32_t dt_minimap_object(void)
     return minimap;
 }
 
-int dt_beacon_signal_rect(uint32_t width, uint32_t height, float *left,
-                          float *top, float *right, float *bottom)
+/* Snapshot path: the caller already proved ui and [ui, ui + DT_UI_MINIMAP_CONTAINER
+ * + 4) committed, which covers CGameUI+0x3C0 and +0x408.  The minimap object
+ * is a separate allocation and keeps its full matrix readability check; the
+ * signal button keeps its frame guard inside dt_console_rect_snapshot(). */
+static int dt_beacon_signal_rect_in_ui(uint32_t ui, uint32_t width,
+                                       uint32_t height, float *left,
+                                       float *top, float *right,
+                                       float *bottom)
 {
-    if (!dt_minimap_object()) return 0;
-
-    if (!dt_guest_readable(DT_UI_GLOBAL, 4u)) return 0;
-    const uint32_t ui = wc3_rd32g(DT_UI_GLOBAL);
-    if (!ui || !dt_guest_readable(ui + DT_UI_SIGNAL_BUTTON, 4u)) return 0;
-
-    /* The native constructor 0x6F36D890 stores the MinimapSignal button as a
-     * CFrame directly in CGameUI+0x408; the signal textures are applied to
-     * that frame at 0x6F36D9A1..D9EA.  It hangs off the +0x3D4 button
-     * container under the +0x428 console frame, not off the minimap image
-     * (+0xB4) or the +0x41C panel.  Walking those trees with a control-ID
-     * scan only matched a false 0x47 deep in the world tree, and doing it on
-     * every pointer event stalled the guest thread. */
+    const uint32_t minimap = wc3_rd32g(ui + DT_UI_MINIMAP);
+    if (!minimap ||
+        !dt_guest_readable(minimap,
+                           DT_MINIMAP_MATRIX + DT_MINIMAP_MATRIX_SIZE)) {
+        return 0;
+    }
     const uint32_t button = wc3_rd32g(ui + DT_UI_SIGNAL_BUTTON);
     if (!button) return 0;
 
@@ -600,18 +599,42 @@ int dt_beacon_signal_rect(uint32_t width, uint32_t height, float *left,
     return ok;
 }
 
+int dt_beacon_signal_rect(uint32_t width, uint32_t height, float *left,
+                          float *top, float *right, float *bottom)
+{
+    if (!dt_minimap_object()) return 0;
+
+    if (!dt_guest_readable(DT_UI_GLOBAL, 4u)) return 0;
+    const uint32_t ui = wc3_rd32g(DT_UI_GLOBAL);
+    if (!ui || !dt_guest_readable(ui + DT_UI_SIGNAL_BUTTON, 4u)) return 0;
+
+    /* The native constructor 0x6F36D890 stores the MinimapSignal button as a
+     * CFrame directly in CGameUI+0x408; the signal textures are applied to
+     * that frame at 0x6F36D9A1..D9EA.  It hangs off the +0x3D4 button
+     * container under the +0x428 console frame, not off the minimap image
+     * (+0xB4) or the +0x41C panel.  Walking those trees with a control-ID
+     * scan only matched a false 0x47 deep in the world tree, and doing it on
+     * every pointer event stalled the guest thread. */
+    return dt_beacon_signal_rect_in_ui(ui, width, height, left, top, right,
+                                       bottom);
+}
+
 /*
  * Publish the visible signal button.  The controls layer forces a touch that
  * starts on it to the raw NATIVE route so a beacon gesture never enters the
  * field recognizer, even when the button overlaps the field rectangle.
  */
-static void dt_beacon_snapshot(uint32_t width, uint32_t height)
+static void dt_beacon_snapshot(uint32_t ui, uint32_t width, uint32_t height,
+                               int ui_ready)
 {
     float l = 0.0f;
     float t = 0.0f;
     float r = 0.0f;
     float b = 0.0f;
-    if (!dt_beacon_signal_rect(width, height, &l, &t, &r, &b)) {
+    const int ok = ui_ready
+        ? dt_beacon_signal_rect_in_ui(ui, width, height, &l, &t, &r, &b)
+        : dt_beacon_signal_rect(width, height, &l, &t, &r, &b);
+    if (!ok) {
         dt_beacon_publish(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
@@ -967,7 +990,7 @@ void dt_snapshot_all(uint32_t ui, uint32_t width, uint32_t height)
     dt_portrait_snapshot(ui, width, height, ui_ready);
     dt_minimap_snapshot(ui, width, height, ui_ready);
     dt_minimap_panel_snapshot(ui, width, height, ui_ready);
-    dt_beacon_snapshot(width, height);
+    dt_beacon_snapshot(ui, width, height, ui_ready);
     dt_command_snapshot(ui, width, height, ui_ready);
     dt_grid_snapshot(ui, width, height, ui_ready);
     dt_inventory_snapshot(ui, width, height, ui_ready);

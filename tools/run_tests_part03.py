@@ -990,6 +990,32 @@ def test_direct_touch_wiring() -> int:
                 "row_array_out, 0)" not in grid_public):
             errors.append("public grid layout lost its own UI guard")
 
+    # The beacon snapshot runs on the same pump boundary and already knows
+    # CGameUI and [ui, ui + DT_UI_MINIMAP_CONTAINER + 4) are committed.  Its
+    # in-UI helper must not repeat dt_minimap_object()/DT_UI_GLOBAL checks,
+    # while the public event-path reader keeps every guard it had.
+    beacon_snapshot = function_body("static void dt_beacon_snapshot(")
+    beacon_helper = function_body("static int dt_beacon_signal_rect_in_ui(")
+    beacon_public = function_body("int dt_beacon_signal_rect(")
+    if not (beacon_snapshot and beacon_helper and beacon_public):
+        errors.append("beacon signal helpers missing")
+    else:
+        if ("ui_ready" not in beacon_snapshot or
+                "dt_beacon_signal_rect_in_ui(" not in beacon_snapshot or
+                "dt_beacon_signal_rect(width" not in beacon_snapshot):
+            errors.append("beacon snapshot drops the pre-validated UI shortcut")
+        if ("DT_UI_GLOBAL" in beacon_helper or
+                "dt_minimap_object(" in beacon_helper or
+                "dt_guest_readable(minimap" not in beacon_helper or
+                "dt_console_rect_snapshot(button" not in beacon_helper):
+            errors.append("beacon in-UI helper revalidates the UI window or drops object guards")
+        if ("dt_minimap_object(" not in beacon_public or
+                "dt_guest_readable(DT_UI_GLOBAL, 4u)" not in beacon_public or
+                "dt_guest_readable(ui + DT_UI_SIGNAL_BUTTON, 4u)" not in
+                beacon_public or
+                "dt_beacon_signal_rect_in_ui(" not in beacon_public):
+            errors.append("public beacon rect lost its UI guards")
+
     # Frame snapshots already validated the containing object range must not
     # repeat hle_android_guest_committed() for the +0x44 frame subwindow.  The
     # external readers keep the guard; the in-range helpers only read.
