@@ -297,5 +297,19 @@ extern int dt_lifted_gold_mine_calls;
 extern uint32_t dt_lifted_gold_mine_this;
 extern uint32_t dt_lifted_gold_mine_args[5];
 extern uint32_t dt_lifted_gold_mine_result;
+/* Native GetAbilityByClass queries for the neutral empty-panel rule:
+ * Amov (source movable), Avul (target invulnerable), ASbs (selling family). */
+extern int dt_lifted_movable_calls;
+extern uint32_t dt_lifted_movable_this;
+extern uint32_t dt_lifted_movable_args[5];
+extern uint32_t dt_lifted_movable_result;
+extern int dt_lifted_invulnerable_calls;
+extern uint32_t dt_lifted_invulnerable_this;
+extern uint32_t dt_lifted_invulnerable_args[5];
+extern uint32_t dt_lifted_invulnerable_result;
+extern int dt_lifted_sell_calls;
+extern uint32_t dt_lifted_sell_this;
+extern uint32_t dt_lifted_sell_args[5];
+extern uint32_t dt_lifted_sell_result;
 
 #endif

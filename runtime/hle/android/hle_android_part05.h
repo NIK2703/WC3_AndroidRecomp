@@ -244,9 +244,10 @@ void hle_android_mouse_press(float nx, float ny, int button, int release)
 
 int hle_android_mouse_cancel_pending_press(void)
 {
-    int was;
+    int was = 0;
     pthread_mutex_lock(&g_pending_lock);
-    was = pending_cancel_locked(&g_pending_action);
+    if (g_pending_action.kind == WC3_PENDING_PRESS)
+        was = pending_cancel_locked(&g_pending_action);
     pthread_mutex_unlock(&g_pending_lock);
     return was;
 }
@@ -373,12 +374,15 @@ void hle_android_mouse_move_defer_camera_begin(float nx, float ny)
 
 void hle_android_mouse_flush_pending_down(void)
 {
-    /* A release arriving before the idle pass must publish the armed sequence
-     * now, or its DOWN would be lost. */
+    /* A release arriving before the idle pass must publish the armed press
+     * now, or its DOWN would be lost.  A camera triplet is a different
+     * gesture in the shared slot and must not be consumed by a LEFT UP. */
     Wc3PendingAction taken;
     memset(&taken, 0, sizeof taken);
     pthread_mutex_lock(&g_pending_lock);
-    const int have = pending_take_locked(&g_pending_action, -1, 0, 0, &taken);
+    int have = 0;
+    if (g_pending_action.kind == WC3_PENDING_PRESS)
+        have = pending_take_locked(&g_pending_action, -1, 0, 0, &taken);
     pthread_mutex_unlock(&g_pending_lock);
     if (have) pending_post(&taken);
 }

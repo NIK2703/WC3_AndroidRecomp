@@ -818,6 +818,36 @@ WC3_FULL_FLAG_FN uint32_t flags_logicz(CPU *c, uint32_t r, int sz) {
     c->cf = 0; c->of = 0; c->sf = (r & s) != 0; c->zf = (r == 0);
     WC3_SET_PF(c, r); return r;
 }
+/* Over 94% of the generated calls pass the literal width 4; the remaining
+ * literal widths are 1 (~6.5%) and 2.  An outlined generic helper has to
+ * derive the width mask and sign bit with variable shifts from the sz
+ * argument.  For a compile-time width the mask and sign bit are constants, so
+ * each specialized helper drops both shifts and the width argument.  The
+ * macro dispatches only when sz is a compile-time literal; variable widths
+ * still reach the generic helper with identical semantics.  With
+ * WC3_NOINLINE_FULL_FLAGS=OFF all helpers stay inline, so constant widths
+ * still fold as before and no extra branch appears. */
+WC3_FULL_FLAG_FN uint32_t flags_logicz4(CPU *c, uint32_t r) {
+    c->cf = 0; c->of = 0; c->sf = (r >> 31) & 1u; c->zf = (r == 0);
+    WC3_SET_PF(c, r); return r;
+}
+WC3_FULL_FLAG_FN uint32_t flags_logicz1(CPU *c, uint32_t r) {
+    r &= 0xFFu;
+    c->cf = 0; c->of = 0; c->sf = (r & 0x80u) != 0; c->zf = (r == 0);
+    WC3_SET_PF(c, r); return r;
+}
+WC3_FULL_FLAG_FN uint32_t flags_logicz2(CPU *c, uint32_t r) {
+    r &= 0xFFFFu;
+    c->cf = 0; c->of = 0; c->sf = (r & 0x8000u) != 0; c->zf = (r == 0);
+    WC3_SET_PF(c, r); return r;
+}
+#define flags_logicz(c, r, sz)                                               \
+    (__builtin_constant_p(sz)                                                \
+         ? ((sz) == 4 ? flags_logicz4((c), (r))                              \
+            : (sz) == 1 ? flags_logicz1((c), (r))                            \
+            : (sz) == 2 ? flags_logicz2((c), (r))                            \
+            : (flags_logicz)((c), (r), (sz)))                                \
+         : (flags_logicz)((c), (r), (sz)))
 static inline uint32_t flags_incs(CPU *c, uint32_t a, int sz) {
     uint32_t keep = c->cf, r = flags_add(c, a, 1, sz); c->cf = keep; return r;
 }

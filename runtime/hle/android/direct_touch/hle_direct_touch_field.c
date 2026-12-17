@@ -231,6 +231,10 @@ static void dt_field_select_release(const Wc3DirectTouchEvent *ev)
     Wc3DirectTouchEvent release = *ev;
     release.kind = WC3_DIRECT_TOUCH_POINTER_UP;
     dt_native_pointer(NULL, &release);
+    /* A late native click in the shared slot makes dt_native_pointer()
+     * ignore non-CANCEL phases.  The selection still owns its left press, so
+     * abort/release it instead of clearing the owner and leaking the button. */
+    if (dt_native_is_down()) dt_native_abort();
     dt_field_select_clear();
 }
 
@@ -243,7 +247,24 @@ void dt_field_select_begin(CPU *c, const DtContext *ctx,
            ev->pointer_id, ev->x, ev->y, g_field_drag.select_active,
            g_field_drag.deferred.active, dt_native_is_down(),
            dt_native_release_left(), hle_android_mouse_is_down(0));
-    if (g_field_drag.select_active) dt_field_select_release(ev);
+    /* One contact owns the native left button.  A second pointer's SELECT
+     * start must not release and steal the active rectangle; the recognizer
+     * routes additional contacts to the camera while a selection is live.
+     * The same owner check protects a deferred long-tap order from being
+     * discarded by another pointer. */
+    if (g_field_drag.select_active) {
+        if ((int)ev->pointer_id != (int)g_field_drag.select_pointer) {
+            dt_trace("field-select-owner-busy", ev->pointer_id,
+                     g_field_drag.select_pointer);
+            return;
+        }
+        dt_field_select_release(ev);
+    } else if (g_field_drag.deferred.active &&
+               (int)ev->pointer_id != g_field_drag.deferred.pointer) {
+        dt_trace("field-select-deferred-busy", ev->pointer_id,
+                 g_field_drag.deferred.pointer);
+        return;
+    }
     dt_field_deferred_clear(c);
     if (dt_native_left_busy(WC3_DT_NATIVE_BUSY_FULL)) {
         /* A HUD click or another native press still owns the left button.
@@ -423,14 +444,26 @@ void dt_field_select_end(CPU *c, const DtContext *ctx,
         (int)ev->pointer_id != g_field_drag.select_pointer) {
         return;
     }
+    /* A reset/cancel path emits END with time_ms 0.  The host recognizer
+     * reset may run before the pause/map teardown; aborting an unpublished
+     * press avoids both a synthetic click and a lone UP ahead of the armed
+     * DOWN, while a published press still receives its matching UP. */
+    if (ev->time_ms == 0) {
+        dt_trace("field-select-reset", ev->pointer_id, 0);
+        dt_native_abort();
+        dt_field_select_clear();
+        return;
+    }
     dt_field_select_release(ev);
     dt_trace("field-select-end", dt_bits(ev->x), dt_bits(ev->y));
 }
 
 /* Release a field drag without an END event (map change, reset, stale queue
  * entry).  The recognizer's END event is preferred; this is the safety net
- * that keeps a native button from staying latched.  A deferred press owns no
- * native button, so it is cleared without a synthetic UP. */
+ * that keeps a native button from staying latched.  An armed selection DOWN
+ * is cancelled without a lone UP; a published one gets its matching UP.  A
+ * deferred press owns no native button, so it is cleared without a synthetic
+ * UP. */
 void dt_field_reset(CPU *c)
 {
     g_field_drag.target_active = 0;
@@ -439,9 +472,7 @@ void dt_field_reset(CPU *c)
     if (g_field_drag.select_active) {
         dt_log("field-reset select ptr=%d native_down=%d",
                g_field_drag.select_pointer, dt_native_is_down());
-        if (dt_native_is_down()) {
-            dt_native_end();
-        }
+        dt_native_abort();
         dt_field_select_clear();
     }
 }

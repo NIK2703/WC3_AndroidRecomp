@@ -12,9 +12,11 @@
  * saves depth/draining, enters the callee, restores depth, drains and restores
  * draining.  For this one guard the callee body is tiny and known, so the
  * frame lives in one runtime helper instead of being expanded at every call
- * site.  The helper is semantically the same sequence: enter depth + 1,
- * compare, pop the guest return address on success, publish the failure
- * function on mismatch, leave depth, drain, restore draining.
+ * site.  The guard body has no guest call and cannot observe disp_depth or
+ * disp_draining, so the helper leaves both untouched on the common matching
+ * path: compare, pop the guest return address.  On a mismatch it clears and
+ * later restores draining, publishes the failure function and drains it at
+ * the saved depth - the only state the clean frame actually has to save.
  *
  * Precondition: the caller has already executed push32(ret).  leaf_call emits
  * this form only for the exact guard body and only when the call site is the

@@ -99,9 +99,14 @@ param(
     [string]$W3LCompat = 'rubattle',
     [ValidateRange(30, 255)]
     [int]$W3LLatency = 100,
-    # 12/24/40 selection / adaptive panel (gameplay/UI, not HLE).  auto
-    # follows the product profile: on with a W3L product corpus, off for the
-    # exact baseline.  The headless DUT never receives this profile.
+    # 12/24/40 selection / adaptive panel (gameplay/UI, not HLE).  The
+    # profile is structural (fixed 40-entry layout, replaced helpers, changed
+    # save stream), so a runtime cap of 12 cannot restore the original game.
+    # It is an explicit debug-only lab opt-in: auto and off both keep the
+    # exact unpatched 12-unit corpus, release rejects on, and the on profile
+    # also refuses turn start unless WC3_SELECTION_CAP is 24/40 and blocks
+    # every guest network socket (LAN and internet).  The headless DUT never
+    # receives this profile.
     # The alias keeps older -Selection24 invocations working.
     [Alias('Selection24')]
     [ValidateSet('auto', 'on', 'off')]
@@ -463,18 +468,26 @@ if ($w3lCompatValue -eq 'ON' -and -not $CorpusRoot) {
 }
 
 # The selection profile edits generated C too, so an explicit on without a
-# corpus is a caller error.  auto keeps the exact baseline and any headless
-# configure at 12 units.
+# corpus is a caller error.  auto is always OFF: the selection corpus cannot
+# serve the standard 12-unit game or any network session, so only an explicit
+# debug-only lab opt-in turns it on.
 $selectionValue = switch ($Selection) {
-    'on' { 'ON' }
-    'off' { 'OFF' }
-    default {
-        if ($CorpusRoot -and $w3lCompatValue -eq 'ON') { 'ON' } else { 'OFF' }
+    'on' {
+        if ($Variant -ne 'debug') {
+            Write-Host '[app] selection profile is an explicit debug-only lab opt-in; release/perf builds must use -Selection off'
+            exit 1
+        }
+        'ON'
     }
+    'off' { 'OFF' }
+    default { 'OFF' }
 }
 if ($selectionValue -eq 'ON' -and -not $CorpusRoot) {
     Write-Host '[app] -Selection on requires -CorpusRoot'
     exit 1
+}
+if ($selectionValue -eq 'ON') {
+    Write-Host '[app] selection profile: offline debug lab only; guest sockets are blocked and WC3_SELECTION_CAP must be 24 or 40'
 }
 
 function Get-AndroidSdk {
@@ -1021,9 +1034,11 @@ if (-not ($hasMain -and $hasJni -and $hasGa)) {
 # objects, so the .so contained wc3_sel_* but every call site still had the
 # original 12-unit code.  The corpus archive is the artifact that must carry
 # the undefined references; check it before trusting the product marker.
+# Conversely, the selection=off product must not carry any selection call
+# site or helper symbol at all.
+$nm = Join-Path $ndk.Root 'toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-nm.exe'
+$corpusArchive = Join-Path $out 'cmake\libwc3_corpus_relifted.a'
 if ($selectionValue -eq 'ON') {
-    $nm = Join-Path $ndk.Root 'toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-nm.exe'
-    $corpusArchive = Join-Path $out 'cmake\libwc3_corpus_relifted.a'
     if (-not (Test-Path -LiteralPath $corpusArchive)) {
         Write-Host "[app] selection corpus archive missing: $corpusArchive"
         exit 1
@@ -1042,6 +1057,13 @@ if ($selectionValue -eq 'ON') {
         }
     }
     Write-Host '[app] selection corpus calls present'
+} elseif (Test-Path -LiteralPath $corpusArchive) {
+    $corpusSyms = (& $nm -u $corpusArchive 2>&1) -join "`n"
+    if ($corpusSyms -match '(?m)(^|[^A-Za-z0-9_])wc3_sel_[A-Za-z0-9_]+') {
+        Write-Host '[app] selection call sites are present in a selection=off corpus archive'
+        exit 1
+    }
+    Write-Host '[app] selection corpus calls absent (selection=off)'
 }
 
 # V10/T2-save: a rebuild is not "the product" unless both known save fixes are
@@ -1082,6 +1104,17 @@ if ($selectionValue -eq 'ON') {
         Write-Host '[app] selection-cap runtime marker is absent from the product .so'
         exit 1
     }
+} else {
+    if ($soStrings -match 'WC3_SELECTION(_CAP)?') {
+        Write-Host '[app] selection markers are present in a selection=off product .so'
+        exit 1
+    }
+    $offSoSyms = (& $nm $so 2>&1) -join "`n"
+    if ($offSoSyms -match '(?m)(^|[^A-Za-z0-9_])wc3_sel(ection)?_[A-Za-z0-9_]+') {
+        Write-Host '[app] selection symbols are present in a selection=off product .so'
+        exit 1
+    }
+    Write-Host '[app] selection markers/symbols absent (selection=off)'
 }
 # The cursor switch is a runtime launch setting, but it can only work when the
 # product link kept the --wrap member and resolved the generated corpus call
@@ -1103,7 +1136,6 @@ foreach ($marker in @(
         exit 1
     }
 }
-$nm = Join-Path $ndk.Root 'toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-nm.exe'
 $soSymbols = (& $nm $so 2>&1) -join "`n"
 if ($soSymbols -notmatch '\b__wrap_L_6F1A47B0\b' -or
     $soSymbols -notmatch '\b__wrap_L_6F342220\b') {

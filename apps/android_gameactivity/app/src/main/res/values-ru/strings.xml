@@ -15,10 +15,6 @@
     <string name="launch_resolution_grid_option">%1$d × %2$d (сетка)</string>
 
     <string name="launch_sound_label">Звук</string>
-    <string name="launch_selection_label">Лимит выделения юнитов</string>
-    <string name="launch_selection_12">12 юнитов (по умолчанию)</string>
-    <string name="launch_selection_24">24 юнита</string>
-    <string name="launch_selection_40">40 юнитов</string>
     <string name="launch_hide_cursor_label">Скрыть игровой курсор</string>
     <string name="launch_cpu_cores_label">Ядро для выполнения основного потока игры</string>
     <string name="launch_cpu_core_description">Ядро CPU %1$d</string>

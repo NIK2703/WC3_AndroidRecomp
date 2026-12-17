@@ -234,20 +234,26 @@ def test_cpu_helpers() -> int:
         print("cpu helpers: unavailable (no host C compiler)")
         return 2
     BUILD.mkdir(parents=True, exist_ok=True)
-    exe = BUILD / "cpu_helpers_test.exe"
-    obj = BUILD / "cpu_helpers_test.o"
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
     ]
-    rc = run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-              *include, "-c", str(ROOT / "tests" / "cpu_helpers_test.c"),
-              "-o", str(obj)])
-    if rc != 0:
-        return rc
-    rc = run([cc, str(obj), "-lm", "-o", str(exe)])
-    if rc != 0:
-        return rc
-    return run([str(exe)])
+    for suffix, extra in (("", []),
+                          ("_outlined", ["-DWC3_NOINLINE_FULL_FLAGS=1"])):
+        exe = BUILD / f"cpu_helpers_test{suffix}.exe"
+        obj = BUILD / f"cpu_helpers_test{suffix}.o"
+        rc = run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                  *extra, *include,
+                  "-c", str(ROOT / "tests" / "cpu_helpers_test.c"),
+                  "-o", str(obj)])
+        if rc != 0:
+            return rc
+        rc = run([cc, str(obj), "-lm", "-o", str(exe)])
+        if rc != 0:
+            return rc
+        rc = run([str(exe)])
+        if rc != 0:
+            return rc
+    return 0
 
 
 def test_flags_lazy_pf() -> int:
@@ -265,11 +271,17 @@ def test_flags_lazy_pf() -> int:
     BUILD.mkdir(parents=True, exist_ok=True)
     include = ["-I" + str(ROOT / "runtime" / "cpu")]
     src = str(ROOT / "tests" / "flags_lazy_pf_test.c")
-    for mode in (0, 1):
-        exe = BUILD / f"flags_lazy_pf_test_{mode}.exe"
-        obj = BUILD / f"flags_lazy_pf_test_{mode}.o"
+    # The third build matches the product flags: lazy PF plus the outlined
+    # full-mask helpers, so the literal-width specialization is exercised as a
+    # real call in both stored-PF modes.
+    for mode, outlined in ((0, 0), (1, 0), (1, 1)):
+        tag = str(mode) + ("_outlined" if outlined else "")
+        extra = ["-DWC3_NOINLINE_FULL_FLAGS=1"] if outlined else []
+        exe = BUILD / f"flags_lazy_pf_test_{tag}.exe"
+        obj = BUILD / f"flags_lazy_pf_test_{tag}.o"
         rc = run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                  f"-DWC3_LAZY_PF={mode}", *include, "-c", src, "-o", str(obj)])
+                  f"-DWC3_LAZY_PF={mode}", *extra, *include,
+                  "-c", src, "-o", str(obj)])
         if rc != 0:
             return rc
         rc = run([cc, str(obj), "-lm", "-o", str(exe)])
@@ -1696,16 +1708,27 @@ def test_direct_call() -> int:
         print("direct_call: unavailable (no host C compiler)")
         return 2
     BUILD.mkdir(parents=True, exist_ok=True)
-    exe = BUILD / "direct_call_test.exe"
-    rc = run([
-        cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-        "-I" + str(ROOT / "runtime" / "guest"),
-        str(ROOT / "tests" / "direct_call_test.c"),
-        "-o", str(exe),
-    ])
-    if rc != 0:
-        return rc
-    return run([str(exe)])
+    for name, extra in (
+        ("direct_call_test.exe", []),
+        ("direct_call_test_outlined.exe",
+         ["-DWC3_OUTLINE_CLEAN_DRAIN=1"]),
+        ("direct_call_test_outlined_debug.exe",
+         ["-DWC3_OUTLINE_CLEAN_DRAIN=1", "-DWC3_DEBUG=1"]),
+    ):
+        exe = BUILD / name
+        rc = run([
+            cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+            "-I" + str(ROOT / "runtime" / "guest"),
+        ] + extra + [
+            str(ROOT / "tests" / "direct_call_test.c"),
+            "-o", str(exe),
+        ])
+        if rc != 0:
+            return rc
+        rc = run([str(exe)])
+        if rc != 0:
+            return rc
+    return 0
 
 
 def test_gs_cookie_call() -> int:
@@ -1715,19 +1738,29 @@ def test_gs_cookie_call() -> int:
         print("gs_cookie_call: unavailable (no host C compiler)")
         return 2
     BUILD.mkdir(parents=True, exist_ok=True)
-    exe = BUILD / "gs_cookie_call_test.exe"
-    rc = run([
-        cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-        "-I" + str(ROOT / "runtime" / "cpu"),
-        "-I" + str(ROOT / "runtime" / "guest"),
-        str(ROOT / "tests" / "gs_cookie_call_test.c"),
-        str(ROOT / "runtime" / "cpu" / "guest_host.c"),
-        str(ROOT / "runtime" / "guest" / "gs_cookie_call.c"),
-        "-o", str(exe),
-    ])
-    if rc != 0:
-        return rc
-    return run([str(exe)])
+    variants = [
+        ("shared", [], True),
+        ("static", ["-DGS_STATIC_HELPER"], False),
+        ("outlined_debug",
+         ["-DWC3_OUTLINE_CLEAN_DRAIN=1", "-DWC3_DEBUG=1"], True),
+    ]
+    for name, extra, link_helper in variants:
+        exe = BUILD / ("gs_cookie_call_test_%s.exe" % name)
+        srcs = [str(ROOT / "tests" / "gs_cookie_call_test.c"),
+                str(ROOT / "runtime" / "cpu" / "guest_host.c")]
+        if link_helper:
+            srcs.append(str(ROOT / "runtime" / "guest" / "gs_cookie_call.c"))
+        rc = run([
+            cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+            "-I" + str(ROOT / "runtime" / "cpu"),
+            "-I" + str(ROOT / "runtime" / "guest"),
+        ] + extra + srcs + ["-o", str(exe)])
+        if rc != 0:
+            return rc
+        rc = run([str(exe)])
+        if rc != 0:
+            return rc
+    return 0
 
 
 # R4: case bodies live in same-module parts.  exec keeps the shared
@@ -1840,6 +1873,7 @@ TESTS = {
     "controls_mode": test_controls_mode,
     "direct_touch": test_direct_touch,
     "direct_touch_minimap": test_direct_touch_minimap,
+    "direct_touch_field": test_direct_touch_field,
     "direct_touch_inventory": test_direct_touch_inventory,
     "direct_touch_command": test_direct_touch_command,
     "direct_touch_lifted": test_direct_touch_lifted,

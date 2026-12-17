@@ -41,6 +41,7 @@ typedef enum {
     WC3_DT_REASON_TARGET_ACTION,
     WC3_DT_REASON_TARGET_CANDIDATE,
     WC3_DT_REASON_RALLY_TO_GOLD_MINE,
+    WC3_DT_REASON_NEUTRAL_EMPTY_PANEL,
     WC3_DT_REASON_FALLBACK
 } Wc3DtDecisionReason;
 
@@ -51,7 +52,8 @@ typedef enum {
  */
 typedef enum {
     WC3_DT_INTENT_NONE = 0,
-    WC3_DT_INTENT_RALLY_TO_GOLD_MINE
+    WC3_DT_INTENT_RALLY_TO_GOLD_MINE,
+    WC3_DT_INTENT_NEUTRAL_EMPTY_PANEL
 } Wc3DtGestureIntent;
 
 typedef enum {
@@ -503,6 +505,13 @@ typedef struct {
      * GetAbilityByClass query only after the narrow source gate.  The normal
      * target verdict ignores this fact; only RALLY_TO_GOLD_MINE reads it. */
     int gold_mine;
+    /* Trace-only native facts for the neutral invulnerable empty-panel rule.
+     * The normal target verdict ignores all of them. */
+    int neutral_owner_known;
+    uint32_t owner;
+    int source_movable;
+    int invulnerable;
+    int selling_capable;
 } Wc3DtNativeTargetSnapshot;
 
 static inline Wc3DtTargetEvidence wc3_dt_evidence_make(
@@ -839,6 +848,44 @@ static inline Wc3DtGestureIntent wc3_dt_rally_to_gold_mine_intent(
 }
 
 /*
+ * Source gate and native-fact composition for the neutral invulnerable
+ * empty-panel rule.  A controlled LOW selection with a native move ability
+ * (Amov) may tap a neutral owner slot 12..15 target that carries the native
+ * invulnerability ability (Avul) and has no ability in the native selling
+ * base class (ASbs).  The normal selection verdict and target verdict are not
+ * altered; the intent only swaps tap/long-tap for the exact LOW_ORDER shape.
+ *
+ * "Empty command panel" is represented on this narrow shape by the absence
+ * of the whole native selling family: the lifted class registry registers
+ * only Asei and Asel below ASbs, and their descendants are the item, hero and
+ * unit sell abilities.  No rawcode, vtable allowlist or live CCommandBar scan
+ * is involved.
+ */
+static inline int wc3_dt_neutral_owner_slot(uint32_t owner)
+{
+    return owner >= WC3_DT_PLAYER_NEUTRAL_FIRST && owner < 16u;
+}
+
+static inline int wc3_dt_neutral_empty_panel_source_ok(
+    int selection_controlled, Wc3DtSelectionVerdict selection_verdict,
+    int source_movable)
+{
+    return selection_controlled &&
+           selection_verdict == WC3_DT_SELECTION_LOW &&
+           source_movable != 0;
+}
+
+static inline Wc3DtGestureIntent wc3_dt_neutral_empty_panel_intent(
+    int source_ok, uint32_t target_owner, int target_invulnerable,
+    int target_can_sell)
+{
+    return source_ok && wc3_dt_neutral_owner_slot(target_owner) &&
+                   target_invulnerable && !target_can_sell
+               ? WC3_DT_INTENT_NEUTRAL_EMPTY_PANEL
+               : WC3_DT_INTENT_NONE;
+}
+
+/*
  * Gesture action lookup.  This is the only tap/long-tap table.  A controlled
  * unit FALLBACK is deliberately safe: tap selects, long orders.
  */
@@ -871,17 +918,21 @@ static inline Wc3DtGestureAction wc3_dt_action_for_gesture(
 }
 
 /*
- * Intent-aware action lookup.  RALLY_TO_GOLD_MINE applies only to a
- * controlled UNIT target whose priority remains LOW.  In that exact shape the
- * native smart order resolves to set-rally, so tap sends the order and long
- * tap selects the mine.  Every other shape falls through to the unchanged
- * table above.
+ * Intent-aware action lookup.  Both native-fact intents apply only to a
+ * controlled UNIT target whose priority remains LOW.  RALLY_TO_GOLD_MINE
+ * resolves to set-rally and NEUTRAL_EMPTY_PANEL would otherwise select a
+ * passive target instead of ordering the movable controlled selection; in
+ * either exact shape tap sends the smart order and long tap selects the
+ * target.  Every other shape falls through to the unchanged table above.
  */
 static inline Wc3DtGestureAction wc3_dt_action_for_gesture_intent(
     Wc3DtGesture gesture, Wc3DtFieldTarget target, int selection_controlled,
     Wc3DtPriority priority, Wc3DtGestureIntent intent)
 {
-    if (intent == WC3_DT_INTENT_RALLY_TO_GOLD_MINE &&
+    const int known_intent =
+        intent == WC3_DT_INTENT_RALLY_TO_GOLD_MINE ||
+        intent == WC3_DT_INTENT_NEUTRAL_EMPTY_PANEL;
+    if (known_intent &&
         selection_controlled &&
         target == WC3_DT_FIELD_TARGET_UNIT &&
         priority == WC3_DT_PRIORITY_LOW) {
@@ -948,8 +999,9 @@ static inline Wc3DtDecision wc3_dt_gesture_decision_intent(
     Wc3DtDecision decision = wc3_dt_gesture_decision(
         selection_controlled, selection, target, target_kind);
     /* The common no-intent path returns the base decision untouched.  This
-     * keeps the exception out of the ordinary tap/long-tap work. */
-    if (intent != WC3_DT_INTENT_RALLY_TO_GOLD_MINE)
+     * keeps the exceptions out of the ordinary tap/long-tap work. */
+    if (intent != WC3_DT_INTENT_RALLY_TO_GOLD_MINE &&
+        intent != WC3_DT_INTENT_NEUTRAL_EMPTY_PANEL)
         return decision;
 
     const int applies =
@@ -961,7 +1013,9 @@ static inline Wc3DtDecision wc3_dt_gesture_decision_intent(
     if (!applies)
         return decision;
 
-    decision.reason = WC3_DT_REASON_RALLY_TO_GOLD_MINE;
+    decision.reason = intent == WC3_DT_INTENT_RALLY_TO_GOLD_MINE
+                          ? WC3_DT_REASON_RALLY_TO_GOLD_MINE
+                          : WC3_DT_REASON_NEUTRAL_EMPTY_PANEL;
     decision.tap_action = wc3_dt_action_for_gesture_intent(
         WC3_DT_GESTURE_TAP, target_kind, selection_controlled,
         decision.priority, intent);

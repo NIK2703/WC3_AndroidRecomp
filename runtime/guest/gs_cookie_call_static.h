@@ -22,22 +22,28 @@ extern "C" {
 #endif
 
 static __attribute__((noinline, unused)) void
-wc3_guest_call_gs_cookie(CPU *c, uint32_t cookie_va, wc3_lifted_fn fail)
+wc3_guest_cookie_fail(CPU *c, wc3_lifted_fn fail)
 {
-    uint32_t saved_depth = c->disp_depth;
     uint32_t saved_draining = c->disp_draining;
 
-    c->disp_depth = saved_depth + 1u;
     c->disp_draining = 0u;
-    flags_sub(c, c->ecx, rd32((GVA(cookie_va))), 4);
+    wc3_guest_set_pending_fn(c, fail);
+    WC3_CLEAN_DRAIN_AFTER(c, (void)0);
+    c->disp_draining = saved_draining;
+}
+
+static __attribute__((noinline, unused)) void
+wc3_guest_call_gs_cookie(CPU *c, uint32_t cookie_va, wc3_lifted_fn fail)
+{
+    /* Same frame elimination as gs_cookie_call.c: the guard body cannot
+     * observe disp_depth/disp_draining, so only the mismatch path needs the
+     * clean frame's draining save/clear/restore around the drain. */
+    flags_sub32(c, c->ecx, rd32((GVA(cookie_va))));
     if (c->zf) {
         c->esp += 4u;
-    } else {
-        wc3_guest_set_pending_fn(c, fail);
+        return;
     }
-    c->disp_depth = saved_depth;
-    WC3_CLEAN_DRAIN_AFTER(c, c->disp_depth = saved_depth);
-    c->disp_draining = saved_draining;
+    wc3_guest_cookie_fail(c, fail);
 }
 
 #define WC3_CALL_GS_COOKIE(c, cookie_va, fail_fn) \

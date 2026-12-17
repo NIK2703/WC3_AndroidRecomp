@@ -104,9 +104,12 @@ void dt_native_pointer(CPU *c, const Wc3DirectTouchEvent *ev)
     case WC3_DIRECT_TOUCH_POINTER_UP:
         hle_android_mouse_move(ev->x, ev->y);
         /* The idle pass normally releases the press.  If the release arrived
-         * first, post it now for both the menu and the universal press slot;
-         * otherwise this UP would sit ahead of its DOWN in the queue. */
-        hle_android_mouse_flush_pending_down();
+         * first, post it now for the universal press slot; otherwise this UP
+         * would sit ahead of its DOWN in the queue.  Flush only our press: a
+         * camera sequence in the same slot belongs to another gesture. */
+        if (hle_android_mouse_press_pending()) {
+            hle_android_mouse_flush_pending_down();
+        }
         if (g_native_down) {
             /* Force the UP: another release path may have cleared the
              * logical bit while the guest still owns the native press. */

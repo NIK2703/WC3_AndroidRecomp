@@ -185,9 +185,9 @@ static void mss_fire_timer(CPU *c, const MssTimer *t, uint32_t tick_ms)
 static void mss_wall_tick(CPU *c)
 {
     if (!c || g_in_tick) return;
-    uint32_t now = mss_now_ms();
     uint32_t gid = mss_gid(c);
     if (!timer_owner_possible(gid)) return;
+    uint32_t now = mss_now_ms();
 
     mss_lock();
     MssTimer due[MSS_TIMER_MAX];
@@ -500,10 +500,10 @@ static uint32_t mss_next_due_ms(CPU *c)
      * reporting "due now" there would only spin the pump. */
     if (!c || !g_time || g_in_tick) return 0xFFFFFFFFu;
 
-    const uint32_t now = mss_now_ms();
     const uint32_t gid = mss_gid(c);
     uint32_t best = 0xFFFFFFFFu;
     if (!timer_owner_possible(gid)) return best;
+    const uint32_t now = mss_now_ms();
 
     mss_lock();
     for (unsigned i = 0; i < MSS_TIMER_MAX; i++) {

@@ -478,7 +478,12 @@ void release_element_bindings(TouchElement* e, TouchActionResult* restrict resul
 
     if (!(e->flags & TOUCH_BIT_CACHED_HAS_ANY_BINDING) && !(e->flags & TOUCH_BIT_GESTURE_SWIPE_TRIGGERED) && !(e->flags & TOUCH_BIT_GESTURE_LONG_PRESS_TRIGGERED))
         return;
-    if (e->bindings[0].type != NONE && !(e->primary_sticky_mask & 1)
+    if (e->type == D_PAD || e->type == STICK || e->type == TRACKPAD) {
+        /* bindings[0] is one of the directional petals, not a separate
+         * primary button; only the petals that are actually pressed may
+         * emit a release. */
+        release_element_petals_and_axis(e, result);
+    } else if (e->bindings[0].type != NONE && !(e->primary_sticky_mask & 1)
         && !(((e->bindings[0].flags & TOUCH_BINDING_FLAG_TOGGLE) || (e->flags & TOUCH_BIT_CACHED_HAS_TOGGLE)) && (e->flags & TOUCH_BIT_SELECTED)))
         release_binding(result, &e->bindings[0]);
     if (release_gestures) {

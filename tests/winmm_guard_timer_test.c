@@ -35,6 +35,7 @@ static uint32_t g_gid;
 static uint64_t g_now_ns;
 static uint32_t g_writes;
 static uint32_t g_prev_wait_arg;
+static uint64_t g_clock_calls;
 static void (*g_wait_tick)(CPU *c);
 static uint32_t (*g_wait_slice)(CPU *c);
 static unsigned g_prev_wait_calls;
@@ -70,6 +71,7 @@ static void no_op(CPU *c)
 static uint64_t fake_monotonic_ns(void *ctx)
 {
     (void)ctx;
+    g_clock_calls++;
     return g_now_ns;
 }
 
@@ -337,8 +339,16 @@ static void test_timer_owner_bloom(void)
     c.fs_base = TEST_TEB_BASE;
     check(g_wait_slice(&c) == 50u, "owner next-due time is wrong");
     test_set_gid(other);
+    g_clock_calls = 0;
     check(g_wait_slice(&c) == 0xFFFFFFFFu,
           "unowned gid must not see the owner timer");
+    check(g_clock_calls == 0,
+          "unowned gid must not read the clock for next-due");
+    Row *peek = find_row("USER32.dll", "PeekMessageA");
+    g_clock_calls = 0;
+    if (peek) (void)call_row(peek);
+    check(peek && g_clock_calls == 0,
+          "unowned pump must not read the clock");
 
     memset(g_args, 0, sizeof g_args);
     g_args[1] = 100u;

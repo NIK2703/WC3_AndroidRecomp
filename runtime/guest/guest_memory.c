@@ -191,31 +191,38 @@ static _Atomic uint64_t g_range_epoch;
  * a handful at a time; four MRU entries keep those lookups O(1) when the page
  * hint does not cover the first page (partial or unaligned starts). */
 #define GUEST_RANGE_CACHE_WAYS 4u
-static _Thread_local uint64_t g_cached_ranges[GUEST_RANGE_CACHE_WAYS];
-static _Thread_local uint64_t g_cached_epoch;
+/* One TLS object per thread: under global-dynamic TLS each distinct symbol
+ * costs its own TLSDESC resolver call.  Grouping the MRU cache, its epoch
+ * and the add hint lets a validator resolve the TLS block once and reach
+ * every field through a constant offset. */
+typedef struct GuestRangeTls {
+    uint64_t cached_ranges[GUEST_RANGE_CACHE_WAYS];
+    uint64_t cached_epoch;
+    /* Slot this thread folded a commit into last, plus one; zero means none.
+     * The D3D9 staging arena is committed one page-run at a time, so the next
+     * commit almost always borders the previous one.  Probing this slot first
+     * keeps the common commit O(1); the ordered scan stays the exact fallback.
+     * Thread-local so committing threads do not write one shared cache line. */
+    uint32_t range_hint;
+} GuestRangeTls;
 
-static void range_cache_sync_epoch(uint64_t epoch)
+static _Thread_local GuestRangeTls g_range_tls;
+
+static void range_cache_sync_epoch(GuestRangeTls *tls, uint64_t epoch)
 {
-    if (g_cached_epoch == epoch) return;
+    if (tls->cached_epoch == epoch) return;
     for (uint32_t i = 0; i < GUEST_RANGE_CACHE_WAYS; i++)
-        g_cached_ranges[i] = 0u;
-    g_cached_epoch = epoch;
+        tls->cached_ranges[i] = 0u;
+    tls->cached_epoch = epoch;
 }
 
-static void range_cache_store(uint64_t value)
+static void range_cache_store(GuestRangeTls *tls, uint64_t value)
 {
-    if (!value || g_cached_ranges[0] == value) return;
+    if (!value || tls->cached_ranges[0] == value) return;
     for (uint32_t i = GUEST_RANGE_CACHE_WAYS - 1u; i > 0u; i--)
-        g_cached_ranges[i] = g_cached_ranges[i - 1u];
-    g_cached_ranges[0] = value;
+        tls->cached_ranges[i] = tls->cached_ranges[i - 1u];
+    tls->cached_ranges[0] = value;
 }
-
-/* Slot this thread folded a commit into last, plus one; zero means none.  The
- * D3D9 staging arena is committed one page-run at a time, so the next commit
- * almost always borders the previous one.  Probing this slot first keeps the
- * common commit O(1); the ordered scan stays the exact fallback.  Thread-local
- * so committing threads do not write one shared cache line. */
-static _Thread_local uint32_t g_range_hint;
 
 static void range_epoch_bump(void)
 {
@@ -272,7 +279,8 @@ static uint32_t range_slot_claim(uint32_t base, uint32_t size)
  * Returns 1 when the request is covered afterwards, 0 when the slot is
  * unrelated, and -1 when the CAS lost to another writer and the same slot
  * must be retried with the value that writer published. */
-static int range_try_merge(uint32_t i, uint32_t base, uint64_t end)
+static int range_try_merge(GuestRangeTls *tls, uint32_t i, uint32_t base,
+                           uint64_t end)
 {
     uint64_t old = atomic_load_explicit(&g_ranges[i], memory_order_acquire);
     if (old == 0u) return 0;
@@ -293,7 +301,7 @@ static int range_try_merge(uint32_t i, uint32_t base, uint64_t end)
     /* Only the pages the old bounds did not cover are new; the rest keep the
      * hint they got when that part of the range grew. */
     dyn_page_mark_grown(lo, hi, merged_lo, merged_hi, i + 1u);
-    g_range_hint = i + 1u;
+    tls->range_hint = i + 1u;
     return 1;
 }
 
@@ -303,12 +311,14 @@ void wc3_guest_range_add(uint32_t base, uint32_t size)
     uint64_t end = (uint64_t)base + size;
     if (end > 0x100000000ull) return;
 
+    GuestRangeTls *tls = &g_range_tls;
+
     /* Probe the slot this thread merged into last.  A stale hint only costs
      * the scan below: the slot is still bounds-checked against the request. */
-    uint32_t hint = g_range_hint;
+    uint32_t hint = tls->range_hint;
     if (hint != 0u) {
         for (;;) {
-            int rc = range_try_merge(hint - 1u, base, end);
+            int rc = range_try_merge(tls, hint - 1u, base, end);
             if (rc > 0) return;
             if (rc == 0) break;
         }
@@ -319,7 +329,7 @@ void wc3_guest_range_add(uint32_t base, uint32_t size)
     uint32_t n = range_count();
     for (uint32_t i = 0; i < n; i++) {
         for (;;) {
-            int rc = range_try_merge(i, base, end);
+            int rc = range_try_merge(tls, i, base, end);
             if (rc > 0) return;
             if (rc == 0) break;
             /* Lost the race: retry this slot with the new value. */
@@ -338,13 +348,13 @@ void wc3_guest_range_add(uint32_t base, uint32_t size)
             return;
         }
         dyn_page_mark_grown(base, base, base, end, slot + 1u);
-        g_range_hint = slot + 1u;
+        tls->range_hint = slot + 1u;
         return;
     }
     atomic_store_explicit(&g_ranges[slot], range_encode(base, size),
                           memory_order_release);
     dyn_page_mark_grown(base, base, base, end, slot + 1u);
-    g_range_hint = slot + 1u;
+    tls->range_hint = slot + 1u;
 }
 
 static int range_remove(uint32_t base, uint32_t size)
@@ -595,11 +605,12 @@ int wc3_guest_range_ok(uint32_t base, uint32_t size)
     uint64_t hi = (uint64_t)base + size;
     if (hi > 0x100000000ull) return 0;
 
+    GuestRangeTls *tls = &g_range_tls;
     const uint64_t epoch =
         atomic_load_explicit(&g_range_epoch, memory_order_acquire);
-    range_cache_sync_epoch(epoch);
+    range_cache_sync_epoch(tls, epoch);
     for (uint32_t i = 0; i < GUEST_RANGE_CACHE_WAYS; i++) {
-        const uint64_t cached = g_cached_ranges[i];
+        const uint64_t cached = tls->cached_ranges[i];
         if (cached == 0u) continue;
         uint32_t lo, len;
         range_decode(cached, &lo, &len);
@@ -625,7 +636,7 @@ int wc3_guest_range_ok(uint32_t base, uint32_t size)
                 uint32_t lo, len;
                 range_decode(value, &lo, &len);
                 if (base >= lo && hi <= (uint64_t)lo + len) {
-                    range_cache_store(value);
+                    range_cache_store(tls, value);
                     return 1;
                 }
             }
@@ -639,7 +650,7 @@ int wc3_guest_range_ok(uint32_t base, uint32_t size)
         uint32_t lo, len;
         range_decode(value, &lo, &len);
         if (base >= lo && hi <= (uint64_t)lo + len) {
-            range_cache_store(value);
+            range_cache_store(tls, value);
             return 1;
         }
     }
@@ -653,11 +664,12 @@ uint32_t wc3_guest_range_clamp(uint32_t base, uint32_t size)
     /* A cached range is a mapped range that is still valid at this epoch:
      * removals invalidate the cache, additions only widen ranges.  If it
      * covers the whole request, clamping cannot change the size. */
+    GuestRangeTls *tls = &g_range_tls;
     const uint64_t epoch =
         atomic_load_explicit(&g_range_epoch, memory_order_acquire);
-    range_cache_sync_epoch(epoch);
+    range_cache_sync_epoch(tls, epoch);
     for (uint32_t i = 0; i < GUEST_RANGE_CACHE_WAYS; i++) {
-        const uint64_t cached = g_cached_ranges[i];
+        const uint64_t cached = tls->cached_ranges[i];
         if (cached == 0u) continue;
         uint32_t lo, len;
         range_decode(cached, &lo, &len);

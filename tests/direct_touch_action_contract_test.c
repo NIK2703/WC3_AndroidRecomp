@@ -480,6 +480,122 @@ static void test_rally_to_gold_mine_policy(void)
           "terrain plus intent must keep smart-order/attack-move");
 }
 
+/*
+ * Neutral invulnerable empty-panel policy.  The source/target facts are
+ * composed into a separate intent; it never changes the selection verdict,
+ * target verdict or priority, and it applies only to the exact controlled
+ * LOW controlled-UNIT LOW_ORDER layout.
+ */
+static void test_neutral_empty_panel_policy(void)
+{
+    for (uint32_t owner = 0u; owner < 20u; owner++) {
+        const int want = owner >= 12u && owner < 16u;
+        CHECK(wc3_dt_neutral_owner_slot(owner) == want,
+              "neutral owner slot %u=%d, want %d", owner,
+              wc3_dt_neutral_owner_slot(owner), want);
+    }
+    CHECK(wc3_dt_neutral_empty_panel_source_ok(
+              1, WC3_DT_SELECTION_LOW, 1),
+          "controlled LOW movable selection must pass the source gate");
+    CHECK(!wc3_dt_neutral_empty_panel_source_ok(
+              0, WC3_DT_SELECTION_LOW, 1),
+          "uncontrolled selection must not pass the source gate");
+    CHECK(!wc3_dt_neutral_empty_panel_source_ok(
+              1, WC3_DT_SELECTION_HIGH, 1),
+          "HIGH selection must not pass the source gate");
+    CHECK(!wc3_dt_neutral_empty_panel_source_ok(
+              1, WC3_DT_SELECTION_FALLBACK, 1),
+          "FALLBACK selection must not pass the source gate");
+    CHECK(!wc3_dt_neutral_empty_panel_source_ok(
+              1, WC3_DT_SELECTION_LOW, 0),
+          "non-movable selection must not pass the source gate");
+
+    CHECK(wc3_dt_neutral_empty_panel_intent(1, 12u, 1, 0) ==
+              WC3_DT_INTENT_NEUTRAL_EMPTY_PANEL,
+          "all native facts must produce the neutral empty-panel intent");
+    CHECK(wc3_dt_neutral_empty_panel_intent(1, 15u, 1, 0) ==
+              WC3_DT_INTENT_NEUTRAL_EMPTY_PANEL,
+          "owner slot 15 must produce the neutral empty-panel intent");
+    CHECK(wc3_dt_neutral_empty_panel_intent(0, 12u, 1, 0) ==
+              WC3_DT_INTENT_NONE,
+          "failed source gate must not produce the intent");
+    CHECK(wc3_dt_neutral_empty_panel_intent(1, 11u, 1, 0) ==
+              WC3_DT_INTENT_NONE,
+          "non-neutral owner must not produce the intent");
+    CHECK(wc3_dt_neutral_empty_panel_intent(1, 16u, 1, 0) ==
+              WC3_DT_INTENT_NONE,
+          "out-of-range owner must not produce the intent");
+    CHECK(wc3_dt_neutral_empty_panel_intent(1, 12u, 0, 0) ==
+              WC3_DT_INTENT_NONE,
+          "non-invulnerable target must not produce the intent");
+    CHECK(wc3_dt_neutral_empty_panel_intent(1, 12u, 1, 1) ==
+              WC3_DT_INTENT_NONE,
+          "selling-capable target must not produce the intent");
+
+    const Wc3DtGestureAction tap = wc3_dt_action_for_gesture_intent(
+        WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
+        WC3_DT_PRIORITY_LOW, WC3_DT_INTENT_NEUTRAL_EMPTY_PANEL);
+    const Wc3DtGestureAction long_tap = wc3_dt_action_for_gesture_intent(
+        WC3_DT_GESTURE_LONG_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
+        WC3_DT_PRIORITY_LOW, WC3_DT_INTENT_NEUTRAL_EMPTY_PANEL);
+    CHECK(tap == WC3_DT_ACTION_SMART_ORDER,
+          "neutral intent tap=%s, want SMART_ORDER", action_name(tap));
+    CHECK(long_tap == WC3_DT_ACTION_NATIVE_LEFT,
+          "neutral intent long=%s, want NATIVE_LEFT",
+          action_name(long_tap));
+    CHECK(wc3_dt_action_for_gesture_intent(
+              WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 1,
+              WC3_DT_PRIORITY_FALLBACK,
+              WC3_DT_INTENT_NEUTRAL_EMPTY_PANEL) ==
+              WC3_DT_ACTION_NATIVE_LEFT,
+          "FALLBACK must keep its safe tap selection");
+    CHECK(wc3_dt_action_for_gesture_intent(
+              WC3_DT_GESTURE_TAP, WC3_DT_FIELD_TARGET_UNIT, 0,
+              WC3_DT_PRIORITY_LOW, WC3_DT_INTENT_NEUTRAL_EMPTY_PANEL) ==
+              WC3_DT_ACTION_NATIVE_LEFT,
+          "uncontrolled selection must keep its selection tap");
+
+    Wc3DtDecision decision = wc3_dt_gesture_decision_intent(
+        1, WC3_DT_SELECTION_LOW, WC3_DT_TARGET_REFUSE,
+        WC3_DT_FIELD_TARGET_UNIT, WC3_DT_INTENT_NEUTRAL_EMPTY_PANEL);
+    CHECK(decision.priority == WC3_DT_PRIORITY_LOW,
+          "neutral intent changed priority=%d", (int)decision.priority);
+    CHECK(decision.target_verdict == WC3_DT_TARGET_REFUSE,
+          "neutral intent changed target verdict=%d",
+          (int)decision.target_verdict);
+    CHECK(decision.reason == WC3_DT_REASON_NEUTRAL_EMPTY_PANEL,
+          "neutral intent reason=%d, want NEUTRAL_EMPTY_PANEL",
+          (int)decision.reason);
+    CHECK(decision.tap_action == WC3_DT_ACTION_SMART_ORDER &&
+              decision.long_action == WC3_DT_ACTION_NATIVE_LEFT,
+          "neutral intent must swap to smart-order/native-left");
+
+    decision = wc3_dt_gesture_decision_intent(
+        1, WC3_DT_SELECTION_HIGH, WC3_DT_TARGET_UNKNOWN,
+        WC3_DT_FIELD_TARGET_UNIT, WC3_DT_INTENT_NEUTRAL_EMPTY_PANEL);
+    CHECK(decision.priority == WC3_DT_PRIORITY_HIGH &&
+              decision.reason == WC3_DT_REASON_SELECTION_HIGH,
+          "HIGH plus neutral intent must keep selection-high");
+    decision = wc3_dt_gesture_decision_intent(
+        1, WC3_DT_SELECTION_FALLBACK, WC3_DT_TARGET_UNKNOWN,
+        WC3_DT_FIELD_TARGET_UNIT, WC3_DT_INTENT_NEUTRAL_EMPTY_PANEL);
+    CHECK(decision.priority == WC3_DT_PRIORITY_FALLBACK &&
+              decision.reason == WC3_DT_REASON_FALLBACK,
+          "FALLBACK plus neutral intent must keep fallback");
+    decision = wc3_dt_gesture_decision_intent(
+        1, WC3_DT_SELECTION_LOW, WC3_DT_TARGET_ACCEPT_CAPABILITY,
+        WC3_DT_FIELD_TARGET_UNIT, WC3_DT_INTENT_NEUTRAL_EMPTY_PANEL);
+    CHECK(decision.reason == WC3_DT_REASON_TARGET_CANDIDATE &&
+              decision.tap_action == WC3_DT_ACTION_NATIVE_LEFT,
+          "capability accept must keep its candidate reason and select tap");
+    decision = wc3_dt_gesture_decision_intent(
+        1, WC3_DT_SELECTION_LOW, WC3_DT_TARGET_ACCEPT_EXECUTION,
+        WC3_DT_FIELD_TARGET_UNIT, WC3_DT_INTENT_NEUTRAL_EMPTY_PANEL);
+    CHECK(decision.priority == WC3_DT_PRIORITY_HIGH &&
+              decision.reason == WC3_DT_REASON_TARGET_ACTION,
+          "execution accept must remain HIGH target-action");
+}
+
 static Wc3DtDecision decision_for(const DtActionScenario *scenario)
 {
     const Wc3DtTargetVerdict target =
@@ -608,6 +724,7 @@ int main(void)
     test_cargo_fact_mapping();
     test_action_table();
     test_rally_to_gold_mine_policy();
+    test_neutral_empty_panel_policy();
     test_identifiability();
 
     for (unsigned i = 0; i < kDtActionScenarioCount; i++)

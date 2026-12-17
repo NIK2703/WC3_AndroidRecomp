@@ -155,6 +155,18 @@ int dt_lifted_gold_mine_calls;
 uint32_t dt_lifted_gold_mine_this;
 uint32_t dt_lifted_gold_mine_args[5];
 uint32_t dt_lifted_gold_mine_result;
+int dt_lifted_movable_calls;
+uint32_t dt_lifted_movable_this;
+uint32_t dt_lifted_movable_args[5];
+uint32_t dt_lifted_movable_result;
+int dt_lifted_invulnerable_calls;
+uint32_t dt_lifted_invulnerable_this;
+uint32_t dt_lifted_invulnerable_args[5];
+uint32_t dt_lifted_invulnerable_result;
+int dt_lifted_sell_calls;
+uint32_t dt_lifted_sell_this;
+uint32_t dt_lifted_sell_args[5];
+uint32_t dt_lifted_sell_result;
 
 /* Unique lifted bodies reached by the current test process.  The hit log
  * is intentionally larger than any current fixture; overflow is a test bug. */
@@ -531,14 +543,41 @@ static void stub_call(CPU *c, uint32_t target)
         c->ebp = (uint32_t)(pop32(c));
         c->esp += 12u;
         break;
-    case 0x6F48CB80u:
-        dt_lifted_gold_mine_calls++;
-        dt_lifted_gold_mine_this = c->ecx;
-        for (int i = 0; i < 5; i++)
-            dt_lifted_gold_mine_args[i] =
-                rd32(c->esp + 4u + (uint32_t)i * 4u);
-        c->eax = dt_lifted_gold_mine_result;
+    case 0x6F48CB80u: {
+        const uint32_t cls = rd32(c->esp + 4u);
+        if (cls == 0x41676D62u) {
+            dt_lifted_gold_mine_calls++;
+            dt_lifted_gold_mine_this = c->ecx;
+            for (int i = 0; i < 5; i++)
+                dt_lifted_gold_mine_args[i] =
+                    rd32(c->esp + 4u + (uint32_t)i * 4u);
+            c->eax = dt_lifted_gold_mine_result;
+        } else if (cls == 0x416D6F76u) {
+            dt_lifted_movable_calls++;
+            dt_lifted_movable_this = c->ecx;
+            for (int i = 0; i < 5; i++)
+                dt_lifted_movable_args[i] =
+                    rd32(c->esp + 4u + (uint32_t)i * 4u);
+            c->eax = dt_lifted_movable_result;
+        } else if (cls == 0x4176756Cu) {
+            dt_lifted_invulnerable_calls++;
+            dt_lifted_invulnerable_this = c->ecx;
+            for (int i = 0; i < 5; i++)
+                dt_lifted_invulnerable_args[i] =
+                    rd32(c->esp + 4u + (uint32_t)i * 4u);
+            c->eax = dt_lifted_invulnerable_result;
+        } else if (cls == 0x41536273u) {
+            dt_lifted_sell_calls++;
+            dt_lifted_sell_this = c->ecx;
+            for (int i = 0; i < 5; i++)
+                dt_lifted_sell_args[i] =
+                    rd32(c->esp + 4u + (uint32_t)i * 4u);
+            c->eax = dt_lifted_sell_result;
+        } else {
+            c->eax = 0u;
+        }
         break;
+    }
     case 0x6F061320u:
         if ((dt_lifted_cargo_list && c->ecx == dt_lifted_cargo_list) ||
             (dt_lifted_cargo_list2 && c->ecx == dt_lifted_cargo_list2)) {
@@ -1111,6 +1150,19 @@ void dt_lifted_guest_reset(void)
     dt_lifted_gold_mine_this = 0;
     memset(dt_lifted_gold_mine_args, 0, sizeof(dt_lifted_gold_mine_args));
     dt_lifted_gold_mine_result = 0;
+    dt_lifted_movable_calls = 0;
+    dt_lifted_movable_this = 0;
+    memset(dt_lifted_movable_args, 0, sizeof(dt_lifted_movable_args));
+    dt_lifted_movable_result = 0;
+    dt_lifted_invulnerable_calls = 0;
+    dt_lifted_invulnerable_this = 0;
+    memset(dt_lifted_invulnerable_args, 0,
+           sizeof(dt_lifted_invulnerable_args));
+    dt_lifted_invulnerable_result = 0;
+    dt_lifted_sell_calls = 0;
+    dt_lifted_sell_this = 0;
+    memset(dt_lifted_sell_args, 0, sizeof(dt_lifted_sell_args));
+    dt_lifted_sell_result = 0;
 
     wr32(DT_SEH_COOKIE_GLOBAL, 0u);
     wr32(DT_SMART_FLAG_GLOBAL, 0u);

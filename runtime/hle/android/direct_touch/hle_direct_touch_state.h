@@ -310,6 +310,14 @@
  * arrays, so one subclass query covers the whole native family.  The id is
  * not a rawcode and not an object address. */
 #define DT_CLASS_ABILITY_GOLD_MINE_BASE 0x41676D62u
+/* Native ability class ids queried through the same GetAbilityByClass walk.
+ * Amov is the direct move-ability slot [CUnit+0x1EC].  Avul is the
+ * invulnerability ability.  ASbs is the base class of the whole native
+ * selling family: only Asei and Asel are registered below it, and their
+ * descendants (Amai, Asid, Asud) are the item/hero/unit sell abilities. */
+#define DT_CLASS_ABILITY_MOVE          0x416D6F76u /* Amov */
+#define DT_CLASS_ABILITY_INVULNERABLE  0x4176756Cu /* Avul */
+#define DT_CLASS_ABILITY_SELL_BASE     0x41536273u /* ASbs */
 
 /* Concrete low-list orders.  These are the three outcomes the selection-side
  * smart order may resolve into: move, patrol and rally point.  All three are
@@ -333,9 +341,11 @@ static const uint32_t kDtConcreteLowOrders[DT_LOW_ORDER_COUNT] = {
 /* set layout used by 0x6F2939F0/0x6F293050: +4 count, +8 unit array.
  * The set owns a dynamically grown vector (0x6F268150 grows it), so the
  * bound below is the selection profile's structural cap, not the original
- * 12-unit gameplay cap.  A group slot can hold 24 or 40 units when the
- * launch setting raises WC3_SELECTION_CAP; rejecting counts above 12 made a
- * Shift+digit merge silently fall back to a plain store. */
+ * 12-unit gameplay cap.  A group slot can hold 24 or 40 units in the explicit
+ * debug-only selection lab build (WC3_SELECTION_CAP=24|40); the product
+ * selection=off build never produces more than 12 members, and rejecting
+ * counts above 12 in the lab profile made a Shift+digit merge silently fall
+ * back to a plain store. */
 #define DT_GROUP_SET_COUNT   0x00000004u
 #define DT_GROUP_SET_ARRAY   0x00000008u
 #define DT_GROUP_SET_MAX     40u

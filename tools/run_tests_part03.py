@@ -1623,6 +1623,27 @@ def test_group_chord() -> int:
         encoding="utf-8", errors="replace").replace("\r\n", "\n")
     if "#define SEL_STRUCT_CAP 40u" not in selection:
         errors.append("selection profile no longer has a 40-unit structural cap")
+    if "sel_refuse_cap" not in selection or "abort();" not in selection:
+        errors.append("selection profile no longer fails closed on an unsupported cap")
+    parse = selection.split("static uint32_t sel_parse_cap(", 1)
+    if len(parse) != 2 or "value[0] == '1'" in parse[1].split("\n}\n", 1)[0]:
+        errors.append("selection profile still accepts cap=12")
+    if "wc3_selection_boot_check" not in selection:
+        errors.append("selection profile boot check missing")
+
+    ws2_hle = (ROOT / "runtime/hle/win32/ws2_32/ws2_32_hle.c").read_text(
+        encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    ws2_core = (ROOT / "runtime/hle/win32/ws2_32/ws2_32_core.h").read_text(
+        encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    ws2_all = ws2_hle + "\n" + ws2_core
+    if "WC3_SELECTION_PROFILE" not in ws2_all or "WSAEACCES" not in ws2_all:
+        errors.append("selection profile network guard missing")
+    for call in ("socket", "bind", "connect", "listen", "accept", "sendto",
+                 "AcceptEx"):
+        if f'WC3_SEL_NET_REFUSE(c, "{call}")' not in ws2_all:
+            errors.append(f"selection profile does not refuse {call}")
+    if "WC3_SEL_NET_REFUSE(c, is_send ? \"WSASend\" : \"WSARecv\")" not in ws2_all:
+        errors.append("selection profile does not refuse WSASend/WSARecv")
 
     hle = read_dt_executor()
     if "#define DT_GROUP_SET_MAX     40u" not in hle:

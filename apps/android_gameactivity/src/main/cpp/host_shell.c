@@ -54,6 +54,9 @@
 #include "wc3_debug.h"
 #include "wc3_log_tee.h"
 #include "wc3_trace.h"
+#if defined(WC3_SELECTION_PROFILE)
+#include "selection.h"
+#endif
 
 #if WC3_WITH_ASBUILT_HLE
 /* The direct-touch sink is owned by the HLE archive.  The host shell only
@@ -1837,6 +1840,11 @@ JNIEXPORT void android_main(struct android_app *app)
      * still be armed for the driver logs below. */
     wc3_log_tee_enable();
     LOGI("android_main pid=%d", (int)getpid());
+#if defined(WC3_SELECTION_PROFILE)
+    /* Explicit debug-only lab profile: refuse cap=12/missing before the
+     * guest starts; standard play uses the WC3_SELECTION=OFF build. */
+    wc3_selection_boot_check();
+#endif
     g_app = app;
     app->onAppCmd = on_app_cmd;
 

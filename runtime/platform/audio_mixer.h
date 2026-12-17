@@ -46,6 +46,14 @@
 
 #include "audio_resampler.h"
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && \
+    !defined(WC3_MIXER_DISABLE_NEON)
+#define WC3_MIXER_NEON 1
+#include <arm_neon.h>
+#else
+#define WC3_MIXER_NEON 0
+#endif
+
 #define WC3_MIXER_VOICES       128u
 #define WC3_VOICE_SLOT_BYTES   1024u
 /* 16 MiB / 1 KiB: the same upper bound as the DirectSound buffer. */
@@ -1060,6 +1068,76 @@ static inline float wc3_mixer_saturate(float x)
     return x;
 }
 
+/* Stereo output conversion.  The scalar tail is the exact reference:
+ * saturate each sample (NaN and -0 must pass through unchanged), then either
+ * store the float bits or truncate sample * 32767.0f to int16.  On AArch64
+ * four interleaved frames (eight floats) are converted per NEON iteration.
+ * The compare + bitwise-select saturation preserves NaN payloads and signed
+ * zero exactly like wc3_mixer_saturate(); the multiply and vcvtq_s32_f32
+ * (truncate toward zero) match the scalar store lane for lane.  Mono and
+ * other channel counts keep the scalar loops in wc3_mixer_render(). */
+static inline void wc3_mixer_out_stereo_float(const float *mix, uint8_t *out,
+                                              uint32_t n)
+{
+    uint32_t f = 0u;
+#if WC3_MIXER_NEON
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const float32x4_t negone = vdupq_n_f32(-1.0f);
+    for (; f + 4u <= n; f += 4u) {
+        float32x4_t a = vld1q_f32(mix + (size_t)f * 2u);
+        float32x4_t b = vld1q_f32(mix + (size_t)f * 2u + 4u);
+        a = vbslq_f32(vcgtq_f32(a, one), one, a);
+        a = vbslq_f32(vcltq_f32(a, negone), negone, a);
+        b = vbslq_f32(vcgtq_f32(b, one), one, b);
+        b = vbslq_f32(vcltq_f32(b, negone), negone, b);
+        float tmp[8];
+        vst1q_f32(tmp, a);
+        vst1q_f32(tmp + 4, b);
+        memcpy(out + (size_t)f * 8u, tmp, sizeof tmp);
+    }
+#endif
+    for (; f < n; f++) {
+        float left = wc3_mixer_saturate(mix[f * 2u]);
+        float right = wc3_mixer_saturate(mix[f * 2u + 1u]);
+        size_t off = (size_t)f * 2u;
+        memcpy(out + off * sizeof left, &left, sizeof left);
+        memcpy(out + (off + 1u) * sizeof right, &right, sizeof right);
+    }
+}
+
+static inline void wc3_mixer_out_stereo_s16(const float *mix, uint8_t *out,
+                                            uint32_t n)
+{
+    uint32_t f = 0u;
+#if WC3_MIXER_NEON
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const float32x4_t negone = vdupq_n_f32(-1.0f);
+    for (; f + 4u <= n; f += 4u) {
+        float32x4_t a = vld1q_f32(mix + (size_t)f * 2u);
+        float32x4_t b = vld1q_f32(mix + (size_t)f * 2u + 4u);
+        a = vbslq_f32(vcgtq_f32(a, one), one, a);
+        a = vbslq_f32(vcltq_f32(a, negone), negone, a);
+        b = vbslq_f32(vcgtq_f32(b, one), one, b);
+        b = vbslq_f32(vcltq_f32(b, negone), negone, b);
+        int32x4_t ia = vcvtq_s32_f32(vmulq_n_f32(a, 32767.0f));
+        int32x4_t ib = vcvtq_s32_f32(vmulq_n_f32(b, 32767.0f));
+        int16x8_t s = vcombine_s16(vmovn_s32(ia), vmovn_s32(ib));
+        int16_t tmp[8];
+        vst1q_s16(tmp, s);
+        memcpy(out + (size_t)f * 4u, tmp, sizeof tmp);
+    }
+#endif
+    for (; f < n; f++) {
+        float left = wc3_mixer_saturate(mix[f * 2u]);
+        float right = wc3_mixer_saturate(mix[f * 2u + 1u]);
+        int16_t sl = (int16_t)(left * 32767.0f);
+        int16_t sr = (int16_t)(right * 32767.0f);
+        size_t off = (size_t)f * 2u;
+        memcpy(out + off * sizeof sl, &sl, sizeof sl);
+        memcpy(out + (off + 1u) * sizeof sr, &sr, sizeof sr);
+    }
+}
+
 static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
                                         uint32_t frames)
 {
@@ -1116,7 +1194,9 @@ static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
             if (atomic_load_explicit(&v->playing, memory_order_acquire) == 0)
                 continue;
             if (!mixed) {
-                memset(mix, 0, sizeof mix);
+                /* Only the first n stereo frames of the fixed chunk buffer
+                 * are read by the output stage below. */
+                memset(mix, 0, (size_t)n * 2u * sizeof mix[0]);
                 mixed = 1;
             }
 
@@ -1179,6 +1259,16 @@ static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
              * stale-muted, so `position` and `stale_source` still advance. */
             int silent = muted || pub == 0u;
 
+            /* For a looping voice, floor(position) advances by a small
+             * number of source frames per output frame, so the ring index
+             * can be carried incrementally instead of paying a 64-bit modulo
+             * per output frame.  The first frame of each voice/chunk and any
+             * discontinuity (seek/reset or a jump >= the ring length) still
+             * fall back to the exact modulo. */
+            uint32_t ring_base = 0u;
+            uint64_t ring_prev = 0u;
+            int ring_have = 0;
+
             for (uint32_t f = 0; f < n; f++) {
                 if (!loop && v->position >= (double)v_frames) {
                     atomic_store_explicit(&v->playing, 0,
@@ -1190,6 +1280,23 @@ static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
                 if (!silent) {
                     uint64_t a = (uint64_t)v->position;
                     double frac = v->position - (double)a;
+                    uint32_t base;
+                    if (!loop) {
+                        base = (uint32_t)a;
+                    } else if (!ring_have || a < ring_prev ||
+                               a - ring_prev >= v_frames) {
+                        ring_base = (uint32_t)(a % v_frames);
+                        ring_prev = a;
+                        ring_have = 1;
+                        base = ring_base;
+                    } else {
+                        uint64_t next =
+                            (uint64_t)ring_base + (a - ring_prev);
+                        if (next >= v_frames) next -= v_frames;
+                        ring_base = (uint32_t)next;
+                        ring_prev = a;
+                        base = ring_base;
+                    }
                     if (step < 1.0) {
                         double phase = frac * (double)WC3_SINC_PHASES;
                         unsigned index = (unsigned)phase;
@@ -1201,10 +1308,9 @@ static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
                         /* AM-0: normalize the absolute source cursor once
                          * per output frame, then wrap each tap by the ring
                          * size.  The old code divided per tap because a
-                         * looping voice's `a` grows without bound. */
-                        uint32_t base = loop
-                            ? (uint32_t)(a % v_frames)
-                            : (uint32_t)a;
+                         * looping voice's `a` grows without bound.  `base`
+                         * was normalized above (exact modulo on the first
+                         * frame or a discontinuity, incremental otherwise). */
                         /* P-12: when the ring is at least one window wide,
                          * the taps span at most one wrap.  base is already
                          * in [0, v_frames); a negative first tap adds the
@@ -1282,11 +1388,11 @@ static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
                         uint32_t pos0;
                         uint32_t pos1;
                         if (loop) {
-                            pos0 = (uint32_t)(a % v_frames);
+                            pos0 = base;
                             pos1 = pos0 + 1u;
                             if (pos1 >= v_frames) pos1 = 0u;
                         } else {
-                            pos0 = (uint32_t)a;
+                            pos0 = base;
                             uint64_t a1 = a + 1u;
                             if (a1 >= v_frames) a1 = v_frames - 1u;
                             pos1 = (uint32_t)a1;
@@ -1373,6 +1479,7 @@ static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
 #define WC3_MIXER_TRACK_OUT(x) ((void)0)
 #endif
         if (out_ch == 2u) {
+#if WC3_DEBUG && WC3_DEBUG_AUDIO
             if (float_output) {
                 for (uint32_t f = 0; f < n; f++) {
                     float left = mix[f * 2u];
@@ -1401,6 +1508,14 @@ static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
                     memcpy(out + (off + 1u) * sizeof sr, &sr, sizeof sr);
                 }
             }
+#else
+            uint8_t *chunk_out = out + (size_t)done * 2u *
+                (size_t)(float_output ? sizeof(float) : sizeof(int16_t));
+            if (float_output)
+                wc3_mixer_out_stereo_float(mix, chunk_out, n);
+            else
+                wc3_mixer_out_stereo_s16(mix, chunk_out, n);
+#endif
         } else if (out_ch == 1u) {
             for (uint32_t f = 0; f < n; f++) {
                 float x = (mix[f * 2u] + mix[f * 2u + 1u]) * 0.5f;

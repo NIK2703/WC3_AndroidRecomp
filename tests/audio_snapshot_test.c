@@ -954,6 +954,95 @@ static void test_output_layouts(void)
     }
 }
 
+/* Direct parity check for the stereo output conversion helpers used by
+ * wc3_mixer_render().  Boundary values, NaN payloads, infinities, signed zero
+ * and subnormals are interleaved with pseudo-random bit patterns, and the
+ * lengths cover the NEON four-frame blocks plus every scalar tail size. */
+static uint32_t g_out_conv_rng = 0x9e3779b9u;
+
+static uint32_t out_conv_next_bits(void)
+{
+    uint32_t x = g_out_conv_rng;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    g_out_conv_rng = x;
+    return x;
+}
+
+static float out_conv_ref_saturate(float x)
+{
+    if (x > 1.0f) return 1.0f;
+    if (x < -1.0f) return -1.0f;
+    return x;
+}
+
+static void test_output_conversion_parity(void)
+{
+    static const uint32_t specials[28] = {
+        0x7f800000u, 0xff800000u, 0x7fc00000u, 0xffc00000u,
+        0x7f800001u, 0xffa5a5a5u, 0x3f800000u, 0xbf800000u,
+        0x3f800001u, 0xbf800001u, 0x3f7fffffu, 0xbf7fffffu,
+        0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u,
+        0x007fffffu, 0x807fffffu, 0x00800000u, 0x80800000u,
+        0x3f000000u, 0xbf000000u, 0x3effffffu, 0xbeffffffu,
+        0x40000000u, 0xc0000000u, 0x7f7fffffu, 0xff7fffffu,
+    };
+    static const uint32_t lengths[] = {
+        0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 15u, 16u, 17u,
+        31u, 32u, 33u, 63u, 64u, 65u, 127u, 255u, 256u, 257u, 260u,
+    };
+    float mix[(TEST_CHUNK + 4u) * 2u];
+    uint8_t got_f[(TEST_CHUNK + 4u) * 2u * sizeof(float)];
+    uint8_t want_f[sizeof got_f];
+    uint8_t got_s[(TEST_CHUNK + 4u) * 2u * sizeof(int16_t)];
+    uint8_t want_s[sizeof got_s];
+    int float_ok = 1;
+    int s16_ok = 1;
+
+    for (size_t li = 0; li < sizeof lengths / sizeof lengths[0]; li++) {
+        const uint32_t frames = lengths[li];
+        for (uint32_t i = 0; i < frames * 2u; i++) {
+            const uint32_t sel = i & 31u;
+            const uint32_t bits = sel < 28u ? specials[sel]
+                                            : out_conv_next_bits();
+            memcpy(&mix[i], &bits, sizeof bits);
+        }
+        memset(want_f, 0, sizeof want_f);
+        memset(want_s, 0, sizeof want_s);
+        memset(got_f, 0xA5, sizeof got_f);
+        memset(got_s, 0x5A, sizeof got_s);
+        for (uint32_t f = 0; f < frames; f++) {
+            float l = out_conv_ref_saturate(mix[f * 2u]);
+            float r = out_conv_ref_saturate(mix[f * 2u + 1u]);
+            const size_t foff = (size_t)f * 8u;
+            memcpy(want_f + foff, &l, sizeof l);
+            memcpy(want_f + foff + sizeof l, &r, sizeof r);
+            const int16_t sl = (int16_t)(l * 32767.0f);
+            const int16_t sr = (int16_t)(r * 32767.0f);
+            const size_t soff = (size_t)f * 4u;
+            memcpy(want_s + soff, &sl, sizeof sl);
+            memcpy(want_s + soff + sizeof sl, &sr, sizeof sr);
+        }
+        wc3_mixer_out_stereo_float(mix, got_f, frames);
+        wc3_mixer_out_stereo_s16(mix, got_s, frames);
+        if (memcmp(got_f, want_f, (size_t)frames * 8u) != 0) {
+            if (float_ok)
+                printf("stereo float conversion mismatch at frames=%u\n",
+                       frames);
+            float_ok = 0;
+        }
+        if (memcmp(got_s, want_s, (size_t)frames * 4u) != 0) {
+            if (s16_ok)
+                printf("stereo s16 conversion mismatch at frames=%u\n",
+                       frames);
+            s16_ok = 0;
+        }
+    }
+    check(float_ok, "stereo float output matches scalar reference bits");
+    check(s16_ok, "stereo s16 output matches scalar reference bits");
+}
+
 /* The parity test above runs a voice at the mixer's own rate, so step == 1 and
  * only the linear interpolation path executes.  The product primary voice
  * resamples (44.1 kHz source into a 48 kHz device), which is the 16-tap sinc
@@ -1216,6 +1305,7 @@ int main(void)
     test_byte_identical_resampled();
     test_idle_chunk_is_silence();
     test_output_layouts();
+    test_output_conversion_parity();
     test_threaded_stress();
 
     int failures = atomic_load_explicit(&g_failures, memory_order_relaxed);

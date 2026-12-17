@@ -44,6 +44,9 @@
 #define WC3_GUEST_DIRECT_CALL_H
 
 #include <stdint.h>
+#if WC3_DEBUG
+#include <stdlib.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -125,10 +128,30 @@ static inline void wc3_guest_drain(CPU *c)
 #endif
 
 #if WC3_OUTLINE_CLEAN_DRAIN
+/* WC3_CLEAN_DRAIN_AFTER is entered only with a pending target and outside an
+ * active drain.  Every clean/full frame clears disp_draining before entering
+ * its callee and drains before restoring the saved value, so the generic
+ * guard and the first pending test are redundant here.  The debug check below
+ * keeps that contract explicit in tests instead of silently clearing a
+ * caller's target. */
 static __attribute__((noinline, unused)) void
 wc3_guest_drain_outlined(CPU *c)
 {
-    wc3_guest_drain(c);
+#if WC3_DEBUG
+    if (!c->disp_pending_valid || c->disp_draining) abort();
+#endif
+    c->disp_draining = 1u;
+    do {
+        uint32_t kind = c->disp_pending_kind;
+        uintptr_t target = c->disp_pending_target;
+        c->disp_pending_valid = 0u;
+        if (kind == WC3_DISP_PENDING_FN) {
+            ((wc3_lifted_fn)(uintptr_t)target)(c);
+        } else {
+            dispatch(c, (uint32_t)target);
+        }
+    } while (c->disp_pending_valid);
+    c->disp_draining = 0u;
 }
 #define WC3_CLEAN_DRAIN_SLOW(c) wc3_guest_drain_outlined(c)
 #else
@@ -145,8 +168,17 @@ wc3_guest_drain_outlined(CPU *c)
  * The guard is a load plus a not-taken branch and removes the call.  Net
  * CPU state is identical in both cases: with an empty slot wc3_guest_drain()
  * only flips disp_draining 0 -> 1 -> 0, and the clean frame stores the saved
- * value right after this line anyway. */
-#define WC3_CLEAN_DRAIN(c) WC3_CLEAN_DRAIN_AFTER(c, (void)0)
+ * value right after this line anyway.
+ *
+ * WC3_CLEAN_DRAIN is also used directly by the parallel phase helpers, which
+ * restore a saved disp_draining before calling it.  If that saved value is 1,
+ * the old wc3_guest_drain() returned without draining; keep that re-entrancy
+ * guard here before entering the preconditioned outlined helper. */
+#define WC3_CLEAN_DRAIN(c)                                                   \
+    do {                                                                     \
+        if ((c)->disp_pending_valid && !(c)->disp_draining)                  \
+            WC3_CLEAN_DRAIN_SLOW(c);                                         \
+    } while (0)
 
 /* Same guard, but `after` runs only when the drain really ran.  A clean frame
  * uses it to re-assert disp_depth after guest code executed inside the drain.

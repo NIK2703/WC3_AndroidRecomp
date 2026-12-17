@@ -1054,6 +1054,12 @@ static void check_rally_mine_decision(const char *name,
                                       const Wc3DtDecision *decision,
                                       int want_intent)
 {
+    CHECK(dt_lifted_movable_calls == 0 &&
+              dt_lifted_invulnerable_calls == 0 &&
+              dt_lifted_sell_calls == 0,
+          "%s neutral-panel probes=%d/%d/%d, want 0/0/0",
+          name, dt_lifted_movable_calls, dt_lifted_invulnerable_calls,
+          dt_lifted_sell_calls);
     CHECK(decision->priority == WC3_DT_SMART_LOW,
           "%s priority=%d, want LOW", name, (int)decision->priority);
     CHECK(decision->target_verdict == WC3_DT_TARGET_REFUSE,
@@ -1702,5 +1708,240 @@ static void scenario_cargo_source_gate_reject_owned(const char *name,
                    WC3_DT_ACTION_SMART_ORDER);
 }
 
+
+/*
+ * Neutral invulnerable empty-panel rule.  The target is a LOW unit refusal
+ * (generic unit/descriptor 0xDD) in neutral owner slot 12..15.  The source's
+ * native Amov query gates the target probes; the target must carry Avul and
+ * must not carry any ability in the ASbs selling family.  The intent only
+ * swaps tap/long-tap and keeps LOW priority and the REFUSE target verdict.
+ * The ability classifier is a per-class recording stub in this host fixture.
+ */
+static int neutral_empty_panel_scene(Scene *s, uint32_t target_owner,
+                                     uint32_t movable,
+                                     uint32_t invulnerable,
+                                     uint32_t selling)
+{
+    if (!scene_init(s))
+        return 0;
+    if (!scene_source_vtable(s))
+        return 0;
+
+    wr32(DT_SMART_ORDER_GLOBAL, 0xD0003u);
+    dt_lifted_source_answer = 0xDCu;
+    dt_lifted_source_flag = 1u;
+    dt_lifted_source_concrete_answer = 0xDDu;
+    dt_lifted_unit_answer = 0xDDu;
+    dt_lifted_unit_flag = 0u;
+    dt_lifted_desc_answer = 0xDDu;
+    wr16(s->target + 0x58u, (uint16_t)target_owner);
+    dt_lifted_movable_result = movable;
+    dt_lifted_invulnerable_result = invulnerable;
+    dt_lifted_sell_result = selling;
+    return 1;
+}
+
+static void scenario_neutral_empty_panel_case(const char *name,
+                                              uint32_t target_owner,
+                                              uint32_t movable,
+                                              uint32_t invulnerable,
+                                              uint32_t selling,
+                                              uint32_t count,
+                                              int want_intent)
+{
+    Scene s;
+    if (!neutral_empty_panel_scene(&s, target_owner, movable,
+                                   invulnerable, selling))
+        return;
+
+    const uint32_t old_flag = 0x77u;
+    wr32(DT_SMART_FLAG_GLOBAL, old_flag);
+
+    CPU c;
+    dt_lifted_cpu_init(&c);
+    const Wc3DtDecision decision = wc3_dt_test_smart_decide_count(
+        &c, s.selection, s.source, 1, 1, count, s.target);
+
+    const int neutral = target_owner >= 12u && target_owner < 16u;
+    const int want_movable_calls = neutral ? 1 : 0;
+    const int want_invulnerable_calls =
+        neutral && movable != 0u ? 1 : 0;
+    const int want_sell_calls =
+        neutral && movable != 0u && invulnerable != 0u ? 1 : 0;
+
+    CHECK(decision.priority == WC3_DT_SMART_LOW,
+          "%s priority=%d, want LOW", name, (int)decision.priority);
+    CHECK(decision.target_verdict == WC3_DT_TARGET_REFUSE,
+          "%s target_verdict=%d, want REFUSE", name,
+          (int)decision.target_verdict);
+    CHECK(dt_lifted_movable_calls == want_movable_calls,
+          "%s movable queries=%d, want %d", name,
+          dt_lifted_movable_calls, want_movable_calls);
+    CHECK(dt_lifted_invulnerable_calls == want_invulnerable_calls,
+          "%s invulnerable queries=%d, want %d", name,
+          dt_lifted_invulnerable_calls, want_invulnerable_calls);
+    CHECK(dt_lifted_sell_calls == want_sell_calls,
+          "%s selling queries=%d, want %d", name, dt_lifted_sell_calls,
+          want_sell_calls);
+    CHECK(dt_lifted_gold_mine_calls == 0,
+          "%s gold-mine queries=%d, want 0", name,
+          dt_lifted_gold_mine_calls);
+
+    if (want_movable_calls) {
+        CHECK(dt_lifted_movable_this == s.source,
+              "%s movable query this=%08X, want source %08X", name,
+              dt_lifted_movable_this, s.source);
+        CHECK(dt_lifted_movable_args[0] == 0x416D6F76u,
+              "%s movable class=%08X, want Amov 416D6F76", name,
+              dt_lifted_movable_args[0]);
+        CHECK(dt_lifted_movable_args[1] == 0u,
+              "%s movable subclass flag=%u, want 0", name,
+              dt_lifted_movable_args[1]);
+        CHECK(dt_lifted_movable_args[2] == 0u &&
+                  dt_lifted_movable_args[3] == 1u &&
+                  dt_lifted_movable_args[4] == 1u,
+              "%s movable flags=%u/%u/%u, want 0/1/1", name,
+              dt_lifted_movable_args[2], dt_lifted_movable_args[3],
+              dt_lifted_movable_args[4]);
+    }
+    if (want_invulnerable_calls) {
+        CHECK(dt_lifted_invulnerable_this == s.target,
+              "%s invulnerable query this=%08X, want target %08X", name,
+              dt_lifted_invulnerable_this, s.target);
+        CHECK(dt_lifted_invulnerable_args[0] == 0x4176756Cu,
+              "%s invulnerable class=%08X, want Avul 4176756C", name,
+              dt_lifted_invulnerable_args[0]);
+        CHECK(dt_lifted_invulnerable_args[1] == 0u,
+              "%s invulnerable subclass flag=%u, want 0", name,
+              dt_lifted_invulnerable_args[1]);
+        CHECK(dt_lifted_invulnerable_args[2] == 0u &&
+                  dt_lifted_invulnerable_args[3] == 1u &&
+                  dt_lifted_invulnerable_args[4] == 1u,
+              "%s invulnerable flags=%u/%u/%u, want 0/1/1", name,
+              dt_lifted_invulnerable_args[2],
+              dt_lifted_invulnerable_args[3],
+              dt_lifted_invulnerable_args[4]);
+    }
+    if (want_sell_calls) {
+        CHECK(dt_lifted_sell_this == s.target,
+              "%s selling query this=%08X, want target %08X", name,
+              dt_lifted_sell_this, s.target);
+        CHECK(dt_lifted_sell_args[0] == 0x41536273u,
+              "%s selling class=%08X, want ASbs 41536273", name,
+              dt_lifted_sell_args[0]);
+        CHECK(dt_lifted_sell_args[1] == 1u,
+              "%s selling subclass flag=%u, want 1", name,
+              dt_lifted_sell_args[1]);
+        CHECK(dt_lifted_sell_args[2] == 0u &&
+                  dt_lifted_sell_args[3] == 1u &&
+                  dt_lifted_sell_args[4] == 1u,
+              "%s selling flags=%u/%u/%u, want 0/1/1", name,
+              dt_lifted_sell_args[2], dt_lifted_sell_args[3],
+              dt_lifted_sell_args[4]);
+    }
+
+    if (want_intent) {
+        CHECK(decision.reason == WC3_DT_REASON_NEUTRAL_EMPTY_PANEL,
+              "%s reason=%d, want neutral-empty-panel", name,
+              (int)decision.reason);
+        CHECK(decision.tap_action == WC3_DT_ACTION_SMART_ORDER &&
+                  decision.long_action == WC3_DT_ACTION_NATIVE_LEFT,
+              "%s actions=%d/%d, want SMART_ORDER/NATIVE_LEFT", name,
+              (int)decision.tap_action, (int)decision.long_action);
+    } else {
+        CHECK(decision.reason == WC3_DT_REASON_LOW_ORDER,
+              "%s reason=%d, want low-order", name,
+              (int)decision.reason);
+        CHECK(decision.tap_action == WC3_DT_ACTION_NATIVE_LEFT &&
+                  decision.long_action == WC3_DT_ACTION_SMART_ORDER,
+              "%s actions=%d/%d, want NATIVE_LEFT/SMART_ORDER", name,
+              (int)decision.tap_action, (int)decision.long_action);
+    }
+    CHECK(dt_lifted_unknown_calls == 0,
+          "%s unknown dispatch %08X", name, dt_lifted_unknown_target);
+    CHECK(rd32(DT_SMART_FLAG_GLOBAL) == old_flag,
+          "%s flag=%08X, want %08X", name,
+          rd32(DT_SMART_FLAG_GLOBAL), old_flag);
+}
+
+static void scenario_neutral_empty_panel_matrix(void)
+{
+    for (uint32_t owner = 12u; owner < 16u; owner++) {
+        char name[64];
+        snprintf(name, sizeof name, "neutral_empty_owner_%u", owner);
+        scenario_neutral_empty_panel_case(name, owner, 0x1111u, 0x1111u,
+                                          0u, 1u, 1);
+    }
+    for (uint32_t owner = 0u; owner < 12u; owner++) {
+        char name[64];
+        snprintf(name, sizeof name, "neutral_empty_non_neutral_%u", owner);
+        scenario_neutral_empty_panel_case(name, owner, 0x1111u, 0x1111u,
+                                          0u, 1u, 0);
+    }
+    scenario_neutral_empty_panel_case("neutral_empty_not_movable", 12u,
+                                      0u, 0x1111u, 0u, 1u, 0);
+    scenario_neutral_empty_panel_case("neutral_empty_not_invulnerable",
+                                      12u, 0x1111u, 0u, 0u, 1u, 0);
+    scenario_neutral_empty_panel_case("neutral_empty_selling_present",
+                                      12u, 0x1111u, 0x1111u, 0x2222u, 1u,
+                                      0);
+    scenario_neutral_empty_panel_case("neutral_empty_group_two", 15u,
+                                      0x1111u, 0x1111u, 0u, 2u, 1);
+
+    /* HIGH selection is final: even with neutral/invulnerable/selling=false
+     * fixtures configured, the neutral-panel probes must not run. */
+    Scene s;
+    if (!neutral_empty_panel_scene(&s, 12u, 0x1111u, 0x1111u, 0u))
+        return;
+    dt_lifted_source_answer = 0x10u;
+    dt_lifted_source_flag = 1u;
+    CPU c;
+    dt_lifted_cpu_init(&c);
+    const Wc3DtDecision high = wc3_dt_test_smart_decide(
+        &c, s.selection, s.source, 1, 1, s.target);
+    CHECK(high.priority == WC3_DT_SMART_HIGH &&
+              high.reason == WC3_DT_REASON_SELECTION_HIGH,
+          "neutral_empty_high priority/reason=%d/%d, want HIGH/selection-high",
+          (int)high.priority, (int)high.reason);
+    CHECK(high.tap_action == WC3_DT_ACTION_SMART_ORDER &&
+              high.long_action == WC3_DT_ACTION_NATIVE_LEFT,
+          "neutral_empty_high actions=%d/%d, want SMART_ORDER/NATIVE_LEFT",
+          (int)high.tap_action, (int)high.long_action);
+    CHECK(dt_lifted_movable_calls == 0 &&
+              dt_lifted_invulnerable_calls == 0 &&
+              dt_lifted_sell_calls == 0 &&
+              dt_lifted_gold_mine_calls == 0,
+          "neutral_empty_high probes=%d/%d/%d/%d, want 0/0/0/0",
+          dt_lifted_movable_calls, dt_lifted_invulnerable_calls,
+          dt_lifted_sell_calls, dt_lifted_gold_mine_calls);
+
+    /* An accepted target order is already HIGH; the neutral-panel exception
+     * only targets REFUSE/UNKNOWN verdicts and must not probe in this case. */
+    Scene accept;
+    if (!neutral_empty_panel_scene(&accept, 12u, 0x1111u, 0x1111u, 0u))
+        return;
+    dt_lifted_probe_target_kind = 1u;
+    dt_lifted_target_kind = 0u;
+    dt_lifted_source_ability = accept.source_ability;
+    dt_lifted_desc_answer = 0xDCu;
+    dt_lifted_unit_answer = 0x52u;
+    dt_lifted_unit_flag = 0u;
+    dt_lifted_cpu_init(&c);
+    const Wc3DtDecision accepted = wc3_dt_test_smart_decide(
+        &c, accept.selection, accept.source, 1, 1, accept.target);
+    CHECK(accepted.priority == WC3_DT_SMART_HIGH,
+          "neutral_empty_accept priority=%d, want HIGH",
+          (int)accepted.priority);
+    CHECK(accepted.reason != WC3_DT_REASON_NEUTRAL_EMPTY_PANEL,
+          "neutral_empty_accept reason=%d, must not be neutral-empty-panel",
+          (int)accepted.reason);
+    CHECK(dt_lifted_movable_calls == 0 &&
+              dt_lifted_invulnerable_calls == 0 &&
+              dt_lifted_sell_calls == 0 &&
+              dt_lifted_gold_mine_calls == 0,
+          "neutral_empty_accept probes=%d/%d/%d/%d, want 0/0/0/0",
+          dt_lifted_movable_calls, dt_lifted_invulnerable_calls,
+          dt_lifted_sell_calls, dt_lifted_gold_mine_calls);
+}
 
 #endif /* WC3_TESTS_DIRECT_TOUCH_PRODUCTION_SCENARIOS_H */

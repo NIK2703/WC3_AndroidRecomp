@@ -45,6 +45,7 @@ static int address_argument(CPU *c, unsigned addr_index, unsigned len_index,
 
 static void h_bind(CPU *c)
 {
+    if (WC3_SEL_NET_REFUSE(c, "bind")) return;
     Wc3NetSocket host = 0;
     if (!socket_from_arg(c, 0, &host)) { c->eax = WSA_SOCKET_ERROR; return; }
     uint32_t addr, len;
@@ -69,6 +70,7 @@ static void h_bind(CPU *c)
 
 static void h_connect(CPU *c)
 {
+    if (WC3_SEL_NET_REFUSE(c, "connect")) return;
     Wc3NetSocket host = 0;
     if (!socket_from_arg(c, 0, &host)) { c->eax = WSA_SOCKET_ERROR; return; }
     uint32_t addr, len;
@@ -114,6 +116,7 @@ static void h_connect(CPU *c)
 
 static void h_listen(CPU *c)
 {
+    if (WC3_SEL_NET_REFUSE(c, "listen")) return;
     Wc3NetSocket host = 0;
     uint32_t handle = wc3_legacy_arg32(c, 0);
     if (!socket_from_arg(c, 0, &host)) { c->eax = WSA_SOCKET_ERROR; return; }
@@ -135,6 +138,7 @@ static void h_listen(CPU *c)
 
 static void h_accept(CPU *c)
 {
+    if (WC3_SEL_NET_REFUSE(c, "accept")) return;
     Wc3NetSocket host = 0;
     if (!socket_from_arg(c, 0, &host)) { c->eax = WSA_SOCKET_ERROR; return; }
     uint32_t addr = wc3_legacy_arg32(c, 1);
@@ -227,6 +231,7 @@ static void h_getsockname(CPU *c)
 
 static void h_send(CPU *c)
 {
+    if (WC3_SEL_NET_REFUSE(c, "send")) return;
     Wc3NetSocket host = 0;
     if (!socket_from_arg(c, 0, &host)) { c->eax = WSA_SOCKET_ERROR; return; }
     uint32_t buf = wc3_legacy_arg32(c, 1);
@@ -259,6 +264,7 @@ static void h_send(CPU *c)
 
 static void h_recv(CPU *c)
 {
+    if (WC3_SEL_NET_REFUSE(c, "recv")) return;
     Wc3NetSocket host = 0;
     if (!socket_from_arg(c, 0, &host)) { c->eax = WSA_SOCKET_ERROR; return; }
     uint32_t buf = wc3_legacy_arg32(c, 1);
@@ -298,6 +304,7 @@ static void h_recv(CPU *c)
 
 static void h_sendto(CPU *c)
 {
+    if (WC3_SEL_NET_REFUSE(c, "sendto")) return;
     Wc3NetSocket host = 0;
     if (!socket_from_arg(c, 0, &host)) { c->eax = WSA_SOCKET_ERROR; return; }
     uint32_t buf = wc3_legacy_arg32(c, 1);
@@ -334,6 +341,7 @@ static void h_sendto(CPU *c)
 
 static void h_recvfrom(CPU *c)
 {
+    if (WC3_SEL_NET_REFUSE(c, "recvfrom")) return;
     Wc3NetSocket host = 0;
     if (!socket_from_arg(c, 0, &host)) { c->eax = WSA_SOCKET_ERROR; return; }
     uint32_t buf = wc3_legacy_arg32(c, 1);
@@ -389,6 +397,7 @@ static void h_recvfrom(CPU *c)
 
 static void h_shutdown(CPU *c)
 {
+    if (WC3_SEL_NET_REFUSE(c, "shutdown")) return;
     Wc3NetSocket host = 0;
     if (!socket_from_arg(c, 0, &host)) { c->eax = WSA_SOCKET_ERROR; return; }
     int r = g_net->shutdown(g_net->ctx, host, (int)wc3_legacy_arg32(c, 1));
@@ -645,6 +654,7 @@ static void select_set_write(WsaSelectSet *set)
 
 static void h_select(CPU *c)
 {
+    if (WC3_SEL_NET_REFUSE(c, "select")) return;
     WsaSelectSet read_set, write_set, except_set;
     memset(&read_set, 0, sizeof read_set);
     memset(&write_set, 0, sizeof write_set);
@@ -1031,6 +1041,7 @@ static void h_wsaasyncselect(CPU *c)
 
 static void h_wsarecvex(CPU *c)
 {
+    if (WC3_SEL_NET_REFUSE(c, "WSARecvEx")) return;
     Wc3NetSocket host = 0;
     if (!socket_from_arg(c, 0, &host)) { c->eax = WSA_SOCKET_ERROR; return; }
     uint32_t buf = wc3_legacy_arg32(c, 1);
@@ -1347,6 +1358,7 @@ static void h_wsaioctl(CPU *c)
 
 static void h_accept_ex(CPU *c)
 {
+    if (WC3_SEL_NET_REFUSE(c, "AcceptEx")) return;
     uint32_t listener_guest = wc3_legacy_arg32(c, 0);
     uint32_t accept_guest = wc3_legacy_arg32(c, 1);
     uint32_t output = wc3_legacy_arg32(c, 2);

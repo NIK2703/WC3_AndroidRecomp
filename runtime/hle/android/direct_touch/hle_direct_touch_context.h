@@ -1312,6 +1312,48 @@ static int dt_unit_has_gold_mine(CPU *c, uint32_t unit)
     return dt_call_thiscall(c, unit, DT_FN_UNIT_GET_ABILITY, 5, args) != 0;
 }
 
+/*
+ * Read [CUnit+0x58] (the native player slot) with an explicit known/unknown
+ * result.  The neutral-owner check is only a slot range 12..15; it is not a
+ * rawcode or class classification.
+ */
+static int dt_unit_owner_slot(uint32_t unit, uint32_t *owner)
+{
+    if (!owner) return 0;
+    *owner = 0u;
+    if (!unit || !dt_guest_readable(unit + 0x58u, 2u)) return 0;
+    *owner = wc3_rd16g(unit + 0x58u);
+    return 1;
+}
+
+/*
+ * Ask CUnit::GetAbilityByClass 0x6F48CB80 for one native ability class.  The
+ * query is read-only: it walks the ability list at [CUnit+0x1DC] through the
+ * pure iterator 0x6F061320 and class matcher 0x6F04CDD0, or reads the direct
+ * slot for a few special classes, and returns a borrowed pointer.  The 0x14
+ * readable window covers the list links and the direct Amov slot at +0x1EC.
+ * Returns 0 when the answer is unknown (unreadable window); callers must not
+ * treat a failed query as "ability absent".
+ */
+static int dt_unit_ability_class_query(CPU *c, uint32_t unit,
+                                       uint32_t class_id, uint32_t subclass,
+                                       int *present)
+{
+    if (present) *present = 0;
+    if (!c || !unit || !class_id || !present) return 0;
+    if (!dt_guest_readable(unit + 0x1DCu, 0x14u)) return 0;
+    const uint32_t args[5] = {
+        class_id,
+        subclass ? 1u : 0u,
+        0u, /* compare the vtable +0x1C class id */
+        1u, /* include abilities without flag 0x20 */
+        1u  /* include abilities with flag 0x20 */
+    };
+    *present =
+        dt_call_thiscall(c, unit, DT_FN_UNIT_GET_ABILITY, 5, args) != 0;
+    return 1;
+}
+
 /* Smart-order probe context.  The target descriptor and the two globals are
  * read once per gesture and shared by the native branch query and the
  * ability walk.  The descriptor is guest memory owned by the scratch arena;

@@ -634,6 +634,27 @@ int main(int argc, char **argv)
     assert(has_key(113, 0));
     assert(!direct_has_signal(0x25, 0));
 
+    /* Cancelling a held D-pad petal must release every pressed petal, not
+     * only bindings[0] (KEY_UP).  The lost KEY_LEFT release was a stuck
+     * camera direction that scrolled to the map edge. */
+    actions_clear();
+    direct_clear();
+    assert(controls_touch(WC3_TOUCH_DOWN, 0, dpad_x, dpad_y, 5500) == 0);
+    controls_tick(5510);
+    assert(has_key(113, 1));
+    actions_clear();
+    controls_cancel_all();
+    assert(has_key(113, 0));
+    assert(!has_key(111, 0)); /* an unpressed petal is not released */
+    actions_clear();
+    assert(controls_touch(WC3_TOUCH_DOWN, 0, dpad_x, dpad_y, 5520) == 0);
+    controls_tick(5530);
+    assert(has_key(113, 1));
+    actions_clear();
+    assert(controls_touch(WC3_TOUCH_UP, 0, dpad_x, dpad_y, 5540) == 0);
+    controls_tick(5550);
+    assert(has_key(113, 0));
+
     /* The command-card buttons are key signals too: button 1 is bound to
      * KEY_1 in the authored profile and must not stay on the keyboard path. */
     const TouchElement *one = find_key(10);

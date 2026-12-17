@@ -25,7 +25,8 @@
 #include <string.h>
 
 /* The corpus always carries the 40-entry structural layout.  The runtime
- * WC3_SELECTION_CAP only lowers how many slots the game fills. */
+ * WC3_SELECTION_CAP can only choose 24 or 40; 12 cannot undo the structural
+ * layout and is refused by sel_refuse_cap(). */
 #define SEL_STRUCT_CAP 40u
 
 /* Debug-only trace.  Every diagnostic write below is inside an explicit
@@ -105,22 +106,44 @@ __attribute__((used))
 #endif
 const char wc3_selection_build_marker[] = "WC3_SELECTION";
 
-/* Runtime 12/24/40 cap.  Zero means "not latched yet"; every limit site and
- * the panel helper read the same value for the process lifetime.  The Android
- * host exports WC3_SELECTION_CAP=12|24|40 before android_main.  A missing
- * variable, or any other value, keeps the product default of the original
- * 12 units. */
+/* Runtime 24/40 cap for the explicit debug-only lab profile.  Zero means
+ * "not latched yet"; every limit site and the panel helper read the same
+ * value for the process lifetime.  The selection corpus is structurally
+ * different from the original 12-unit game (fixed 40-entry layout, replaced
+ * helpers, order/stream changes), so a runtime cap of 12 cannot restore the
+ * original behavior.  The profile therefore refuses to start unless
+ * WC3_SELECTION_CAP is explicitly 24 or 40.  Standard 12-unit play and every
+ * network session use the unpatched WC3_SELECTION=OFF build. */
 static uint32_t g_sel_cap;
 
 static uint32_t sel_parse_cap(const char *value)
 {
-    if (value && value[0] == '1' && value[1] == '2' && value[2] == '\0')
-        return 12u;
     if (value && value[0] == '2' && value[1] == '4' && value[2] == '\0')
         return 24u;
     if (value && value[0] == '4' && value[1] == '0' && value[2] == '\0')
         return 40u;
     return 0u;
+}
+
+static void sel_refuse_cap(const char *value)
+{
+#if WC3_DEBUG && WC3_DEBUG_SELECTION
+    if (value && *value)
+        fprintf(stderr,
+                "[select24] refusing to start: WC3_SELECTION_CAP='%s' is not "
+                "supported by the selection corpus; use 24 or 40, and use the "
+                "unpatched WC3_SELECTION=OFF build for standard 12-unit play\n",
+                value);
+    else
+        fprintf(stderr,
+                "[select24] refusing to start: WC3_SELECTION_CAP is not set; "
+                "the selection profile requires an explicit 24 or 40 (standard "
+                "12-unit play uses the unpatched WC3_SELECTION=OFF build)\n");
+    fflush(stderr);
+#else
+    (void)value;
+#endif
+    abort();
 }
 
 uint32_t wc3_sel_cap(void)
@@ -132,12 +155,17 @@ uint32_t wc3_sel_cap(void)
 
         cap = sel_parse_cap(value);
         if (cap == 0u)
-            cap = 12u;
+            sel_refuse_cap(value);
         if (cap > SEL_STRUCT_CAP)
-            cap = SEL_STRUCT_CAP;
+            sel_refuse_cap(value);
         g_sel_cap = cap;
     }
     return cap;
+}
+
+void wc3_selection_boot_check(void)
+{
+    (void)wc3_sel_cap();
 }
 
 /* The third dword of every PrClGen slot is initialised to zero and is not
@@ -151,6 +179,8 @@ uint32_t wc3_sel_cap(void)
 #define SEL_STREAM_LEGACY_CAP  24u
 #define SEL_STREAM_SLOT0_SERIAL_AT 0x20u
 #define SEL_STREAM_SLOT0_THIRD_AT  0x24u
+/* The legacy save-stream default remains 24 because the pre-40 selection
+ * builds wrote 24 slots; the current profile only runs at 24/40. */
 #define SEL_STREAM_BOOLS_AT        0x1FCu
 
 uint32_t wc3_sel_stream_default_cap(void)
@@ -181,7 +211,7 @@ void wc3_sel_stream_slot_read(uint32_t slot_serial, uint32_t bool_base,
     if ((marker & SEL_STREAM_MARKER_MASK) != SEL_STREAM_MARKER)
         return;
     cap = marker & 0xFFu;
-    if (cap != 12u && cap != 24u && cap != 40u)
+    if (cap != 24u && cap != 40u)
         return;
     if (cap > SEL_STRUCT_CAP)
         return; /* keep the read within the fixed 40-entry layout */

@@ -238,6 +238,24 @@ int main(void)
     WC3_GUEST_DRAIN(&c);
     CHECK(c.disp_pending_valid == 0u);
 
+    /* 8b. direct clean-drain macro keeps the generic re-entrancy guard: a
+     * pending target is left alone while disp_draining is already set, and
+     * drained once the caller is outside an active drain. */
+    c.n = 0;
+    c.disp_pending_valid = 1u;
+    c.disp_pending_kind = WC3_DISP_PENDING_FN;
+    c.disp_pending_target = (uintptr_t)f_c;
+    c.disp_draining = 1u;
+    WC3_CLEAN_DRAIN(&c);
+    CHECK(c.n == 0);
+    CHECK(c.disp_pending_valid == 1u);
+    CHECK(c.disp_draining == 1u);
+    c.disp_draining = 0u;
+    WC3_CLEAN_DRAIN(&c);
+    CHECK(c.n == 1 && c.log[0] == 3);
+    CHECK(c.disp_pending_valid == 0u);
+    CHECK(c.disp_draining == 0u);
+
     /* 9. depth-only frame: a nested full call drains its own tail */
     c.n = 0;
     WC3_DIRECT_CALL_DEPTH(depth_nested, &c);

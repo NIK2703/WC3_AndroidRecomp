@@ -766,17 +766,13 @@ if(WC3_W3L_COMPAT)
         "w3l compat: profile ${WC3_W3L_PROFILE}, latency ${WC3_W3L_LATENCY} ms")
 endif()
 
-# 12/24/40 selection profile (gameplay/UI, not HLE).  The product build gets it
-# by default; the exact baseline (W3LCompat off) and the headless DUT keep the
-# original 12-unit cap and the 6x2 grid.  The pass edits generated C through
-# the compiled selection LiftPass; no source file under build/corpus-full is
+# 12/24/40 selection profile (gameplay/UI, not HLE).  This experimental
+# profile is an explicit debug-only lab opt-in; release/perf product builds,
+# the headless DUT and standard 12-unit play keep the original corpus, the
+# 12-unit cap and the 6x2 grid.  The pass edits generated C through the
+# compiled selection LiftPass; no source file under build/corpus-full is
 # modified in place.  See docs/research/SELECTION_24_ANALYSIS.md.
-if(WC3_RELIFTED_CORPUS_ROOT AND WC3_BUILD_APP AND
-   WC3_WITH_ASBUILT_HLE AND WC3_W3L_COMPAT)
-    set(WC3_SELECTION_DEFAULT ON)
-else()
-    set(WC3_SELECTION_DEFAULT OFF)
-endif()
+set(WC3_SELECTION_DEFAULT OFF)
 # Registry-driven cutover: the relifted corpus uses the pipeline by default.
 # The old per-stage blocks remain as an explicit OFF fallback until a configure
 # and product build are compared.
@@ -797,6 +793,13 @@ option(WC3_SELECTION
        "Apply the 12/24/40-unit selection / 6x2, 8x3, 10x4 panel profile to the relifted corpus"
        ${WC3_SELECTION_DEFAULT})
 if(WC3_SELECTION)
+    if(NOT WC3_DEBUG)
+        message(FATAL_ERROR
+            "WC3_SELECTION=ON is an explicit debug-only lab profile; "
+            "release/perf builds must use the exact unpatched corpus with "
+            "WC3_SELECTION=OFF so standard 12-unit play and network sessions "
+            "never carry the selection changes.")
+    endif()
     if(NOT WC3_RELIFTED_CORPUS_ROOT)
         message(FATAL_ERROR
             "WC3_SELECTION=ON requires WC3_RELIFTED_CORPUS_ROOT; the legacy "
@@ -814,8 +817,8 @@ if(WC3_SELECTION)
             "is linked into wc3gameactivity, which does not exist otherwise.")
     endif()
     message(STATUS
-        "selection: 12/24/40 runtime cap, fixed 40-entry layout, "
-        "6x2 for <=12, 8x3 for 13..24, 10x4 for 25..40")
+        "selection: debug-only lab profile, runtime cap 24/40 only, "
+        "fixed 40-entry layout, guest network blocked")
 endif()
 
 # MSVC /GS guard specialization: three guard functions, 24 651 call sites.

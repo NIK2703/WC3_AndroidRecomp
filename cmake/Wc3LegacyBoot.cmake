@@ -236,10 +236,10 @@ endif()
 
 # --- optional selection helpers -------------------------------------------
 # Gameplay/UI code, not HLE: this library exists only when
-# WC3_SELECTION=ON, and the generated corpus calls it through the
-# selection LiftPass.  The runtime cap is 12/24/40; the corpus structure is
-# the fixed 40-entry layout.  The exact baseline and the headless DUT keep the
-# original 12-unit cap and the 6x2 grid.
+# WC3_SELECTION=ON (explicit debug-only lab opt-in), and the generated corpus
+# calls it through the selection LiftPass.  The corpus structure is the fixed
+# 40-entry layout and the runtime cap accepts only 24/40; standard 12-unit
+# play and network sessions use the unpatched WC3_SELECTION=OFF build.
 if(WC3_SELECTION)
     add_library(wc3_selection STATIC
         "${WC3_ROOT}/runtime/features/selection.c")
@@ -358,6 +358,12 @@ target_compile_definitions(wc3_hle_modules PRIVATE
     WC3_BUILD_VARIANT=${WC3_BUILD_VARIANT})
 if(WC3_DEBUG)
     target_compile_definitions(wc3_hle_modules PRIVATE WC3_DEBUG=1)
+endif()
+if(WC3_SELECTION)
+    # The selection corpus is an offline debug lab profile.  The network HLE
+    # checks this definition and refuses every guest socket operation.
+    target_compile_definitions(wc3_hle_modules PRIVATE
+        WC3_SELECTION_PROFILE=1)
 endif()
 if(WC3_W3L_COMPAT AND WC3_W3L_PROFILE STREQUAL "rubattle")
     target_compile_definitions(wc3_hle_modules PRIVATE
@@ -730,6 +736,10 @@ endif()
 if(WC3_SELECTION)
     # Static link order: after the corpus that references wc3_sel_*.
     target_link_libraries(wc3gameactivity PRIVATE wc3_selection)
+    target_include_directories(wc3gameactivity PRIVATE
+        "${WC3_ROOT}/runtime/features")
+    target_compile_definitions(wc3gameactivity PRIVATE
+        WC3_SELECTION_PROFILE=1)
     # The marker is otherwise a candidate for section GC; keep the member and
     # the string visible for the build_app.ps1 artifact check.
     target_link_options(wc3gameactivity PRIVATE

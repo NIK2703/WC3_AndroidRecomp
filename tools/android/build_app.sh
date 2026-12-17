@@ -22,8 +22,15 @@
 #                              [--corpus build/corpus-full]
 #                              [--relift | --no-relift] [--aar <file>]
 #                              [--ndk <dir>] [--cmake-args "<args>"] [--no-deps]
+#                              [--selection on|off]
 #                              [--dxvk-opt-stage 0..3]
 #                              [--dxvk-opt-level O2|O3]
+#
+# --selection selects the explicit debug-only lab profile for the 24/40-unit
+# selection corpus.  The default is off and release/perf reject on: the
+# standard 12-unit game and every network session must use the unpatched
+# corpus.  The on profile additionally requires WC3_SELECTION_CAP=24|40 at
+# runtime and blocks guest sockets.
 #
 # --dxvk-opt-stage/-opt-level select the vendored DXVK codegen policy stage
 # (BP-13.8); the default is stage 0, the historical baseline.  See
@@ -96,6 +103,7 @@ aar=""
 ndk_arg=""
 no_deps=0
 cmake_args=()
+selection=off
 # DXVK codegen policy (BP-13.8).  Empty keeps the build_dxvk.sh default: -O2
 # for every renderer tree; levels below -O2 are rejected.  See
 # third_party/dxvk/README.md, "Codegen policy".  PGO is a separate axis:
@@ -158,6 +166,8 @@ while [ $# -gt 0 ]; do
         --cmake-args) read -r -a _extra <<<"${2:-}"; cmake_args+=(${_extra[@]+"${_extra[@]}"}); shift 2 ;;
         --cmake-args=*) read -r -a _extra <<<"${1#*=}"; cmake_args+=(${_extra[@]+"${_extra[@]}"}); shift ;;
         --no-deps) no_deps=1; shift ;;
+        --selection) selection=${2:-}; shift 2 ;;
+        --selection=*) selection=${1#*=}; shift ;;
         --dxvk-opt-stage) dxvk_opt_stage=${2:-}; shift 2 ;;
         --dxvk-opt-stage=*) dxvk_opt_stage=${1#*=}; shift ;;
         --dxvk-opt-level) dxvk_opt_level=${2:-}; shift 2 ;;
@@ -176,6 +186,19 @@ case "$bolt_mode" in lite|full) ;;
 esac
 is_debug=0; [ "$variant" = debug ] && is_debug=1
 is_perf=0; [ "$variant" = perf ] && is_perf=1
+# The 12/24/40 selection corpus is structural, so it cannot be neutralized by
+# a runtime flag.  It is an explicit debug-only lab opt-in; release, perf and
+# default debug builds use the exact unpatched 12-unit corpus.
+case "$selection" in
+    on|off) ;;
+    *) echo "build_app.sh: bad selection mode: $selection (on|off)" >&2; exit 1 ;;
+esac
+if [ "$selection" = on ] && [ "$is_debug" = 0 ]; then
+    echo "build_app.sh: selection profile is an explicit debug-only lab opt-in; release/perf builds must use --selection off" >&2
+    exit 1
+fi
+selection_cmake=OFF
+[ "$selection" = on ] && selection_cmake=ON
 # Release-equivalent code generation (release and perf) consumes the DXVK
 # PGO profiles and ThinLTO by default; debug keeps the conservative O2-only
 # renderer.  Explicit WC3_DXVK_PGO/WC3_DXVK_LTO values remain authoritative.
@@ -642,7 +665,7 @@ configure=(
     "-DGAMEACTIVITY_ROOT=$ga"
     "-DWC3_RELIFTED_CORPUS_ROOT=$corpus_abs"
     -DWC3_W3L_COMPAT=ON -DWC3_W3L_PROFILE=rubattle -DWC3_W3L_LATENCY=100
-    -DWC3_SELECTION=ON
+    "-DWC3_SELECTION=$selection_cmake"
     -DWC3_PATCH_PIPELINE=ON
     # Codegen optimizations adopted on 2026-11-21 by explicit user request.
     # -CMakeArgs, appended below, can still override any of them for A/B.
@@ -1096,13 +1119,20 @@ done
 
 corpus_archive=$cmake_dir/libwc3_corpus_relifted.a
 [ -f "$corpus_archive" ] || {
-    echo "[app] selection corpus archive missing: $corpus_archive" >&2; exit 1; }
+    echo "[app] relifted corpus archive missing: $corpus_archive" >&2; exit 1; }
 corpus_syms=$("$nm" -u "$corpus_archive")
+if [ "$selection" = on ]; then
 for s in wc3_sel_grid_init wc3_sel_panel_note wc3_sel_panel_select \
          wc3_sel_panel_hide wc3_sel_panel_fill wc3_sel_cap; do
     grep -qw "$s" <<<"$corpus_syms" || {
         echo "[app] selection call site absent from corpus: $s" >&2; exit 1; }
 done
+else
+if grep -Eq '(^|[^A-Za-z0-9_])wc3_sel_[A-Za-z0-9_]+' <<<"$corpus_syms"; then
+    echo '[app] selection call sites present in a selection=off corpus' >&2
+    exit 1
+fi
+fi
 
 fix_report=$root/reports/generated/required_fixes.json
 [ -f "$fix_report" ] || { echo "[app] required-fix report missing: $fix_report" >&2; exit 1; }
@@ -1123,10 +1153,21 @@ grep -q WC3_SAVE_LIST_STRIP_W3Z <<<"$so_strings" || {
     echo '[app] save-list marker absent from the product .so' >&2; exit 1; }
 grep -q WC3_HIDE_CURSOR <<<"$so_strings" || {
     echo '[app] cursor-hide marker absent from the product .so' >&2; exit 1; }
+if [ "$selection" = on ]; then
 grep -q WC3_SELECTION <<<"$so_strings" || {
     echo '[app] selection marker absent from the product .so' >&2; exit 1; }
 grep -q WC3_SELECTION_CAP <<<"$so_strings" || {
     echo '[app] selection-cap runtime marker absent from the product .so' >&2; exit 1; }
+else
+if grep -Eq 'WC3_SELECTION(_CAP)?' <<<"$so_strings"; then
+    echo '[app] selection markers present in a selection=off product .so' >&2
+    exit 1
+fi
+if "$nm" "$so" | grep -Eq '(^|[^A-Za-z0-9_])wc3_sel(ection)?_[A-Za-z0-9_]+'; then
+    echo '[app] selection symbols present in a selection=off product .so' >&2
+    exit 1
+fi
+fi
 # The final link must contain the patched DXVK 1.10.3, not a cached archive.
 # This catches a prebuilt .so packaged without a fresh native build and any
 # future CMake dependency slip.

@@ -157,3 +157,21 @@ group signal or key press at the deadline and one route-1 store signal on UP.
 The slow-swipe case holds for 200 ms, moves 80 px, and releases; it expects
 exactly one route-2 add signal and no route-1 store.  Before the patch the
 slow swipe produced route 1.
+
+## 7. `core/cancel.c`, `element/shared.c`: release held D-pad/stick/trackpad petals on cancel
+
+`touch_processor_cancel_all()` released an engaged element through
+`release_element_bindings()`, which only released `bindings[0]`.  For a D-pad
+(or stick/trackpad) the bindings are petals whose held state lives in
+`petal_active[]`; `bindings[0]` is just the UP petal.  Cancel therefore emitted
+no release for a held LEFT/RIGHT/DOWN petal (and emitted a spurious release for
+UP), then `element_reset_runtime()` zeroed `petal_active[]` without emitting
+anything.  On Android `ACTION_CANCEL` and input-ring fault recovery both call
+this path; the guest kept VK_LEFT/... down and the camera scrolled to the map
+edge.  `release_element_bindings()` also now releases petal/axis state instead
+of treating `bindings[0]` as a primary button.
+
+Host test: `tests/controls_mode_test.c`, T0 gate `controls_mode`.  It presses
+the D-pad LEFT petal, calls `controls_cancel_all()`, and expects KEY_LEFT
+release without a spurious KEY_UP release, then verifies the next press and
+release still work.

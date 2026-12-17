@@ -154,6 +154,24 @@ static void test_arith(void)
                 (void)flags_logicz(&g, a & b, sz);
                 ref_logic(&ref, a & b, sz);
                 cmp("flags_logicz", &g, &ref, a, b, sz);
+                /* Literal 4 selects the compile-time specialized helper in
+                 * cpu.h; variable sz above uses the generic helper. */
+                memset(&g, 0, sizeof g);
+                memset(&ref, 0, sizeof ref);
+                (void)flags_logicz(&g, a ^ b, 4);
+                ref_logic(&ref, a ^ b, 4);
+                cmp("flags_logicz4", &g, &ref, a, b, 4);
+                /* Literal 1/2 select the masked width-specialized helpers. */
+                memset(&g, 0, sizeof g);
+                memset(&ref, 0, sizeof ref);
+                (void)flags_logicz(&g, a ^ b, 1);
+                ref_logic(&ref, a ^ b, 1);
+                cmp("flags_logicz1", &g, &ref, a, b, 1);
+                memset(&g, 0, sizeof g);
+                memset(&ref, 0, sizeof ref);
+                (void)flags_logicz(&g, a ^ b, 2);
+                ref_logic(&ref, a ^ b, 2);
+                cmp("flags_logicz2", &g, &ref, a, b, 2);
                 /* inc/dec keep CF, adc/sbb consume it. */
                 g.cf = 1;
                 (void)flags_incs(&g, a, sz);

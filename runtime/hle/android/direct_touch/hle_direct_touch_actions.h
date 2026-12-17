@@ -774,11 +774,12 @@ static int dt_native_target_snapshot(
  * side is authoritative for LOW/HIGH/FALLBACK; the target snapshot is asked
  * only for LOW.  The normal target verdict is owner-invariant and is not
  * selected by rawcode, class, vtable, ability list or owner.  The decision
- * records one ability-class fact for the narrow RALLY_TO_GOLD_MINE intent
- * below; that intent changes only the tap/long-tap layout, never priority or
- * target verdicts, and only after a native Town Hall + gold-mine proof.  The
- * snapshot owns the selection and primary, so this function never re-reads
- * the live selection. */
+ * records native ability-class facts for two narrow intents below:
+ * RALLY_TO_GOLD_MINE (Town Hall + gold mine) and NEUTRAL_EMPTY_PANEL
+ * (movable controlled selection + neutral invulnerable target without the
+ * selling family).  Both intents change only the tap/long-tap layout, never
+ * priority or target verdicts.  The snapshot owns the selection and
+ * primary, so this function never re-reads the live selection. */
 static Wc3DtDecision dt_smart_decide(
     CPU *c, const DtSelectionSnapshot *selection, uint32_t target_unit)
 {
@@ -874,8 +875,73 @@ static Wc3DtDecision dt_smart_decide(
         }
     }
     target.gold_mine = target_gold_mine;
-    const Wc3DtGestureIntent intent = wc3_dt_rally_to_gold_mine_intent(
+    Wc3DtGestureIntent intent = wc3_dt_rally_to_gold_mine_intent(
         rally_source_ok, source_townhall, target_gold_mine);
+
+    /* Native-fact exception: a controlled movable LOW selection taps a
+     * neutral owner-slot 12..15 target that is invulnerable and has no
+     * ability in the native selling family.  Such a target would otherwise
+     * resolve to a plain hero/unit selection with no useful command panel.
+     * The rule leaves selection/target verdicts and priority LOW unchanged
+     * and only swaps tap/long-tap.  Probes run in the cheapest order: owner
+     * slot, source Amov, target Avul, and only then the selling-family walk.
+     * Any failed/unreadable query keeps the normal select/order layout. */
+    int target_owner = 0;
+    int target_owner_known = 0;
+    int source_movable = 0;
+    int target_invulnerable = 0;
+    int target_can_sell = 0;
+    if (intent == WC3_DT_INTENT_NONE &&
+        intent_target_fits &&
+        selection->controlled &&
+        selection_verdict == WC3_DT_SELECTION_LOW) {
+        uint32_t owner = 0u;
+        if (dt_unit_owner_slot(target_unit, &owner)) {
+            target_owner = (int)owner;
+            target_owner_known = 1;
+            if (wc3_dt_neutral_owner_slot(owner)) {
+                int present = 0;
+                int sell_known = 0;
+                if (dt_unit_ability_class_query(
+                        c, selection->primary, DT_CLASS_ABILITY_MOVE,
+                        0u, &present)) {
+                    source_movable = present;
+                    if (source_movable &&
+                        dt_unit_ability_class_query(
+                            c, target_unit,
+                            DT_CLASS_ABILITY_INVULNERABLE, 0u, &present)) {
+                        target_invulnerable = present;
+                        if (target_invulnerable &&
+                            dt_unit_ability_class_query(
+                                c, target_unit,
+                                DT_CLASS_ABILITY_SELL_BASE, 1u,
+                                &present)) {
+                            target_can_sell = present;
+                            sell_known = 1;
+                        }
+                    }
+                }
+                if (sell_known) {
+                    intent = wc3_dt_neutral_empty_panel_intent(
+                        wc3_dt_neutral_empty_panel_source_ok(
+                            selection->controlled, selection_verdict,
+                            source_movable),
+                        owner, target_invulnerable, target_can_sell);
+                }
+                dt_log("smart neutral-panel target=%08X owner=%u "
+                       "source=%08X movable=%d invulnerable=%d selling=%d "
+                       "sell_known=%d intent=%s",
+                       target_unit, owner, selection->primary,
+                       source_movable, target_invulnerable, target_can_sell,
+                       sell_known, dt_intent_name(intent));
+            }
+        }
+    }
+    target.neutral_owner_known = target_owner_known;
+    target.owner = (uint32_t)target_owner;
+    target.source_movable = source_movable;
+    target.invulnerable = target_invulnerable;
+    target.selling_capable = target_can_sell;
     const Wc3DtDecision decision = wc3_dt_gesture_decision_intent(
         1, selection_verdict, target_verdict, WC3_DT_FIELD_TARGET_UNIT,
         intent);

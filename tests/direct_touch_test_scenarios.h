@@ -963,13 +963,14 @@ static void test_camera_scroll_pair_ignores_nonfield_contacts(void)
     wc3_direct_touch_reset(&dt);
 }
 
-static void test_camera_scroll_pair_ignores_action_contact(void)
+static void test_selection_first_new_fingers_camera(void)
 {
     Wc3DirectTouch dt = make_camera_recognizer(120);
     events_clear();
 
-    /* The first finger is already an ACTION selection.  The next two field
-     * fingers are still an unassigned pair. */
+    /* The first finger is already a SELECT owner.  Every later field finger
+     * is an immediate single-finger camera pan, never a second SELECT and
+     * never a camera-scroll pair. */
     wc3_direct_touch_down(&dt, 76, 100.0f, 100.0f, 1000);
     assert(wc3_direct_touch_tick(&dt, 1121) == 1);
     assert(wc3_direct_touch_contact_role(&dt, 76) ==
@@ -982,11 +983,21 @@ static void test_camera_scroll_pair_ignores_action_contact(void)
     assert(wc3_direct_touch_contact_role(&dt, 76) ==
            WC3_DT_CONTACT_ACTION);
     assert(wc3_direct_touch_contact_role(&dt, 77) ==
-           WC3_DT_CONTACT_CAMERA_SCROLL);
+           WC3_DT_CONTACT_CAMERA);
     assert(wc3_direct_touch_contact_role(&dt, 78) ==
-           WC3_DT_CONTACT_CAMERA_SCROLL);
-    assert(g_event_count == 1);
-    expect_camera_scroll_event(0, WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+           WC3_DT_CONTACT_CAMERA);
+    assert(g_event_count == 2);
+    assert(g_events[0].kind == WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    assert(g_events[0].owner_role == WC3_DT_OWNER_CAMERA);
+    assert(g_events[0].pointer_id == 77);
+    assert(g_events[1].kind == WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    assert(g_events[1].owner_role == WC3_DT_OWNER_CAMERA);
+    assert(g_events[1].pointer_id == 78);
+    assert(g_events[0].gesture_id != 0u);
+    assert(g_events[1].gesture_id != 0u);
+    assert(g_events[0].gesture_id != g_events[1].gesture_id);
+    assert(g_hover_count == 0);
+    assert(g_camera_key_count == 0);
     wc3_direct_touch_reset(&dt);
 }
 
@@ -1186,8 +1197,13 @@ static void test_camera_scroll_first_hold_wins_without_delay(void)
     assert(wc3_direct_touch_contact_role(&dt, 86) ==
            WC3_DT_CONTACT_ACTION);
     assert(wc3_direct_touch_contact_role(&dt, 87) ==
-           WC3_DT_CONTACT_UNASSIGNED);
-    assert(g_event_count == 1);
+           WC3_DT_CONTACT_CAMERA);
+    assert(g_event_count == 2);
+    assert(g_events[1].kind == WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    assert(g_events[1].owner_role == WC3_DT_OWNER_CAMERA);
+    assert(g_events[1].pointer_id == 87);
+    assert(wc3_direct_touch_camera_pointer(&dt) == 87);
+    assert(wc3_direct_touch_action_pointer(&dt) == 86);
     assert(g_camera_key_count == 0);
 
     wc3_direct_touch_reset(&dt);
@@ -1476,35 +1492,161 @@ static void test_action_first_second_finger_camera(void)
     assert(g_event_count == 1);
     assert(g_events[0].kind == WC3_DIRECT_TOUCH_FIELD_SELECT_BEGIN);
 
-    /* The second finger lands later and still owns a camera claim: a quick
-     * swipe in the field must become the camera, not a second cursor. */
+    /* The second finger lands later and is immediately a camera pan: it must
+     * never become a second cursor while the first owns the selection. */
     wc3_direct_touch_down(&dt, 41, 700.0f, 300.0f, 200);
-    assert(wc3_direct_touch_contact_role(&dt, 41) == WC3_DT_CONTACT_UNASSIGNED);
-    wc3_direct_touch_move(&dt, 41, 730.0f, 300.0f, 240);
+    assert(wc3_direct_touch_contact_role(&dt, 41) == WC3_DT_CONTACT_CAMERA);
     assert(g_event_count == 2);
     assert(g_events[1].kind == WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
     assert(g_events[1].owner_role == WC3_DT_OWNER_CAMERA);
+    assert(g_events[1].pointer_id == 41);
     assert(g_events[1].gesture_id != 0u);
     assert(wc3_direct_touch_camera_pointer(&dt) == 41);
     assert(wc3_direct_touch_action_pointer(&dt) == 40);
-    /* DOWN 40, the long-press arm, and DOWN 41 each published a hover. */
-    assert(g_hover_count == 3);
+    /* DOWN 40 and the long-press arm published hovers; the forced camera
+     * contact publishes none. */
+    assert(g_hover_count == 2);
+
+    wc3_direct_touch_move(&dt, 41, 730.0f, 300.0f, 240);
+    assert(g_event_count == 3);
+    assert(g_events[2].kind == WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    assert(g_events[2].owner_role == WC3_DT_OWNER_CAMERA);
+    assert(g_events[2].pointer_id == 41);
+    assert(g_events[2].gesture_id == g_events[1].gesture_id);
 
     /* The cursor keeps its native selection drag while the camera pans. */
     wc3_direct_touch_move(&dt, 40, 220.0f, 210.0f, 260);
-    assert(g_event_count == 4);
-    assert(g_events[2].kind == WC3_DIRECT_TOUCH_FIELD_SELECT_DRAG_BEGIN);
-    assert(g_events[3].kind == WC3_DIRECT_TOUCH_FIELD_SELECT_MOVE);
-    wc3_direct_touch_move(&dt, 41, 760.0f, 320.0f, 280);
     assert(g_event_count == 5);
-    assert(g_events[4].kind == WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
-    assert(g_events[4].owner_role == WC3_DT_OWNER_CAMERA);
+    assert(g_events[3].kind == WC3_DIRECT_TOUCH_FIELD_SELECT_DRAG_BEGIN);
+    assert(g_events[4].kind == WC3_DIRECT_TOUCH_FIELD_SELECT_MOVE);
+    wc3_direct_touch_move(&dt, 41, 760.0f, 320.0f, 280);
+    assert(g_event_count == 6);
+    assert(g_events[5].kind == WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    assert(g_events[5].owner_role == WC3_DT_OWNER_CAMERA);
 
     wc3_direct_touch_up(&dt, 41, 760.0f, 320.0f, 300);
     wc3_direct_touch_up(&dt, 40, 220.0f, 210.0f, 320);
-    assert(g_event_count == 7);
+    assert(g_event_count == 8);
+    assert(g_events[6].kind == WC3_DIRECT_TOUCH_FIELD_CAMERA_END);
+    assert(g_events[6].pointer_id == 41);
+    assert(g_events[7].kind == WC3_DIRECT_TOUCH_FIELD_SELECT_END);
+    assert(g_events[7].pointer_id == 40);
+    assert(wc3_direct_touch_active_count(&dt) == 0);
+}
+
+static void test_selection_second_hold_never_selects(void)
+{
+    Wc3DirectTouch dt = make_recognizer();
+    events_clear();
+
+    /* The first finger owns the selection. */
+    wc3_direct_touch_down(&dt, 90, 100.0f, 100.0f, 0);
+    assert(wc3_direct_touch_tick(&dt, 130) == 1);
+    assert(wc3_direct_touch_contact_role(&dt, 90) ==
+           WC3_DT_CONTACT_ACTION);
+    assert(g_event_count == 1);
+    assert(g_events[0].kind == WC3_DIRECT_TOUCH_FIELD_SELECT_BEGIN);
+
+    /* The second finger lands and is immediately a camera pan. */
+    wc3_direct_touch_down(&dt, 91, 700.0f, 300.0f, 200);
+    assert(wc3_direct_touch_contact_role(&dt, 90) ==
+           WC3_DT_CONTACT_ACTION);
+    assert(wc3_direct_touch_contact_role(&dt, 91) ==
+           WC3_DT_CONTACT_CAMERA);
+    assert(wc3_direct_touch_action_pointer(&dt) == 90);
+    assert(wc3_direct_touch_camera_pointer(&dt) == 91);
+    assert(g_event_count == 2);
+    assert(g_events[1].kind == WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    assert(g_events[1].owner_role == WC3_DT_OWNER_CAMERA);
+    assert(g_events[1].pointer_id == 91);
+    assert(g_haptic_count == 1);
+
+    /* Passing the second contact's own long-press deadline must neither
+     * arm another selection nor replay a haptic. */
+    assert(wc3_direct_touch_tick(&dt, 400) == 0);
+    assert(wc3_direct_touch_contact_role(&dt, 90) ==
+           WC3_DT_CONTACT_ACTION);
+    assert(wc3_direct_touch_contact_role(&dt, 91) ==
+           WC3_DT_CONTACT_CAMERA);
+    assert(g_event_count == 2);
+    assert(g_haptic_count == 1);
+
+    /* Second finger moves the camera; first finger still drags selection. */
+    wc3_direct_touch_move(&dt, 91, 760.0f, 340.0f, 420);
+    assert(g_event_count == 3);
+    assert(g_events[2].kind == WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    assert(g_events[2].owner_role == WC3_DT_OWNER_CAMERA);
+    assert(g_events[2].pointer_id == 91);
+    assert(g_events[2].gesture_id == g_events[1].gesture_id);
+
+    wc3_direct_touch_move(&dt, 90, 140.0f, 130.0f, 430);
+    assert(g_event_count == 5);
+    assert(g_events[3].kind ==
+           WC3_DIRECT_TOUCH_FIELD_SELECT_DRAG_BEGIN);
+    assert(g_events[3].pointer_id == 90);
+    assert(g_events[4].kind == WC3_DIRECT_TOUCH_FIELD_SELECT_MOVE);
+    assert(g_events[4].pointer_id == 90);
+
+    wc3_direct_touch_up(&dt, 91, 760.0f, 340.0f, 450);
+    assert(g_event_count == 6);
     assert(g_events[5].kind == WC3_DIRECT_TOUCH_FIELD_CAMERA_END);
+    assert(g_events[5].pointer_id == 91);
+    assert(wc3_direct_touch_action_pointer(&dt) == 90);
+    wc3_direct_touch_up(&dt, 90, 140.0f, 130.0f, 460);
+    assert(g_event_count == 7);
     assert(g_events[6].kind == WC3_DIRECT_TOUCH_FIELD_SELECT_END);
+    assert(g_events[6].pointer_id == 90);
+    assert(wc3_direct_touch_active_count(&dt) == 0);
+    assert(wc3_direct_touch_field_drag_active(&dt) == 0);
+}
+
+static void test_pending_second_finger_demoted_when_selection_arms(void)
+{
+    Wc3DirectTouch dt = make_recognizer();
+    events_clear();
+
+    /* Both fingers arrive before either deadline and remain pending. */
+    wc3_direct_touch_down(&dt, 92, 100.0f, 100.0f, 0);
+    wc3_direct_touch_down(&dt, 93, 700.0f, 300.0f, 50);
+    assert(wc3_direct_touch_contact_role(&dt, 92) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+    assert(wc3_direct_touch_contact_role(&dt, 93) ==
+           WC3_DT_CONTACT_UNASSIGNED);
+
+    /* The first deadline enters SELECT and demotes the other pending finger
+     * to camera pan so its later deadline cannot start a second selection. */
+    assert(wc3_direct_touch_tick(&dt, 130) == 1);
+    assert(wc3_direct_touch_contact_role(&dt, 92) ==
+           WC3_DT_CONTACT_ACTION);
+    assert(wc3_direct_touch_contact_role(&dt, 93) ==
+           WC3_DT_CONTACT_CAMERA);
+    assert(wc3_direct_touch_action_pointer(&dt) == 92);
+    assert(wc3_direct_touch_camera_pointer(&dt) == 93);
+    assert(g_event_count == 2);
+    assert(g_events[0].kind == WC3_DIRECT_TOUCH_FIELD_SELECT_BEGIN);
+    assert(g_events[0].pointer_id == 92);
+    assert(g_events[1].kind == WC3_DIRECT_TOUCH_FIELD_CAMERA_BEGIN);
+    assert(g_events[1].owner_role == WC3_DT_OWNER_CAMERA);
+    assert(g_events[1].pointer_id == 93);
+    assert(g_haptic_count == 1);
+
+    assert(wc3_direct_touch_tick(&dt, 200) == 0);
+    assert(wc3_direct_touch_contact_role(&dt, 93) ==
+           WC3_DT_CONTACT_CAMERA);
+    assert(g_event_count == 2);
+    assert(g_haptic_count == 1);
+
+    wc3_direct_touch_move(&dt, 93, 760.0f, 340.0f, 210);
+    assert(g_event_count == 3);
+    assert(g_events[2].kind == WC3_DIRECT_TOUCH_FIELD_CAMERA_MOVE);
+    assert(g_events[2].pointer_id == 93);
+    wc3_direct_touch_up(&dt, 93, 760.0f, 340.0f, 230);
+    wc3_direct_touch_up(&dt, 92, 100.0f, 100.0f, 240);
+    assert(g_event_count == 5);
+    assert(g_events[3].kind == WC3_DIRECT_TOUCH_FIELD_CAMERA_END);
+    assert(g_events[3].pointer_id == 93);
+    assert(g_events[4].kind == WC3_DIRECT_TOUCH_FIELD_SELECT_END);
+    assert(g_events[4].pointer_id == 92);
     assert(wc3_direct_touch_active_count(&dt) == 0);
 }
 

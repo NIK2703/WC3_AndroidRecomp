@@ -1772,6 +1772,7 @@ int main(void)
     scenario_rally_mine_all_classes();
     scenario_rally_mine_owner_matrix();
     scenario_rally_mine_negatives();
+    scenario_neutral_empty_panel_matrix();
     /* LOW selection: a generic 0 on the 0xDC unit-target marker with a
      * descriptor accept (0) is a building ability (Return Resources) and
      * must select; 0x52 is the Cargo Hold accept and must order.  A generic

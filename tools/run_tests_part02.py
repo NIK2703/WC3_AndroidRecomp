@@ -1045,6 +1045,74 @@ def test_direct_touch_minimap() -> int:
     return run([str(exe)])
 
 
+def test_direct_touch_field() -> int:
+    """T0: field-selection reset aborts an armed press without a lone UP.
+
+    The unit is compiled alone with recording stubs for the native gateway.
+    It pins the reset/cancel ordering that keeps a latched pending LEFT DOWN
+    from being posted after a synthetic LEFT UP: reset cancels an unpublished
+    press with no UP, releases a published one, and FIELD_SELECT_END with
+    time_ms 0 aborts instead of replaying a click.
+    """
+    cc = gcc()
+    if not cc:
+        print("direct_touch_field: unavailable (no host C compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    test_src = (ROOT / "tests" / "direct_touch_field_test.c").read_text(
+        encoding="utf-8", errors="replace")
+    for token in ("test_reset_cancels_unpublished_press(",
+                  "test_reset_releases_published_press(",
+                  "test_reset_end_aborts_without_click(",
+                  "test_normal_end_still_releases(",
+                  "test_end_during_up_pending_does_not_leak(",
+                  "test_second_pointer_begin_ignored_while_select_active(",
+                  "dt_field_reset(", "dt_field_select_end(",
+                  "WC3_DIRECT_TOUCH_FIELD_SELECT_END"):
+        if token not in test_src:
+            print(f"direct_touch_field: test lost {token}", file=sys.stderr)
+            return 1
+    sources = [
+        str(ROOT / "runtime" / "hle" / "android" / "direct_touch"
+            / "hle_direct_touch_field.c"),
+        str(ROOT / "tests" / "direct_touch_field_test.c"),
+    ]
+    exe = BUILD / "direct_touch_field_test.exe"
+    rc = run([
+        cc,
+        "-std=gnu11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-variable",
+        "-Wno-unused-parameter",
+        "-Wno-unused-function",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-DWC3_DEBUG=0",
+        "-I" + str(ROOT / "runtime" / "cpu"),
+        "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "hle" / "android"),
+        "-I" + str(ROOT / "runtime" / "hle" / "android" / "direct_touch"),
+        "-I" + str(ROOT / "runtime" / "ipc"),
+        "-I" + str(ROOT / "runtime" / "diag"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "platform" / "android"),
+        "-I" + str(ROOT / "tests" / "host_shims"),
+        "-I" + str(BUILD),
+        "-include", str(ROOT / "tests" / "host_shims" / "open_memstream.h"),
+        *sources,
+        "-Wl,--gc-sections",
+        "-lm",
+        "-o",
+        str(exe),
+    ])
+    if rc != 0:
+        return rc
+    return run([str(exe)])
+
+
 def test_direct_touch_inventory() -> int:
     """T0: inventory drag takes at the pickup and confirms once on release.
 

@@ -62,7 +62,11 @@ static uint32_t bstr_room(uint32_t base, uint32_t off)
     return (uint32_t)(0x100000000ull - (uint64_t)(base + off));
 }
 
-static void bstr_load(BStr *s, uint32_t off)
+/* A window miss runs an exponential + binary search over the range
+ * validator.  Keeping it out of line leaves byte scanners with a small frame
+ * and one copy of the search instead of duplicating it per byte loop; the
+ * call happens only when a 512-byte window is entered or an edge is hit. */
+static __attribute__((noinline)) void bstr_load(BStr *s, uint32_t off)
 {
     const uint32_t room = bstr_room(s->base, off);
     uint32_t want = room < BSTR_WINDOW ? room : BSTR_WINDOW;
@@ -101,6 +105,17 @@ static void bstr_load(BStr *s, uint32_t off)
     }
     s->at = off;
     s->len = got;
+}
+
+/* Number of consecutive readable bytes starting at off, loading a new window
+ * when off is outside the cached one.  Zero means off itself is unreadable
+ * (or base is NULL). */
+static uint32_t bstr_run(BStr *s, uint32_t off)
+{
+    if (!s->base) return 0;
+    if (off < s->at || off - s->at >= s->len) bstr_load(s, off);
+    const uint32_t rel = off - s->at;
+    return rel < s->len ? s->len - rel : 0;
 }
 
 /* 1 when the byte is readable, with the value in *out.  Equivalent to
@@ -212,20 +227,42 @@ static void h_strnicmp(CPU *c)
     const uint32_t a = wc3_legacy_arg32(c, 0);
     const uint32_t b = wc3_legacy_arg32(c, 1);
     const uint32_t n = wc3_legacy_arg32(c, 2);
-    int r = 0;
     BStr sa, sb;
     bstr_init(&sa, a);
     bstr_init(&sb, b);
-    for (uint32_t i = 0; i < n; i++) {
-        const uint8_t ca = ascii_upper(bstr_at(&sa, i));
-        const uint8_t cb = ascii_upper(bstr_at(&sb, i));
-        if (ca != cb) {
-            r = (int)ca - (int)cb;
-            break;
+    uint32_t i = 0;
+    while (i < n) {
+        const uint32_t arun = bstr_run(&sa, i);
+        const uint32_t brun = bstr_run(&sb, i);
+        if (!arun || !brun) {
+            /* An unreadable byte reads as 0, exactly like bstr_at().  Once
+             * it appears both strings either match at NUL or differ here. */
+            const uint8_t ca =
+                arun ? ascii_upper(guest_ld8(sa.base + i)) : 0;
+            const uint8_t cb =
+                brun ? ascii_upper(guest_ld8(sb.base + i)) : 0;
+            c->eax = ca == cb ? 0u
+                              : (uint32_t)(int32_t)((int)ca - (int)cb);
+            return;
         }
-        if (!ca) break;
+        uint32_t count = n - i;
+        if (arun < count) count = arun;
+        if (brun < count) count = brun;
+        for (uint32_t j = 0; j < count; j++) {
+            const uint8_t ca = ascii_upper(guest_ld8(sa.base + i + j));
+            const uint8_t cb = ascii_upper(guest_ld8(sb.base + i + j));
+            if (ca != cb) {
+                c->eax = (uint32_t)(int32_t)((int)ca - (int)cb);
+                return;
+            }
+            if (!ca) {
+                c->eax = 0;
+                return;
+            }
+        }
+        i += count;
     }
-    c->eax = (uint32_t)(int32_t)r;
+    c->eax = 0;
 }
 
 static void h_strchr(CPU *c)

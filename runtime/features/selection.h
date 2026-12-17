@@ -11,10 +11,11 @@
  * static TLS or untagged logging.
  *
  * The exact baseline (selection OFF) does not contain this module and keeps
- * the original 12-unit cap and the 6x2 grid.  With the module ON the corpus
- * always carries the fixed 40-entry layout, and the cap is a runtime choice:
- * the Android launch settings write WC3_SELECTION_CAP=12|24|40 before
- * android_main, so the same build serves all three modes.
+ * the original 12-unit cap and the 6x2 grid.  It is the only product/network
+ * build.  The module ON form is an explicit debug-only lab profile: the
+ * corpus always carries the fixed 40-entry layout, so the runtime cap only
+ * accepts WC3_SELECTION_CAP=24|40, refuses 12/missing, and blocks guest
+ * socket use.  Standard 12-unit play must never run this module.
  */
 #ifndef WC3_FEATURES_SELECTION_H
 #define WC3_FEATURES_SELECTION_H
@@ -28,12 +29,17 @@ extern "C" {
 #endif
 
 /*
- * Runtime unit cap used by every limit site the LiftPass rewrites.  The
- * product default is the original 12; the Android launch settings set
- * WC3_SELECTION_CAP=12|24|40 before android_main.  An unknown or missing
- * value keeps 12.  The value is latched on first use.
+ * Runtime unit cap used by every limit site the LiftPass rewrites.  This
+ * module exists only in the explicit debug-only selection build.  It accepts
+ * WC3_SELECTION_CAP=24|40 and aborts for 12, any other value, or a missing
+ * variable: cap=12 cannot undo the structural corpus changes, so standard
+ * 12-unit play must use the unpatched WC3_SELECTION=OFF build instead.
  */
 uint32_t wc3_sel_cap(void);
+
+/* Called once from android_main before the platform/guest starts.  Latches
+ * the cap and fails closed for the unsupported 12/missing cases. */
+void wc3_selection_boot_check(void);
 
 /*
  * Save/load stream compatibility for the PrClGen slot array.

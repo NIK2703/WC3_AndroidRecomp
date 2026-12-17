@@ -537,6 +537,29 @@ static uint32_t fail_wsa(int code)
     return WSA_SOCKET_ERROR;
 }
 
+#if defined(WC3_SELECTION_PROFILE)
+/* The selection corpus changes gameplay/order state and must never take part
+ * in a network session.  The explicit debug-only lab profile is offline-only:
+ * refuse every guest socket operation fail-closed. */
+static int selection_net_refuse(CPU *c, const char *call)
+{
+#if WC3_DEBUG && WC3_DEBUG_SELECTION
+    static _Atomic int logged;
+    if (!atomic_exchange_explicit(&logged, 1, memory_order_relaxed))
+        fprintf(stderr,
+                "[select24] network blocked: %s refused; the selection "
+                "profile is single-player only\n", call);
+#else
+    (void)call;
+#endif
+    c->eax = fail_wsa(WSAEACCES);
+    return 1;
+}
+#define WC3_SEL_NET_REFUSE(c, call) selection_net_refuse((c), (call))
+#else
+#define WC3_SEL_NET_REFUSE(c, call) ((void)0, 0)
+#endif
+
 static uint32_t fail_bool(int code)
 {
     g_wsa_error = code;
@@ -1249,6 +1272,7 @@ static int io_arm(const WsaPendingIo *request)
 
 static void io_submit(CPU *c, int is_send)
 {
+    if (WC3_SEL_NET_REFUSE(c, is_send ? "WSASend" : "WSARecv")) return;
     uint32_t handle = wc3_legacy_arg32(c, 0);
     Wc3NetSocket host = 0;
     if (!socket_lookup(handle, &host)) {
@@ -1803,6 +1827,7 @@ static uint32_t socket_from_arg(CPU *c, unsigned index, Wc3NetSocket *host)
 
 static void h_socket(CPU *c)
 {
+    if (WC3_SEL_NET_REFUSE(c, "socket")) return;
     uint32_t family = wc3_legacy_arg32(c, 0);
     uint32_t type = wc3_legacy_arg32(c, 1);
     uint32_t protocol = wc3_legacy_arg32(c, 2);

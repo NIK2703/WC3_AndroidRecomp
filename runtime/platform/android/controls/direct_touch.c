@@ -244,9 +244,37 @@ static int hold_due(const Wc3DirectTouch *dt,
     return now_ms >= hold_deadline_ms(dt, pointer);
 }
 
+/* One contact at a time may own the native left-button selection.  While a
+ * FIELD contact is in SELECT (selection rectangle, deferred order or target
+ * gesture), every new contact is routed to the cursor-free camera pan: two
+ * SELECT owners would race the same native press/release pair and leave one
+ * rectangle latched after the other takes over. */
+static int field_selection_owned_by_other(
+    const Wc3DirectTouch *dt, const Wc3DirectTouchPointer *except)
+{
+    for (int i = 0; i < WC3_DIRECT_TOUCH_MAX_POINTERS; i++) {
+        const Wc3DirectTouchPointer *p = &dt->pointers[i];
+        if (!p->active || p == except) continue;
+        if (p->route == WC3_DIRECT_TOUCH_ROUTE_FIELD &&
+            p->mode == WC3_DIRECT_TOUCH_FIELD_SELECT) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void claim_camera(Wc3DirectTouch *dt, Wc3DirectTouchPointer *pointer,
+                         float x, float y, uint64_t now_ms);
+
 static void arm_hold(Wc3DirectTouch *dt, Wc3DirectTouchPointer *pointer,
                      float x, float y, uint64_t now_ms)
 {
+    if (field_selection_owned_by_other(dt, pointer)) {
+        DT_LOG("hold ptr=%d -> CAMERA (selection active)",
+               pointer->pointer_id);
+        claim_camera(dt, pointer, x, y, now_ms);
+        return;
+    }
     pointer->long_fired = 1;
     pointer->mode = WC3_DIRECT_TOUCH_FIELD_SELECT;
     pointer->role = WC3_DT_CONTACT_ACTION;
@@ -276,6 +304,22 @@ static void arm_hold(Wc3DirectTouch *dt, Wc3DirectTouchPointer *pointer,
     emit_action_hover(dt, pointer, x, y, now_ms);
     emit_pointer_event(dt, WC3_DIRECT_TOUCH_FIELD_SELECT_BEGIN, pointer,
                        x, y, now_ms);
+    /* Any other contact already down must never arm a second selection at
+     * its own deadline.  Hand it to the camera pan now; a selection may hold
+     * the left button while the camera moves the view. */
+    for (int i = 0; i < WC3_DIRECT_TOUCH_MAX_POINTERS; i++) {
+        Wc3DirectTouchPointer *other = &dt->pointers[i];
+        if (other == pointer || !other->active) continue;
+        if (other->route != WC3_DIRECT_TOUCH_ROUTE_FIELD) continue;
+        if (other->mode != WC3_DIRECT_TOUCH_FIELD_PENDING) continue;
+        if (other->role == WC3_DT_CONTACT_CAMERA ||
+            other->role == WC3_DT_CONTACT_IGNORED) {
+            continue;
+        }
+        DT_LOG("hold ptr=%d demotes ptr=%d PENDING -> CAMERA",
+               pointer->pointer_id, other->pointer_id);
+        claim_camera(dt, other, other->last_x, other->last_y, now_ms);
+    }
 }
 
 /* Claim the camera role for a FIELD contact that crossed the drag threshold.
@@ -1151,9 +1195,14 @@ void wc3_direct_touch_down_route(Wc3DirectTouch *dt, int pointer_id,
      * pair.  The gate counts eligible FIELD partners, not every active
      * pointer: an ACTION cursor, portrait follow or raw NATIVE/MINIMAP
      * contact may be alive at the same time and must not block the pair.
-     * A failed gate leaves the contact in the normal FIELD state machine. */
+     * A failed gate leaves the contact in the normal FIELD state machine.
+     * A live selection owns the left button exclusively: later contacts
+     * become single-finger camera pans instead of pairing for scroll keys. */
+    const int selection_active =
+        route == WC3_DIRECT_TOUCH_ROUTE_FIELD &&
+        field_selection_owned_by_other(dt, pointer);
     int camera_scroll_paired = 0;
-    if (route == WC3_DIRECT_TOUCH_ROUTE_FIELD) {
+    if (route == WC3_DIRECT_TOUCH_ROUTE_FIELD && !selection_active) {
         camera_scroll_paired = camera_scroll_try_begin(dt, pointer, now_ms);
     }
 
@@ -1165,6 +1214,13 @@ void wc3_direct_touch_down_route(Wc3DirectTouch *dt, int pointer_id,
         pointer->long_fired = 1;
         emit_pointer_event(dt, WC3_DIRECT_TOUCH_FOLLOW_START, pointer,
                            x, y, now_ms);
+    } else if (route == WC3_DIRECT_TOUCH_ROUTE_FIELD &&
+               selection_active && !camera_scroll_paired) {
+        /* The second finger is always a camera pan while the first finger
+         * owns a selection: it must never hover, tap, arm a second SELECT or
+         * pair into a two-finger camera-scroll gesture. */
+        DT_LOG("down ptr=%d -> CAMERA (selection active)", pointer_id);
+        claim_camera(dt, pointer, x, y, now_ms);
     } else if (route == WC3_DIRECT_TOUCH_ROUTE_FIELD && !camera_scroll_paired) {
         /* Publish the contact point before the release.  A target/placement
          * mode resolves its confirmation click against the preview it built

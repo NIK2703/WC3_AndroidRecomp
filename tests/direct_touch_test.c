@@ -1848,7 +1848,7 @@ int main(void)
     test_camera_scroll_pinch_threshold_scales_with_grip();
     test_camera_scroll_pinch_threshold_scales_with_density();
     test_camera_scroll_pair_ignores_nonfield_contacts();
-    test_camera_scroll_pair_ignores_action_contact();
+    test_selection_first_new_fingers_camera();
     test_camera_scroll_three_eligible_is_ambiguous();
     test_camera_scroll_resize_ends_pair();
     test_camera_scroll_direct_without_sd2_keys();
@@ -1866,6 +1866,8 @@ int main(void)
     test_camera_scroll_pair_does_not_arm_hold();
     test_camera_scroll_legacy_key_fallback();
     test_action_first_second_finger_camera();
+    test_selection_second_hold_never_selects();
+    test_pending_second_finger_demoted_when_selection_arms();
     test_camera_first_second_finger_tap();
     test_second_finger_joins_camera();
     test_reset_discards_pending();

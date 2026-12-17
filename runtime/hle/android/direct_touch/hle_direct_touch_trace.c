@@ -50,6 +50,8 @@ const char *dt_reason_name(Wc3DtDecisionReason reason)
     case WC3_DT_REASON_TARGET_ACTION: return "target-action";
     case WC3_DT_REASON_TARGET_CANDIDATE: return "target-candidate";
     case WC3_DT_REASON_RALLY_TO_GOLD_MINE: return "rally-to-gold-mine";
+    case WC3_DT_REASON_NEUTRAL_EMPTY_PANEL:
+        return "neutral-empty-panel";
     case WC3_DT_REASON_FALLBACK: return "fallback";
     default: return "unknown";
     }
@@ -60,6 +62,8 @@ const char *dt_intent_name(Wc3DtGestureIntent intent)
     switch (intent) {
     case WC3_DT_INTENT_NONE: return "none";
     case WC3_DT_INTENT_RALLY_TO_GOLD_MINE: return "rally-to-gold-mine";
+    case WC3_DT_INTENT_NEUTRAL_EMPTY_PANEL:
+        return "neutral-empty-panel";
     default: return "unknown";
     }
 }

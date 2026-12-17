@@ -17,7 +17,11 @@
 
 #include "cpu.h"
 #include "direct_call.h"
+#ifdef GS_STATIC_HELPER
+#include "gs_cookie_call_static.h"
+#else
 #include "gs_cookie_call.h"
+#endif
 
 static uint32_t cookie_slot;
 
@@ -98,6 +102,24 @@ int main(void)
     CHECK(log_value[0] == 1 && log_value[1] == 2);
     CHECK(fail_depth == 3u);
     CHECK(fail2_depth == 3u);
+    CHECK(fail_draining == 1u);
+
+    /* Mismatch while the caller is already draining: the failure target still
+     * drains with draining cleared, and the caller's flag is restored. */
+    c.esp = 0x100u;
+    c.ecx = cookie_slot + 1u;
+    c.disp_draining = 1u;
+    log_count = 0;
+    fail_draining = 0u;
+
+    wc3_guest_call_gs_cookie(&c, 0u, fail);
+
+    CHECK(c.esp == 0x100u);
+    CHECK(c.disp_depth == 3u);
+    CHECK(c.disp_draining == 1u);
+    CHECK(c.disp_pending_valid == 0u);
+    CHECK(c.zf == 0u);
+    CHECK(log_count == 2);
     CHECK(fail_draining == 1u);
 
     puts("gs_cookie_call_test: OK (success, mismatch, esp, depth/drain order)");

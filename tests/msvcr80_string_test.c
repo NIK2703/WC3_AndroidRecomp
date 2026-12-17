@@ -268,6 +268,24 @@ int main(void)
     put_string(0x740, "999999999999");
     put_string(0x750, "-999999999999");
 
+    /* Strings longer than the 512-byte BStr window: equal across two
+     * windows, a difference right after the first window, and a NUL at the
+     * window boundary. */
+    uint8_t *long_a = guest_at(0x5000, 600);
+    uint8_t *long_b = guest_at(0x5400, 600);
+    uint8_t *long_diff = guest_at(0x5800, 600);
+    uint8_t *long_short = guest_at(0x5C00, 600);
+    memset(long_a, 'a', 599);
+    long_a[599] = '\0';
+    memset(long_b, 'a', 599);
+    long_b[599] = '\0';
+    memset(long_diff, 'a', 599);
+    long_diff[513] = 'b';
+    long_diff[599] = '\0';
+    memset(long_short, 'A', 512);
+    long_short[512] = '\0';
+    long_short[513] = 'x';
+
     static const uint16_t wide_abc[] = { 'a', 'b', 'c', 'a', 'b', 'c', 0 };
     static const uint16_t wide_hello[] =
         { 'h', 'e', 'l', 'l', 'o', ' ', 'w', 'o', 'r', 'l', 'd', 0 };
@@ -333,8 +351,32 @@ int main(void)
     CHECK(as_i32(invoke("strncmp", 0x120, 0x130, 1)) > 0, "strncmp unsigned");
 
     CHECK(invoke("_strnicmp", 0x140, 0x150, 3) == 0u, "_strnicmp case");
-    CHECK(as_i32(invoke("_strnicmp", 0x160, 0x170, 1)) < 0,
+    CHECK(invoke("_strnicmp", 0x140, 0x150, 0) == 0u, "_strnicmp n=0");
+    CHECK(as_i32(invoke("_strnicmp", 0x100, 0x110, 3)) == -1,
+          "_strnicmp case mismatch");
+    CHECK(as_i32(invoke("_strnicmp", 0x160, 0x170, 1)) == -32,
           "_strnicmp high bytes");
+    CHECK(as_i32(invoke("_strnicmp", 0x510, 0x250, 10)) == -68,
+          "_strnicmp NUL before n");
+    CHECK(invoke("_strnicmp", 0x5000, 0x5400, 600) == 0u,
+          "_strnicmp across windows");
+    CHECK(invoke("_strnicmp", 0x5000, 0x5800, 513) == 0u,
+          "_strnicmp stops at n before post-window diff");
+    CHECK(as_i32(invoke("_strnicmp", 0x5000, 0x5800, 514)) == -1,
+          "_strnicmp post-window diff");
+    CHECK(as_i32(invoke("_strnicmp", 0x5800, 0x5000, 514)) == 1,
+          "_strnicmp post-window diff reverse");
+    CHECK(as_i32(invoke("_strnicmp", 0x5000, 0x5C00, 600)) == 65,
+          "_strnicmp NUL at window boundary");
+    CHECK(as_i32(invoke("_strnicmp", 0x5C00, 0x5000, 600)) == -65,
+          "_strnicmp NUL at window boundary reverse");
+    CHECK(invoke("_strnicmp", 0x5000, 0x5400, 700) == 0u,
+          "_strnicmp stops at NUL before n");
+    CHECK(invoke("_strnicmp", 0, 0, 4) == 0u, "_strnicmp both NULL");
+    CHECK(as_i32(invoke("_strnicmp", 0, 0x140, 4)) == -65,
+          "_strnicmp NULL first");
+    CHECK(as_i32(invoke("_strnicmp", 0x140, 0, 4)) == 65,
+          "_strnicmp NULL second");
 
     CHECK(invoke("strcmp", 0x100, 0x250, 0) == 0u, "strcmp equal");
     CHECK(as_i32(invoke("strcmp", 0x100, 0x110, 0)) < 0, "strcmp less");
@@ -546,6 +588,26 @@ int main(void)
     put_string(0x520, "zq");
     CHECK(invoke("strstr", ARENA_SIZE - 2u, 0x520, 0) == 0u,
           "strstr does not match across the mapped end");
+
+    /* _strnicmp treats the unreadable tail as 0, just like a NUL only when
+     * both strings reach it at the same position; a readable nonzero byte on
+     * the other side is a mismatch.  It also rejects a wrapping address
+     * without touching host memory past the 32-bit space. */
+    memcpy(guest_at(ARENA_SIZE - 3u, 3), "mMz", 3);  /* no terminator */
+    put_string(0x6200, "mmz");
+    put_string(0x6210, "mmzz");
+    CHECK(invoke("_strnicmp", ARENA_SIZE - 3u, 0x6200, 4) == 0u,
+          "_strnicmp unreadable matches NUL");
+    CHECK(as_i32(invoke("_strnicmp", ARENA_SIZE - 3u, 0x6210, 4)) == -90,
+          "_strnicmp unreadable vs readable");
+    CHECK(as_i32(invoke("_strnicmp", 0x6210, ARENA_SIZE - 3u, 4)) == 90,
+          "_strnicmp readable vs unreadable");
+    CHECK(invoke("_strnicmp", 0xFFFFFFF0u, 0xFFFFFFF0u, 4) == 0u,
+          "_strnicmp wrap both unreadable");
+    CHECK(as_i32(invoke("_strnicmp", 0xFFFFFFF0u, 0x6200, 2)) == -77,
+          "_strnicmp wrap first unreadable");
+    CHECK(as_i32(invoke("_strnicmp", 0x6200, 0xFFFFFFF0u, 2)) == 77,
+          "_strnicmp wrap second unreadable");
 
     /* Wide units: the same rule in units of two bytes. */
     const uint16_t w_ab[] = { 'a', 'b', 0 };

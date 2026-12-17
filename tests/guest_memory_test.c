@@ -51,8 +51,8 @@ static void expect_guest(uint32_t base, uint32_t size, int want)
 static void reset_range_cache(void)
 {
     for (uint32_t i = 0; i < GUEST_RANGE_CACHE_WAYS; i++)
-        g_cached_ranges[i] = 0u;
-    g_cached_epoch = 0u;
+        g_range_tls.cached_ranges[i] = 0u;
+    g_range_tls.cached_epoch = 0u;
 }
 
 static void reset_ranges(void)
@@ -65,7 +65,7 @@ static void reset_ranges(void)
     for (uint32_t i = 0; i < GUEST_PAGE_COUNT; i++)
         atomic_store_explicit(&g_dyn_page_id[i], 0u, memory_order_relaxed);
     reset_range_cache();
-    g_range_hint = 0u;
+    g_range_tls.range_hint = 0u;
 }
 
 /* The HLE validator used to seed the static layout into its own coalescing
@@ -329,9 +329,9 @@ static void test_hint_covers_full_table(void)
     }
     /* The last add published its slot as this thread's commit hint, and a
      * repeat of the same commit is served by that slot alone. */
-    if (g_range_hint != GUEST_RANGE_MAX) {
-        fprintf(stderr, "FAIL commit hint %u, want %u\n", g_range_hint,
-                GUEST_RANGE_MAX);
+    if (g_range_tls.range_hint != GUEST_RANGE_MAX) {
+        fprintf(stderr, "FAIL commit hint %u, want %u\n",
+                g_range_tls.range_hint, GUEST_RANGE_MAX);
         failures++;
     }
     uint32_t before =
@@ -597,7 +597,7 @@ static void test_range_cache_multiple(void)
 
     unsigned cached = 0u;
     for (uint32_t i = 0; i < GUEST_RANGE_CACHE_WAYS; i++)
-        if (g_cached_ranges[i] != 0u) cached++;
+        if (g_range_tls.cached_ranges[i] != 0u) cached++;
     if (cached != GUEST_RANGE_CACHE_WAYS) {
         fprintf(stderr, "FAIL range cache holds %u ways, want %u\n",
                 cached, GUEST_RANGE_CACHE_WAYS);

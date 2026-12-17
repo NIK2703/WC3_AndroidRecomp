@@ -32,6 +32,12 @@ void touch_processor_cancel_all(TouchActionResult* restrict result) {
 
     for (int i = 0; i < g_state.element_count; i++) {
         TouchElement* e = &g_state.elements[i];
+        /* Petals (D-pad, stick, trackpad) hold their press state in
+         * petal_active / gamepad axis, not in bindings[0].  Release them
+         * before element_reset_runtime() clears petal_active without
+         * emitting the matching key release. */
+        if (e->type == D_PAD || e->type == STICK || e->type == TRACKPAD)
+            release_element_petals_and_axis(e, result);
         if (e->current_ptr_id >= 0 || (e->flags & TOUCH_BIT_ENGAGED)
             || (e->flags & TOUCH_BIT_SELECTED) || (e->flags & TOUCH_BIT_GESTURE_TOGGLED) || (e->flags & TOUCH_BIT_LP_TOGGLED)) {
             release_element_bindings(e, result, true);
