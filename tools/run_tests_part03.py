@@ -1368,6 +1368,35 @@ def test_direct_touch_wiring() -> int:
         if "dt_route_snapshot_from_probe(" not in pump:
             errors.append("pump route bypasses the shared physical probe")
 
+    # dt_ui_probe already validated [ui, ui + DT_UI_WORLD_FRAME + 4).  Reading
+    # the world through dt_world_from_ui() repeated that host range query on
+    # every probe; the probe reads the field directly and keeps the same
+    # DT_WORLD_GLOBAL fallback when the field is zero.
+    ui_probe = function_body("static void dt_ui_probe(")
+    world_ui = function_body("static uint32_t dt_world_from_ui(")
+    world_fallback = function_body("static uint32_t dt_world_global_fallback(")
+    if not ui_probe or not world_ui or not world_fallback:
+        errors.append("UI/world probe helpers missing")
+    else:
+        probe_body = ui_probe.split("{", 1)[1]
+        if ("dt_ui_probe(" in probe_body or
+                "dt_world_from_ui(" in probe_body):
+            errors.append("UI probe re-enters the world readability helper")
+        require_order(
+            ui_probe,
+            ("dt_guest_readable(probe->ui, DT_UI_WORLD_FRAME + 4u)",
+             "wc3_rd32g(probe->ui + DT_UI_WORLD_FRAME)",
+             "if (!probe->world) probe->world = dt_world_global_fallback()"),
+            "UI probe world read")
+        if "dt_guest_readable(DT_WORLD_GLOBAL, 4u)" not in world_fallback:
+            errors.append("world global fallback lost its readability gate")
+        require_order(
+            world_ui,
+            ("dt_guest_readable(ui, DT_UI_WORLD_FRAME + 4u)",
+             "wc3_rd32g(ui + DT_UI_WORLD_FRAME)",
+             "dt_world_global_fallback()"),
+            "world-from-UI helper")
+
     # Boundary semantics stay explicit: the field is inclusive, the HUD
     # rectangles are half-open.
     field = function_body("int dt_field_contains(")

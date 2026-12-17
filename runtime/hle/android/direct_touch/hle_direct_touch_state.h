@@ -795,17 +795,22 @@ static void dt_map_note_contact(const char *reason, uint32_t kind,
  * soon as the map is loaded, and keep the global only as a transition
  * fallback.
  */
+static uint32_t dt_world_global_fallback(void)
+{
+    if (dt_guest_readable(DT_WORLD_GLOBAL, 4u)) {
+        const uint32_t world = wc3_rd32g(DT_WORLD_GLOBAL);
+        if (world) return world;
+    }
+    return 0;
+}
+
 static uint32_t dt_world_from_ui(uint32_t ui)
 {
     if (ui && dt_guest_readable(ui, DT_UI_WORLD_FRAME + 4u)) {
         const uint32_t world = wc3_rd32g(ui + DT_UI_WORLD_FRAME);
         if (world) return world;
     }
-    if (dt_guest_readable(DT_WORLD_GLOBAL, 4u)) {
-        const uint32_t world = wc3_rd32g(DT_WORLD_GLOBAL);
-        if (world) return world;
-    }
-    return 0;
+    return dt_world_global_fallback();
 }
 
 /* The UI singleton is the live native recipient even when no semantic field
@@ -878,7 +883,10 @@ static void dt_ui_probe(DtUiProbe *probe)
     probe->ui_ok = 1;
     probe->select_mode = wc3_rd32g(probe->ui + DT_UI_SELECT_MODE);
     probe->click_gate = wc3_rd32g(probe->ui + DT_UI_CLICK_GATE) != 0;
-    probe->world = dt_world_from_ui(probe->ui);
+    /* The range check above already covers CGameUI+0x3BC; revalidating it
+     * through dt_world_from_ui() here repeated the same host query. */
+    probe->world = wc3_rd32g(probe->ui + DT_UI_WORLD_FRAME);
+    if (!probe->world) probe->world = dt_world_global_fallback();
     if (probe->world &&
         dt_guest_readable(probe->world, DT_WORLD_ALT_GATE + 4u)) {
         probe->world_ok = 1;
