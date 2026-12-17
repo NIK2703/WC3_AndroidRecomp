@@ -937,6 +937,59 @@ def test_direct_touch_wiring() -> int:
              "dt_inventory_snapshot"),
             "snapshot all")
 
+    # Every field dt_snapshot_all() publishes is a dword below
+    # DT_UI_MINIMAP_CONTAINER, so one committed-window query proves each
+    # per-field guard would pass.  The shortcut must stay a shortcut: exactly
+    # one readability query in dt_snapshot_all, and each snapshot keeps the
+    # original guard for the partial-object path.
+    if snapshot:
+        if ("dt_guest_readable(ui, DT_UI_MINIMAP_CONTAINER + 4u)" not in
+                snapshot or snapshot.count("dt_guest_readable(") != 1):
+            errors.append("dt_snapshot_all does not validate the UI window once")
+        if "dt_grid_layout(" in snapshot:
+            errors.append("dt_snapshot_all bypasses the in-range grid layout")
+    for marker, label, guard in (
+        ("static void dt_portrait_snapshot(", "portrait",
+         "dt_guest_readable(ui + DT_UI_PORTRAIT, 4u)"),
+        ("static void dt_minimap_snapshot(", "minimap",
+         "dt_guest_readable(ui + DT_UI_MINIMAP, 4u)"),
+        ("static void dt_minimap_panel_snapshot(", "minimap panel",
+         "dt_guest_readable(ui + DT_UI_MINIMAP_CONTAINER, 4u)"),
+        ("static void dt_command_snapshot(", "command",
+         "dt_guest_readable(ui + DT_UI_COMMAND_BAR, 4u)"),
+        ("static void dt_inventory_snapshot(", "inventory",
+         "dt_guest_readable(ui + DT_UI_INFO_BAR, 4u)"),
+        ("static void dt_hero_snapshot(", "hero",
+         "dt_guest_readable(ui + DT_UI_HERO_BAR, 4u)"),
+        ("static void dt_peon_snapshot(", "peon",
+         "dt_guest_readable(ui + DT_UI_PEON_BAR, 4u)"),
+    ):
+        block = function_body(marker)
+        if not block:
+            errors.append(f"{label} snapshot definition missing")
+        elif ("int ui_ready" not in block or "!ui_ready" not in block or
+              guard not in block):
+            errors.append(f"{label} snapshot dropped the partial-object guard")
+    grid_snapshot = function_body("static void dt_grid_snapshot(")
+    if not grid_snapshot:
+        errors.append("grid snapshot definition missing")
+    elif ("int ui_ready" not in grid_snapshot or
+          "dt_grid_layout_impl(ui, &rows, &cols, &row_array, ui_ready)"
+          not in grid_snapshot or
+          "dt_grid_layout(" in grid_snapshot):
+        errors.append("grid snapshot repeats the grid layout range guard")
+    grid_impl = function_body("static int dt_grid_layout_impl(")
+    grid_public = function_body("int dt_grid_layout(")
+    if not grid_impl or not grid_public:
+        errors.append("grid layout impl/wrapper missing")
+    else:
+        if ("!ui_ready" not in grid_impl or
+                "dt_guest_readable(ui + DT_UI_INFO_BAR, 4u)" not in grid_impl):
+            errors.append("grid layout impl dropped the partial-object guard")
+        if ("dt_grid_layout_impl(" not in grid_public or
+                "row_array_out, 0)" not in grid_public):
+            errors.append("public grid layout lost its own UI guard")
+
     # Frame snapshots already validated the containing object range must not
     # repeat hle_android_guest_committed() for the +0x44 frame subwindow.  The
     # external readers keep the guard; the in-range helpers only read.

@@ -424,9 +424,11 @@ static int dt_console_rect_snapshot(uint32_t frame, uint32_t width,
  * frame while [portrait+0x260] is non-zero, so an empty rect keeps direct
  * touch from claiming a portrait the game itself would not follow.
  */
-static void dt_portrait_snapshot(uint32_t ui, uint32_t width, uint32_t height)
+static void dt_portrait_snapshot(uint32_t ui, uint32_t width, uint32_t height,
+                                 int ui_ready)
 {
-    if (!ui || !dt_guest_readable(ui + DT_UI_PORTRAIT, 4u)) {
+    if (!ui || (!ui_ready &&
+                !dt_guest_readable(ui + DT_UI_PORTRAIT, 4u))) {
         dt_portrait_publish(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
@@ -464,9 +466,11 @@ static void dt_portrait_snapshot(uint32_t ui, uint32_t width, uint32_t height)
  * container at CGameUI+0x41C.  The primary object's +0x44 rect is not the
  * sized minimap frame, so read the subobject, matching the portrait layout.
  */
-static void dt_minimap_snapshot(uint32_t ui, uint32_t width, uint32_t height)
+static void dt_minimap_snapshot(uint32_t ui, uint32_t width, uint32_t height,
+                                int ui_ready)
 {
-    if (!ui || !dt_guest_readable(ui + DT_UI_MINIMAP, 4u)) {
+    if (!ui || (!ui_ready &&
+                !dt_guest_readable(ui + DT_UI_MINIMAP, 4u))) {
         dt_minimap_publish(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
@@ -500,9 +504,10 @@ static void dt_minimap_snapshot(uint32_t ui, uint32_t width, uint32_t height)
  * the frame itself instead of deriving it from the command bar top.
  */
 static void dt_minimap_panel_snapshot(uint32_t ui, uint32_t width,
-                                      uint32_t height)
+                                      uint32_t height, int ui_ready)
 {
-    if (!ui || !dt_guest_readable(ui + DT_UI_MINIMAP_CONTAINER, 4u)) {
+    if (!ui || (!ui_ready &&
+                !dt_guest_readable(ui + DT_UI_MINIMAP_CONTAINER, 4u))) {
         dt_minimap_panel_publish(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
@@ -621,9 +626,11 @@ static void dt_beacon_snapshot(uint32_t width, uint32_t height)
  * world tap.  CFrame+0x44 is console-local; dt_console_rect_read() applies
  * the 0.8x0.6 transform and returns surface fractions.
  */
-static void dt_command_snapshot(uint32_t ui, uint32_t width, uint32_t height)
+static void dt_command_snapshot(uint32_t ui, uint32_t width, uint32_t height,
+                                int ui_ready)
 {
-    if (!ui || !dt_guest_readable(ui + DT_UI_COMMAND_BAR, 4u)) {
+    if (!ui || (!ui_ready &&
+                !dt_guest_readable(ui + DT_UI_COMMAND_BAR, 4u))) {
         dt_command_publish(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
@@ -644,10 +651,12 @@ static void dt_command_snapshot(uint32_t ui, uint32_t width, uint32_t height)
  * snapshot and the pointer hit test share this check so they cannot disagree
  * about whether the panel is live and visible.
  */
-int dt_grid_layout(uint32_t ui, uint32_t *rows_out, uint32_t *cols_out,
-                   uint32_t *row_array_out)
+static int dt_grid_layout_impl(uint32_t ui, uint32_t *rows_out,
+                               uint32_t *cols_out, uint32_t *row_array_out,
+                               int ui_ready)
 {
-    if (!ui || !dt_guest_readable(ui + DT_UI_INFO_BAR, 4u)) return 0;
+    if (!ui || (!ui_ready &&
+                !dt_guest_readable(ui + DT_UI_INFO_BAR, 4u))) return 0;
     const uint32_t infobar = wc3_rd32g(ui + DT_UI_INFO_BAR);
     if (!infobar || !dt_guest_readable(infobar + DT_INFO_GROUP, 4u)) return 0;
     const uint32_t group = wc3_rd32g(infobar + DT_INFO_GROUP);
@@ -677,18 +686,25 @@ int dt_grid_layout(uint32_t ui, uint32_t *rows_out, uint32_t *cols_out,
     return 1;
 }
 
+int dt_grid_layout(uint32_t ui, uint32_t *rows_out, uint32_t *cols_out,
+                   uint32_t *row_array_out)
+{
+    return dt_grid_layout_impl(ui, rows_out, cols_out, row_array_out, 0);
+}
+
 /*
  * Publish the union of the visible selected-unit cell rectangles.  The grid
  * frame's own +0x44 rect is not used here: the cells are the clickable
  * geometry, and their union is exactly the area the controls layer must keep
  * out of the field recognizer.  A hidden group/grid publishes an empty rect.
  */
-static void dt_grid_snapshot(uint32_t ui, uint32_t width, uint32_t height)
+static void dt_grid_snapshot(uint32_t ui, uint32_t width, uint32_t height,
+                             int ui_ready)
 {
     uint32_t rows = 0;
     uint32_t cols = 0;
     uint32_t row_array = 0;
-    if (!dt_grid_layout(ui, &rows, &cols, &row_array)) {
+    if (!dt_grid_layout_impl(ui, &rows, &cols, &row_array, ui_ready)) {
         dt_grid_publish(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
@@ -734,9 +750,10 @@ static void dt_grid_snapshot(uint32_t ui, uint32_t width, uint32_t height)
  * geometry and their union is what dt_inventory_slot_at() hit-tests.
  */
 static void dt_inventory_snapshot(uint32_t ui, uint32_t width,
-                                  uint32_t height)
+                                  uint32_t height, int ui_ready)
 {
-    if (!ui || !dt_guest_readable(ui + DT_UI_INFO_BAR, 4u)) {
+    if (!ui || (!ui_ready &&
+                !dt_guest_readable(ui + DT_UI_INFO_BAR, 4u))) {
         dt_inventory_publish(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
@@ -790,9 +807,11 @@ static void dt_inventory_snapshot(uint32_t ui, uint32_t width,
  * +0x90 clear is empty or hidden and contributes no area; the guest handler
  * separately resolves the unit when a target mode is live.
  */
-static void dt_hero_snapshot(uint32_t ui, uint32_t width, uint32_t height)
+static void dt_hero_snapshot(uint32_t ui, uint32_t width, uint32_t height,
+                             int ui_ready)
 {
-    if (!ui || !dt_guest_readable(ui + DT_UI_HERO_BAR, 4u)) {
+    if (!ui || (!ui_ready &&
+                !dt_guest_readable(ui + DT_UI_HERO_BAR, 4u))) {
         dt_hero_publish(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
@@ -849,10 +868,12 @@ static void dt_hero_snapshot(uint32_t ui, uint32_t width, uint32_t height)
  * 0.038 square and the child's text rect covers the icon without trusting the
  * child's class-specific visibility field.
  */
-static void dt_peon_snapshot(uint32_t ui, uint32_t width, uint32_t height)
+static void dt_peon_snapshot(uint32_t ui, uint32_t width, uint32_t height,
+                             int ui_ready)
 {
     dt_peon_publish(0.0f, 0.0f, 0.0f, 0.0f);
-    if (!ui || !dt_guest_readable(ui + DT_UI_PEON_BAR, 4u)) {
+    if (!ui || (!ui_ready &&
+                !dt_guest_readable(ui + DT_UI_PEON_BAR, 4u))) {
         return;
     }
     const uint32_t peon = wc3_rd32g(ui + DT_UI_PEON_BAR);
@@ -937,15 +958,21 @@ void dt_snapshot_clear_all(void)
  * boundaries so the three sequences cannot drift apart. */
 void dt_snapshot_all(uint32_t ui, uint32_t width, uint32_t height)
 {
-    dt_portrait_snapshot(ui, width, height);
-    dt_minimap_snapshot(ui, width, height);
-    dt_minimap_panel_snapshot(ui, width, height);
+    /* Every snapshot field is a dword inside CGameUI up to +0x41C.  When the
+     * whole window is committed, each per-field readability guard would pass;
+     * one query replaces the eight g_va_lock round trips.  A partial object
+     * keeps the original per-field guards. */
+    const int ui_ready =
+        ui && dt_guest_readable(ui, DT_UI_MINIMAP_CONTAINER + 4u);
+    dt_portrait_snapshot(ui, width, height, ui_ready);
+    dt_minimap_snapshot(ui, width, height, ui_ready);
+    dt_minimap_panel_snapshot(ui, width, height, ui_ready);
     dt_beacon_snapshot(width, height);
-    dt_command_snapshot(ui, width, height);
-    dt_grid_snapshot(ui, width, height);
-    dt_inventory_snapshot(ui, width, height);
-    dt_hero_snapshot(ui, width, height);
-    dt_peon_snapshot(ui, width, height);
+    dt_command_snapshot(ui, width, height, ui_ready);
+    dt_grid_snapshot(ui, width, height, ui_ready);
+    dt_inventory_snapshot(ui, width, height, ui_ready);
+    dt_hero_snapshot(ui, width, height, ui_ready);
+    dt_peon_snapshot(ui, width, height, ui_ready);
 }
 
 #if WC3_DEBUG && WC3_DEBUG_INPUT
