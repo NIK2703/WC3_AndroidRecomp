@@ -1107,6 +1107,28 @@ static pthread_mutex_t g_pending_lock = PTHREAD_MUTEX_INITIALIZER;
  * live CDragScrollManager+0xA0 can never swallow the first press of a gesture.
  * No flag, no caller decision, no exceptional path. */
 static Wc3PendingAction g_pending_action;
+/* Lock-free snapshot of the read-only gateway predicates.  It is published
+ * under g_pending_lock exactly once after each state transition, so a direct
+ * touch event boundary can test readiness/active/press without taking the
+ * gateway mutex.  The bits are updated atomically as one word; readers never
+ * observe an intermediate clear+arm state. */
+enum {
+    PENDING_FLAG_ACTIVE = 1u,
+    PENDING_FLAG_READY  = 2u,
+    PENDING_FLAG_PRESS  = 4u
+};
+static uint32_t g_pending_flags;
+
+static void pending_publish_flags_locked(const Wc3PendingAction *a)
+{
+    uint32_t flags = 0;
+    if (a->kind != WC3_PENDING_NONE) {
+        flags |= PENDING_FLAG_ACTIVE;
+        if (a->move_ready) flags |= PENDING_FLAG_READY;
+        if (a->kind == WC3_PENDING_PRESS) flags |= PENDING_FLAG_PRESS;
+    }
+    __atomic_store_n(&g_pending_flags, flags, __ATOMIC_RELEASE);
+}
 
 static void pending_clear_locked(Wc3PendingAction *a)
 {
@@ -1118,7 +1140,10 @@ static void pending_clear_locked(Wc3PendingAction *a)
 static int pending_cancel_locked(Wc3PendingAction *a)
 {
     const int was = a->kind != WC3_PENDING_NONE;
-    if (was) pending_clear_locked(a);
+    if (was) {
+        pending_clear_locked(a);
+        pending_publish_flags_locked(a);
+    }
     return was;
 }
 
@@ -1139,11 +1164,8 @@ static int pending_cancel_active(void)
 
 static int pending_active(void)
 {
-    int active;
-    pthread_mutex_lock(&g_pending_lock);
-    active = g_pending_action.kind != WC3_PENDING_NONE;
-    pthread_mutex_unlock(&g_pending_lock);
-    return active;
+    return (__atomic_load_n(&g_pending_flags, __ATOMIC_ACQUIRE) &
+            PENDING_FLAG_ACTIVE) != 0u;
 }
 
 /* An armed press that is still waiting for its hover pass is not in the
@@ -1152,12 +1174,8 @@ static int pending_active(void)
  * could never publish the press. */
 static int pending_ready(void)
 {
-    int ready;
-    pthread_mutex_lock(&g_pending_lock);
-    ready = g_pending_action.kind != WC3_PENDING_NONE &&
-            g_pending_action.move_ready;
-    pthread_mutex_unlock(&g_pending_lock);
-    return ready;
+    return (__atomic_load_n(&g_pending_flags, __ATOMIC_ACQUIRE) &
+            PENDING_FLAG_READY) != 0u;
 }
 
 /* A release that resolved to a native UI click arms its DOWN at release
@@ -1166,11 +1184,8 @@ static int pending_ready(void)
  * camera triplet is a different owner and is not a press. */
 int hle_android_mouse_press_pending(void)
 {
-    int pending;
-    pthread_mutex_lock(&g_pending_lock);
-    pending = g_pending_action.kind == WC3_PENDING_PRESS;
-    pthread_mutex_unlock(&g_pending_lock);
-    return pending;
+    return (__atomic_load_n(&g_pending_flags, __ATOMIC_ACQUIRE) &
+            PENDING_FLAG_PRESS) != 0u;
 }
 
 /* A move posted by this thread replaces the pending sequence position.  A move
@@ -1185,6 +1200,7 @@ static void pending_note_move_post(uint32_t lp)
         g_pending_action.lp = lp;
         g_pending_action.move_dispatched = 0;
         g_pending_action.move_ready = 0;
+        pending_publish_flags_locked(&g_pending_action);
     }
     pthread_mutex_unlock(&g_pending_lock);
 }
@@ -1230,6 +1246,7 @@ static void pending_arm_locked(Wc3PendingAction *a, Wc3PendingKind kind,
     }
     a->thread = pthread_self();
     a->thread_valid = 1;
+    pending_publish_flags_locked(a);
 }
 
 /* Take and clear the armed sequence.  require_ready gates the idle pass;
@@ -1247,6 +1264,7 @@ static int pending_take_locked(Wc3PendingAction *a, int button,
         return 0;
     *out = *a;
     pending_clear_locked(a);
+    pending_publish_flags_locked(a);
     return 1;
 }
 

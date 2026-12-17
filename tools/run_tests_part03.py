@@ -435,6 +435,60 @@ def test_native_press_barrier() -> int:
             "mouse buttons do not advance the input epoch under the queue lock")
     if "hle_android_input_epoch_bump" not in dt:
         errors.append("direct-touch enqueue does not advance the input epoch")
+    # Read-only gateway state queries are lock-free snapshots.  The applied
+    # input barrier asks pending_ready() at every event boundary; taking
+    # g_pending_lock there serialized the guest path behind pending-sequence
+    # updates.  Every mutation of kind/move_ready must publish the atomic
+    # flags once, after the state is final (never an intermediate clear+arm).
+    for fn_name, flag in (
+            ("static int pending_active(void)", "PENDING_FLAG_ACTIVE"),
+            ("static int pending_ready(void)", "PENDING_FLAG_READY"),
+            ("int hle_android_mouse_press_pending(void)",
+             "PENDING_FLAG_PRESS")):
+        fn = ha.split(fn_name, 1)
+        if len(fn) != 2:
+            errors.append(f"gateway read-only query missing: {fn_name}")
+            continue
+        body = fn[1].split("\n}\n", 1)[0]
+        if "pthread_mutex_lock" in body:
+            errors.append(f"gateway read-only query takes pending lock: {fn_name}")
+        if ("__atomic_load_n(&g_pending_flags" not in body or
+                flag not in body):
+            errors.append(f"gateway query is not a lock-free flag read: {fn_name}")
+    for fn_name, call in (
+            ("static int pending_cancel_locked(",
+             "pending_publish_flags_locked(a)"),
+            ("static void pending_arm_locked(",
+             "pending_publish_flags_locked(a)"),
+            ("static int pending_take_locked(",
+             "pending_publish_flags_locked(a)"),
+            ("static void pending_note_move_post(",
+             "pending_publish_flags_locked(&g_pending_action)")):
+        fn = ha.split(fn_name, 1)
+        if len(fn) != 2:
+            errors.append(f"gateway state transition missing: {fn_name}")
+        elif call not in fn[1].split("\n}\n", 1)[0]:
+            errors.append(
+                f"gateway state transition does not publish flags: {fn_name}")
+    cursor_fn = ha.split("static void u_get_cursor_pos(", 1)
+    if len(cursor_fn) != 2 or "pending_publish_flags_locked(&g_pending_action)" not in (
+            cursor_fn[1].split("\n}\n", 1)[0]):
+        errors.append("idle cursor pass does not publish the ready flag")
+    # Clearing the raw fields must not publish by itself: replacement is one
+    # transition, so lock-free readers never see a transient inactive state.
+    clear_fn = ha.split("static void pending_clear_locked(", 1)
+    if len(clear_fn) != 2 or "pending_publish_flags_locked" in (
+            clear_fn[1].split("\n}\n", 1)[0]):
+        errors.append("pending_clear_locked publishes an intermediate state")
+    press_fn = ha.split("void hle_android_mouse_press(float", 1)
+    if len(press_fn) != 2:
+        errors.append("universal native press missing")
+    else:
+        press_body = press_fn[1].split("\n}\n", 1)[0]
+        if "pending_arm_locked(&g_pending_action" not in press_body:
+            errors.append("universal native press does not arm the sequence")
+        if "pending_cancel_locked(" in press_body:
+            errors.append("native press publishes two states during replacement")
     # Attack-move is a direct native point order.  The old synthetic A plus
     # deferred click must not survive: it depended on target mode appearing on
     # a later guest update.  Pin the seven-argument wrapper and the live

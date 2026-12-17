@@ -51,11 +51,14 @@ int hle_android_native_button_pending(void)
      * yet.  It does not close the applied-input barrier: in a modal loop
      * without GetCursorPos the service has to reach the pointer release,
      * which publishes the armed sequence itself.  Once ready, the press is
-     * owned by the queue and the barrier applies as before. */
+     * owned by the queue and the barrier applies as before.  Both halves
+     * are lock-free snapshots published under their respective mutexes; the
+     * barrier runs at every event boundary, where taking g_pending_lock to
+     * ask this read-only question was pure guest-thread latency. */
     if (pending_ready()) return 1;
     /* Exact lock-free count maintained by the message queue under g_uq_lock.
-     * The barrier runs at every event boundary; scanning the up-to-64-entry
-     * ring under the queue lock there was pure guest-thread latency. */
+     * Scanning the up-to-64-entry ring under that lock was the other half of
+     * the same event-boundary cost. */
     return __atomic_load_n(&g_uq_button_count, __ATOMIC_ACQUIRE) != 0u;
 }
 
@@ -220,7 +223,9 @@ void hle_android_mouse_press(float nx, float ny, int button, int release)
     }
 
     pthread_mutex_lock(&g_pending_lock);
-    (void)pending_cancel_locked(&g_pending_action);
+    /* pending_arm_locked() clears the previous sequence itself; publishing
+     * the flags only after arming keeps lock-free readers from seeing an
+     * intermediate "no pending sequence" state during replacement. */
     pending_arm_locked(&g_pending_action, WC3_PENDING_PRESS, button,
                        input_target(), lp, msgs, wps, count,
                        (uint32_t)bit, raise_index);
@@ -1195,8 +1200,10 @@ static void u_get_cursor_pos(CPU *c)
      * before the hot control points at the touched control. */
     pthread_mutex_lock(&g_pending_lock);
     if (g_pending_action.kind != WC3_PENDING_NONE &&
-        g_pending_action.move_dispatched)
+        g_pending_action.move_dispatched) {
         g_pending_action.move_ready = 1;
+        pending_publish_flags_locked(&g_pending_action);
+    }
     pthread_mutex_unlock(&g_pending_lock);
     hle_android_mouse_flush_pending_ready();
 }
