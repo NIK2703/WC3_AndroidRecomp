@@ -291,12 +291,11 @@ int wc3_hle_direct_touch_peon_rect(float *left, float *top,
  * Pick argument.  Reading the fields in Win32 order transposes every HUD
  * rectangle and makes the minimap, portrait, grid and command gates miss.
  */
-int dt_frame_rect_read(uint32_t frame, uint32_t width, uint32_t height,
-                       float *out_left, float *out_top, float *out_right,
-                       float *out_bottom)
+static int dt_frame_rect_read_in_range(uint32_t frame, uint32_t width,
+                                        uint32_t height, float *out_left,
+                                        float *out_top, float *out_right,
+                                        float *out_bottom)
 {
-    if (!dt_guest_readable(frame, DT_FRAME_RECT + 20u)) return 0;
-
     float t = dt_float(wc3_rd32g(frame + DT_FRAME_RECT + 0u));
     float l = dt_float(wc3_rd32g(frame + DT_FRAME_RECT + 4u));
     float b = dt_float(wc3_rd32g(frame + DT_FRAME_RECT + 8u));
@@ -329,21 +328,38 @@ int dt_frame_rect_read(uint32_t frame, uint32_t width, uint32_t height,
     return 1;
 }
 
+int dt_frame_rect_read(uint32_t frame, uint32_t width, uint32_t height,
+                       float *out_left, float *out_top, float *out_right,
+                       float *out_bottom)
+{
+    if (!dt_guest_readable(frame, DT_FRAME_RECT + 20u)) return 0;
+    return dt_frame_rect_read_in_range(frame, width, height, out_left,
+                                       out_top, out_right, out_bottom);
+}
+
 /* Same rect, but only when the frame is visible.  The portrait, minimap and
  * selected-unit grid use this; inventory slot buttons are laid out and
  * clickable even when an individual slot has no item, so their lookup reads
  * the rect without the visibility gate. */
+static int dt_frame_rect_snapshot_in_range(uint32_t frame, uint32_t width,
+                                           uint32_t height, float *out_left,
+                                           float *out_top,
+                                           float *out_right,
+                                           float *out_bottom)
+{
+    if (wc3_rd32g(frame + DT_FRAME_VISIBLE) == 0) return 0;
+    return dt_frame_rect_read_in_range(frame, width, height, out_left,
+                                       out_top, out_right, out_bottom);
+}
+
 static int dt_frame_rect_snapshot(uint32_t frame, uint32_t width,
                                   uint32_t height, float *out_left,
                                   float *out_top, float *out_right,
                                   float *out_bottom)
 {
-    if (!dt_guest_readable(frame, DT_FRAME_RECT + 20u) ||
-        wc3_rd32g(frame + DT_FRAME_VISIBLE) == 0) {
-        return 0;
-    }
-    return dt_frame_rect_read(frame, width, height, out_left, out_top,
-                              out_right, out_bottom);
+    if (!dt_guest_readable(frame, DT_FRAME_RECT + 20u)) return 0;
+    return dt_frame_rect_snapshot_in_range(frame, width, height, out_left,
+                                           out_top, out_right, out_bottom);
 }
 
 /* The command card, inventory and selected-unit grid are console-space
@@ -356,6 +372,34 @@ int dt_console_rect_read(uint32_t frame, uint32_t width, uint32_t height,
 {
     if (!dt_frame_rect_read(frame, width, height, out_left, out_top,
                             out_right, out_bottom)) {
+        return 0;
+    }
+    wc3_dt_console_rect_scale(out_left, out_top, out_right, out_bottom);
+    return 1;
+}
+
+static int dt_console_rect_read_in_range(uint32_t frame, uint32_t width,
+                                         uint32_t height, float *out_left,
+                                         float *out_top, float *out_right,
+                                         float *out_bottom)
+{
+    if (!dt_frame_rect_read_in_range(frame, width, height, out_left,
+                                     out_top, out_right, out_bottom)) {
+        return 0;
+    }
+    wc3_dt_console_rect_scale(out_left, out_top, out_right, out_bottom);
+    return 1;
+}
+
+static int dt_console_rect_snapshot_in_range(uint32_t frame, uint32_t width,
+                                             uint32_t height,
+                                             float *out_left,
+                                             float *out_top,
+                                             float *out_right,
+                                             float *out_bottom)
+{
+    if (!dt_frame_rect_snapshot_in_range(frame, width, height, out_left,
+                                         out_top, out_right, out_bottom)) {
         return 0;
     }
     wc3_dt_console_rect_scale(out_left, out_top, out_right, out_bottom);
@@ -404,8 +448,10 @@ static void dt_portrait_snapshot(uint32_t ui, uint32_t width, uint32_t height)
      * (0x6F193532), not a surface fraction.  Apply the same scale as the
      * command card and the signal button; publishing the raw rect would put
      * the portrait on top of the Minimap* button column. */
-    if (!dt_console_rect_snapshot(portrait + DT_PORTRAIT_FRAME, width, height,
-                                  &l, &t, &r, &b)) {
+    /* The +0x260+4 check above already covers the +0xB4 frame window and its
+     * visibility flag. */
+    if (!dt_console_rect_snapshot_in_range(portrait + DT_PORTRAIT_FRAME,
+                                           width, height, &l, &t, &r, &b)) {
         dt_portrait_publish(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
@@ -663,8 +709,9 @@ static void dt_grid_snapshot(uint32_t ui, uint32_t width, uint32_t height)
                 continue;
             }
             Wc3DtRect cell = {0.0f, 0.0f, 0.0f, 0.0f};
-            if (!dt_console_rect_read(button, width, height, &cell.left,
-                                      &cell.top, &cell.right, &cell.bottom)) {
+            if (!dt_console_rect_read_in_range(button, width, height,
+                                               &cell.left, &cell.top,
+                                               &cell.right, &cell.bottom)) {
                 continue;
             }
             wc3_dt_rect_union(&union_rect, &cell);
@@ -720,8 +767,9 @@ static void dt_inventory_snapshot(uint32_t ui, uint32_t width,
             continue;
         }
         Wc3DtRect cell = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (!dt_console_rect_read(button, width, height, &cell.left,
-                                  &cell.top, &cell.right, &cell.bottom)) {
+        if (!dt_console_rect_read_in_range(button, width, height,
+                                           &cell.left, &cell.top,
+                                           &cell.right, &cell.bottom)) {
             continue;
         }
         wc3_dt_rect_union(&union_rect, &cell);
@@ -775,8 +823,9 @@ static void dt_hero_snapshot(uint32_t ui, uint32_t width, uint32_t height)
             continue;
         }
         Wc3DtRect cell = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (!dt_console_rect_read(slot, width, height, &cell.left, &cell.top,
-                                  &cell.right, &cell.bottom)) {
+        if (!dt_console_rect_read_in_range(slot, width, height, &cell.left,
+                                           &cell.top, &cell.right,
+                                           &cell.bottom)) {
             continue;
         }
         wc3_dt_rect_union(&union_rect, &cell);
@@ -851,7 +900,8 @@ static void dt_peon_snapshot(uint32_t ui, uint32_t width, uint32_t height)
     float t = 0.0f;
     float r = 0.0f;
     float b = 0.0f;
-    if (dt_console_rect_read(peon, width, height, &l, &t, &r, &b)) {
+    if (dt_console_rect_read_in_range(peon, width, height, &l, &t, &r,
+                                      &b)) {
         Wc3DtRect cell = {l, t, r, b};
         wc3_dt_rect_union(&union_rect, &cell);
     }

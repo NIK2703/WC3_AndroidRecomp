@@ -937,6 +937,62 @@ def test_direct_touch_wiring() -> int:
              "dt_inventory_snapshot"),
             "snapshot all")
 
+    # Frame snapshots already validated the containing object range must not
+    # repeat hle_android_guest_committed() for the +0x44 frame subwindow.  The
+    # external readers keep the guard; the in-range helpers only read.
+    frame_read = function_body("int dt_frame_rect_read(")
+    frame_read_in = function_body("static int dt_frame_rect_read_in_range(")
+    frame_snap = function_body("static int dt_frame_rect_snapshot(")
+    frame_snap_in = function_body("static int dt_frame_rect_snapshot_in_range(")
+    console_read_in = function_body("static int dt_console_rect_read_in_range(")
+    console_snap_in = function_body("static int dt_console_rect_snapshot_in_range(")
+    if not (frame_read and frame_read_in and frame_snap and frame_snap_in and
+            console_read_in and console_snap_in):
+        errors.append("in-range HUD frame helpers missing")
+    else:
+        if ("dt_guest_readable(frame, DT_FRAME_RECT + 20u)" not in frame_read or
+                "dt_frame_rect_read_in_range(" not in frame_read):
+            errors.append("frame rect reader lost its range guard or delegation")
+        if ("dt_guest_readable(frame, DT_FRAME_RECT + 20u)" not in frame_snap or
+                "dt_frame_rect_snapshot_in_range(" not in frame_snap or
+                "dt_frame_rect_read(" in frame_snap):
+            errors.append("frame snapshot repeats the frame range check")
+        for block, label in ((frame_read_in, "frame rect read"),
+                             (frame_snap_in, "frame snapshot"),
+                             (console_read_in, "console rect read"),
+                             (console_snap_in, "console snapshot")):
+            if "dt_guest_readable(" in block:
+                errors.append(f"{label} in-range helper revalidates the range")
+        if "dt_frame_rect_read_in_range(" not in frame_snap_in:
+            errors.append("frame snapshot in-range helper bypasses the rect body")
+        if "dt_frame_rect_read_in_range(" not in console_read_in:
+            errors.append("console read in-range helper bypasses the rect body")
+        if "dt_frame_rect_snapshot_in_range(" not in console_snap_in:
+            errors.append("console snapshot in-range helper bypasses visibility")
+
+    for marker, expected, forbidden, label in (
+        ("static void dt_portrait_snapshot(",
+         "dt_console_rect_snapshot_in_range(portrait",
+         "dt_console_rect_snapshot(portrait", "portrait snapshot"),
+        ("static void dt_grid_snapshot(",
+         "dt_console_rect_read_in_range(button",
+         "dt_console_rect_read(button", "grid snapshot"),
+        ("static void dt_inventory_snapshot(",
+         "dt_console_rect_read_in_range(button",
+         "dt_console_rect_read(button", "inventory snapshot"),
+        ("static void dt_hero_snapshot(",
+         "dt_console_rect_read_in_range(slot",
+         "dt_console_rect_read(slot", "hero snapshot"),
+        ("static void dt_peon_snapshot(",
+         "dt_console_rect_read_in_range(peon",
+         "dt_console_rect_read(peon", "peon snapshot"),
+    ):
+        block = function_body(marker)
+        if not block:
+            errors.append(f"{label} definition missing")
+        elif expected not in block or forbidden in block:
+            errors.append(f"{label} repeats a frame range check")
+
     # Start/reset clear the same eight frames through one entry point.  Keep
     # the order and count pinned so a future publisher cannot be cleared at
     # only one lifecycle boundary.
