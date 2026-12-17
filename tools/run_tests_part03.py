@@ -603,7 +603,7 @@ def test_native_press_barrier() -> int:
                     "wc3_dt_rally_to_gold_mine_source_ok",
                     "wc3_dt_rally_to_gold_mine_intent",
                     "target.gold_mine", "target_gold_mine",
-                    '"gold_mine=%d'):
+                    "gold_mine=%d"):
         gold_mine = gold_mine.replace(allowed, "")
     if "gold_mine" in gold_mine:
         errors.append(
