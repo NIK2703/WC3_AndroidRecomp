@@ -512,13 +512,30 @@ static void ime_shutdown(struct android_app *app)
 }
 
 /* Deterministic IME callback registration from Wc3GameActivity.onCreate(),
- * after GameActivity's initializeNativeCode has installed its own callback. */
+ * after GameActivity's initializeNativeCode has installed its own callback.
+ * game-activity 4.4.2's Java getGameActivityNativeHandle() is inverted and
+ * returns 0 while the native handle is alive, so read the static nativeHandle
+ * field directly. */
 JNIEXPORT void JNICALL
-Java_wc3_recomp_Wc3GameActivity_nativeImeInstall(
-    JNIEnv *env, jclass clazz, jlong handle)
+Java_wc3_recomp_Wc3GameActivity_nativeImeInstall(JNIEnv *env, jobject thiz)
 {
-    (void)env;
-    (void)clazz;
+    jclass cls = (*env)->GetObjectClass(env, thiz);
+    jfieldID fid = NULL;
+    while (cls != NULL) {
+        fid = (*env)->GetStaticFieldID(env, cls, "nativeHandle", "J");
+        if (fid != NULL)
+            break;
+        (*env)->ExceptionClear(env);
+        jclass super = (*env)->GetSuperclass(env, cls);
+        (*env)->DeleteLocalRef(env, cls);
+        cls = super;
+    }
+    if (fid == NULL) {
+        LOGE("GameActivity nativeHandle field not found");
+        return;
+    }
+    const jlong handle = (*env)->GetStaticLongField(env, cls, fid);
+    (*env)->DeleteLocalRef(env, cls);
     ime_install((GameActivity *)(uintptr_t)handle);
 }
 

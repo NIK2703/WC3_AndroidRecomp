@@ -321,9 +321,9 @@ void wc3_vertex_dispatch_note(const CPU *c)
     if (!c) return;
     dispatch_load_env();
 
-    if (!hle_android_guest_ok(c->ebp - 4u, 4u)) return;
+    if (!wc3_guest_ok_fast(c->ebp - 4u, 4u)) return;
     obj = rd32(c->ebp - 4u);
-    if (!obj || !hle_android_guest_ok(obj, 0x22Cu)) return;
+    if (!obj || !wc3_guest_ok_fast(obj, 0x22Cu)) return;
 
     flags = rd32(obj + 0x90u);
     mode = rd32(obj + 0x224u);

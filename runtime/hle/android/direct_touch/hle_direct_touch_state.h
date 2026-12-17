@@ -1016,9 +1016,9 @@ static void dt_scratch_invalidate(void)
 uint32_t dt_scratch_alloc(void)
 {
     if (!g_scratch_area ||
-        !hle_android_guest_ok(g_scratch_area, DT_SCRATCH_AREA)) {
+        !wc3_guest_ok_fast(g_scratch_area, DT_SCRATCH_AREA)) {
         const uint32_t area = hle_guest_alloc(DT_SCRATCH_AREA);
-        if (!area || !hle_android_guest_ok(area, DT_SCRATCH_AREA)) return 0;
+        if (!area || !wc3_guest_ok_fast(area, DT_SCRATCH_AREA)) return 0;
         g_scratch_area = area;
         g_scratch_used = 0;
     }

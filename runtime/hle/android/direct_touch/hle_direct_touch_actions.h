@@ -289,7 +289,7 @@ static int dt_cargo_is_unit_cargo(CPU *c, uint32_t ability, uint32_t vt)
     if (!c || !ability || !vt) return 0;
     if (!dt_guest_readable(vt, 0x30Cu)) return 0;
     const uint32_t fn = wc3_rd32g(vt + 0x308u);
-    if (!fn || !hle_android_guest_ok(fn, 4u)) return 0;
+    if (!fn || !wc3_guest_ok_fast(fn, 4u)) return 0;
     return dt_call_thiscall(c, ability, fn, 0, NULL) == 0u;
 }
 
@@ -365,7 +365,7 @@ static int dt_source_cargo_gate(CPU *c, uint32_t source, uint32_t *answer)
     const uint32_t vt = wc3_rd32g(source);
     if (!dt_guest_readable(vt, 0x140u)) return 0;
     const uint32_t fn = wc3_rd32g(vt + 0x13Cu);
-    if (!fn || !hle_android_guest_ok(fn, 4u)) return 0;
+    if (!fn || !wc3_guest_ok_fast(fn, 4u)) return 0;
     *answer = dt_call_thiscall(c, source, fn, 0, NULL);
     return 1;
 }
@@ -437,7 +437,7 @@ static int dt_capacity_query_run(CPU *c, uint32_t ability,
         dt_source_cargo_gate(c, source, &source_gate_answer);
     if (cache_readable) wc3_wr32g(0x6FCD52F0u, 1u);
     uint32_t scratch = dt_scratch_alloc();
-    if (scratch && hle_android_guest_ok(DT_FN_CAPACITY_CHECK, 4u)) {
+    if (scratch && wc3_guest_ok_fast(DT_FN_CAPACITY_CHECK, 4u)) {
         wc3_wr32g(scratch, 0xFFFFFFFFu);
         uint32_t slot_args[3] = { source, 1u, scratch };
         /* The Cargo Hold ability is the query object; the target unit is
@@ -566,7 +566,7 @@ static int dt_native_target_specific_answers(
             const int replenish_core =
                 validator == DT_FN_CAPACITY_REPLENISH;
             uint32_t target_type = UINT32_MAX;
-            if (target_type_fn && hle_android_guest_ok(target_type_fn, 4u))
+            if (target_type_fn && wc3_guest_ok_fast(target_type_fn, 4u))
                 target_type = dt_call_thiscall(c, ability, target_type_fn,
                                                0, NULL);
             if (target_type == 0u && validator) {
@@ -584,7 +584,7 @@ static int dt_native_target_specific_answers(
                 }
                 if (cargo_known &&
                     out->cargo_status == WC3_DT_ADAPTER_NOT_APPLICABLE) {
-                    if (!hle_android_guest_ok(validator, 4u)) {
+                    if (!wc3_guest_ok_fast(validator, 4u)) {
                         out->cargo_status = WC3_DT_ADAPTER_FAILED;
                         return 1;
                     }
@@ -640,7 +640,7 @@ static int dt_native_target_specific_answers(
                     if (dt_guest_readable(vt, 0x30Cu)) {
                         const uint32_t order_fn = wc3_rd32g(vt + 0x308u);
                         if (order_fn &&
-                            hle_android_guest_ok(order_fn, 4u))
+                            wc3_guest_ok_fast(order_fn, 4u))
                             target_order = dt_call_thiscall(
                                 c, ability, order_fn, 0, NULL);
                     }

@@ -196,6 +196,42 @@ def test_aa_protocol() -> int:
 
 
 
+def test_thin_lock_switch() -> int:
+    """T0: low_cached() honours the direct-upload switch after warm-up."""
+    cx = cxx()
+    if not cx:
+        print("thin lock switch: unavailable (no host C++ compiler)")
+        return 2
+    BUILD.mkdir(parents=True, exist_ok=True)
+    include = [
+        "-I" + str(ROOT / "runtime" / "hle" / "d3d9"),
+        "-I" + str(ROOT / "runtime" / "hle" / "android"),
+        "-I" + str(ROOT / "runtime" / "diag"),
+        "-I" + str(ROOT / "runtime" / "cpu"),
+        "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "third_party" / "dxvk" / "shim"),
+        "-I" + str(ROOT / "third_party" / "dxvk" / "3.1.1" / "include"
+                   / "native" / "directx"),
+    ]
+    gc = (["-Wl,-dead_strip"] if sys.platform == "darwin"
+          else ["-ffunction-sections", "-fdata-sections",
+                "-Wl,--gc-sections"])
+    exe = BUILD / ("thin_lock_switch_test"
+                   + (".exe" if os.name == "nt" else ""))
+    rc = run([
+        cx, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+        "-Wno-unused-parameter", "-Wno-sign-compare", "-Wno-unused-function",
+        "-DNDEBUG", "-DWC3_DEBUG=0", "-D_WIN32_WINNT=0xa00",
+        *gc, *include,
+        str(ROOT / "tests" / "thin_lock_switch_test.cpp"),
+        "-o", str(exe),
+    ])
+    if rc != 0:
+        return rc
+    return run([str(exe)])
+
+
 def test_save_list_display_pass() -> int:
     """V10/T2-save: the save-list LiftPass is idempotent and emits its marker."""
     return run_host_tool("save_list_display", ["--self-test"])
@@ -975,6 +1011,8 @@ def test_user32_window() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "win32" / "user32" / "window"),
     ]
@@ -1011,6 +1049,8 @@ def test_user32_display() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "win32" / "user32" / "display"),
     ]
@@ -1047,6 +1087,8 @@ def test_hle_system() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "win32" / "kernel32" / "process"),
     ]
@@ -1083,6 +1125,7 @@ def test_hle_memory() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "win32" / "kernel32" / "memory"),
         "-I" + str(ROOT / "runtime" / "platform"),
@@ -1120,6 +1163,8 @@ def test_hle_string() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "win32" / "kernel32" / "string"),
     ]
@@ -1156,6 +1201,8 @@ def test_hle_resource() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "win32" / "kernel32" / "resource"),
     ]
@@ -1266,6 +1313,8 @@ def test_user32_menu() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "win32" / "user32" / "menu"),
     ]
@@ -1303,6 +1352,8 @@ def test_scroll_hle() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "win32" / "user32" / "scroll"),
     ]
@@ -1340,6 +1391,8 @@ def test_gdi_objects() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "win32" / "gdi32" / "objects"),
     ]
@@ -1377,6 +1430,7 @@ def test_window_facts() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "win32" / "user32" / "window_facts"),
         "-I" + str(ROOT / "runtime" / "platform"),
@@ -1415,6 +1469,8 @@ def test_user_object() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "win32" / "user32" / "user_object"),
     ]
@@ -1452,6 +1508,8 @@ def test_gdi_device() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "win32" / "gdi32" / "device"),
     ]
@@ -1526,6 +1584,8 @@ def test_gdi_palette() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "win32" / "gdi32" / "palette"),
     ]
@@ -1563,6 +1623,7 @@ def test_registry_hle() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "win32" / "advapi32" / "registry"),
         "-I" + str(ROOT / "runtime" / "diag"),

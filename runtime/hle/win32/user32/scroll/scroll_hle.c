@@ -22,6 +22,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 
 #define SCROLLINFO_SIZE 28u
 #define SCROLLINFO_CB_SIZE 0u
@@ -157,24 +158,25 @@ static void h_set_scroll_info(CPU *c)
 
     c->eax = 0u;
     if (!hwnd || !valid_bar(bar) || !info ||
-        !wc3_legacy_guest_ok(info, SCROLLINFO_SIZE))
+        !wc3_guest_ok_fast(info, SCROLLINFO_SIZE))
         return;
-    if (wc3_legacy_rd32g(info + SCROLLINFO_CB_SIZE) < SCROLLINFO_SIZE)
-        return;
+    const volatile uint32_t *in =
+        (const volatile uint32_t *)(uintptr_t)guest_host_ptr(info);
+    if (in[0] < SCROLLINFO_SIZE) return;
 
-    const uint32_t mask = wc3_legacy_rd32g(info + SCROLLINFO_MASK);
+    const uint32_t mask = in[1];
     int32_t minimum = 0;
     int32_t maximum = 0;
     uint32_t page = 0u;
     int32_t position = 0;
     if (mask & SIF_RANGE) {
-        minimum = (int32_t)wc3_legacy_rd32g(info + SCROLLINFO_MIN);
-        maximum = (int32_t)wc3_legacy_rd32g(info + SCROLLINFO_MAX);
+        minimum = (int32_t)in[2];
+        maximum = (int32_t)in[3];
     }
     if (mask & SIF_PAGE)
-        page = wc3_legacy_rd32g(info + SCROLLINFO_PAGE);
+        page = in[4];
     if (mask & SIF_POS)
-        position = (int32_t)wc3_legacy_rd32g(info + SCROLLINFO_POS);
+        position = (int32_t)in[5];
 
     ScrollState *state = lock_state(hwnd, bar);
     if (!state) return;
@@ -201,12 +203,13 @@ static void h_get_scroll_info(CPU *c)
 
     c->eax = 0u;
     if (!hwnd || !valid_bar(bar) || !info ||
-        !wc3_legacy_guest_ok(info, SCROLLINFO_SIZE))
+        !wc3_guest_ok_fast(info, SCROLLINFO_SIZE))
         return;
-    if (wc3_legacy_rd32g(info + SCROLLINFO_CB_SIZE) < SCROLLINFO_SIZE)
-        return;
+    const volatile uint32_t *in =
+        (const volatile uint32_t *)(uintptr_t)guest_host_ptr(info);
+    if (in[0] < SCROLLINFO_SIZE) return;
 
-    const uint32_t mask = wc3_legacy_rd32g(info + SCROLLINFO_MASK);
+    const uint32_t mask = in[1];
     ScrollState *state = lock_state(hwnd, bar);
     if (!state) return;
 
@@ -216,17 +219,19 @@ static void h_get_scroll_info(CPU *c)
     const int32_t position = state->position;
     unlock_state(state);
 
-    wc3_legacy_wr32g(info + SCROLLINFO_CB_SIZE, SCROLLINFO_SIZE);
+    volatile uint32_t *out =
+        (volatile uint32_t *)(uintptr_t)guest_host_ptr(info);
+    out[0] = SCROLLINFO_SIZE;
     if (mask & SIF_RANGE) {
-        wc3_legacy_wr32g(info + SCROLLINFO_MIN, (uint32_t)minimum);
-        wc3_legacy_wr32g(info + SCROLLINFO_MAX, (uint32_t)maximum);
+        out[2] = (uint32_t)minimum;
+        out[3] = (uint32_t)maximum;
     }
     if (mask & SIF_PAGE)
-        wc3_legacy_wr32g(info + SCROLLINFO_PAGE, page);
+        out[4] = page;
     if (mask & SIF_POS)
-        wc3_legacy_wr32g(info + SCROLLINFO_POS, (uint32_t)position);
+        out[5] = (uint32_t)position;
     if (mask & SIF_TRACKPOS)
-        wc3_legacy_wr32g(info + SCROLLINFO_TRACK, (uint32_t)position);
+        out[6] = (uint32_t)position;
     c->eax = 1u;
 }
 

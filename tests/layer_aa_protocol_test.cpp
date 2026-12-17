@@ -22,8 +22,8 @@
  *     purpose, which is why the gate compiles with -Wno-unused-parameter.
  *
  *   - The bridge entry points the module links against (rd32g/wr32g,
- *     hle_android_guest_ok, thin_gptr, thin_unwrap) are re-implemented over a
- *     small guest window.  That keeps the real translation: the test writes
+ *     hle_android_guest_ok, wc3_guest_ok_scan, thin_gptr, thin_unwrap) are
+ *     re-implemented over a small guest window.  That keeps the real translation: the test writes
  *     guest-stack arguments exactly as the HLE thunk does, and reads back the
  *     *rewritten* arguments - which is how the takeover is expressed.
  *
@@ -58,6 +58,7 @@
  */
 
 #include "layer_aa.h"   /* d3d9_thin.h -> d3d9.h, CPU, thin_arg */
+#include "guest_memory.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -102,6 +103,21 @@ extern "C" void wr32g(uint32_t a, uint32_t v)
 }
 
 extern "C" int hle_android_guest_ok(uint32_t addr, uint32_t size)
+{
+    uint64_t end = (uint64_t)addr + size;
+    return addr >= MEM_BASE && end <= (uint64_t)MEM_BASE + MEM_SIZE;
+}
+
+/* The shipping bridge validates through wc3_guest_ok_fast().  This host
+ * fixture does not link guest_memory.c; keep the page map unbuilt so the
+ * inline fast path always defers to this out-of-line scan over the same
+ * fixture window. */
+extern "C" uint8_t wc3_guest_page_map[WC3_GUEST_PAGE_COUNT] = {};
+extern "C" int wc3_guest_page_map_ready = 0;
+extern "C" const Wc3GuestArena wc3_guest_arenas[1] = { { 0u, 0u } };
+extern "C" const unsigned wc3_guest_arena_count = 0u;
+
+extern "C" int wc3_guest_ok_scan(uint32_t addr, uint32_t size)
 {
     uint64_t end = (uint64_t)addr + size;
     return addr >= MEM_BASE && end <= (uint64_t)MEM_BASE + MEM_SIZE;

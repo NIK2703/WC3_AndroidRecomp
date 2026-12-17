@@ -10,6 +10,8 @@ def test_msvcr80_string() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "msvcr80" / "string"),
     ]
@@ -82,6 +84,8 @@ def test_msvcr80_math() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "msvcr80" / "math"),
     ]
@@ -122,6 +126,8 @@ def test_msvcr80_convert() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "msvcr80" / "convert"),
     ]
@@ -162,6 +168,7 @@ def test_msvcr80_crt() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle" / "msvcr80" / "crt"),
@@ -200,6 +207,7 @@ def test_msvcr80_file() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "platform"),
         "-I" + str(ROOT / "runtime" / "hle" / "msvcr80" / "file"),
@@ -281,6 +289,7 @@ def test_msvcr80_sort() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "msvcr80" / "sort"),
         "-I" + str(ROOT / "runtime" / "diag"),
@@ -330,6 +339,8 @@ def test_msvcr80_secure() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "msvcr80" / "secure"),
     ]
@@ -366,6 +377,8 @@ def test_msvcr80_error() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "msvcr80" / "error"),
     ]
@@ -402,6 +415,7 @@ def test_msvcr80_time() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "msvcr80" / "time"),
         "-I" + str(ROOT / "runtime" / "platform"),
@@ -689,6 +703,7 @@ def test_hle_time() -> int:
     include = [
         "-I" + str(ROOT / "runtime" / "cpu"),
         "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "diag"),
         "-I" + str(ROOT / "runtime" / "hle"),
         "-I" + str(ROOT / "runtime" / "hle" / "win32" / "kernel32" / "time"),
         "-I" + str(ROOT / "runtime" / "platform"),

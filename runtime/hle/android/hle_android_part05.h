@@ -790,7 +790,7 @@ static void u_set_cursor(CPU *c)
 
 static int keyboard_field_valid(uint32_t field)
 {
-    if (field < 0x10000u || !hle_android_guest_ok(field, 4u))
+    if (field < 0x10000u || !wc3_guest_ok_fast(field, 4u))
         return 0;
     switch (rd32g(field)) {
     case CEDITBOX_VTABLE:
@@ -815,8 +815,8 @@ static int keyboard_field_rect(uint32_t field, HleKeyboardRect *out)
     if (!out || !keyboard_field_valid(field) ||
         (uint64_t)field + 0x10Cu > 0x100000000ull)
         return 0;
-    if (!hle_android_guest_ok(field + 0xF8u, 16u) ||
-        !hle_android_guest_ok(field + 0x108u, 4u))
+    if (!wc3_guest_ok_fast(field + 0xF8u, 16u) ||
+        !wc3_guest_ok_fast(field + 0x108u, 4u))
         return 0;
     if (rd32g(field + 0x108u) == 0)
         return 0;
@@ -845,7 +845,7 @@ static int keyboard_field_contains(uint32_t field, int x, int y)
      * 0x6F1120C0(this, 1) reports [field+0x1D4] & 1.  A repeat tap must not
      * revive an input that the guest itself would reject at that entry. */
     if ((uint64_t)field + 0x1D8u > 0x100000000ull ||
-        !hle_android_guest_ok(field + 0x1D4u, 4u) ||
+        !wc3_guest_ok_fast(field + 0x1D4u, 4u) ||
         (rd32g(field + 0x1D4u) & 1u) == 0)
         return 0;
 
@@ -876,7 +876,7 @@ static void keyboard_show_field(uint32_t field)
     fprintf(stderr,
             "[input] keyboard show field=%08X rect=%s vtable=%08X\n",
             field, has_rect ? "yes" : "no",
-            (field >= 0x10000u && hle_android_guest_ok(field, 4u))
+            (field >= 0x10000u && wc3_guest_ok_fast(field, 4u))
                 ? rd32g(field) : 0u);
     if (has_rect)
         fprintf(stderr,

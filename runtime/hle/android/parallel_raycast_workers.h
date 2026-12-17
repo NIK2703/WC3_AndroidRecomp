@@ -505,7 +505,7 @@ static void init_once(void)
             WC3_PHASE_MAX_REQUESTS * WC3_PHASE_SLOT_STRIDE;
         g_phase_container_base = hle_guest_alloc(bytes);
         if (g_phase_container_base &&
-            hle_android_guest_ok(g_phase_container_base, bytes)) {
+            wc3_guest_ok_fast(g_phase_container_base, bytes)) {
             memset(guest_host_ptr(g_phase_container_base), 0, bytes);
             g_phase_container_ready = 1;
         } else {
@@ -1456,20 +1456,20 @@ void wc3_phase_commit(CPU *c, wc3_lifted_fn fn, uint32_t container,
     if (index >= WC3_PHASE_MAX_REQUESTS) phase_commit_fail("slot out of range");
     if (!c || !fn || !container || count == 0u || count > 0x100000u)
         phase_commit_fail("bad request");
-    if (!hle_android_guest_ok(container, WC3_PHASE_CONTAINER_SNAP))
+    if (!wc3_guest_ok_fast(container, WC3_PHASE_CONTAINER_SNAP))
         phase_commit_fail("bad container range");
 
     bytes = (uint64_t)count * 4u;
     if (!array || bytes > 0xFFFFFFFFu ||
-        !hle_android_guest_ok(array, (uint32_t)bytes))
+        !wc3_guest_ok_fast(array, (uint32_t)bytes))
         phase_commit_fail("bad array range");
     if (!out_pos || !out_dist) phase_commit_fail("missing outputs");
-    if (!hle_android_guest_ok(out_pos, 12u) ||
-        !hle_android_guest_ok(out_dist, 4u))
+    if (!wc3_guest_ok_fast(out_pos, 12u) ||
+        !wc3_guest_ok_fast(out_dist, 4u))
         phase_commit_fail("bad output range");
     if (frame_len > WC3_PHASE_FRAME_MAX) phase_commit_fail("frame too large");
     if (frame_len && (!frame_va ||
-                      !hle_android_guest_ok(frame_va, frame_len)))
+                      !wc3_guest_ok_fast(frame_va, frame_len)))
         phase_commit_fail("bad frame range");
 
     r = &g_phase.req[index];
@@ -1551,7 +1551,7 @@ void wc3_phase_restore_frame(unsigned index)
     if (!g_phase.ran || index >= g_phase.count) return;
     r = &g_phase.req[index];
     if (r->frame_len && r->frame_len <= WC3_PHASE_FRAME_MAX &&
-        r->frame_va && hle_android_guest_ok(r->frame_va, r->frame_len))
+        r->frame_va && wc3_guest_ok_fast(r->frame_va, r->frame_len))
         memcpy(guest_host_ptr(r->frame_va), r->frame, r->frame_len);
 }
 
@@ -1571,7 +1571,7 @@ void wc3_phase_commit_level(CPU *c, unsigned level, uint32_t frame_va,
     if (!c) phase_commit_fail("null level cpu");
     if (frame_len > WC3_PHASE_FRAME_MAX)
         phase_commit_fail("level frame too large");
-    if (frame_len && (!frame_va || !hle_android_guest_ok(frame_va, frame_len)))
+    if (frame_len && (!frame_va || !wc3_guest_ok_fast(frame_va, frame_len)))
         phase_commit_fail("bad level frame range");
 
     lv = &g_phase_level[index][level];
@@ -1606,7 +1606,7 @@ void wc3_phase_restore_frame_level(unsigned index, unsigned level)
     if (level >= g_phase_level_count[index]) return;
     lv = &g_phase_level[index][level];
     if (lv->frame_len && lv->frame_len <= WC3_PHASE_FRAME_MAX &&
-        lv->frame_va && hle_android_guest_ok(lv->frame_va, lv->frame_len))
+        lv->frame_va && wc3_guest_ok_fast(lv->frame_va, lv->frame_len))
         memcpy(guest_host_ptr(lv->frame_va), lv->frame, lv->frame_len);
 }
 
@@ -1869,15 +1869,15 @@ static void phase_shadow_capture(CPU *c, wc3_lifted_fn fn, uint32_t container,
     if (atomic_load_explicit(&g_phase_busy, memory_order_acquire)) return;
     if (atomic_load_explicit(&g_job_addr, memory_order_acquire)) return;
     if (!container || total == 0u || total > 0x100000u) return;
-    if (!hle_android_guest_ok(container, WC3_PHASE_CONTAINER_SNAP)) return;
+    if (!wc3_guest_ok_fast(container, WC3_PHASE_CONTAINER_SNAP)) return;
 
     uint32_t sp = c->esp;
-    if (!hle_android_guest_ok(sp, 24u)) return;
+    if (!wc3_guest_ok_fast(sp, 24u)) return;
 
     uint32_t array = rd32(container + 0x114u);
     uint64_t bytes = (uint64_t)total * 4u;
     if (!array || bytes > 0xFFFFFFFFu ||
-        !hle_android_guest_ok(array, (uint32_t)bytes))
+        !wc3_guest_ok_fast(array, (uint32_t)bytes))
         return;
 
     if (g_phase.count >= g_phase.max_requests)

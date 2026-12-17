@@ -188,6 +188,7 @@ $contextSource = Join-Path $dxvk3 'src\dxvk\dxvk_context.cpp'
 $shaderSource = Join-Path $dxvk3 'src\dxvk\dxvk_shader.cpp'
 $shaderHeader = Join-Path $dxvk3 'src\dxvk\dxvk_shader.h'
 $fixedFunctionSource = Join-Path $dxvk3 'src\d3d9\d3d9_fixed_function.cpp'
+$utilBitSource3 = Join-Path $dxvk3 'src\util\util_bit.h'
 if (-not (Select-String -LiteralPath $optionsSource -Pattern 'WC3_DXVK_VERSION' -Quiet) -or
     -not (Select-String -LiteralPath $optionsSource -Pattern 'ignoreMissingExtensions' -Quiet) -or
     -not (Select-String -LiteralPath $optionsHeader -Pattern 'ignoreMissingExtensions' -Quiet) -or
@@ -202,7 +203,11 @@ if (-not (Select-String -LiteralPath $optionsSource -Pattern 'WC3_DXVK_VERSION' 
     -not (Select-String -LiteralPath $optionsHeader -Pattern 'useShaderModules' -Quiet) -or
     -not (Select-String -LiteralPath $shaderSource -Pattern 'useShaderModules' -Quiet) -or
     -not (Select-String -LiteralPath $shaderSource -Pattern 'vkCreateShaderModule' -Quiet) -or
-    -not (Select-String -LiteralPath $shaderHeader -Pattern 'm_modules' -Quiet)) {
+    -not (Select-String -LiteralPath $shaderHeader -Pattern 'm_modules' -Quiet) -or
+    -not (Select-String -LiteralPath $utilBitSource3 -Pattern 'DXVK_ARCH_ARM64_NEON' -Quiet) -or
+    -not (Select-String -LiteralPath $utilBitSource3 -Pattern 'vmaxvq_u32' -Quiet) -or
+    -not (Select-String -LiteralPath $utilBitSource3 -SimpleMatch -Pattern '__BYTE_ORDER__ && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__' -Quiet) -or
+    -not (Select-String -LiteralPath $utilBitSource3 -SimpleMatch -Pattern 'switch (size - idx)' -Quiet)) {
     throw "DXVK 3.1.1 source does not contain the WC3 forced-compatibility fallbacks"
 }
 # Adreno 0.786 accepts SPIR-V 1.3 and rejects the SPIR-V 1.6 fixed-function
@@ -313,6 +318,14 @@ if (-not (Select-String -LiteralPath $graphics1 -SimpleMatch -Pattern 'filterUnu
     throw "DXVK 1.10.3 source does not contain the vertex-input limit fix"
 }
 
+# DXVK 1.10.3 ARM64 bcmpeq backport.  This is the same NEON path as 3.1.1,
+# upstream commit 3d584633, applied to the older tree's header.
+$utilBitSource1 = Join-Path $dxvk1 'src\util\util_bit.h'
+if (-not (Select-String -LiteralPath $utilBitSource1 -Pattern 'DXVK_ARCH_ARM64_NEON' -Quiet) -or
+    -not (Select-String -LiteralPath $utilBitSource1 -Pattern 'vmaxvq_u32' -Quiet)) {
+    throw "DXVK 1.10.3 source does not contain the ARM64 bcmpeq path"
+}
+
 # DXVK 1.10.3 startup diagnostics.  These are debug-level vendor log lines
 # activated by DXVK_LOG_LEVEL=debug (ELF constructor before dxvk::Logger,
 # repeated in wc3_dxvk_prepare()); they name the device-creation stage and
@@ -395,6 +408,7 @@ $llDeviceHeaderD3d9 = Join-Path $dxvkLL 'src\d3d9\d3d9_device.h'
 $llLoaderSource = Join-Path $dxvkLL 'src\vulkan\vulkan_loader.cpp'
 $llSyncSignalSource = Join-Path $dxvkLL 'src\util\sync\sync_signal.h'
 $llSyncAtomicSource = Join-Path $dxvkLL 'src\util\sync\sync_atomic_signal.h'
+$utilBitSourceLL = Join-Path $dxvkLL 'src\util\util_bit.h'
 if (-not (Select-String -LiteralPath $llFeatureSource -SimpleMatch -Pattern 'storageBuffer8BitAccess, false' -Quiet) -or
     -not (Select-String -LiteralPath $llFeatureSource -SimpleMatch -Pattern 'khrMaintenance6, maintenance6, false' -Quiet) -or
     -not (Select-String -LiteralPath $llFeatureSource -SimpleMatch -Pattern 'm_ignoreMissingExtensions' -Quiet) -or
@@ -426,6 +440,10 @@ if (-not (Select-String -LiteralPath $llFeatureSource -SimpleMatch -Pattern 'sto
     -not (Select-String -LiteralPath $llLoaderSource -SimpleMatch -Pattern 'dxvk_set_vulkan_get_instance_proc_addr' -Quiet) -or
     -not (Select-String -LiteralPath $llSyncSignalSource -SimpleMatch -Pattern 'defined(_WIN32) && !defined(__ANDROID__)' -Quiet) -or
     -not (Select-String -LiteralPath $llSyncAtomicSource -SimpleMatch -Pattern 'defined(_WIN32) && !defined(__ANDROID__)' -Quiet) -or
+    -not (Select-String -LiteralPath $utilBitSourceLL -SimpleMatch -Pattern 'DXVK_ARCH_ARM64_NEON' -Quiet) -or
+    -not (Select-String -LiteralPath $utilBitSourceLL -SimpleMatch -Pattern 'vmaxvq_u32' -Quiet) -or
+    -not (Select-String -LiteralPath $utilBitSourceLL -SimpleMatch -Pattern '__BYTE_ORDER__ && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__' -Quiet) -or
+    -not (Select-String -LiteralPath $utilBitSourceLL -SimpleMatch -Pattern 'switch (size - idx)' -Quiet) -or
     (Select-String -LiteralPath $llSwapchainSource -SimpleMatch -Pattern 'SynchronizePresent' -Quiet) -or
     (Select-String -LiteralPath $llSwapchainSource -SimpleMatch -Pattern 'm_presentStatus' -Quiet)) {
     throw "DXVK low-latency source does not contain the WC3 3.1.1 patch set or the frame-queue drain fix"

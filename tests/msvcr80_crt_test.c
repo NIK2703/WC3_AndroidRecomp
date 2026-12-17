@@ -40,9 +40,21 @@ typedef struct Row {
 static Row g_rows[MAX_ROWS];
 static unsigned g_row_count;
 static uint32_t g_args[4];
-static uint32_t g_cell;
-static uint8_t g_string[STRING_SIZE];
-static uint8_t g_locale[LOCALE_SIZE];
+#define ARENA_SIZE (LOCALE_ADDR + LOCALE_SIZE - CELL_ADDR)
+_Alignas(16) static uint8_t g_arena[ARENA_SIZE];
+uintptr_t g_guest_host_base = (uintptr_t)g_arena - CELL_ADDR;
+
+static uint32_t cell_value(void)
+{
+    uint32_t value = 0;
+    memcpy(&value, g_arena, sizeof value);
+    return value;
+}
+
+static void cell_set(uint32_t value)
+{
+    memcpy(g_arena, &value, sizeof value);
+}
 static int g_failures;
 
 int wc3_legacy_hle_add(const char *dll, const char *name, int argc,
@@ -62,7 +74,7 @@ int wc3_legacy_hle_add(const char *dll, const char *name, int argc,
 uint32_t wc3_legacy_guest_alloc0(uint32_t size)
 {
     if (size > LOCALE_SIZE) return 0;
-    memset(g_locale, 0, sizeof g_locale);
+    memset(g_arena + (LOCALE_ADDR - CELL_ADDR), 0, LOCALE_SIZE);
     return LOCALE_ADDR;
 }
 
@@ -96,21 +108,36 @@ int wc3_legacy_guest_ok(uint32_t addr, uint32_t size)
     return 0;
 }
 
+/* Production target modules call wc3_guest_ok_fast() inline.  This host
+ * fixture does not link guest_memory.c; keep the page map unbuilt so the
+ * inline fast path always defers to this out-of-line scan over the same
+ * fixture range validator. */
+typedef struct { uint32_t lo, hi; } Wc3GuestArenaStub;
+uint8_t wc3_guest_page_map[1u << 20];
+int wc3_guest_page_map_ready = 0;
+const Wc3GuestArenaStub wc3_guest_arenas[1] = { { 0u, 0u } };
+const unsigned wc3_guest_arena_count = 0u;
+
+int wc3_guest_ok_scan(uint32_t addr, uint32_t size)
+{
+    return wc3_legacy_guest_ok(addr, size);
+}
+
 uint8_t wc3_legacy_rd8g(uint32_t addr)
 {
     if (addr >= STRING_ADDR && addr < STRING_ADDR + STRING_SIZE)
-        return g_string[addr - STRING_ADDR];
+        return g_arena[addr - CELL_ADDR];
     if (addr >= LOCALE_ADDR && addr < LOCALE_ADDR + LOCALE_SIZE)
-        return g_locale[addr - LOCALE_ADDR];
+        return g_arena[addr - CELL_ADDR];
     return 0u;
 }
 
 void wc3_legacy_wr8g(uint32_t addr, uint8_t value)
 {
     if (addr >= STRING_ADDR && addr < STRING_ADDR + STRING_SIZE)
-        g_string[addr - STRING_ADDR] = value;
+        g_arena[addr - CELL_ADDR] = value;
     else if (addr >= LOCALE_ADDR && addr < LOCALE_ADDR + LOCALE_SIZE)
-        g_locale[addr - LOCALE_ADDR] = value;
+        g_arena[addr - CELL_ADDR] = value;
 }
 
 uint16_t wc3_legacy_rd16g(uint32_t addr)
@@ -121,7 +148,7 @@ uint16_t wc3_legacy_rd16g(uint32_t addr)
 
 void wc3_legacy_wr32g(uint32_t addr, uint32_t value)
 {
-    if (addr == CELL_ADDR) g_cell = value;
+    if (addr == CELL_ADDR) cell_set(value);
 }
 
 uint32_t wc3_legacy_arg32(const CPU *c, unsigned index)
@@ -159,15 +186,16 @@ static uint32_t call_vacopy(void (*impl)(CPU *c), uint32_t destination,
 
 static void put_string(const char *text)
 {
-    memset(g_string, 0, sizeof g_string);
+    memset(g_arena, 0, ARENA_SIZE);
     const size_t length = strlen(text);
-    const size_t copy = length < sizeof g_string ? length : sizeof g_string;
-    memcpy(g_string, text, copy);
+    const size_t copy = length < STRING_SIZE ? length : STRING_SIZE;
+    memcpy(g_arena + (STRING_ADDR - CELL_ADDR), text, copy);
 }
 
 static int locale_is_c(void)
 {
-    return g_locale[0] == (uint8_t)'C' && g_locale[1] == 0u;
+    const uint32_t base = LOCALE_ADDR - CELL_ADDR;
+    return g_arena[base] == (uint8_t)'C' && g_arena[base + 1u] == 0u;
 }
 
 static uint32_t call_setlocale(void (*impl)(CPU *c), uint32_t category,
@@ -241,28 +269,28 @@ int main(int argc, char **argv)
     void (*impl)(CPU *c) = find_impl("_vacopy");
     check(impl != NULL, "_vacopy handler");
 
-    g_cell = 0xAAAAAAAAu;
+    cell_set(0xAAAAAAAAu);
     check(call_vacopy(impl, CELL_ADDR, 0x12345678u) == CELL_ADDR,
           "copy eax");
-    check(g_cell == 0x12345678u, "copy source");
+    check(cell_value() == 0x12345678u, "copy source");
 
-    g_cell = 0xAAAAAAAAu;
+    cell_set(0xAAAAAAAAu);
     check(call_vacopy(impl, CELL_ADDR, 0u) == CELL_ADDR, "zero eax");
-    check(g_cell == 0u, "zero source");
+    check(cell_value() == 0u, "zero source");
 
-    g_cell = 0xAAAAAAAAu;
+    cell_set(0xAAAAAAAAu);
     check(call_vacopy(impl, INVALID_ADDR, 0x12345678u) == INVALID_ADDR,
           "invalid eax");
-    check(g_cell == 0xAAAAAAAAu, "invalid destination untouched");
+    check(cell_value() == 0xAAAAAAAAu, "invalid destination untouched");
 
-    g_cell = 0xAAAAAAAAu;
+    cell_set(0xAAAAAAAAu);
     check(call_vacopy(impl, 0u, 0x12345678u) == 0u, "null eax");
-    check(g_cell == 0xAAAAAAAAu, "null destination untouched");
+    check(cell_value() == 0xAAAAAAAAu, "null destination untouched");
 
     void (*locale)(CPU *c) = find_impl("setlocale");
     check(locale != NULL, "setlocale handler");
 
-    memset(g_locale, 0xAA, sizeof g_locale);
+    memset(g_arena + (LOCALE_ADDR - CELL_ADDR), 0xAA, LOCALE_SIZE);
     check(call_setlocale(locale, 0u, 0u) == LOCALE_ADDR,
           "query returns C");
     check(locale_is_c(), "query name is C");

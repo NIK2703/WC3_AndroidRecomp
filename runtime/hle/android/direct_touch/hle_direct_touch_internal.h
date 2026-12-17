@@ -238,8 +238,8 @@ static inline float dt_clamp01(float value)
 }
 
 /* A selection/handle link left over from a released VirtualAlloc block still
- * passes hle_android_guest_ok(); the live-block check keeps a debug walk from
- * dereferencing it. */
+ * passes the guest range validator; the live-block check keeps a debug walk
+ * from dereferencing it. */
 static inline int dt_guest_readable(uint32_t va, uint32_t size)
 {
     return va && hle_android_guest_committed(va, size);

@@ -66,6 +66,20 @@ revision, the patch snapshot and the reason.
     Profile `build/profiles/deep-render-20261112-2110`: the fixed-function
     update was 15.91% of main-thread inclusive CPU, `inverse` 7.10% and
     `D3D9Light` 4.27%.
+  * `third_party/dxvk/patches/dxvk-3.1.1-arm64-bit-util.patch` — upstream
+    `3d584633` ARM64 NEON paths for `bclear`, `bcmpeq` and `bcndcpy`, with
+    the `bclear` 64-byte loop given an exact `memset` tail so partial sizes
+    cannot overrun.  `bcmpeq` replaces the scalar `memcmp` fallback used by
+    `DxvkGraphicsPipelineStateInfo::eq`; the patch is replayed on the
+    low-latency tree.  The microbenchmark is in
+    `docs/research/NEON_HOT_SET_CLOSURE_2026-12-14.md`.
+  * `third_party/dxvk/patches/dxvk-3.1.1-fnv1a-hash.patch` — little-endian
+    `fnv1a_hash` loads 8-byte blocks with `std::memcpy` and assembles the
+    1..7 byte tail with a bounded `switch`, replacing the `idx % 8` tail loop
+    that clang auto-vectorized into a 96-byte stack frame with spilled NEON
+    registers.  The hash output is bit-identical; big-endian keeps the old
+    loop.  Shared by 3.1.1 and low-latency.  Standalone equivalence and
+    microbenchmark are in `docs/research/FNV1A_HASH_OPT_2026-12-17.md`.
 * Build: `tools/android/build_dxvk.ps1 -Variant <release|debug>`.
 
 ## DXVK low-latency
@@ -136,6 +150,12 @@ revision, the patch snapshot and the reason.
     feature requested by `D3D9DeviceEx::GetDeviceFeatures()` come from
     adapter support instead of forcing `VK_TRUE`, and gates the dependent
     D3D9 paths.  See below.
+  * `third_party/dxvk/patches/dxvk-1.10.3-arm64-bit-util.patch` — backports
+    the same upstream `3d584633` ARM64 NEON `bcmpeq` path to the 1.10.3
+    `util_bit.h`.  This is the default product backend; its
+    `_mm_movemask_epi8` implementation was 10.11% of render-thread CPU in
+    `docs/DEVICE_CPU_PROFILE_2026-11-14.md`.  The comparison result is
+    bitwise-identical to the previous path.
 * WC3 optional-feature compatibility: the original Mali-G57 MC2 log (driver
   32.1.0, Vulkan 1.1.177) reached `DxvkAdapter::createDevice` and failed with
   `VK_ERROR_FEATURE_NOT_PRESENT` because 1.10.3 forced `fillModeNonSolid`,

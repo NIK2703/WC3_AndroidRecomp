@@ -855,6 +855,105 @@ static void test_idle_chunk_is_silence(void)
     }
 }
 
+/* The mixer output conversion has dedicated mono/stereo loops and a generic
+ * path for other channel counts.  Exercise each with two playing snapshot
+ * voices, both saturating and non-saturating signs, in both output formats.
+ * The expected bytes follow the exact saturate-then-store order of the
+ * renderer, including the mono average of the pre-clamp stereo mix. */
+static void test_output_layouts(void)
+{
+    static const unsigned devices[] = { 1u, 2u, 3u };
+    static const int formats[] = { 1, 0 };
+    for (size_t di = 0; di < sizeof devices / sizeof devices[0]; di++) {
+        const unsigned out_ch = devices[di];
+        for (size_t fi = 0; fi < sizeof formats / sizeof formats[0]; fi++) {
+            const int float_output = formats[fi];
+            Wc3PcmMixer *mixer = (Wc3PcmMixer *)calloc(1, sizeof *mixer);
+            check(mixer != NULL, "layout mixer allocated");
+            if (!mixer) continue;
+            check(wc3_mixer_init(mixer, TEST_RATE, out_ch, float_output) == 0,
+                  "layout mixer init");
+            uint8_t *pcm[2] = { NULL, NULL };
+            Wc3Voice *voice[2] = { NULL, NULL };
+            uintptr_t handle[2] = { 0u, 0u };
+            for (int v = 0; v < 2; v++) {
+                pcm[v] = (uint8_t *)calloc(1, TEST_BYTES * WC3_VOICE_SNAPSHOTS);
+                if (!pcm[v]) continue;
+                if (wc3_mixer_voice_add_snapshot(mixer, pcm[v], TEST_BYTES,
+                                                 TEST_RATE, 2u, 16u,
+                                                 &handle[v]) != 0)
+                    continue;
+                voice[v] = wc3_mixer_voice(mixer, handle[v]);
+                if (!voice[v]) continue;
+                wc3_voice_control(voice[v], 1, 1, TEST_RATE, 0, 0);
+                uint8_t src[TEST_BYTES];
+                for (uint32_t f = 0; f < TEST_FRAMES; f++) {
+                    int16_t l = (int16_t)((f % TEST_CHUNK) < TEST_CHUNK / 2u
+                                              ? 30000 : -30000);
+                    int16_t r = (int16_t)((f % TEST_CHUNK) < TEST_CHUNK / 2u
+                                              ? 10000 : -10000);
+                    memcpy(src + (size_t)f * 4u, &l, sizeof l);
+                    memcpy(src + (size_t)f * 4u + 2u, &r, sizeof r);
+                }
+                check(wc3_voice_publish(voice[v], 0u, src, sizeof src) ==
+                          sizeof src,
+                      "layout voice publish");
+            }
+            check(voice[0] != NULL && voice[1] != NULL,
+                  "layout voices created");
+            if (voice[0] && voice[1]) {
+                uint8_t out[TEST_CHUNK * 3u * sizeof(float)];
+                const uint32_t bpf = float_output ? out_ch * 4u : out_ch * 2u;
+                const uint32_t got = wc3_mixer_render(mixer, out, TEST_CHUNK);
+                check(got == TEST_CHUNK * bpf, "layout render byte count");
+                int matched = got == TEST_CHUNK * bpf;
+                for (uint32_t f = 0; f < TEST_CHUNK && matched; f++) {
+                    const int16_t l =
+                        (int16_t)(f < TEST_CHUNK / 2u ? 30000 : -30000);
+                    const int16_t r =
+                        (int16_t)(f < TEST_CHUNK / 2u ? 10000 : -10000);
+                    const float mix_l = (float)l / 32768.0f +
+                                        (float)l / 32768.0f;
+                    const float mix_r = (float)r / 32768.0f +
+                                        (float)r / 32768.0f;
+                    for (unsigned ch = 0; ch < out_ch; ch++) {
+                        float x;
+                        if (out_ch == 1u)
+                            x = (mix_l + mix_r) * 0.5f;
+                        else
+                            x = ch < 2u ? (ch ? mix_r : mix_l) : 0.0f;
+                        if (x > 1.0f) x = 1.0f;
+                        else if (x < -1.0f) x = -1.0f;
+                        const size_t off = (size_t)f * out_ch + ch;
+                        if (float_output) {
+                            float got_x;
+                            memcpy(&got_x, out + off * sizeof got_x,
+                                   sizeof got_x);
+                            if (wc3_float_bits(x) != wc3_float_bits(got_x))
+                                matched = 0;
+                        } else {
+                            int16_t s = (int16_t)(x * 32767.0f);
+                            int16_t want;
+                            memcpy(&want, out + off * sizeof s, sizeof want);
+                            if (s != want) matched = 0;
+                        }
+                    }
+                }
+                check(matched, "layout output bytes match the reference mix");
+            }
+            for (int v = 0; v < 2; v++) {
+                if (voice[v] && mixer) {
+                    wc3_mixer_voice_remove(mixer, handle[v]);
+                    wc3_mixer_voice_release(voice[v]);
+                }
+                free(pcm[v]);
+            }
+            wc3_mixer_deinit(mixer);
+            free(mixer);
+        }
+    }
+}
+
 /* The parity test above runs a voice at the mixer's own rate, so step == 1 and
  * only the linear interpolation path executes.  The product primary voice
  * resamples (44.1 kHz source into a 48 kHz device), which is the 16-tap sinc
@@ -1116,6 +1215,7 @@ int main(void)
     test_byte_identical_nonconcurrent_render();
     test_byte_identical_resampled();
     test_idle_chunk_is_silence();
+    test_output_layouts();
     test_threaded_stress();
 
     int failures = atomic_load_explicit(&g_failures, memory_order_relaxed);

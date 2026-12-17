@@ -30,6 +30,7 @@
 #include "direct_call.h"
 #include "guest_host.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 #include "platform.h"
 #include "sound_switch.h"
 #include "wc3_debug.h"
@@ -151,11 +152,14 @@ static DsObject *ds_alloc(uint32_t kind)
             memset(o, 0, sizeof *o);
             return NULL;
         }
-        wc3_legacy_wr32g(o->self, o->table);
-        wc3_legacy_wr32g(o->self + 4u, kind);
+        volatile uint32_t *self =
+            (volatile uint32_t *)(uintptr_t)guest_host_ptr(o->self);
+        self[0] = o->table;
+        self[1] = kind;
+        volatile uint32_t *table =
+            (volatile uint32_t *)(uintptr_t)guest_host_ptr(o->table);
         for (unsigned m = 0; m < DS_METHODS; m++)
-            wc3_legacy_wr32g(o->table + m * 4u,
-                             g_thunk[kind][m] ? g_thunk[kind][m] : 0u);
+            table[m] = g_thunk[kind][m] ? g_thunk[kind][m] : 0u;
         return o;
     }
     return NULL;
@@ -212,10 +216,12 @@ static int ds_guid_is(uint32_t va, unsigned kind)
         0u, 0u, 0x000000C0u, 0x46000000u
     };
     const uint32_t *want = kind == 1u ? dev : buf;
-    if (!va || !wc3_legacy_guest_ok(va, 16u)) return 0;
+    if (!va || !wc3_guest_ok_fast(va, 16u)) return 0;
     int is_want = 1, is_unknown = 1;
+    const volatile uint32_t *guid =
+        (const volatile uint32_t *)(uintptr_t)guest_host_ptr(va);
     for (unsigned i = 0; i < 4u; i++) {
-        uint32_t got = wc3_legacy_rd32g(va + i * 4u);
+        uint32_t got = guid[i];
         if (got != want[i]) is_want = 0;
         if (got != unknown[i]) is_unknown = 0;
     }
@@ -224,13 +230,17 @@ static int ds_guid_is(uint32_t va, unsigned kind)
 
 static int ds_parse_format(uint32_t fmt, DsObject *o)
 {
-    if (!fmt || !wc3_legacy_guest_ok(fmt, 18u)) return 0;
-    if (wc3_legacy_rd16g(fmt + 0u) != 1u) return 0;
-    uint32_t ch = wc3_legacy_rd16g(fmt + 2u);
-    uint32_t rate = wc3_legacy_rd32g(fmt + 4u);
-    uint32_t avg = wc3_legacy_rd32g(fmt + 8u);
-    uint32_t align = wc3_legacy_rd16g(fmt + 12u);
-    uint32_t bits = wc3_legacy_rd16g(fmt + 14u);
+    if (!fmt || !wc3_guest_ok_fast(fmt, 18u)) return 0;
+    const volatile uint16_t *fmt16 =
+        (const volatile uint16_t *)(uintptr_t)guest_host_ptr(fmt);
+    const volatile uint32_t *fmt32 =
+        (const volatile uint32_t *)(uintptr_t)guest_host_ptr(fmt);
+    if (fmt16[0] != 1u) return 0;
+    uint32_t ch = fmt16[1];
+    uint32_t rate = fmt32[1];
+    uint32_t avg = fmt32[2];
+    uint32_t align = fmt16[6];
+    uint32_t bits = fmt16[7];
     if (ch < 1u || ch > 2u || rate < 100u || rate > 200000u) return 0;
     if (bits != 8u && bits != 16u) return 0;
     uint32_t bpf = ch * (bits / 8u);
@@ -280,11 +290,31 @@ static int ds_ascii_ieq(const char *a, const char *b)
 static int ds_guest_cstr(uint32_t va, char *out, size_t cap)
 {
     if (!va || !out || cap == 0u) return 0;
-    for (size_t i = 0; i < cap; i++) {
-        if (!wc3_legacy_guest_ok(va + (uint32_t)i, 1u)) return 0;
-        char ch = (char)wc3_legacy_rd8g(va + (uint32_t)i);
-        out[i] = ch;
-        if (!ch) return 1;
+    size_t i = 0u;
+    while (i < cap) {
+        const uint32_t at = va + (uint32_t)i;
+        uint32_t chunk = (uint32_t)(cap - i);
+        if (chunk > 64u) chunk = 64u;
+        const uint64_t room = 0x100000000ull - (uint64_t)at;
+        if ((uint64_t)chunk > room) chunk = (uint32_t)room;
+        if (chunk == 0u) return 0;
+        if (wc3_guest_ok_fast(at, chunk)) {
+            const volatile uint8_t *source =
+                (const volatile uint8_t *)(uintptr_t)guest_host_ptr(at);
+            for (uint32_t j = 0; j < chunk; j++) {
+                const char ch = (char)source[j];
+                out[i++] = ch;
+                if (!ch) return 1;
+            }
+        } else {
+            for (uint32_t j = 0; j < chunk; j++) {
+                const uint32_t byte = at + j;
+                if (!wc3_guest_ok_fast(byte, 1u)) return 0;
+                const char ch = (char)guest_ld8(byte);
+                out[i++] = ch;
+                if (!ch) return 1;
+            }
+        }
     }
     out[cap - 1u] = '\0';
     return 0;
@@ -293,10 +323,11 @@ static int ds_guest_cstr(uint32_t va, char *out, size_t cap)
 static void ds_write_guest_cstr(uint32_t va, const char *s, uint32_t cap)
 {
     if (!va || !cap || !s) return;
+    volatile uint8_t *out =
+        (volatile uint8_t *)(uintptr_t)guest_host_ptr(va);
     uint32_t i = 0u;
-    for (; s[i] && i + 1u < cap; i++)
-        wc3_legacy_wr8g(va + i, (uint8_t)s[i]);
-    wc3_legacy_wr8g(va + i, 0u);
+    for (; s[i] && i + 1u < cap; i++) out[i] = (uint8_t)s[i];
+    out[i] = 0u;
 }
 
 static const char *ds_module_name(uint32_t handle)
@@ -326,16 +357,16 @@ static void ds_guest_call(CPU *c, uint32_t target, const uint32_t *args,
     uint32_t ebx = c->ebx, esi = c->esi, edi = c->edi, ebp = c->ebp;
     int ok = 1;
     for (int k = (int)n - 1; k >= 0; k--) {
-        if (c->esp < 4u || !wc3_legacy_guest_ok(c->esp - 4u, 4u)) {
+        if (c->esp < 4u || !wc3_guest_ok_fast(c->esp - 4u, 4u)) {
             ok = 0;
             break;
         }
         c->esp -= 4u;
-        wc3_legacy_wr32g(c->esp, args[k]);
+        guest_st32(c->esp, args[k]);
     }
-    if (ok && c->esp >= 4u && wc3_legacy_guest_ok(c->esp - 4u, 4u)) {
+    if (ok && c->esp >= 4u && wc3_guest_ok_fast(c->esp - 4u, 4u)) {
         c->esp -= 4u;
-        wc3_legacy_wr32g(c->esp, DS_DISPATCH_RETURN);
+        guest_st32(c->esp, DS_DISPATCH_RETURN);
         dispatch(c, target);
     } else {
         c->eax = 0u;
@@ -458,12 +489,12 @@ static void h_get_module_file_name_a(CPU *c)
     size_t len = strlen(name);
     uint32_t copy = (uint32_t)len;
     if (copy >= capacity) copy = capacity - 1u;
-    if (!wc3_legacy_guest_ok(buffer, copy + 1u)) {
+    if (!wc3_guest_ok_fast(buffer, copy + 1u)) {
         c->eax = 0u;
         return;
     }
     if (copy) memcpy(guest_host_ptr(buffer), name, copy);
-    wc3_legacy_wr8g(buffer + copy, 0u);
+    *(volatile uint8_t *)(uintptr_t)guest_host_ptr(buffer + copy) = 0u;
     c->eax = copy;
 }
 
@@ -471,12 +502,12 @@ static void ds_query_interface(CPU *c, DsObject *o)
 {
     uint32_t riid = wc3_legacy_arg32(c, 1);
     uint32_t out = wc3_legacy_arg32(c, 2);
-    if (!out || !wc3_legacy_guest_ok(out, 4u)) {
+    if (!out || !wc3_guest_ok_fast(out, 4u)) {
         c->eax = E_POINTER; return;
     }
-    wc3_legacy_wr32g(out, 0u);
+    guest_st32(out, 0u);
     if (!ds_guid_is(riid, o->kind)) { c->eax = E_NOINTERFACE; return; }
-    wc3_legacy_wr32g(out, o->self);
+    guest_st32(out, o->self);
     o->refs++;
     c->eax = DS_OK;
 }
@@ -495,35 +526,39 @@ static void ds_get_caps(CPU *c, DsObject *o)
         /* IDirectSound::GetCaps uses DSCAPS (96 bytes).  Mss32 reads dwFlags
          * and dwPrimaryBuffers and treats bit 5 (DSCAPS_EMULDRIVER) as "no
          * write-primary"; keep it clear so the driver takes its native path. */
-        if (!out || !wc3_legacy_guest_ok(out, 96u) ||
-            wc3_legacy_rd32g(out) != 96u) {
+        if (!out || !wc3_guest_ok_fast(out, 96u) ||
+            guest_ld32(out) != 96u) {
             c->eax = DSERR_INVALIDPARAM;
             return;
         }
-        for (uint32_t i = 4u; i < 96u; i += 4u)
-            wc3_legacy_wr32g(out + i, 0u);
+        volatile uint32_t *caps =
+            (volatile uint32_t *)(uintptr_t)guest_host_ptr(out);
+        for (uint32_t i = 1u; i < 24u; i++)
+            caps[i] = 0u;
         /* 0xF1F: primary mono/stereo/8/16, continuous rate, secondary
          * mono/stereo and 8/16-bit. */
-        wc3_legacy_wr32g(out + 4u, 0xF1Fu);
-        wc3_legacy_wr32g(out + 8u, 100u);
-        wc3_legacy_wr32g(out + 12u, 200000u);
-        wc3_legacy_wr32g(out + 16u, 1u);
+        caps[1] = 0xF1Fu;
+        caps[2] = 100u;
+        caps[3] = 200000u;
+        caps[4] = 1u;
     } else {
         /* IDirectSoundBuffer::GetCaps uses DSBCAPS (20 bytes).  The Mss32
          * DSSCL_WRITEPRIMARY probe reads dwBufferBytes at +8 and then calls
          * Lock(0, dwBufferBytes); returning the device DSCAPS layout here
          * made that probe lock 100 bytes and fail. */
-        if (!out || !wc3_legacy_guest_ok(out, 20u) ||
-            wc3_legacy_rd32g(out) != 20u) {
+        if (!out || !wc3_guest_ok_fast(out, 20u) ||
+            guest_ld32(out) != 20u) {
             c->eax = DSERR_INVALIDPARAM;
             return;
         }
         uint32_t status = o->playing ? DSBSTATUS_PLAYING : 0u;
         if (o->playing && o->loop) status |= DSBSTATUS_LOOPING;
-        wc3_legacy_wr32g(out + 4u, o->flags | status);
-        wc3_legacy_wr32g(out + 8u, o->bytes);
-        wc3_legacy_wr32g(out + 12u, 0u);
-        wc3_legacy_wr32g(out + 16u, 0u);
+        volatile uint32_t *caps =
+            (volatile uint32_t *)(uintptr_t)guest_host_ptr(out);
+        caps[1] = o->flags | status;
+        caps[2] = o->bytes;
+        caps[3] = 0u;
+        caps[4] = 0u;
     }
     c->eax = DS_OK;
 }
@@ -532,15 +567,15 @@ static void ds_create_sound_buffer(CPU *c, DsObject *o)
 {
     uint32_t desc = wc3_legacy_arg32(c, 1);
     uint32_t out = wc3_legacy_arg32(c, 2);
-    if (!out || !wc3_legacy_guest_ok(out, 4u)) {
+    if (!out || !wc3_guest_ok_fast(out, 4u)) {
         c->eax = E_POINTER; return;
     }
-    wc3_legacy_wr32g(out, 0u);
-    if (!desc || !wc3_legacy_guest_ok(desc, 4u)) {
+    guest_st32(out, 0u);
+    if (!desc || !wc3_guest_ok_fast(desc, 4u)) {
         c->eax = DSERR_INVALIDPARAM;
         return;
     }
-    uint32_t size = wc3_legacy_rd32g(desc);
+    uint32_t size = guest_ld32(desc);
     if (size != 20u && size != 36u) {
         c->eax = DSERR_INVALIDPARAM;
         return;
@@ -548,7 +583,7 @@ static void ds_create_sound_buffer(CPU *c, DsObject *o)
     /* DSBUFFERDESC is 20 bytes (legacy) or 36 bytes; only require the bytes
      * the declared size says exist.  A 20-byte descriptor at the end of a page
      * must not be rejected because the old check demanded 36. */
-    if (!wc3_legacy_guest_ok(desc, size)) {
+    if (!wc3_guest_ok_fast(desc, size)) {
         c->eax = DSERR_INVALIDPARAM;
         return;
     }
@@ -557,7 +592,7 @@ static void ds_create_sound_buffer(CPU *c, DsObject *o)
         c->eax = DSERR_INVALIDPARAM;
         return;
     }
-    uint32_t flags = wc3_legacy_rd32g(desc + 4u);
+    uint32_t flags = guest_ld32(desc + 4u);
 
     DsObject *b = ds_alloc(2u);
     if (!b) { c->eax = DSERR_OUTOFMEMORY; return; }
@@ -582,13 +617,13 @@ static void ds_create_sound_buffer(CPU *c, DsObject *o)
         b->bpf = 4u;
         b->frequency = b->rate;
         o->children++;
-        wc3_legacy_wr32g(out, b->self);
+        guest_st32(out, b->self);
         c->eax = DS_OK;
         return;
     }
 
-    uint32_t bytes = wc3_legacy_rd32g(desc + 8u);
-    uint32_t fmt = wc3_legacy_rd32g(desc + 16u);
+    uint32_t bytes = guest_ld32(desc + 8u);
+    uint32_t fmt = guest_ld32(desc + 16u);
     b->bytes = bytes;
     if (!b->bytes || b->bytes > (16u << 20) ||
         !ds_parse_format(fmt, b) || (bytes % b->bpf) != 0u) {
@@ -622,7 +657,7 @@ static void ds_create_sound_buffer(CPU *c, DsObject *o)
     b->parent_self = o->self;
     b->stream = o->stream;
     o->children++;
-    wc3_legacy_wr32g(out, b->self);
+    guest_st32(out, b->self);
     c->eax = DS_OK;
 }
 
@@ -642,13 +677,13 @@ static void ds_get_current_position(CPU *c, DsObject *o)
     }
     uint32_t pout = wc3_legacy_arg32(c, 1);
     uint32_t wout = wc3_legacy_arg32(c, 2);
-    if ((pout && !wc3_legacy_guest_ok(pout, 4u)) ||
-        (wout && !wc3_legacy_guest_ok(wout, 4u))) {
+    if ((pout && !wc3_guest_ok_fast(pout, 4u)) ||
+        (wout && !wc3_guest_ok_fast(wout, 4u))) {
         c->eax = E_POINTER;
         return;
     }
-    if (pout) wc3_legacy_wr32g(pout, play);
-    if (wout) wc3_legacy_wr32g(wout, write);
+    if (pout) guest_st32(pout, play);
+    if (wout) guest_st32(wout, write);
     c->eax = DS_OK;
 }
 
@@ -657,19 +692,24 @@ static void ds_get_format(CPU *c, DsObject *o)
     uint32_t out = wc3_legacy_arg32(c, 1);
     uint32_t allocated = wc3_legacy_arg32(c, 2);
     uint32_t written = wc3_legacy_arg32(c, 3);
-    if (!out || !wc3_legacy_guest_ok(out, 18u) || allocated < 18u ||
-        (written && !wc3_legacy_guest_ok(written, 4u))) {
+    if (!out || !wc3_guest_ok_fast(out, 18u) || allocated < 18u ||
+        (written && !wc3_guest_ok_fast(written, 4u))) {
         c->eax = DSERR_INVALIDPARAM;
         return;
     }
-    wc3_legacy_wr16g(out + 0u, 1u);                 /* WAVE_FORMAT_PCM */
-    wc3_legacy_wr16g(out + 2u, (uint16_t)o->channels);
-    wc3_legacy_wr32g(out + 4u, o->rate);
-    wc3_legacy_wr32g(out + 8u, o->rate * o->bpf);
-    wc3_legacy_wr16g(out + 12u, (uint16_t)o->bpf);
-    wc3_legacy_wr16g(out + 14u, (uint16_t)o->bits);
-    wc3_legacy_wr16g(out + 16u, 0u);
-    if (written) wc3_legacy_wr32g(written, 18u);
+    volatile uint16_t *out16 =
+        (volatile uint16_t *)(uintptr_t)guest_host_ptr(out);
+    volatile uint32_t *out32 =
+        (volatile uint32_t *)(uintptr_t)guest_host_ptr(out);
+    out16[0] = 1u;                 /* WAVE_FORMAT_PCM */
+    out16[1] = (uint16_t)o->channels;
+    out32[1] = o->rate;
+    out32[2] = o->rate * o->bpf;
+    out16[6] = (uint16_t)o->bpf;
+    out16[7] = (uint16_t)o->bits;
+    out16[8] = 0u;
+    if (written)
+        *(volatile uint32_t *)(uintptr_t)guest_host_ptr(written) = 18u;
     c->eax = DS_OK;
 }
 
@@ -707,7 +747,7 @@ static void ds_set_current_position(CPU *c, DsObject *o)
 static void ds_get_status(CPU *c, DsObject *o)
 {
     uint32_t out = wc3_legacy_arg32(c, 1);
-    if (!out || !wc3_legacy_guest_ok(out, 4u)) {
+    if (!out || !wc3_guest_ok_fast(out, 4u)) {
         c->eax = E_POINTER;
         return;
     }
@@ -721,7 +761,7 @@ static void ds_get_status(CPU *c, DsObject *o)
             o->loop = loop ? 1 : 0;
         }
     }
-    wc3_legacy_wr32g(out, playing
+    guest_st32(out, playing
         ? (DSBSTATUS_PLAYING | (loop ? DSBSTATUS_LOOPING : 0u)) : 0u);
     c->eax = DS_OK;
 }
@@ -776,10 +816,10 @@ static void ds_lock(CPU *c, DsObject *o)
     uint32_t p3 = wc3_legacy_arg32(c, 5);
     uint32_t p4 = wc3_legacy_arg32(c, 6);
     uint32_t flags = wc3_legacy_arg32(c, 7);
-    if (!p1 || !p2 || !wc3_legacy_guest_ok(p1, 4u) ||
-        !wc3_legacy_guest_ok(p2, 4u) ||
-        (p3 && !wc3_legacy_guest_ok(p3, 4u)) ||
-        (p4 && !wc3_legacy_guest_ok(p4, 4u)) ||
+    if (!p1 || !p2 || !wc3_guest_ok_fast(p1, 4u) ||
+        !wc3_guest_ok_fast(p2, 4u) ||
+        (p3 && !wc3_guest_ok_fast(p3, 4u)) ||
+        (p4 && !wc3_guest_ok_fast(p4, 4u)) ||
         (flags & ~3u) || o->locked) {
         c->eax = DSERR_INVALIDPARAM;
         return;
@@ -809,10 +849,10 @@ static void ds_lock(CPU *c, DsObject *o)
         o->locked = 1;
         o->lock_offset = 0u;
         o->lock_bytes = 0u;
-        wc3_legacy_wr32g(p1, 0u);
-        wc3_legacy_wr32g(p2, 0u);
-        if (p3) wc3_legacy_wr32g(p3, 0u);
-        if (p4) wc3_legacy_wr32g(p4, 0u);
+        guest_st32(p1, 0u);
+        guest_st32(p2, 0u);
+        if (p3) guest_st32(p3, 0u);
+        if (p4) guest_st32(p4, 0u);
         c->eax = DS_OK;
         return;
     }
@@ -832,10 +872,10 @@ static void ds_lock(CPU *c, DsObject *o)
     o->locked = 1;
     o->lock_offset = offset;
     o->lock_bytes = length;
-    wc3_legacy_wr32g(p1, o->guest_samples + offset);
-    wc3_legacy_wr32g(p2, first);
-    if (p3) wc3_legacy_wr32g(p3, second ? o->guest_samples : 0u);
-    if (p4) wc3_legacy_wr32g(p4, second);
+    guest_st32(p1, o->guest_samples + offset);
+    guest_st32(p2, first);
+    if (p3) guest_st32(p3, second ? o->guest_samples : 0u);
+    if (p4) guest_st32(p4, second);
     c->eax = DS_OK;
 }
 
@@ -878,8 +918,8 @@ static void ds_unlock(CPU *c, DsObject *o)
         c->eax = DSERR_INVALIDPARAM;
         return;
     }
-    if (!wc3_legacy_guest_ok(p1, first) ||
-        (second && !wc3_legacy_guest_ok(p2, second))) {
+    if (!wc3_guest_ok_fast(p1, first) ||
+        (second && !wc3_guest_ok_fast(p2, second))) {
         c->eax = DSERR_INVALIDPARAM;
         return;
     }
@@ -951,10 +991,10 @@ static void dsound_dispatch(CPU *c, unsigned kind, unsigned method)
         case 7u: c->eax = DS_OK; return;   /* Compact */
         case 8u: {
             uint32_t out = wc3_legacy_arg32(c, 1);
-            if (!out || !wc3_legacy_guest_ok(out, 4u)) {
+            if (!out || !wc3_guest_ok_fast(out, 4u)) {
                 c->eax = E_POINTER; return;
             }
-            wc3_legacy_wr32g(out, 4u);    /* DSSPEAKER_STEREO */
+            guest_st32(out, 4u);    /* DSSPEAKER_STEREO */
             c->eax = DS_OK;
             return;
         }
@@ -976,14 +1016,16 @@ static void dsound_dispatch(CPU *c, unsigned kind, unsigned method)
     switch (method) {
     case 3u: {  /* GetCaps on a buffer */
         uint32_t out = wc3_legacy_arg32(c, 1);
-        if (!out || !wc3_legacy_guest_ok(out, 20u) ||
-            wc3_legacy_rd32g(out) != 20u) {
+        if (!out || !wc3_guest_ok_fast(out, 20u) ||
+            guest_ld32(out) != 20u) {
             c->eax = DSERR_INVALIDPARAM; return;
         }
-        wc3_legacy_wr32g(out + 4u, (o->flags & ~DSBSTATUS_LOOPING) | 8u);
-        wc3_legacy_wr32g(out + 8u, o->bytes);
-        wc3_legacy_wr32g(out + 12u, 0u);
-        wc3_legacy_wr32g(out + 16u, 0u);
+        volatile uint32_t *caps =
+            (volatile uint32_t *)(uintptr_t)guest_host_ptr(out);
+        caps[1] = (o->flags & ~DSBSTATUS_LOOPING) | 8u;
+        caps[2] = o->bytes;
+        caps[3] = 0u;
+        caps[4] = 0u;
         c->eax = DS_OK;
         return;
     }
@@ -991,26 +1033,26 @@ static void dsound_dispatch(CPU *c, unsigned kind, unsigned method)
     case 5u: ds_get_format(c, o); return;
     case 6u: {
         uint32_t out = wc3_legacy_arg32(c, 1);
-        if (!out || !wc3_legacy_guest_ok(out, 4u)) {
+        if (!out || !wc3_guest_ok_fast(out, 4u)) {
             c->eax = E_POINTER; return;
         }
-        wc3_legacy_wr32g(out, (uint32_t)(int32_t)o->volume);
+        guest_st32(out, (uint32_t)(int32_t)o->volume);
         c->eax = DS_OK; return;
     }
     case 7u: {
         uint32_t out = wc3_legacy_arg32(c, 1);
-        if (!out || !wc3_legacy_guest_ok(out, 4u)) {
+        if (!out || !wc3_guest_ok_fast(out, 4u)) {
             c->eax = E_POINTER; return;
         }
-        wc3_legacy_wr32g(out, (uint32_t)(int32_t)o->pan);
+        guest_st32(out, (uint32_t)(int32_t)o->pan);
         c->eax = DS_OK; return;
     }
     case 8u: {
         uint32_t out = wc3_legacy_arg32(c, 1);
-        if (!out || !wc3_legacy_guest_ok(out, 4u)) {
+        if (!out || !wc3_guest_ok_fast(out, 4u)) {
             c->eax = E_POINTER; return;
         }
-        wc3_legacy_wr32g(out, o->frequency);
+        guest_st32(out, o->frequency);
         c->eax = DS_OK; return;
     }
     case 9u: ds_get_status(c, o); return;
@@ -1073,10 +1115,10 @@ static void h_dsound_create(CPU *c)
 
     /* Windows checks the out pointer first, then aggregation, then the
      * device GUID; the reference preserves that exact precedence. */
-    if (!out || !wc3_legacy_guest_ok(out, 4u)) {
+    if (!out || !wc3_guest_ok_fast(out, 4u)) {
         c->eax = E_POINTER; return;
     }
-    wc3_legacy_wr32g(out, 0u);
+    guest_st32(out, 0u);
     if (outer) { c->eax = CLASS_E_NOAGGREGATION; return; }
     /* NULL selects the default playback device; an explicit GUID we do not
      * implement must fail with DSERR_NODRIVER, not pretend to work. */
@@ -1129,7 +1171,7 @@ static void h_dsound_create(CPU *c)
     o->channels = 2u;
     o->bits = 16u;
     o->bpf = 4u;
-    wc3_legacy_wr32g(out, o->self);
+    guest_st32(out, o->self);
     c->eax = DS_OK;
 #if WC3_DEBUG && WC3_DEBUG_HLE
     fprintf(stderr,

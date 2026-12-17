@@ -18,6 +18,7 @@
 #define MAX_ROWS 16u
 
 static uint8_t g_mem[GUEST_SIZE];
+uintptr_t g_guest_host_base = (uintptr_t)g_mem - GUEST_BASE;
 static uint32_t g_args[8];
 
 typedef struct Row {
@@ -65,6 +66,21 @@ uint32_t wc3_legacy_arg32(const CPU *c, unsigned index)
 int wc3_legacy_guest_ok(uint32_t addr, uint32_t size)
 {
     return guest_ptr(addr, size) != NULL;
+}
+
+/* Production target modules call wc3_guest_ok_fast() inline.  This host
+ * fixture does not link guest_memory.c; keep the page map unbuilt so the
+ * inline fast path always defers to this out-of-line scan over the same
+ * fixture range validator. */
+typedef struct { uint32_t lo, hi; } Wc3GuestArenaStub;
+uint8_t wc3_guest_page_map[1u << 20];
+int wc3_guest_page_map_ready = 0;
+const Wc3GuestArenaStub wc3_guest_arenas[1] = { { 0u, 0u } };
+const unsigned wc3_guest_arena_count = 0u;
+
+int wc3_guest_ok_scan(uint32_t addr, uint32_t size)
+{
+    return wc3_legacy_guest_ok(addr, size);
 }
 
 uint8_t wc3_legacy_rd8g(uint32_t addr)
@@ -211,6 +227,56 @@ int main(void)
     ((uint8_t *)guest_ptr(GUEST_BASE + GUEST_SIZE - 1u, 1))[0] = 'A';
     CHECK(invoke("IsBadStringPtrA", GUEST_BASE + GUEST_SIZE - 1u, 2, 0) == 1u,
           "IsBadStringPtrA short range");
+
+    /* Strings longer than the 64-byte validation chunk exercise the chunk
+     * loop and the direct-access fast path. */
+    {
+        const uint32_t long_src = GUEST_BASE + 0x800u;
+        const uint32_t long_dst = GUEST_BASE + 0x1000u;
+        uint8_t *lsrc = (uint8_t *)guest_ptr(long_src, 200u);
+        uint8_t *ldst = (uint8_t *)guest_ptr(long_dst, 512u);
+        for (unsigned i = 0; i < 150u; i++) lsrc[i] = (uint8_t)('a' + (i % 26u));
+        lsrc[150] = 0;
+        CHECK(invoke("lstrlenA", long_src, 0, 0) == 150u,
+              "lstrlenA long chunked");
+        CHECK(invoke("IsBadStringPtrA", long_src, 151u, 0) == 0u,
+              "IsBadStringPtrA long chunked");
+
+        memset(ldst, 0x55, 512u);
+        CHECK(invoke("lstrcpynA", long_dst, long_src, 180u) == long_dst,
+              "lstrcpynA long return");
+        CHECK(memcmp(ldst, lsrc, 151u) == 0, "lstrcpynA long bytes");
+        CHECK(ldst[151] == 0x55u, "lstrcpynA long tail");
+
+        memset(ldst, 0x55, 512u);
+        CHECK(invoke("lstrcpynA", long_dst, long_src, 100u) == long_dst,
+              "lstrcpynA long truncate return");
+        CHECK(memcmp(ldst, lsrc, 99u) == 0, "lstrcpynA long truncate bytes");
+        CHECK(ldst[99] == 0u, "lstrcpynA long truncate terminator");
+
+        /* Append a 70-byte tail to a 70-byte destination: both sides cross a
+         * chunk boundary and the result spans several chunks. */
+        const uint32_t cat_src = GUEST_BASE + 0x2000u;
+        uint8_t *csrc = (uint8_t *)guest_ptr(cat_src, 80u);
+        memset(ldst, 0x55, 512u);
+        for (unsigned i = 0; i < 70u; i++) {
+            ldst[i] = (uint8_t)('A' + (i % 26u));
+            csrc[i] = (uint8_t)('a' + (i % 26u));
+        }
+        ldst[70] = 0;
+        csrc[70] = 0;
+        CHECK(invoke("lstrcatA", long_dst, cat_src, 0) == long_dst,
+              "lstrcatA long return");
+        CHECK(memcmp(ldst, ldst, 1u) == 0, "lstrcatA long sanity");
+        for (unsigned i = 0; i < 70u; i++) {
+            CHECK(ldst[i] == (uint8_t)('A' + (i % 26u)),
+                  "lstrcatA long prefix");
+            CHECK(ldst[70u + i] == (uint8_t)('a' + (i % 26u)),
+                  "lstrcatA long suffix");
+        }
+        CHECK(ldst[140] == 0u, "lstrcatA long terminator");
+        CHECK(ldst[141] == 0x55u, "lstrcatA long tail");
+    }
 
     CHECK(invoke("GetACP", 0, 0, 0) == 1251u, "GetACP value");
     CHECK(invoke("GetOEMCP", 0, 0, 0) == 866u, "GetOEMCP value");

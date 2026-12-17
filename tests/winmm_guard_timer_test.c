@@ -31,6 +31,27 @@ static unsigned g_row_count;
 static uint32_t g_args[8];
 static uint32_t g_caps;
 static int g_failures;
+static uint32_t g_gid;
+static uint64_t g_now_ns;
+static uint32_t g_writes;
+static uint32_t g_prev_wait_arg;
+static void (*g_wait_tick)(CPU *c);
+static uint32_t (*g_wait_slice)(CPU *c);
+static unsigned g_prev_wait_calls;
+
+#define TEST_TEB_BASE 0x20000u
+#define TEST_GID_ADDR (TEST_TEB_BASE + 0x24u)
+#define TEST_ARENA_MIN 0x1000u
+#define TEST_ARENA_SIZE (TEST_TEB_BASE + 0x100u - TEST_ARENA_MIN)
+
+static uint8_t g_arena[TEST_ARENA_SIZE];
+uintptr_t g_guest_host_base = (uintptr_t)g_arena - TEST_ARENA_MIN;
+
+static void test_set_gid(uint32_t gid)
+{
+    g_gid = gid;
+    memcpy(g_arena + (TEST_GID_ADDR - TEST_ARENA_MIN), &gid, sizeof gid);
+}
 
 static int check(int condition, const char *what)
 {
@@ -49,7 +70,7 @@ static void no_op(CPU *c)
 static uint64_t fake_monotonic_ns(void *ctx)
 {
     (void)ctx;
-    return 0u;
+    return g_now_ns;
 }
 
 static Wc3Platform g_platform;
@@ -72,6 +93,21 @@ int wc3_legacy_guest_ok(uint32_t addr, uint32_t size)
     return 1;
 }
 
+/* Production target modules call wc3_guest_ok_fast() inline.  This host
+ * fixture does not link guest_memory.c; keep the page map unbuilt so the
+ * inline fast path always defers to this out-of-line scan over the same
+ * fixture range validator. */
+typedef struct { uint32_t lo, hi; } Wc3GuestArenaStub;
+uint8_t wc3_guest_page_map[1u << 20];
+int wc3_guest_page_map_ready = 0;
+const Wc3GuestArenaStub wc3_guest_arenas[1] = { { 0u, 0u } };
+const unsigned wc3_guest_arena_count = 0u;
+
+int wc3_guest_ok_scan(uint32_t addr, uint32_t size)
+{
+    return wc3_legacy_guest_ok(addr, size);
+}
+
 uint8_t wc3_legacy_rd8g(uint32_t addr)
 {
     (void)addr;
@@ -80,12 +116,13 @@ uint8_t wc3_legacy_rd8g(uint32_t addr)
 
 uint32_t wc3_legacy_rd32g(uint32_t addr)
 {
-    (void)addr;
+    if (addr == TEST_GID_ADDR) return g_gid;
     return 0u;
 }
 
 void wc3_legacy_wr32g(uint32_t addr, uint32_t value)
 {
+    g_writes++;
     if (addr == 0x1000u) g_caps = value;
 }
 
@@ -172,12 +209,12 @@ static Row *find_row(const char *dll, const char *name)
  * links the module without the real bridge, so it owns the two setters. */
 void wc3_legacy_set_message_wait_tick(void (*fn)(CPU *c))
 {
-    (void)fn;
+    g_wait_tick = fn;
 }
 
 void wc3_legacy_set_message_wait_slice(uint32_t (*fn)(CPU *c))
 {
-    (void)fn;
+    g_wait_slice = fn;
 }
 
 int wc3_legacy_hle_add(const char *dll, const char *name, int argc,
@@ -196,12 +233,22 @@ int wc3_legacy_hle_add(const char *dll, const char *name, int argc,
     return 0;
 }
 
+static void fake_prev_wait(CPU *c)
+{
+    g_prev_wait_calls++;
+    const uint32_t arg_addr = c->esp + 4u + 1u * 4u;
+    memcpy(&g_prev_wait_arg, g_arena + (arg_addr - TEST_ARENA_MIN),
+           sizeof g_prev_wait_arg);
+    c->eax = 0u;
+}
+
 static uint32_t call_row(Row *r)
 {
     if (!r || !r->impl) return 0xFFFFFFFFu;
     CPU c;
     memset(&c, 0, sizeof c);
     c.esp = 0x1000u;
+    c.fs_base = TEST_TEB_BASE;
     r->impl(&c);
     return c.eax;
 }
@@ -240,6 +287,8 @@ static void test_guard(void)
 
 static void test_timer(void)
 {
+    Row *wait_row = find_row("KERNEL32.dll", "WaitForSingleObject");
+    if (wait_row) wait_row->impl = fake_prev_wait;
     if (!check(wc3_hle_mss_timer_install() == 6,
                "timer install did not install all six rows"))
         return;
@@ -250,6 +299,7 @@ static void test_timer(void)
         check(0, "timer rows were not overridden");
         return;
     }
+    check(g_wait_slice != NULL, "timer install did not expose the wait slice");
 
     memset(g_args, 0, sizeof g_args);
     g_args[2] = 50u; /* elapse; callback 0 keeps the guest out of the test */
@@ -261,6 +311,90 @@ static void test_timer(void)
     check(call_row(kill) == 1u, "KillTimer did not find the timer");
 }
 
+static void test_timer_owner_bloom(void)
+{
+    Row *set = find_row("USER32.dll", "SetTimer");
+    Row *kill = find_row("USER32.dll", "KillTimer");
+    Row *wait_row = find_row("KERNEL32.dll", "WaitForSingleObject");
+    if (!set || !kill || !wait_row || !g_wait_slice) {
+        check(0, "timer owner test missing rows");
+        return;
+    }
+
+    const uint32_t owner = 0x1234u;
+    const uint32_t other = 0x5678u;
+    g_now_ns = 100ULL * 1000000ULL;
+    test_set_gid(owner);
+    memset(g_args, 0, sizeof g_args);
+    g_args[2] = 50u;
+    g_args[3] = 0x00400000u; /* non-zero callback: a firing timer */
+    uint32_t id = call_row(set);
+    check(id != 0u, "callback SetTimer returned no timer id");
+
+    CPU c;
+    memset(&c, 0, sizeof c);
+    c.esp = 0x1000u;
+    c.fs_base = TEST_TEB_BASE;
+    check(g_wait_slice(&c) == 50u, "owner next-due time is wrong");
+    test_set_gid(other);
+    check(g_wait_slice(&c) == 0xFFFFFFFFu,
+          "unowned gid must not see the owner timer");
+
+    memset(g_args, 0, sizeof g_args);
+    g_args[1] = 100u;
+    g_writes = 0u;
+    g_prev_wait_calls = 0u;
+    check(call_row(wait_row) == 0u && g_prev_wait_calls == 1u &&
+          g_writes == 0u, "unowned wait must pass through unsliced");
+
+    test_set_gid(owner);
+    memset(g_args, 0, sizeof g_args);
+    g_args[1] = 100u;
+    g_writes = 0u;
+    g_prev_wait_calls = 0u;
+    g_prev_wait_arg = 0u;
+    check(call_row(wait_row) == 0u && g_prev_wait_calls == 1u &&
+          g_prev_wait_arg == 10u,
+          "owned wait must splice the timeout argument");
+    uint32_t restored = 0u;
+    memcpy(&restored, g_arena + (0x1008u - TEST_ARENA_MIN), sizeof restored);
+    check(restored == 100u, "owned wait must restore the timeout argument");
+
+    test_set_gid(owner);
+    memset(g_args, 0, sizeof g_args);
+    g_args[1] = id;
+    check(call_row(kill) == 1u, "KillTimer(callback) failed");
+    check(g_wait_slice(&c) == 0xFFFFFFFFu,
+          "killed timer still claims its owner gid");
+    g_writes = 0u;
+    g_prev_wait_calls = 0u;
+    memset(g_args, 0, sizeof g_args);
+    g_args[1] = 100u;
+    check(call_row(wait_row) == 0u && g_prev_wait_calls == 1u &&
+          g_writes == 0u, "wait after KillTimer must pass through");
+
+    /* A same-id SetTimer with a NULL callback replaces the firing timer with
+     * a message-only channel and must drop the owner from the summary too. */
+    test_set_gid(owner);
+    memset(g_args, 0, sizeof g_args);
+    g_args[2] = 50u;
+    g_args[3] = 0x00400000u;
+    uint32_t id2 = call_row(set);
+    check(id2 != 0u, "second callback SetTimer returned no timer id");
+    memset(g_args, 0, sizeof g_args);
+    g_args[1] = id2;
+    g_args[2] = 50u;
+    g_args[3] = 0u;
+    uint32_t id3 = call_row(set);
+    check(id3 == id2, "same-id message-only SetTimer changed the id");
+    check(g_wait_slice(&c) == 0xFFFFFFFFu,
+          "message-only replacement left the owner in the summary");
+    memset(g_args, 0, sizeof g_args);
+    g_args[1] = id3;
+    check(call_row(kill) == 1u,
+          "KillTimer(message-only replacement) failed");
+}
+
 int main(void)
 {
     memset(&g_platform, 0, sizeof g_platform);
@@ -268,6 +402,7 @@ int main(void)
     install_rows();
     test_guard();
     test_timer();
+    test_timer_owner_bloom();
     if (g_failures) {
         fprintf(stderr, "winmm guard/timer: %d failure(s)\n", g_failures);
         return 1;

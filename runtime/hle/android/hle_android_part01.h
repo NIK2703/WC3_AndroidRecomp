@@ -1556,10 +1556,10 @@ static void m5_lock(pthread_mutex_t *m, unsigned long long *locks,
 
 #if WC3_DEBUG
 static int g_wait_no_block;      /* WC3_WAIT_NOBLOCK=1: never block (debug only) */
-static unsigned g_wait_many_log;
 #endif
+#if WC3_DEBUG && WC3_DEBUG_HLE_SYNC
+static unsigned g_wait_many_log;
 static unsigned g_wait_timeouts;
-#if WC3_DEBUG
 static unsigned g_wait_many_timeouts;
 #endif
 

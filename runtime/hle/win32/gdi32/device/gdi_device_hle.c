@@ -21,6 +21,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 
 #define GAMMA_CHANNELS 3u
 #define GAMMA_ENTRIES 256u
@@ -138,16 +139,18 @@ static void h_set_device_gamma_ramp(CPU *c)
 {
     const uint32_t hdc = wc3_legacy_arg32(c, 0u);
     const uint32_t ramp = wc3_legacy_arg32(c, 1u);
-    if (!hdc || !wc3_legacy_guest_ok(ramp, GAMMA_BYTES)) {
+    if (!hdc || !wc3_guest_ok_fast(ramp, GAMMA_BYTES)) {
         c->eax = 0u;
         return;
     }
 
+    const volatile uint16_t *source =
+        (const volatile uint16_t *)(uintptr_t)guest_host_ptr(ramp);
     uint16_t snapshot[GAMMA_CHANNELS][GAMMA_ENTRIES];
     for (uint32_t channel = 0; channel < GAMMA_CHANNELS; channel++) {
         for (uint32_t i = 0; i < GAMMA_ENTRIES; i++) {
             snapshot[channel][i] =
-                wc3_legacy_rd16g(ramp + (channel * GAMMA_ENTRIES + i) * 2u);
+                source[channel * GAMMA_ENTRIES + i];
         }
     }
 
@@ -165,7 +168,7 @@ static void h_get_device_gamma_ramp(CPU *c)
 {
     const uint32_t hdc = wc3_legacy_arg32(c, 0u);
     const uint32_t ramp = wc3_legacy_arg32(c, 1u);
-    if (!hdc || !wc3_legacy_guest_ok(ramp, GAMMA_BYTES)) {
+    if (!hdc || !wc3_guest_ok_fast(ramp, GAMMA_BYTES)) {
         c->eax = 0u;
         return;
     }
@@ -182,10 +185,12 @@ static void h_get_device_gamma_ramp(CPU *c)
         }
     }
 
+    volatile uint16_t *destination =
+        (volatile uint16_t *)(uintptr_t)guest_host_ptr(ramp);
     for (uint32_t channel = 0; channel < GAMMA_CHANNELS; channel++) {
         for (uint32_t i = 0; i < GAMMA_ENTRIES; i++) {
-            wc3_legacy_wr16g(ramp + (channel * GAMMA_ENTRIES + i) * 2u,
-                             snapshot[channel][i]);
+            destination[channel * GAMMA_ENTRIES + i] =
+                snapshot[channel][i];
         }
     }
     c->eax = 1u;

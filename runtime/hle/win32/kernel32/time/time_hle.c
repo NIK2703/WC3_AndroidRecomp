@@ -20,6 +20,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 #include "platform.h"
 
 #define FILETIME_UNIX_EPOCH 116444736000000000ull
@@ -122,68 +123,77 @@ static unsigned days_in_month(int year, unsigned month)
 
 static void write_filetime(uint32_t dst, uint64_t value)
 {
-    if (!dst || !wc3_legacy_guest_ok(dst, 8)) return;
-    wc3_legacy_wr32g(dst, (uint32_t)value);
-    wc3_legacy_wr32g(dst + 4, (uint32_t)(value >> 32));
+    if (!dst || !wc3_guest_ok_fast(dst, 8)) return;
+    volatile uint32_t *out =
+        (volatile uint32_t *)(uintptr_t)guest_host_ptr(dst);
+    out[0] = (uint32_t)value;
+    out[1] = (uint32_t)(value >> 32);
 }
 
 static uint64_t read_filetime(uint32_t src, int *ok)
 {
-    if (!src || !wc3_legacy_guest_ok(src, 8)) {
+    if (!src || !wc3_guest_ok_fast(src, 8)) {
         *ok = 0;
         return 0;
     }
     *ok = 1;
-    return (uint64_t)wc3_legacy_rd32g(src) |
-           ((uint64_t)wc3_legacy_rd32g(src + 4) << 32);
+    const volatile uint32_t *in =
+        (const volatile uint32_t *)(uintptr_t)guest_host_ptr(src);
+    return (uint64_t)in[0] | ((uint64_t)in[1] << 32);
 }
 
 /* SYSTEMTIME: year, month, dayOfWeek, day, hour, minute, second, ms. */
 static void write_system_time(uint32_t dst, int64_t unix_sec, unsigned ms)
 {
-    if (!dst || !wc3_legacy_guest_ok(dst, 16)) return;
+    if (!dst || !wc3_guest_ok_fast(dst, 16)) return;
     const int64_t days = floor_div(unix_sec, 86400);
     const int64_t sod = unix_sec - days * 86400;
     int64_t year = 0;
     unsigned month = 0, day = 0;
     civil_from_days(days, &year, &month, &day);
-    wc3_legacy_wr16g(dst + 0, (uint16_t)year);
-    wc3_legacy_wr16g(dst + 2, (uint16_t)month);
-    wc3_legacy_wr16g(dst + 4, (uint16_t)weekday_from_days(days));
-    wc3_legacy_wr16g(dst + 6, (uint16_t)day);
-    wc3_legacy_wr16g(dst + 8, (uint16_t)(sod / 3600));
-    wc3_legacy_wr16g(dst + 10, (uint16_t)((sod / 60) % 60));
-    wc3_legacy_wr16g(dst + 12, (uint16_t)(sod % 60));
-    wc3_legacy_wr16g(dst + 14, (uint16_t)ms);
+    volatile uint16_t *out =
+        (volatile uint16_t *)(uintptr_t)guest_host_ptr(dst);
+    out[0] = (uint16_t)year;
+    out[1] = (uint16_t)month;
+    out[2] = (uint16_t)weekday_from_days(days);
+    out[3] = (uint16_t)day;
+    out[4] = (uint16_t)(sod / 3600);
+    out[5] = (uint16_t)((sod / 60) % 60);
+    out[6] = (uint16_t)(sod % 60);
+    out[7] = (uint16_t)ms;
 }
 
 static void write_system_time_local(uint32_t dst, int32_t year, int32_t month,
                                     int32_t day, int32_t hour, int32_t minute,
                                     int32_t second, int32_t millisecond)
 {
-    if (!dst || !wc3_legacy_guest_ok(dst, 16)) return;
+    if (!dst || !wc3_guest_ok_fast(dst, 16)) return;
     const int64_t days = days_from_civil(year, (unsigned)month, (unsigned)day);
-    wc3_legacy_wr16g(dst + 0, (uint16_t)year);
-    wc3_legacy_wr16g(dst + 2, (uint16_t)month);
-    wc3_legacy_wr16g(dst + 4, (uint16_t)weekday_from_days(days));
-    wc3_legacy_wr16g(dst + 6, (uint16_t)day);
-    wc3_legacy_wr16g(dst + 8, (uint16_t)hour);
-    wc3_legacy_wr16g(dst + 10, (uint16_t)minute);
-    wc3_legacy_wr16g(dst + 12, (uint16_t)second);
-    wc3_legacy_wr16g(dst + 14, (uint16_t)millisecond);
+    volatile uint16_t *out =
+        (volatile uint16_t *)(uintptr_t)guest_host_ptr(dst);
+    out[0] = (uint16_t)year;
+    out[1] = (uint16_t)month;
+    out[2] = (uint16_t)weekday_from_days(days);
+    out[3] = (uint16_t)day;
+    out[4] = (uint16_t)hour;
+    out[5] = (uint16_t)minute;
+    out[6] = (uint16_t)second;
+    out[7] = (uint16_t)millisecond;
 }
 
 static void read_system_time(uint32_t src, int *year, unsigned *month,
                              unsigned *day, unsigned *hour, unsigned *minute,
                              unsigned *second, unsigned *millisecond)
 {
-    *year = (int)wc3_legacy_rd16g(src + 0);
-    *month = wc3_legacy_rd16g(src + 2);
-    *day = wc3_legacy_rd16g(src + 6);
-    *hour = wc3_legacy_rd16g(src + 8);
-    *minute = wc3_legacy_rd16g(src + 10);
-    *second = wc3_legacy_rd16g(src + 12);
-    *millisecond = wc3_legacy_rd16g(src + 14);
+    const volatile uint16_t *in =
+        (const volatile uint16_t *)(uintptr_t)guest_host_ptr(src);
+    *year = (int)in[0];
+    *month = in[1];
+    *day = in[3];
+    *hour = in[4];
+    *minute = in[5];
+    *second = in[6];
+    *millisecond = in[7];
 }
 
 /* ------------------------------------------------------------------ */
@@ -281,9 +291,11 @@ static int read_guest_string(uint32_t addr, char *dst, int cap)
         const uint64_t room = 0x100000000ull - at;
         if (chunk > room) chunk = (uint32_t)room;
 
-        if (wc3_legacy_guest_ok(at, chunk)) {
+        if (wc3_guest_ok_fast(at, chunk)) {
+            const volatile uint8_t *source =
+                (const volatile uint8_t *)(uintptr_t)guest_host_ptr(at);
             for (uint32_t j = 0; j < chunk; j++) {
-                const char ch = (char)wc3_legacy_rd8g(at + j);
+                const char ch = (char)source[j];
                 dst[i++] = ch;
                 if (!ch) return 0;
             }
@@ -292,8 +304,8 @@ static int read_guest_string(uint32_t addr, char *dst, int cap)
              * all-or-nothing result: walk it byte by byte. */
             for (uint32_t j = 0; j < chunk; j++) {
                 const uint32_t byte = at + j;
-                if (!wc3_legacy_guest_ok(byte, 1u)) return -1;
-                const char ch = (char)wc3_legacy_rd8g(byte);
+                if (!wc3_guest_ok_fast(byte, 1u)) return -1;
+                const char ch = (char)guest_ld8(byte);
                 dst[i++] = ch;
                 if (!ch) return 0;
             }
@@ -437,11 +449,12 @@ static uint32_t emit_string(uint32_t buf, int cch, const char *text, int len)
     if (len < 0) return 0;
     if (cch == 0) return (uint32_t)len + 1u;
     if (cch < 0 || cch < len + 1 || !buf ||
-        !wc3_legacy_guest_ok(buf, (uint32_t)cch))
+        !wc3_guest_ok_fast(buf, (uint32_t)cch))
         return 0;
-    for (int i = 0; i < len; i++)
-        wc3_legacy_wr8g(buf + (uint32_t)i, (uint8_t)text[i]);
-    wc3_legacy_wr8g(buf + (uint32_t)len, 0);
+    volatile uint8_t *out =
+        (volatile uint8_t *)(uintptr_t)guest_host_ptr(buf);
+    for (int i = 0; i < len; i++) out[i] = (uint8_t)text[i];
+    out[len] = 0;
     return (uint32_t)len + 1u;
 }
 
@@ -512,15 +525,16 @@ static void h_get_time_zone_information(CPU *c)
 {
     const uint32_t out = wc3_legacy_arg32(c, 0);
     const uint64_t ns = g_time->realtime_ns(g_time->ctx);
-    if (out && wc3_legacy_guest_ok(out, 172)) {
-        for (uint32_t i = 0; i < 172; i += 4)
-            wc3_legacy_wr32g(out + i, 0);
+    if (out && wc3_guest_ok_fast(out, 172)) {
+        volatile uint32_t *words =
+            (volatile uint32_t *)(uintptr_t)guest_host_ptr(out);
+        for (uint32_t i = 0; i < 43u; i++) words[i] = 0;
         int64_t offset = 0;
         if (local_offset_seconds(g_time, ns, &offset) == 0) {
             /* TIME_ZONE_INFORMATION.Bias is UTC - local, in minutes. */
             const int64_t bias_minutes = -offset / 60;
             if (bias_minutes >= INT32_MIN && bias_minutes <= INT32_MAX)
-                wc3_legacy_wr32g(out, (uint32_t)(int32_t)bias_minutes);
+                words[0] = (uint32_t)(int32_t)bias_minutes;
         }
     }
     c->eax = 0;
@@ -532,7 +546,7 @@ static void h_filetime_to_system_time(CPU *c)
     const uint32_t st = wc3_legacy_arg32(c, 1);
     int ok = 0;
     const uint64_t value = read_filetime(ft, &ok);
-    if (!ok || !st || !wc3_legacy_guest_ok(st, 16) ||
+    if (!ok || !st || !wc3_guest_ok_fast(st, 16) ||
         value > (uint64_t)INT64_MAX) {
         c->eax = 0;
         return;
@@ -550,7 +564,7 @@ static void h_filetime_to_local_file_time(CPU *c)
     const uint32_t out = wc3_legacy_arg32(c, 1);
     int ok = 0;
     uint64_t value = read_filetime(in, &ok);
-    if (!ok || !out || !wc3_legacy_guest_ok(out, 8) ||
+    if (!ok || !out || !wc3_guest_ok_fast(out, 8) ||
         value > (uint64_t)INT64_MAX) {
         c->eax = 0;
         return;
@@ -574,8 +588,8 @@ static void h_system_time_to_file_time(CPU *c)
 {
     const uint32_t st = wc3_legacy_arg32(c, 0);
     const uint32_t ft = wc3_legacy_arg32(c, 1);
-    if (!st || !wc3_legacy_guest_ok(st, 16) || !ft ||
-        !wc3_legacy_guest_ok(ft, 8)) {
+    if (!st || !wc3_guest_ok_fast(st, 16) || !ft ||
+        !wc3_guest_ok_fast(ft, 8)) {
         c->eax = 0;
         return;
     }
@@ -625,7 +639,7 @@ static void h_get_date_format(CPU *c)
     int year = 0;
     unsigned month = 0, day = 0, hour = 0, minute = 0, second = 0, ms = 0;
     if (date_ptr) {
-        if (!wc3_legacy_guest_ok(date_ptr, 16)) {
+        if (!wc3_guest_ok_fast(date_ptr, 16)) {
             c->eax = 0;
             return;
         }
@@ -689,7 +703,7 @@ static void h_get_time_format(CPU *c)
     int year = 0;
     unsigned month = 0, day = 0, hour = 0, minute = 0, second = 0, ms = 0;
     if (time_ptr) {
-        if (!wc3_legacy_guest_ok(time_ptr, 16)) {
+        if (!wc3_guest_ok_fast(time_ptr, 16)) {
             c->eax = 0;
             return;
         }

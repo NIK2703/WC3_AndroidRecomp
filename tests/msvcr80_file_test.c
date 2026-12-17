@@ -44,9 +44,10 @@ typedef struct FakeFile {
 static Row g_rows[MAX_ROWS];
 static unsigned g_row_count;
 static uint32_t g_args[4];
-static uint8_t g_path[PATH_SIZE];
-static uint8_t g_buffer[BUF_SIZE];
-static uint8_t g_stat[STAT_SIZE];
+static uint8_t g_arena[STAT_ADDR + STAT_SIZE];
+static uint8_t *const g_path = g_arena + PATH_ADDR;
+static uint8_t *const g_buffer = g_arena + BUF_ADDR;
+static uint8_t *const g_stat = g_arena + STAT_ADDR;
 static FakeFile g_file;
 static char g_last_path[512];
 static Wc3Platform g_platform;
@@ -75,6 +76,21 @@ int wc3_legacy_guest_ok(uint32_t addr, uint32_t size)
     if (addr >= STAT_ADDR && addr <= STAT_ADDR + STAT_SIZE)
         return size <= STAT_ADDR + STAT_SIZE - addr;
     return 0;
+}
+
+/* Production target modules call wc3_guest_ok_fast() inline.  This host
+ * fixture does not link guest_memory.c; keep the page map unbuilt so the
+ * inline fast path always defers to this out-of-line scan over the same
+ * fixture range validator. */
+typedef struct { uint32_t lo, hi; } Wc3GuestArenaStub;
+uint8_t wc3_guest_page_map[1u << 20];
+int wc3_guest_page_map_ready = 0;
+const Wc3GuestArenaStub wc3_guest_arenas[1] = { { 0u, 0u } };
+const unsigned wc3_guest_arena_count = 0u;
+
+int wc3_guest_ok_scan(uint32_t addr, uint32_t size)
+{
+    return wc3_legacy_guest_ok(addr, size);
 }
 
 uint8_t wc3_legacy_rd8g(uint32_t addr)
@@ -144,10 +160,9 @@ static int fake_read(void *ctx, uintptr_t handle, void *buffer, uint32_t length,
                                    : 0u;
     const uint32_t count =
         length < available ? length : (uint32_t)available;
-    const uint32_t address = (uint32_t)(uintptr_t)buffer;
+    uint8_t *destination = (uint8_t *)buffer;
     for (uint32_t i = 0; i < count; i++)
-        wc3_legacy_wr8g(address + i,
-                        file->data[(uint32_t)file->position + i]);
+        destination[i] = file->data[(uint32_t)file->position + i];
     file->position += count;
     if (read_out) *read_out = count;
     return 0;
@@ -163,10 +178,9 @@ static int fake_write(void *ctx, uintptr_t handle, const void *buffer,
                               ? (uint64_t)sizeof file->data - file->position
                               : 0u;
     const uint32_t count = length < room ? length : (uint32_t)room;
-    const uint32_t address = (uint32_t)(uintptr_t)buffer;
+    const uint8_t *source = (const uint8_t *)buffer;
     for (uint32_t i = 0; i < count; i++)
-        file->data[(uint32_t)file->position + i] =
-            wc3_legacy_rd8g(address + i);
+        file->data[(uint32_t)file->position + i] = source[i];
     file->position += count;
     if (file->position > file->size) file->size = file->position;
     if (written_out) *written_out = count;
@@ -286,17 +300,17 @@ static uint32_t call3(void (*impl)(CPU *c), uint32_t a0, uint32_t a1,
 
 static void put_path(const char *text)
 {
-    memset(g_path, 0, sizeof g_path);
+    memset(g_path, 0, PATH_SIZE);
     const size_t length = strlen(text);
-    const size_t copy = length < sizeof g_path ? length : sizeof g_path - 1u;
+    const size_t copy = length < PATH_SIZE ? length : PATH_SIZE - 1u;
     memcpy(g_path, text, copy);
 }
 
 static void put_buffer(const char *text)
 {
-    memset(g_buffer, 0, sizeof g_buffer);
+    memset(g_buffer, 0, BUF_SIZE);
     const size_t length = strlen(text);
-    const size_t copy = length < sizeof g_buffer ? length : sizeof g_buffer;
+    const size_t copy = length < BUF_SIZE ? length : BUF_SIZE;
     memcpy(g_buffer, text, copy);
 }
 
@@ -330,6 +344,7 @@ static void reset_fake(void)
     g_platform.file.size = fake_size;
     g_platform.file.stat = fake_stat;
     g_platform.file.close = fake_close;
+    g_guest_host_base = (uintptr_t)g_arena;
 }
 
 int main(void)
@@ -404,6 +419,23 @@ int main(void)
     check(strcmp(g_last_path, "a/b") == 0, "relative path mapping");
     check(call1(close_impl, 3u) == 0u, "close relative path");
 
+    /* A path longer than the 64-byte validation window exercises the chunked
+     * direct reader and its fallback edge. */
+    {
+        char long_path[PATH_SIZE];
+        char expected[PATH_SIZE];
+        memcpy(long_path, "C:\\", 3u);
+        for (unsigned i = 0; i < 96u; i++) long_path[3u + i] = 'x';
+        memcpy(long_path + 99u, ".bin", 5u);
+        for (unsigned i = 0; i < 96u; i++) expected[i] = 'x';
+        memcpy(expected + 96u, ".bin", 5u);
+        put_path(long_path);
+        check(call2(open_impl, PATH_ADDR, 0x8000u) == 3u,
+              "long path opens");
+        check(strcmp(g_last_path, expected) == 0, "long path mapping");
+        check(call1(close_impl, 3u) == 0u, "close long path");
+    }
+
     check(call2(open_impl, INVALID_ADDR, 0x8000u) == 0xFFFFFFFFu,
           "invalid path rejected");
     check(call2(open_impl, PATH_ADDR, 0x8003u) == 0xFFFFFFFFu,
@@ -431,7 +463,7 @@ int main(void)
     seek_impl(&c);
     check(c.eax == 0u && c.edx == 0u, "seek to start");
 
-    memset(g_buffer, 0, sizeof g_buffer);
+    memset(g_buffer, 0, BUF_SIZE);
     check(call3(read_impl, 3u, BUF_ADDR, 5u) == 5u, "read count");
     check(buffer_is("hello"), "read bytes");
 
@@ -464,7 +496,7 @@ int main(void)
 
     /* _stat64i32: directory mode at offset 6, size at 24. */
     put_path("Z:\\data\\dir");
-    memset(g_stat, 0xFF, sizeof g_stat);
+    memset(g_stat, 0xFF, STAT_SIZE);
     check(call2(stat32_impl, PATH_ADDR, STAT_ADDR) == 0u, "stat64i32 ok");
     check(strcmp(g_last_path, "/data/dir") == 0, "stat path mapping");
     check((stat_u16(6) & 0x4000u) != 0, "stat directory mode");
@@ -474,7 +506,7 @@ int main(void)
 
     /* _stat64: 64-bit size and time fields. */
     put_path("C:\\big.bin");
-    memset(g_stat, 0xFF, sizeof g_stat);
+    memset(g_stat, 0xFF, STAT_SIZE);
     check(call2(stat64_impl, PATH_ADDR, STAT_ADDR) == 0u, "stat64 ok");
     check((stat_u16(6) & 0x8000u) != 0, "stat regular mode");
     check(stat_u32(24) == 0x23456789u && stat_u32(28) == 1u, "stat64 size");
@@ -503,11 +535,11 @@ int main(void)
     check(call2(open_impl, PATH_ADDR, 0x8102u) == 3u, "fstat open");
     put_buffer("abc");
     check(call3(write_impl, 3u, BUF_ADDR, 3u) == 3u, "fstat write");
-    memset(g_stat, 0xFF, sizeof g_stat);
+    memset(g_stat, 0xFF, STAT_SIZE);
     check(call2(fstat64_impl, 3u, STAT_ADDR) == 0u, "fstat64 ok");
     check((stat_u16(6) & 0x4000u) == 0u, "fstat regular mode");
     check(stat_u32(24) == 3u && stat_u32(28) == 0u, "fstat size");
-    memset(g_stat, 0xFF, sizeof g_stat);
+    memset(g_stat, 0xFF, STAT_SIZE);
     check(call2(fstat32_impl, 3u, STAT_ADDR) == 0u, "fstat64i32 ok");
     check(stat_u32(32) == 0u, "fstat time zero");
     check(call1(close_impl, 3u) == 0u, "fstat close");

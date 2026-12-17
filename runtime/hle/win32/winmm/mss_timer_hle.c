@@ -18,6 +18,7 @@
 #include "cpu.h"
 #include "direct_call.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 #include "platform.h"
 #include "wc3_debug.h"
 #include "mss_timer_hle.h"
@@ -53,6 +54,12 @@ static MssMsgOnly g_msg_only[MSS_MSGONLY_MAX];
 
 static MssTimer g_timers[MSS_TIMER_MAX];
 static uint32_t g_timer_next_id = 0xA000u;
+/* Lock-free summary of firing-timer owner gids.  It is rebuilt under g_lock
+ * whenever the timer table changes and read with acquire by the pump/wait
+ * paths; a missing bit proves no timer can match that gid, so they skip
+ * g_lock and the 32-slot scan.  A hash collision only falls through to the
+ * exact scan under the lock. */
+static uint64_t g_timer_owner_bloom;
 static const Wc3Platform *g_platform;
 static const Wc3TimeApi *g_time;
 static _Thread_local int g_in_tick;
@@ -73,8 +80,8 @@ static void mss_unlock(void)
 
 static uint32_t mss_gid(const CPU *c)
 {
-    if (c && c->fs_base && wc3_legacy_guest_ok(c->fs_base + 0x24u, 4u))
-        return wc3_legacy_rd32g(c->fs_base + 0x24u);
+    if (c && c->fs_base && wc3_guest_ok_fast(c->fs_base + 0x24u, 4u))
+        return guest_ld32(c->fs_base + 0x24u);
     return 0u;
 }
 
@@ -83,6 +90,34 @@ static uint32_t mss_now_ms(void)
     if (g_time && g_time->monotonic_ns)
         return (uint32_t)(g_time->monotonic_ns(g_time->ctx) / 1000000ULL);
     return 0u;
+}
+
+static uint32_t timer_owner_hash(uint32_t gid)
+{
+    uint32_t h = gid * 0x9E3779B1u;
+    h ^= h >> 15;
+    return h;
+}
+
+static void timer_owner_bloom_rebuild_locked(void)
+{
+    uint64_t bits = 0;
+    for (unsigned i = 0; i < MSS_TIMER_MAX; i++) {
+        const MssTimer *t = &g_timers[i];
+        if (!t->used || !t->callback) continue;
+        uint32_t h = timer_owner_hash(t->owner_gid);
+        bits |= (UINT64_C(1) << (h & 63u)) |
+                (UINT64_C(1) << ((h >> 6) & 63u));
+    }
+    __atomic_store_n(&g_timer_owner_bloom, bits, __ATOMIC_RELEASE);
+}
+
+static int timer_owner_possible(uint32_t gid)
+{
+    uint32_t h = timer_owner_hash(gid);
+    uint64_t bits = __atomic_load_n(&g_timer_owner_bloom, __ATOMIC_ACQUIRE);
+    return ((bits >> (h & 63u)) & UINT64_C(1)) != 0u &&
+           ((bits >> ((h >> 6) & 63u)) & UINT64_C(1)) != 0u;
 }
 
 #if WC3_DEBUG && WC3_DEBUG_AUDIO
@@ -114,16 +149,16 @@ static void mss_invoke(CPU *c, uint32_t target, wc3_lifted_fn resolved,
     uint32_t ebx = c->ebx, esi = c->esi, edi = c->edi, ebp = c->ebp;
     int ok = 1;
     for (int k = (int)n - 1; k >= 0; k--) {
-        if (c->esp < 4u || !wc3_legacy_guest_ok(c->esp - 4u, 4u)) {
+        if (c->esp < 4u || !wc3_guest_ok_fast(c->esp - 4u, 4u)) {
             ok = 0;
             break;
         }
         c->esp -= 4u;
-        wc3_legacy_wr32g(c->esp, args[k]);
+        guest_st32(c->esp, args[k]);
     }
-    if (ok && c->esp >= 4u && wc3_legacy_guest_ok(c->esp - 4u, 4u)) {
+    if (ok && c->esp >= 4u && wc3_guest_ok_fast(c->esp - 4u, 4u)) {
         c->esp -= 4u;
-        wc3_legacy_wr32g(c->esp, MSS_DISPATCH_RETURN);
+        guest_st32(c->esp, MSS_DISPATCH_RETURN);
         if (resolved)
             wc3_dispatch_resolved(c, resolved);
         else
@@ -152,6 +187,7 @@ static void mss_wall_tick(CPU *c)
     if (!c || g_in_tick) return;
     uint32_t now = mss_now_ms();
     uint32_t gid = mss_gid(c);
+    if (!timer_owner_possible(gid)) return;
 
     mss_lock();
     MssTimer due[MSS_TIMER_MAX];
@@ -180,6 +216,7 @@ static int mss_timer_owned_by(const CPU *c)
 {
     if (!c) return 0;
     uint32_t gid = mss_gid(c);
+    if (!timer_owner_possible(gid)) return 0;
     int found = 0;
     mss_lock();
     for (unsigned i = 0; i < MSS_TIMER_MAX; i++) {
@@ -217,7 +254,7 @@ static void mss_set_arg32(CPU *c, unsigned index, uint32_t value)
 {
     if (!c) return;
     uint32_t va = c->esp + 4u + index * 4u;
-    if (wc3_legacy_guest_ok(va, 4u)) wc3_legacy_wr32g(va, value);
+    if (wc3_guest_ok_fast(va, 4u)) guest_st32(va, value);
 }
 
 /* A blocking wait on the timer-owner thread must keep the Mss32 mixer alive.
@@ -360,6 +397,7 @@ static void h_mss_set_timer(CPU *c)
             if (!reply) reply = ++g_timer_next_id;
         }
         msg_only_add(gid, hwnd, reply);
+        timer_owner_bloom_rebuild_locked();
         mss_unlock();
         c->eax = reply;
         MSS_LOG("timer set (message-only) hwnd=%u id=%u elapse=%u gid=%u",
@@ -409,6 +447,7 @@ static void h_mss_set_timer(CPU *c)
     t->due_ms = now + elapse;
     /* SetTimer with an id that used to be a WM_TIMER channel replaces it. */
     msg_only_remove(gid, hwnd, t->id);
+    timer_owner_bloom_rebuild_locked();
     mss_unlock();
     c->eax = id;
     MSS_LOG("timer set hwnd=%u id=%u elapse=%u cb=%08X gid=%u",
@@ -432,6 +471,7 @@ static void h_mss_kill_timer(CPU *c)
         if (id) break;
     }
     if (!found) found = msg_only_kill(gid, hwnd, id);
+    timer_owner_bloom_rebuild_locked();
     mss_unlock();
     c->eax = found ? 1u : 0u;
     MSS_LOG("timer kill hwnd=%u id=%u gid=%u found=%d",
@@ -463,6 +503,7 @@ static uint32_t mss_next_due_ms(CPU *c)
     const uint32_t now = mss_now_ms();
     const uint32_t gid = mss_gid(c);
     uint32_t best = 0xFFFFFFFFu;
+    if (!timer_owner_possible(gid)) return best;
 
     mss_lock();
     for (unsigned i = 0; i < MSS_TIMER_MAX; i++) {

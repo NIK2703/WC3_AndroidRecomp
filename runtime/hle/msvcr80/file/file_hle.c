@@ -27,6 +27,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 #include "platform.h"
 
 #define FILE_PATH_MAX 512u
@@ -128,9 +129,12 @@ int wc3_hle_msvcr80_read_guest_path(uint32_t address, char *buffer,
         const uint64_t room = 0x100000000ull - byte_address;
         if ((uint64_t)chunk > room) chunk = (uint32_t)room;
 
-        if (wc3_legacy_guest_ok(byte_address, chunk)) {
+        if (wc3_guest_ok_fast(byte_address, chunk)) {
+            const volatile uint8_t *source =
+                (const volatile uint8_t *)(uintptr_t)guest_host_ptr(
+                    byte_address);
             for (uint32_t j = 0; j < chunk; j++) {
-                const char ch = (char)wc3_legacy_rd8g(byte_address + j);
+                const char ch = (char)source[j];
                 buffer[i++] = ch;
                 if (!ch) return 1;
             }
@@ -139,8 +143,8 @@ int wc3_hle_msvcr80_read_guest_path(uint32_t address, char *buffer,
              * all-or-nothing result: walk it byte by byte. */
             for (uint32_t j = 0; j < chunk; j++) {
                 const uint32_t at = byte_address + j;
-                if (!wc3_legacy_guest_ok(at, 1u)) return 0;
-                const char ch = (char)wc3_legacy_rd8g(at);
+                if (!wc3_guest_ok_fast(at, 1u)) return 0;
+                const char ch = (char)guest_ld8(at);
                 buffer[i++] = ch;
                 if (!ch) return 1;
             }
@@ -429,7 +433,7 @@ static void h_read(CPU *c)
         return;
     }
     if (count > 0x7FFFFFFFu) return;
-    if (!wc3_legacy_guest_ok(buffer, count)) return;
+    if (!wc3_guest_ok_fast(buffer, count)) return;
 
     uint32_t got = 0;
     if (wc3_hle_msvcr80_fd_read(fd, guest_host_ptr(buffer), count,
@@ -450,7 +454,7 @@ static void h_write(CPU *c)
         return;
     }
     if (count > 0x7FFFFFFFu) return;
-    if (!wc3_legacy_guest_ok(buffer, count)) return;
+    if (!wc3_guest_ok_fast(buffer, count)) return;
 
     uint32_t written = 0;
     if (wc3_hle_msvcr80_fd_write(fd, guest_host_ptr(buffer), count,
@@ -490,34 +494,36 @@ static void write_stat(CPU *c, uint32_t address, const Wc3FileStat *st,
                        int wide_time)
 {
     const uint32_t total = wide_time ? 56u : 48u;
-    if (!wc3_legacy_guest_ok(address, total)) {
+    if (!wc3_guest_ok_fast(address, total)) {
         fail(c);
         return;
     }
 
-    for (uint32_t i = 0; i < total; i++) wc3_legacy_wr8g(address + i, 0u);
+    const uintptr_t base = (uintptr_t)guest_host_ptr(address);
+    volatile uint8_t *out = (volatile uint8_t *)base;
+    for (uint32_t i = 0; i < total; i++) out[i] = 0u;
 
     uint16_t mode = (st->mode & WC3_FILE_STAT_DIRECTORY) ? 0x4000u : 0x8000u;
     mode = (uint16_t)(mode | 0x0100u | 0x0080u); /* _S_IREAD | _S_IWRITE */
-    wc3_legacy_wr16g(address + 6u, mode);
-    wc3_legacy_wr16g(address + 8u, 1u); /* st_nlink */
-    wc3_legacy_wr32g(address + 24u, (uint32_t)st->size);
-    wc3_legacy_wr32g(address + 28u, (uint32_t)(st->size >> 32));
+    *(volatile uint16_t *)(base + 6u) = mode;
+    *(volatile uint16_t *)(base + 8u) = 1u; /* st_nlink */
+    *(volatile uint32_t *)(base + 24u) = (uint32_t)st->size;
+    *(volatile uint32_t *)(base + 28u) = (uint32_t)(st->size >> 32);
 
     const uint32_t low = (uint32_t)(uint64_t)st->mtime_seconds;
     const uint32_t high =
         (uint32_t)((uint64_t)st->mtime_seconds >> 32);
     if (wide_time) {
-        wc3_legacy_wr32g(address + 32u, low);
-        wc3_legacy_wr32g(address + 36u, high);
-        wc3_legacy_wr32g(address + 40u, low);
-        wc3_legacy_wr32g(address + 44u, high);
-        wc3_legacy_wr32g(address + 48u, low);
-        wc3_legacy_wr32g(address + 52u, high);
+        *(volatile uint32_t *)(base + 32u) = low;
+        *(volatile uint32_t *)(base + 36u) = high;
+        *(volatile uint32_t *)(base + 40u) = low;
+        *(volatile uint32_t *)(base + 44u) = high;
+        *(volatile uint32_t *)(base + 48u) = low;
+        *(volatile uint32_t *)(base + 52u) = high;
     } else {
-        wc3_legacy_wr32g(address + 32u, low);
-        wc3_legacy_wr32g(address + 36u, low);
-        wc3_legacy_wr32g(address + 40u, low);
+        *(volatile uint32_t *)(base + 32u) = low;
+        *(volatile uint32_t *)(base + 36u) = low;
+        *(volatile uint32_t *)(base + 40u) = low;
     }
     c->eax = 0u;
 }

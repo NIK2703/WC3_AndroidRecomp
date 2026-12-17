@@ -31,6 +31,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 
 /* The guest x87 register file stores a native double.  This is the same
  * narrowing the as-built HLE used, so moving the handler does not add a second
@@ -137,8 +138,8 @@ static void h_frexp(CPU *c)
     int value = 0;
     const double fraction = frexp(x, &value);
 
-    if (exponent && wc3_legacy_guest_ok(exponent, 4))
-        wc3_legacy_wr32g(exponent, (uint32_t)value);
+    if (exponent && wc3_guest_ok_fast(exponent, 4))
+        guest_st32(exponent, (uint32_t)value);
     push_f64(c, fraction);
 }
 
@@ -148,13 +149,13 @@ static void h_frexp(CPU *c)
 static void h__dtest(CPU *c)
 {
     const uint32_t address = wc3_legacy_arg32(c, 0u);
-    if (!address || !wc3_legacy_guest_ok(address, 8u)) {
+    if (!address || !wc3_guest_ok_fast(address, 8u)) {
         c->eax = 0u;
         return;
     }
 
-    const uint32_t low = wc3_legacy_rd32g(address);
-    const uint32_t high = wc3_legacy_rd32g(address + 4u);
+    const uint32_t low = guest_ld32(address);
+    const uint32_t high = guest_ld32(address + 4u);
     const uint32_t exponent = (high >> 20) & 0x7FFu;
     const uint64_t fraction =
         ((uint64_t)(high & 0x000FFFFFu) << 32) | (uint64_t)low;

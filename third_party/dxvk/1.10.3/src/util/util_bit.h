@@ -13,6 +13,11 @@
 #include <intrin.h>
 #endif
 
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+  #define DXVK_ARCH_ARM64_NEON
+  #include <arm_neon.h>
+#endif
+
 #include "util_likely.h"
 #include "util_math.h"
 
@@ -149,7 +154,32 @@ namespace dxvk::bit {
   template<typename T>
   bool bcmpeq(const T* a, const T* b) {
     static_assert(alignof(T) >= 16);
-    #if defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)
+    #if defined(DXVK_ARCH_ARM64_NEON)
+    auto ai = reinterpret_cast<const uint8_t*>(a);
+    auto bi = reinterpret_cast<const uint8_t*>(b);
+
+    size_t i = 0;
+
+    for ( ; i + 64u <= sizeof(T); i += 64u) {
+      uint8x16_t d0 = veorq_u8(vld1q_u8(ai + i +  0u), vld1q_u8(bi + i +  0u));
+      uint8x16_t d1 = veorq_u8(vld1q_u8(ai + i + 16u), vld1q_u8(bi + i + 16u));
+      uint8x16_t d2 = veorq_u8(vld1q_u8(ai + i + 32u), vld1q_u8(bi + i + 32u));
+      uint8x16_t d3 = veorq_u8(vld1q_u8(ai + i + 48u), vld1q_u8(bi + i + 48u));
+      uint8x16_t d = vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3));
+
+      if (vmaxvq_u32(vreinterpretq_u32_u8(d)))
+        return false;
+    }
+
+    for ( ; i + 16u <= sizeof(T); i += 16u) {
+      uint8x16_t d = veorq_u8(vld1q_u8(ai + i), vld1q_u8(bi + i));
+
+      if (vmaxvq_u32(vreinterpretq_u32_u8(d)))
+        return false;
+    }
+
+    return true;
+    #elif defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)
     auto ai = reinterpret_cast<const __m128i*>(a);
     auto bi = reinterpret_cast<const __m128i*>(b);
 

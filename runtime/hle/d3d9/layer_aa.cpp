@@ -21,6 +21,7 @@
  */
 
 #include "layer_aa.h"
+#include "guest_memory.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -526,7 +527,7 @@ void state_call(CPU *c)
     case D3DRS_ALPHABLENDENABLE:
         g.guest.blend = v ? 1 : 0;
         if (g.frame_open) {
-            wr32g(slot, (uint32_t)TRUE);
+            guest_st32(slot, (uint32_t)TRUE);
             apply_color_op();
             g.dirty = 1;
         }
@@ -534,21 +535,21 @@ void state_call(CPU *c)
     case D3DRS_SRCBLEND:
         g.guest.src = v;
         if (g.frame_open && !g.guest.blend)
-            wr32g(slot, (uint32_t)D3DBLEND_ONE);
+            guest_st32(slot, (uint32_t)D3DBLEND_ONE);
         else
-            wr32g(slot, (uint32_t)device_factor(v));
+            guest_st32(slot, (uint32_t)device_factor(v));
         break;
     case D3DRS_DESTBLEND:
         g.guest.dst = v;
         if (g.frame_open && !g.guest.blend)
-            wr32g(slot, (uint32_t)D3DBLEND_ZERO);
+            guest_st32(slot, (uint32_t)D3DBLEND_ZERO);
         else
-            wr32g(slot, (uint32_t)device_factor(v));
+            guest_st32(slot, (uint32_t)device_factor(v));
         break;
     case D3DRS_COLORWRITEENABLE:
         g.guest.cw = v;
         if (g.frame_open)
-            wr32g(slot, v | (uint32_t)D3DCOLORWRITEENABLE_ALPHA);
+            guest_st32(slot, v | (uint32_t)D3DCOLORWRITEENABLE_ALPHA);
         break;
     case D3DRS_BLENDOP:
         g.guest.op = v;
@@ -557,25 +558,25 @@ void state_call(CPU *c)
          * guest's op until blending is enabled again; apply_color_op()
          * re-applies the remembered op at that point. */
         if (g.frame_open && !g.guest.blend)
-            wr32g(slot, (uint32_t)D3DBLENDOP_ADD);
+            guest_st32(slot, (uint32_t)D3DBLENDOP_ADD);
         break;
     case D3DRS_SEPARATEALPHABLENDENABLE:
         g.guest.sep = v ? 1 : 0;
-        if (g.frame_open) wr32g(slot, (uint32_t)TRUE);
+        if (g.frame_open) guest_st32(slot, (uint32_t)TRUE);
         break;
     case D3DRS_SRCBLENDALPHA:
         g.guest.src_a = v;
-        if (g.frame_open) wr32g(slot, (uint32_t)D3DBLEND_ZERO);
+        if (g.frame_open) guest_st32(slot, (uint32_t)D3DBLEND_ZERO);
         break;
     case D3DRS_DESTBLENDALPHA:
         g.guest.dst_a = v;
         if (g.frame_open)
-            wr32g(slot, (uint32_t)(g.applied == PH_LAYER ? D3DBLEND_ONE
+            guest_st32(slot, (uint32_t)(g.applied == PH_LAYER ? D3DBLEND_ONE
                                                          : D3DBLEND_ZERO));
         break;
     case D3DRS_BLENDOPALPHA:
         g.guest.op_a = v;
-        if (g.frame_open) wr32g(slot, (uint32_t)D3DBLENDOP_ADD);
+        if (g.frame_open) guest_st32(slot, (uint32_t)D3DBLENDOP_ADD);
         break;
     case D3DRS_SCISSORTESTENABLE:
         /* Not rewritten: tracked only so a Clear can be compared against the
@@ -629,17 +630,17 @@ int shadow_get(CPU *c)
 void viewport_call(CPU *c)
 {
     uint32_t p = thin_arg(c, 1);
-    if (!p || !hle_android_guest_ok(p, sizeof(D3DVIEWPORT9))) {
+    if (!p || !wc3_guest_ok_fast(p, sizeof(D3DVIEWPORT9))) {
         g.vp.X = 1;                 /* never 0,0: cannot pass the coverage test */
         g.vp.Y = 0;
         g.vp.Width = 0;
         g.vp.Height = 0;
         return;
     }
-    g.vp.X      = rd32g(p + 0x00u);
-    g.vp.Y      = rd32g(p + 0x04u);
-    g.vp.Width  = rd32g(p + 0x08u);
-    g.vp.Height = rd32g(p + 0x0cu);
+    g.vp.X      = guest_ld32(p + 0x00u);
+    g.vp.Y      = guest_ld32(p + 0x04u);
+    g.vp.Width  = guest_ld32(p + 0x08u);
+    g.vp.Height = guest_ld32(p + 0x0cu);
     g.vp.MinZ   = 0.0f;
     g.vp.MaxZ   = 1.0f;
 }
@@ -647,15 +648,15 @@ void viewport_call(CPU *c)
 void scissor_call(CPU *c)
 {
     uint32_t p = thin_arg(c, 1);
-    if (!p || !hle_android_guest_ok(p, sizeof(RECT))) {
+    if (!p || !wc3_guest_ok_fast(p, sizeof(RECT))) {
         g.sc.left = g.sc.top = 1;   /* empty rect: covers nothing */
         g.sc.right = g.sc.bottom = 0;
         return;
     }
-    g.sc.left   = (LONG)rd32g(p + 0x00u);
-    g.sc.top    = (LONG)rd32g(p + 0x04u);
-    g.sc.right  = (LONG)rd32g(p + 0x08u);
-    g.sc.bottom = (LONG)rd32g(p + 0x0cu);
+    g.sc.left   = (LONG)guest_ld32(p + 0x00u);
+    g.sc.top    = (LONG)guest_ld32(p + 0x04u);
+    g.sc.right  = (LONG)guest_ld32(p + 0x08u);
+    g.sc.bottom = (LONG)guest_ld32(p + 0x0cu);
 }
 
 /* Projection phase from m[3][2] of the matrix the guest just bound. */
@@ -663,11 +664,11 @@ void projection_call(CPU *c)
 {
     if (thin_arg(c, 1) != (unsigned)D3DTS_PROJECTION) return;
     uint32_t p = thin_arg(c, 2);
-    if (!p || !hle_android_guest_ok(p, sizeof(D3DMATRIX))) {
+    if (!p || !wc3_guest_ok_fast(p, sizeof(D3DMATRIX))) {
         g.phase = PH_UNKNOWN;
         return;
     }
-    uint32_t bits = rd32g(p + 0x38u);   /* D3DMATRIX::m[3][2] */
+    uint32_t bits = guest_ld32(p + 0x38u);   /* D3DMATRIX::m[3][2] */
     float m32;
     memcpy(&m32, &bits, sizeof m32);
     /* Measured: perspective cameras are < 0, the UI is +0.5, ortho is 0.
@@ -954,7 +955,7 @@ extern "C" int layer_aa_call(CPU *c, unsigned key)
          * the seed is the guest's own clear. */
         {
             uint32_t slot = c->esp + 4u + 4u * 4u;   /* arg 4: Color */
-            wr32g(slot, (rd32g(slot) & 0x00FFFFFFu) | 0xFF000000u);
+            guest_st32(slot, (guest_ld32(slot) & 0x00FFFFFFu) | 0xFF000000u);
         }
         g.cancelled = 0;
         g.maskLost = 0;

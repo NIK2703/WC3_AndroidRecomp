@@ -33,6 +33,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 #include "wc3_crash.h"
 #include "wc3_debug.h"
 
@@ -41,8 +42,8 @@ static void h_vacopy(CPU *c)
     const uint32_t destination = wc3_legacy_arg32(c, 0u);
     const uint32_t source = wc3_legacy_arg32(c, 1u);
 
-    if (destination && wc3_legacy_guest_ok(destination, 4u))
-        wc3_legacy_wr32g(destination, source);
+    if (destination && wc3_guest_ok_fast(destination, 4u))
+        *(volatile uint32_t *)(uintptr_t)guest_host_ptr(destination) = source;
 
     c->eax = destination;
 }
@@ -59,11 +60,32 @@ static int read_c_string(uint32_t address, char *buffer, size_t capacity)
     if (!address) return 0;
     while (i + 1u < capacity) {
         if (address > UINT32_MAX - (uint32_t)i) break;
-        const uint32_t byte_address = address + (uint32_t)i;
-        if (!wc3_legacy_guest_ok(byte_address, 1u)) return 0;
-        const char ch = (char)wc3_legacy_rd8g(byte_address);
-        buffer[i++] = ch;
-        if (!ch) return 1;
+        const uint32_t at = address + (uint32_t)i;
+        uint32_t chunk = (uint32_t)(capacity - 1u - i);
+        if (chunk > 64u) chunk = 64u;
+        const uint64_t room = 0x100000000ull - (uint64_t)at;
+        if ((uint64_t)chunk > room) chunk = (uint32_t)room;
+        if (chunk == 0u) break;
+
+        if (wc3_guest_ok_fast(at, chunk)) {
+            const volatile uint8_t *source =
+                (const volatile uint8_t *)(uintptr_t)guest_host_ptr(at);
+            for (uint32_t j = 0; j < chunk; j++) {
+                const char ch = (char)source[j];
+                buffer[i++] = ch;
+                if (!ch) return 1;
+            }
+        } else {
+            /* A chunk ending in an unmapped byte keeps the old byte-level
+             * result: walk it one byte at a time. */
+            for (uint32_t j = 0; j < chunk; j++) {
+                const uint32_t byte_address = at + j;
+                if (!wc3_guest_ok_fast(byte_address, 1u)) return 0;
+                const char ch = (char)guest_ld8(byte_address);
+                buffer[i++] = ch;
+                if (!ch) return 1;
+            }
+        }
     }
     buffer[i] = '\0';
     return 1;
@@ -80,8 +102,10 @@ static void copy_wide_text(uint32_t address, char *buffer, size_t capacity)
     }
     while (i + 1u < capacity) {
         const uint32_t unit_address = address + (uint32_t)(i * 2u);
-        if (!wc3_legacy_guest_ok(unit_address, 2u)) break;
-        const uint32_t unit = wc3_legacy_rd16g(unit_address);
+        if (!wc3_guest_ok_fast(unit_address, 2u)) break;
+        const uint32_t unit =
+            *(const volatile uint16_t *)(uintptr_t)guest_host_ptr(
+                unit_address);
         if (!unit) break;
         buffer[i++] = (unit >= 0x20u && unit < 0x7Fu) ? (char)unit : '?';
     }
@@ -140,8 +164,10 @@ static uint32_t c_locale_name(void)
     if (!name) {
         name = wc3_legacy_guest_alloc0(2u);
         if (name) {
-            wc3_legacy_wr8g(name, (uint8_t)'C');
-            wc3_legacy_wr8g(name + 1u, 0u);
+            volatile uint8_t *out =
+                (volatile uint8_t *)(uintptr_t)guest_host_ptr(name);
+            out[0] = (uint8_t)'C';
+            out[1] = 0u;
         }
     }
     return name;

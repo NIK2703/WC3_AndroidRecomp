@@ -107,6 +107,41 @@ typedef struct {
 
 static Iocp g_iocp[IOCP_MAX];
 static pthread_mutex_t g_iocp_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_iocp_handle_bloom;
+
+/* A lock-free summary of live port handles.  It is rebuilt under g_iocp_lock
+ * when a slot is created or reused and read with acquire before taking the
+ * lock: CloseHandle calls iocp_close on every non-sync handle and a bad port
+ * must not take the global lock or scan eight slots.  A hash collision falls
+ * through to the exact lookup under the lock. */
+static uint32_t iocp_handle_hash(uint32_t handle)
+{
+    uint32_t h = handle * 0x9E3779B1u;
+    h ^= h >> 15;
+    return h;
+}
+
+static void iocp_handle_bloom_rebuild_locked(void)
+{
+    uint64_t bits = 0;
+    for (int i = 0; i < IOCP_MAX; i++) {
+        uint32_t handle = g_iocp[i].used ? g_iocp[i].handle : 0u;
+        if (!handle) continue;
+        uint32_t h = iocp_handle_hash(handle);
+        bits |= (UINT64_C(1) << (h & 63u)) |
+                (UINT64_C(1) << ((h >> 6) & 63u));
+    }
+    __atomic_store_n(&g_iocp_handle_bloom, bits, __ATOMIC_RELEASE);
+}
+
+static int iocp_handle_possible(uint32_t handle)
+{
+    if (!handle) return 0;
+    uint32_t h = iocp_handle_hash(handle);
+    uint64_t bits = __atomic_load_n(&g_iocp_handle_bloom, __ATOMIC_ACQUIRE);
+    return ((bits >> (h & 63u)) & UINT64_C(1)) != 0u &&
+           ((bits >> ((h >> 6) & 63u)) & UINT64_C(1)) != 0u;
+}
 
 /* File handle -> port binding lives on the GHandle.  A side table keyed by the
  * guest handle value goes stale when the handle is closed and its slot is
@@ -123,6 +158,7 @@ static pthread_mutex_t g_iocp_lock = PTHREAD_MUTEX_INITIALIZER;
  * dropped its reference. */
 static Iocp *iocp_get(uint32_t handle)
 {
+    if (!iocp_handle_possible(handle)) return NULL;
     Iocp *found = NULL;
     Iocp *closing = NULL;
     pthread_mutex_lock(&g_iocp_lock);
@@ -274,6 +310,7 @@ static void h_create_iocp(CPU *c)
     p->closing = 0;
     p->refs = 0;
     p->handle = gh_new_sync();
+    iocp_handle_bloom_rebuild_locked();
     pthread_mutex_unlock(&g_iocp_lock);
     c->hle_last_error = 0;
     c->eax = p->handle;

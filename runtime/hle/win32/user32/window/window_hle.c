@@ -22,6 +22,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 
 #define DESKTOP_WINDOW_HANDLE 0x00010000u
 #define PROPERTY_TABLE_SIZE 256u
@@ -66,8 +67,8 @@ static int read_property_name(uint32_t address, char *buffer)
     for (size_t i = 0; i + 1u < PROPERTY_NAME_SIZE; i++) {
         if (address > UINT32_MAX - (uint32_t)i) return 0;
         const uint32_t byte_address = address + (uint32_t)i;
-        if (!wc3_legacy_guest_ok(byte_address, 1u)) return 0;
-        const char ch = (char)wc3_legacy_rd8g(byte_address);
+        if (!wc3_guest_ok_fast(byte_address, 1u)) return 0;
+        const char ch = (char)guest_ld8(byte_address);
         buffer[i] = ch;
         if (!ch) return i != 0u;
     }
@@ -251,12 +252,12 @@ static void h_show_cursor(CPU *c)
 
 static int32_t read_rect_field(uint32_t address)
 {
-    return (int32_t)wc3_legacy_rd32g(address);
+    return (int32_t)guest_ld32(address);
 }
 
 static void write_rect_field(uint32_t address, int32_t value)
 {
-    wc3_legacy_wr32g(address, (uint32_t)value);
+    guest_st32(address, (uint32_t)value);
 }
 
 static void h_intersect_rect(CPU *c)
@@ -266,9 +267,9 @@ static void h_intersect_rect(CPU *c)
     const uint32_t second = wc3_legacy_arg32(c, 2u);
     c->eax = 0;
 
-    if (!wc3_legacy_guest_ok(destination, 16u) ||
-        !wc3_legacy_guest_ok(first, 16u) ||
-        !wc3_legacy_guest_ok(second, 16u))
+    if (!wc3_guest_ok_fast(destination, 16u) ||
+        !wc3_guest_ok_fast(first, 16u) ||
+        !wc3_guest_ok_fast(second, 16u))
         return;
 
     const int32_t left = read_rect_field(first) > read_rect_field(second)

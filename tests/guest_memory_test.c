@@ -48,6 +48,13 @@ static void expect_guest(uint32_t base, uint32_t size, int want)
     }
 }
 
+static void reset_range_cache(void)
+{
+    for (uint32_t i = 0; i < GUEST_RANGE_CACHE_WAYS; i++)
+        g_cached_ranges[i] = 0u;
+    g_cached_epoch = 0u;
+}
+
 static void reset_ranges(void)
 {
     for (uint32_t i = 0; i < GUEST_RANGE_MAX; i++)
@@ -57,8 +64,7 @@ static void reset_ranges(void)
     atomic_store_explicit(&g_range_epoch, 0u, memory_order_relaxed);
     for (uint32_t i = 0; i < GUEST_PAGE_COUNT; i++)
         atomic_store_explicit(&g_dyn_page_id[i], 0u, memory_order_relaxed);
-    g_cached_range = 0u;
-    g_cached_epoch = 0u;
+    reset_range_cache();
     g_range_hint = 0u;
 }
 
@@ -251,8 +257,7 @@ static void test_stale_hint_cannot_widen(void)
      * genuinely present. */
     atomic_store_explicit(&g_dyn_page_id[0x40001000u >> GUEST_PAGE_SHIFT],
                           GUEST_DYN_PAGE_OVERFLOW, memory_order_relaxed);
-    g_cached_range = 0u;
-    g_cached_epoch = 0u;
+    reset_range_cache();
     expect_ok(0x40001000u, 0x1000u, 1);
 
     range_remove(0x40001000u, 0x1000u);
@@ -278,8 +283,7 @@ static void test_slot_reuse_after_removal(void)
     expect_page(0x10000000u + 300u * 0x10000u, 301u);
 
     /* A full table is a genuine drop and must be counted. */
-    g_cached_range = 0u;
-    g_cached_epoch = 0u;
+    reset_range_cache();
     wc3_guest_range_add(0x30000000u, 0x1000u);
     expect_ok(0x30000000u, 0x1000u, 0);
     if (atomic_load_explicit(&g_range_overflow, memory_order_relaxed) != 1u) {
@@ -294,8 +298,7 @@ static void test_slot_reuse_after_removal(void)
         failures++;
     }
     wc3_guest_range_add(0x30000000u, 0x1000u);
-    g_cached_range = 0u;
-    g_cached_epoch = 0u;
+    reset_range_cache();
     expect_ok(0x30000000u, 0x1000u, 1);
     if (atomic_load_explicit(&g_range_overflow, memory_order_relaxed) != 1u) {
         fprintf(stderr, "FAIL a reused slot counted as overflow\n");
@@ -303,8 +306,7 @@ static void test_slot_reuse_after_removal(void)
     }
     /* The ranges that kept their slots still resolve.  The fill strides by
      * 0x10000, so the second range starts at 0x10010000, not 0x10001000. */
-    g_cached_range = 0u;
-    g_cached_epoch = 0u;
+    reset_range_cache();
     expect_ok(0x10010000u, 0x1000u, 1);
 }
 
@@ -317,8 +319,7 @@ static void test_hint_covers_full_table(void)
     for (uint32_t i = 0; i < GUEST_RANGE_MAX; i++) {
         uint32_t base = 0x20000000u + i * 0x20000u;
         wc3_guest_range_add(base, 0x1000u);
-        g_cached_range = 0u;
-        g_cached_epoch = 0u;
+        reset_range_cache();
         expect_ok(base, 0x1000u, 1);
         expect_page(base, (uint16_t)(i + 1u));
     }
@@ -462,6 +463,182 @@ static void test_static_fast_path_equivalence(void)
     }
 }
 
+/* Reference copy of the pre-union exact walk.  The published union is a
+ * derived cache: on every endpoint shape (interiors, seams, overlaps, gaps,
+ * wrap-around and size zero) static_range_ok() must match this walk. */
+static int reference_static_range_ok(uint32_t base, uint32_t size)
+{
+    uint64_t hi = (uint64_t)base + size;
+    if (hi > 0x100000000ull) return 0;
+    if (size == 0u) {
+        for (size_t i = 0; i < sizeof wc3_guest_arenas / sizeof wc3_guest_arenas[0]; i++) {
+            if (base >= wc3_guest_arenas[i].lo &&
+                base <= wc3_guest_arenas[i].hi)
+                return 1;
+        }
+        return 0;
+    }
+    uint64_t cur = base;
+    for (;;) {
+        int advanced = 0;
+        for (size_t i = 0; i < sizeof wc3_guest_arenas / sizeof wc3_guest_arenas[0]; i++) {
+            if (cur < wc3_guest_arenas[i].lo ||
+                cur >= wc3_guest_arenas[i].hi)
+                continue;
+            cur = wc3_guest_arenas[i].hi;
+            advanced = 1;
+            if (cur >= hi) return 1;
+        }
+        if (!advanced) return 0;
+    }
+}
+
+static void test_static_union_equivalence(void)
+{
+    wc3_guest_static_init();
+    if (g_static_union_count == 0u) {
+        fprintf(stderr, "FAIL static union was not built\n");
+        failures++;
+        return;
+    }
+    for (unsigned i = 1u; i < g_static_union_count; i++) {
+        if (g_static_union[i - 1u].hi >= g_static_union[i].lo) {
+            fprintf(stderr,
+                    "FAIL static union intervals %u and %u overlap or touch\n",
+                    i - 1u, i);
+            failures++;
+        }
+    }
+
+    uint32_t pts[GUEST_STATIC_ARENA_COUNT * 6u + 8u];
+    unsigned n = 0u;
+    pts[n++] = 0u;
+    pts[n++] = 1u;
+    pts[n++] = 0xFFFFFFFEu;
+    pts[n++] = 0xFFFFFFFFu;
+    for (unsigned i = 0u; i < wc3_guest_arena_count; i++) {
+        const uint32_t lo = wc3_guest_arenas[i].lo;
+        const uint32_t hi = wc3_guest_arenas[i].hi;
+        pts[n++] = lo;
+        pts[n++] = lo + 1u;
+        pts[n++] = lo ? lo - 1u : 0u;
+        pts[n++] = hi;
+        pts[n++] = hi ? hi - 1u : 0u;
+        pts[n++] = hi != UINT32_MAX ? hi + 1u : hi;
+        (void)hi;
+    }
+    for (unsigned i = 0u; i < n; i++) {
+        const uint32_t base = pts[i];
+        static const uint32_t sizes[] = {
+            0u, 1u, 2u, 0x1000u, 0x01000000u, 0xFFFFFFFFu
+        };
+        for (size_t k = 0; k < sizeof sizes / sizeof sizes[0]; k++) {
+            if (static_range_ok(base, sizes[k]) !=
+                reference_static_range_ok(base, sizes[k])) {
+                fprintf(stderr,
+                        "FAIL static union(0x%08X, 0x%X): %d vs reference %d\n",
+                        base, sizes[k], static_range_ok(base, sizes[k]),
+                        reference_static_range_ok(base, sizes[k]));
+                failures++;
+            }
+        }
+        for (unsigned j = 0u; j < n; j++) {
+            if (pts[j] <= base) continue;
+            const uint32_t size = pts[j] - base;
+            if (static_range_ok(base, size) !=
+                reference_static_range_ok(base, size)) {
+                fprintf(stderr,
+                        "FAIL static union span(0x%08X, 0x%X): %d vs reference %d\n",
+                        base, size, static_range_ok(base, size),
+                        reference_static_range_ok(base, size));
+                failures++;
+            }
+        }
+    }
+
+    /* Before publication the derived union must not decide: the linear fallback
+     * has to answer a seam request, including the size == 0 boundary contract,
+     * exactly as the canonical path will. */
+    __atomic_store_n(&wc3_guest_page_map_ready, 0, __ATOMIC_RELEASE);
+    if (static_range_ok(GUEST_HEAP_BASE + GUEST_HEAP_SIZE - 0x1000u,
+                        0x2000u) != 1) {
+        fprintf(stderr, "FAIL pre-publication static seam walk\n");
+        failures++;
+    }
+    if (static_range_ok(GUEST_VA_BASE + GUEST_VA_SIZE, 0u) != 1 ||
+        static_range_ok(GUEST_VA_BASE + GUEST_VA_SIZE + 1u, 0u) != 0) {
+        fprintf(stderr, "FAIL pre-publication static size==0 walk\n");
+        failures++;
+    }
+    wc3_guest_static_init();
+}
+
+/* The validator can hold thousands of disjoint dynamic ranges.  A thread that
+ * alternates among a few of them must not fall back to the linear scan when
+ * the page hint is absent (partial or unaligned starts); removals must still
+ * invalidate every cached way through the epoch. */
+static void test_range_cache_multiple(void)
+{
+    reset_ranges();
+
+    static const uint32_t bases[5] = {
+        0x50000001u, 0x50010001u, 0x50020001u, 0x50030001u, 0x50040001u
+    };
+    const uint32_t size = 0x800u;
+    for (unsigned i = 0; i < 4u; i++) {
+        wc3_guest_range_add(bases[i], size);
+        expect_page(bases[i], 0u); /* partial page: no dynamic page hint */
+    }
+
+    for (unsigned i = 0; i < 4u; i++) {
+        expect_ok(bases[i], size, 1);
+        expect_ok(bases[i] + 0x100u, size - 0x100u, 1);
+    }
+
+    unsigned cached = 0u;
+    for (uint32_t i = 0; i < GUEST_RANGE_CACHE_WAYS; i++)
+        if (g_cached_ranges[i] != 0u) cached++;
+    if (cached != GUEST_RANGE_CACHE_WAYS) {
+        fprintf(stderr, "FAIL range cache holds %u ways, want %u\n",
+                cached, GUEST_RANGE_CACHE_WAYS);
+        failures++;
+    }
+
+    /* A fifth range evicts one way; every range must still resolve. */
+    wc3_guest_range_add(bases[4], size);
+    for (unsigned i = 0; i < 5u; i++)
+        expect_ok(bases[i], size, 1);
+
+    /* Clamp answers a fully covered request immediately; a partial request
+     * returns the containing range's remaining span. */
+    for (unsigned i = 0; i < 5u; i++) {
+        if (wc3_guest_range_clamp(bases[i] + 0x100u, 0x100u) != 0x100u) {
+            fprintf(stderr, "FAIL clamp full range at 0x%08X\n",
+                    bases[i] + 0x100u);
+            failures++;
+        }
+    }
+    if (wc3_guest_range_clamp(bases[0] + 0x100u, 0x1000u) != size - 0x100u) {
+        fprintf(stderr, "FAIL clamp partial range\n");
+        failures++;
+    }
+
+    /* Removal bumps the epoch and must drop every cached way, not just the
+     * most recent one. */
+    expect_ok(bases[3] + 0x100u, 0x100u, 1);
+    if (!range_remove(bases[3], size)) {
+        fprintf(stderr, "FAIL range_remove for cache invalidation\n");
+        failures++;
+    }
+    expect_ok(bases[3] + 0x100u, 0x100u, 0);
+    if (wc3_guest_range_clamp(bases[3] + 0x100u, 0x100u) != 0u) {
+        fprintf(stderr, "FAIL clamp accepted a removed range\n");
+        failures++;
+    }
+    for (unsigned i = 0; i < 3u; i++)
+        expect_ok(bases[i] + 0x100u, 0x100u, 1);
+}
+
 int main(void)
 {
     test_aligned_merge_and_split();
@@ -471,8 +648,10 @@ int main(void)
     test_stale_hint_cannot_widen();
     test_slot_reuse_after_removal();
     test_hint_covers_full_table();
+    test_range_cache_multiple();
     test_static_layout_and_seams();
     test_static_fast_path_equivalence();
+    test_static_union_equivalence();
 
     if (failures != 0) {
         fprintf(stderr, "guest memory: %d failure(s)\n", failures);

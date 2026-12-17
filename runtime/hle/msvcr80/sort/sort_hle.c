@@ -71,6 +71,7 @@
 #include "cpu.h"
 #include "direct_call.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 #include "wc3_perf_counters.h"
 
 #define DISPATCH_RETURN 0x7EFFFFF1u
@@ -129,22 +130,44 @@ static int sort_merge_verified(uint32_t compare)
     return compare == 0x6F18AFA0u;
 }
 
+/* The comparator frame address is validated once per qsort call: sort_compare()
+ * restores c->esp after each dispatch and the guest stack mapping cannot
+ * change under the sort any more than the already-accepted array range can,
+ * so every comparison in one call uses the same 12-byte frame.  If c->esp ever
+ * changes, sort_compare() validates the new address before using it.  The
+ * host address of the accepted frame is cached alongside it: g_guest_host_base
+ * is fixed before guest code starts, so recomputing frame = base + saved on
+ * each comparison only reloads the global and adds the same offset. */
+typedef struct {
+    uint32_t saved;
+    int checked;
+    volatile uint32_t *frame_words;
+} SortFrame;
+
 /* Invoke the guest comparator with a cdecl frame:
  *   [esp + 0]  dispatcher sentinel
  *   [esp + 4]  pending element (first argument)
  *   [esp + 8]  predecessor (second argument)
  * One range check covers the whole frame.  Returns 0 when the frame cannot be
  * written (the caller then aborts the sort without touching CPU.eax). */
-static int sort_compare(CPU *c, uint32_t compare, wc3_lifted_fn compare_fn,
+static int sort_compare(CPU *c, SortFrame *frame_ok, uint32_t compare,
+                        wc3_lifted_fn compare_fn,
                         uint32_t pending, uint32_t predecessor,
                         int32_t *result)
 {
     const uint32_t saved = c->esp;
-    if (saved < 12u || !wc3_legacy_guest_ok(saved - 12u, 12u)) return 0;
+    if (!frame_ok->checked || frame_ok->saved != saved) {
+        if (saved < 12u || !wc3_guest_ok_fast(saved - 12u, 12u)) return 0;
+        frame_ok->saved = saved;
+        frame_ok->checked = 1;
+        frame_ok->frame_words =
+            (volatile uint32_t *)(uintptr_t)guest_host_ptr(saved - 12u);
+    }
     const uint32_t frame = saved - 12u;
-    wc3_legacy_wr32g(frame + 0u, DISPATCH_RETURN);
-    wc3_legacy_wr32g(frame + 4u, pending);
-    wc3_legacy_wr32g(frame + 8u, predecessor);
+    volatile uint32_t *words = frame_ok->frame_words;
+    words[0] = DISPATCH_RETURN;
+    words[1] = pending;
+    words[2] = predecessor;
     c->esp = frame;
     if (compare_fn)
         wc3_dispatch_resolved(c, compare_fn);
@@ -164,9 +187,9 @@ static void sort_shift(uint32_t base, uint32_t i, uint32_t j,
     const uint32_t tail = i - j;
     if (!tail) return;
     if (word_elements && tail <= 8u) {
-        for (uint32_t k = i; k > j; k--)
-            wc3_legacy_wr32g(base + k * 4u,
-                             wc3_legacy_rd32g(base + (k - 1u) * 4u));
+        volatile uint32_t *array =
+            (volatile uint32_t *)(uintptr_t)guest_host_ptr(base);
+        for (uint32_t k = i; k > j; k--) array[k] = array[k - 1u];
     } else {
         wc3_legacy_guest_move(base + (j + 1u) * width,
                               base + j * width, tail * width);
@@ -177,7 +200,8 @@ static void sort_shift(uint32_t base, uint32_t i, uint32_t j,
  * the leaves of the merge.  `scratch` is one element wide.  Returns 0 when
  * the comparator frame cannot be written (broken guest stack); the prefix
  * already shifted then matches what the old shift-as-you-go loop had moved. */
-static int sort_insertion_range(CPU *c, uint32_t base, uint32_t lo,
+static int sort_insertion_range(CPU *c, SortFrame *frame_ok,
+                                uint32_t base, uint32_t lo,
                                 uint32_t count, uint32_t width,
                                 uint32_t compare, wc3_lifted_fn compare_fn,
                                 uint32_t scratch, int word_elements)
@@ -185,7 +209,8 @@ static int sort_insertion_range(CPU *c, uint32_t base, uint32_t lo,
     for (uint32_t i = 1u; i < count; i++) {
         const uint32_t src = base + (lo + i) * width;
         if (word_elements) {
-            wc3_legacy_wr32g(scratch, wc3_legacy_rd32g(src));
+            *(volatile uint32_t *)(uintptr_t)guest_host_ptr(scratch) =
+                *(const volatile uint32_t *)(uintptr_t)guest_host_ptr(src);
         } else {
             wc3_legacy_guest_copy(scratch, src, width);
         }
@@ -193,7 +218,7 @@ static int sort_insertion_range(CPU *c, uint32_t base, uint32_t lo,
         while (j > 0u) {
             int32_t cmp = 0;
             WC3_PC(WC3_PC_QSORT_CMPS);
-            if (!sort_compare(c, compare, compare_fn, scratch,
+            if (!sort_compare(c, frame_ok, compare, compare_fn, scratch,
                               base + (lo + j - 1u) * width, &cmp)) {
                 sort_shift(base + lo * width, i, j, width, word_elements);
                 return 0;
@@ -203,8 +228,10 @@ static int sort_insertion_range(CPU *c, uint32_t base, uint32_t lo,
         }
         sort_shift(base + lo * width, i, j, width, word_elements);
         if (word_elements)
-            wc3_legacy_wr32g(base + (lo + j) * width,
-                             wc3_legacy_rd32g(scratch));
+            *(volatile uint32_t *)(uintptr_t)guest_host_ptr(
+                base + (lo + j) * width) =
+                *(const volatile uint32_t *)(uintptr_t)guest_host_ptr(
+                    scratch);
         else
             wc3_legacy_guest_copy(base + (lo + j) * width, scratch, width);
     }
@@ -250,14 +277,17 @@ static int sort_insertion_range(CPU *c, uint32_t base, uint32_t lo,
  * sort_merge_runs() merges the two adjacent sorted runs [lo, mid) and
  * [mid, hi); the left run is rebuffered, so the result can be written from
  * `lo` onwards. */
-static int sort_merge_runs(CPU *c, uint32_t base, uint32_t lo, uint32_t mid,
+static int sort_merge_runs(CPU *c, SortFrame *frame_ok,
+                           uint32_t base, uint32_t lo, uint32_t mid,
                            uint32_t hi, uint32_t compare,
                            wc3_lifted_fn compare_fn, uint32_t buf)
 {
     const uint32_t left = mid - lo;
-    for (uint32_t k = 0u; k < left; k++)
-        wc3_legacy_wr32g(buf + k * 4u,
-                         wc3_legacy_rd32g(base + (lo + k) * 4u));
+    volatile uint32_t *array =
+        (volatile uint32_t *)(uintptr_t)guest_host_ptr(base);
+    volatile uint32_t *tmp =
+        (volatile uint32_t *)(uintptr_t)guest_host_ptr(buf);
+    for (uint32_t k = 0u; k < left; k++) tmp[k] = array[lo + k];
 
     uint32_t l = 0u, r = mid, d = lo;
     while (l < left && r < hi) {
@@ -269,44 +299,43 @@ static int sort_merge_runs(CPU *c, uint32_t base, uint32_t lo, uint32_t mid,
          * "leave it" and the left run keeps the slot.  The argument order is
          * not cosmetic: 0x6F18AFA0 answers -1 both ways for twins, and
          * passing (placed, arriving) would put them in the opposite order. */
-        if (!sort_compare(c, compare, compare_fn, base + r * 4u,
-                          buf + l * 4u, &cmp))
+        if (!sort_compare(c, frame_ok, compare, compare_fn,
+                          base + r * 4u, buf + l * 4u, &cmp))
             return 0;
         if (cmp >= 0) {
-            wc3_legacy_wr32g(base + d * 4u, wc3_legacy_rd32g(buf + l * 4u));
+            array[d] = tmp[l];
             l++;
         } else {
-            if (d != r)
-                wc3_legacy_wr32g(base + d * 4u,
-                                 wc3_legacy_rd32g(base + r * 4u));
+            if (d != r) array[d] = array[r];
             r++;
         }
         d++;
     }
     while (l < left) {   /* the right run is already in place */
-        wc3_legacy_wr32g(base + d * 4u, wc3_legacy_rd32g(buf + l * 4u));
+        array[d] = tmp[l];
         l++;
         d++;
     }
     return 1;
 }
 
-static int sort_merge(CPU *c, uint32_t base, uint32_t lo, uint32_t count,
+static int sort_merge(CPU *c, SortFrame *frame_ok,
+                      uint32_t base, uint32_t lo, uint32_t count,
                       uint32_t compare, wc3_lifted_fn compare_fn,
                       uint32_t buf)
 {
     if (count < 2u) return 1;
     if (count <= SORT_MERGE_LEAF)
-        return sort_insertion_range(c, base, lo, count, 4u, compare,
-                                    compare_fn, buf, 1);
+        return sort_insertion_range(c, frame_ok, base, lo, count, 4u,
+                                    compare, compare_fn, buf, 1);
     const uint32_t half = count / 2u;
-    if (!sort_merge(c, base, lo, half, compare, compare_fn, buf))
+    if (!sort_merge(c, frame_ok, base, lo, half, compare, compare_fn, buf))
         return 0;
-    if (!sort_merge(c, base, lo + half, count - half, compare, compare_fn,
-                    buf))
+    if (!sort_merge(c, frame_ok, base, lo + half, count - half, compare,
+                    compare_fn, buf))
         return 0;
-    return sort_merge_runs(c, base, lo, lo + half, lo + count, compare,
-                           compare_fn, buf);
+    return sort_merge_runs(c, frame_ok, base, lo, lo + half, lo + count,
+                           compare, compare_fn, buf);
 }
 
 static void h_qsort(CPU *c)
@@ -318,7 +347,7 @@ static void h_qsort(CPU *c)
 
     if (!base || count < 2u || !width ||
         count > UINT32_MAX / width ||
-        !wc3_legacy_guest_ok(base, count * width)) {
+        !wc3_guest_ok_fast(base, count * width)) {
         c->eax = 0;
         return;
     }
@@ -332,6 +361,7 @@ static void h_qsort(CPU *c)
     /* The whole [base, base + count*width) array was accepted above, so the
      * moves below are inside a range the validator already accepted. */
     const int word_elements = width == sizeof(uint32_t);
+    SortFrame frame_ok = { 0u, 0, NULL };
 
     /* W0: calls that actually sort and the elements they move.  A rejected
      * call returns above, so the ratio `elems / calls` is not skewed by it. */
@@ -354,7 +384,7 @@ static void h_qsort(CPU *c)
                  * that is not faster look identical in the totals). */
                 WC3_PC(WC3_PC_QSORT_MERGE);
                 WC3_PC_ADD(WC3_PC_QSORT_MERGE_ELEMS, (unsigned long long)count);
-                (void)sort_merge(c, base, 0u, count, compare,
+                (void)sort_merge(c, &frame_ok, base, 0u, count, compare,
                                  compare_fn, buf);
                 wc3_legacy_guest_free(buf);
                 c->eax = 0;
@@ -370,8 +400,8 @@ static void h_qsort(CPU *c)
     }
 
     /* The pivot scratch lives in the guest heap and is valid for this call. */
-    (void)sort_insertion_range(c, base, 0u, count, width, compare, compare_fn,
-                               scratch, word_elements);
+    (void)sort_insertion_range(c, &frame_ok, base, 0u, count, width, compare,
+                               compare_fn, scratch, word_elements);
     wc3_legacy_guest_free(scratch);
     c->eax = 0;
 }

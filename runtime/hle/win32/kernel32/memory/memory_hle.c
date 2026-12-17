@@ -19,6 +19,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 
 #define GMEM_ZEROINIT     0x0040u
 #define HEAP_ZERO_MEMORY  0x00000008u
@@ -138,8 +139,8 @@ static void h_get_process_heaps(CPU *c)
     const uint32_t out = wc3_legacy_arg32(c, 1);
     /* NumberOfHeaps is a count of HANDLE entries, not bytes.  The old wrapper
      * required four, so a caller with a one-entry buffer got no handle. */
-    if (out && count >= 1u && wc3_legacy_guest_ok(out, 4u))
-        wc3_legacy_wr32g(out, PROCESS_HEAP);
+    if (out && count >= 1u && wc3_guest_ok_fast(out, 4u))
+        guest_st32(out, PROCESS_HEAP);
     c->eax = 1;
 }
 
@@ -147,7 +148,7 @@ static void h_virtual_lock(CPU *c)
 {
     const uint32_t base = wc3_legacy_arg32(c, 0);
     const uint32_t size = wc3_legacy_arg32(c, 1);
-    c->eax = (!size || (base && wc3_legacy_guest_ok(base, size))) ? 1u : 0u;
+    c->eax = (!size || (base && wc3_guest_ok_fast(base, size))) ? 1u : 0u;
 }
 
 static void h_virtual_unlock(CPU *c)

@@ -6,11 +6,11 @@ the target build.
 
 ## Applied source state
 
-| Tree | Android/static patch | WC3 compatibility | Android debug | WC3 low-memory | Android pacing | Android present | Fixed-function cache | Vertex-input limit |
-|---|---|---|---|---|---|---|---|---|
-| `3.1.1/` | `dxvk-3.1.1-android.patch` (includes `dxvk-3.1.1-static.patch`) | `dxvk-3.1.1-wc3-d3d9.patch` | `dxvk-3.1.1-android-debug.patch` | `dxvk-3.1.1-lowmem-placed.patch` | `dxvk-3.1.1-android-pacing.patch` | `dxvk-3.1.1-android-present.patch` | `dxvk-3.1.1-ff-cache.patch` | upstream filter |
-| `low-latency/` | same as 3.1.1, plus `dxvk-low-latency-android.patch` | same | same | same | same | same | same | upstream filter |
-| `1.10.3/` | `dxvk-1.10.3-android.patch` (includes `dxvk-1.10.3-static.patch`) | `dxvk-1.10.3-wc3-d3d9.patch` | none | `dxvk-1.10.3-lowmem-placed.patch` | `dxvk-1.10.3-android-pacing.patch` | `dxvk-1.10.3-android-present.patch` | `dxvk-1.10.3-ff-cache.patch` | `dxvk-1.10.3-vertex-input-limit.patch` |
+| Tree | Android/static patch | WC3 compatibility | Android debug | WC3 low-memory | Android pacing | Android present | Fixed-function cache | Vertex-input limit | ARM64 bit utils | FNV-1a hash |
+|---|---|---|---|---|---|---|---|---|---|
+| `3.1.1/` | `dxvk-3.1.1-android.patch` (includes `dxvk-3.1.1-static.patch`) | `dxvk-3.1.1-wc3-d3d9.patch` | `dxvk-3.1.1-android-debug.patch` | `dxvk-3.1.1-lowmem-placed.patch` | `dxvk-3.1.1-android-pacing.patch` | `dxvk-3.1.1-android-present.patch` | `dxvk-3.1.1-ff-cache.patch` | upstream filter | `dxvk-3.1.1-arm64-bit-util.patch` | `dxvk-3.1.1-fnv1a-hash.patch` |
+| `low-latency/` | same as 3.1.1, plus `dxvk-low-latency-android.patch` | same | same | same | same | same | same | upstream filter | same | same |
+| `1.10.3/` | `dxvk-1.10.3-android.patch` (includes `dxvk-1.10.3-static.patch`) | `dxvk-1.10.3-wc3-d3d9.patch` | none | `dxvk-1.10.3-lowmem-placed.patch` | `dxvk-1.10.3-android-pacing.patch` | `dxvk-1.10.3-android-present.patch` | `dxvk-1.10.3-ff-cache.patch` | `dxvk-1.10.3-vertex-input-limit.patch` | `dxvk-1.10.3-arm64-bit-util.patch` | n/a |
 
 The pacing snapshots are deltas on top of the already-patched vendored trees,
 not on the upstream revisions; they are not replayed by the build.  They make
@@ -81,6 +81,30 @@ shader that genuinely reads more attributes than the device supports keeps
 the original layout and fails as before.  3.1.1 already applies the same
 shader-input-mask filter during vertex-input-state construction.  The
 rationale is in `../../VENDOR_PATCHES.md`.
+
+The ARM64 bit-utility snapshots carry upstream commit `3d584633`
+("Add ARM64 NEON support for bit utilities in util_bit.h").  The 3.1.1 and
+low-latency trees use the NEON paths for `bclear`, `bcmpeq` and `bcndcpy`; the
+1.10.3 backport carries the same `bcmpeq` path because that tree only has
+`bcmpeq` and `_mm_movemask_epi8` was 10.11% of the render-thread CPU in the
+2026-11-14 profile.  `bcmpeq` semantically matches `memcmp`/`_mm_cmpeq_epi8`
+(the struct size is a multiple of the 16-byte alignment); the `bclear` loop
+keeps a `memset` tail for sizes not divisible by 64 and uses the non-temporal
+`stnp` pair only for full 64-byte blocks.  The microbenchmark and
+`report-only` caveat are in
+`../../../docs/research/NEON_HOT_SET_CLOSURE_2026-12-14.md`.
+
+`dxvk-3.1.1-fnv1a-hash.patch` is a delta on the ARM64-bit-utility-patched
+3.1.1/low-latency tree.  On little-endian targets `fnv1a_hash` forms its
+8-byte blocks with `std::memcpy` and assembles the 1..7 byte tail with a
+bounded `switch`; the previous `idx % 8` tail loop was auto-vectorized by
+clang into a 96-byte stack frame with spilled NEON registers.  The hash output
+is bit-identical to the original byte-assembly definition; big-endian builds
+keep the original loop.  `docs/research/CP0_PROFILE_PERF_2026-12-13.md`
+attributed 0.40% self to `fnv1a_hash`; a standalone aarch64 microbenchmark
+shows the change affects only sizes with a non-zero 8-byte tail (2.4-4.2x
+faster for 4/7/15 bytes, no change for multiples of 8).  No device A/B has
+been run; details are in `../../../docs/research/FNV1A_HASH_OPT_2026-12-17.md`.
 
 `dxvk-low-latency-android.patch` is specific to the fork.  It is a delta on the
 already-patched low-latency tree, not on the fork commit, like the pacing

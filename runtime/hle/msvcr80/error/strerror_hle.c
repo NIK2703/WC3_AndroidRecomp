@@ -24,6 +24,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 
 #define STRERROR_BUFFER_SIZE 134u
 #define UNKNOWN_MESSAGE "Unknown error"
@@ -83,7 +84,7 @@ static void h_errno(CPU *c)
 {
     if (!g_errno_cell) g_errno_cell = wc3_legacy_guest_alloc0(4);
     c->eax = g_errno_cell &&
-                     wc3_legacy_guest_ok(g_errno_cell, 4)
+                     wc3_guest_ok_fast(g_errno_cell, 4)
                  ? g_errno_cell
                  : 0;
 }
@@ -99,7 +100,7 @@ static void h_strerror(CPU *c)
     if (!g_message_buffer)
         g_message_buffer = wc3_legacy_guest_alloc0(STRERROR_BUFFER_SIZE);
     if (!g_message_buffer ||
-        !wc3_legacy_guest_ok(g_message_buffer, STRERROR_BUFFER_SIZE)) {
+        !wc3_guest_ok_fast(g_message_buffer, STRERROR_BUFFER_SIZE)) {
         c->eax = 0;
         return;
     }
@@ -109,9 +110,10 @@ static void h_strerror(CPU *c)
         c->eax = 0;
         return;
     }
-    for (size_t i = 0; i < length; i++)
-        wc3_legacy_wr8g(g_message_buffer + (uint32_t)i, (uint8_t)message[i]);
-    wc3_legacy_wr8g(g_message_buffer + (uint32_t)length, 0u);
+    volatile uint8_t *out =
+        (volatile uint8_t *)(uintptr_t)guest_host_ptr(g_message_buffer);
+    for (size_t i = 0; i < length; i++) out[i] = (uint8_t)message[i];
+    out[length] = 0u;
     c->eax = g_message_buffer;
 }
 

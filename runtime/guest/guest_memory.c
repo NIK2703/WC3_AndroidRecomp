@@ -185,10 +185,30 @@ static _Atomic uint32_t g_range_overflow;
  * epoch is unchanged. */
 static _Atomic uint64_t g_range_epoch;
 
-/* Last dynamic range accepted by this thread.  Zero is never a valid range
- * encoding (base and size are both non-zero), so zero means "empty". */
-static _Thread_local uint64_t g_cached_range;
+/* Recent dynamic ranges accepted by this thread.  Zero is never a valid range
+ * encoding (base and size are both non-zero), so zero means "empty".  The
+ * table can hold thousands of disjoint ranges, while the guest usually walks
+ * a handful at a time; four MRU entries keep those lookups O(1) when the page
+ * hint does not cover the first page (partial or unaligned starts). */
+#define GUEST_RANGE_CACHE_WAYS 4u
+static _Thread_local uint64_t g_cached_ranges[GUEST_RANGE_CACHE_WAYS];
 static _Thread_local uint64_t g_cached_epoch;
+
+static void range_cache_sync_epoch(uint64_t epoch)
+{
+    if (g_cached_epoch == epoch) return;
+    for (uint32_t i = 0; i < GUEST_RANGE_CACHE_WAYS; i++)
+        g_cached_ranges[i] = 0u;
+    g_cached_epoch = epoch;
+}
+
+static void range_cache_store(uint64_t value)
+{
+    if (!value || g_cached_ranges[0] == value) return;
+    for (uint32_t i = GUEST_RANGE_CACHE_WAYS - 1u; i > 0u; i--)
+        g_cached_ranges[i] = g_cached_ranges[i - 1u];
+    g_cached_ranges[0] = value;
+}
 
 /* Slot this thread folded a commit into last, plus one; zero means none.  The
  * D3D9 staging arena is committed one page-run at a time, so the next commit
@@ -393,6 +413,62 @@ static int range_remove(uint32_t base, uint32_t size)
  * Keeping the fill out of line leaves the validators leaf-shaped; the
  * first validation pays one call, every later one pays a load and a
  * branch.  The function still runs at most once per process. */
+#define GUEST_STATIC_ARENA_COUNT \
+    (sizeof wc3_guest_arenas / sizeof wc3_guest_arenas[0])
+
+/* Sorted coalescent union of wc3_guest_arenas, built once by
+ * static_page_map_init() before the ready release store.  The exact static
+ * validator runs on seams and overlap pages, where the single-arena page-map
+ * fast path defers; a binary search of the union answers the same connected
+ * coverage test without walking the unsorted arena table on every fallback.
+ * Adjacent intervals merge (static_range_ok advances across a touching seam),
+ * and gaps remain separate. */
+static Wc3GuestArena g_static_union[GUEST_STATIC_ARENA_COUNT];
+static unsigned g_static_union_count;
+
+static void static_union_build(void)
+{
+    const unsigned n = (unsigned)GUEST_STATIC_ARENA_COUNT;
+    unsigned count = 0u;
+    for (unsigned i = 0u; i < n; i++) {
+        const Wc3GuestArena a = wc3_guest_arenas[i];
+        if (a.lo >= a.hi) continue;
+        unsigned j = count;
+        while (j > 0u && g_static_union[j - 1u].lo > a.lo) {
+            g_static_union[j] = g_static_union[j - 1u];
+            j--;
+        }
+        g_static_union[j] = a;
+        count++;
+    }
+    unsigned out = 0u;
+    for (unsigned i = 0u; i < count; i++) {
+        if (out == 0u || g_static_union[i].lo > g_static_union[out - 1u].hi) {
+            g_static_union[out++] = g_static_union[i];
+        } else if (g_static_union[i].hi > g_static_union[out - 1u].hi) {
+            g_static_union[out - 1u].hi = g_static_union[i].hi;
+        }
+    }
+    g_static_union_count = out;
+}
+
+/* Exact static coverage for a call that ran before the map was published.
+ * The hot fallback (ready == 1) uses the sorted union instead. */
+static int static_range_ok_walk(uint32_t base, uint64_t hi)
+{
+    uint64_t cur = base;
+    for (;;) {
+        int advanced = 0;
+        for (size_t i = 0; i < sizeof wc3_guest_arenas / sizeof wc3_guest_arenas[0]; i++) {
+            if (cur < wc3_guest_arenas[i].lo || cur >= wc3_guest_arenas[i].hi) continue;
+            cur = wc3_guest_arenas[i].hi;
+            advanced = 1;
+            if (cur >= hi) return 1;
+        }
+        if (!advanced) return 0;
+    }
+}
+
 static __attribute__((noinline)) void static_page_map_init(void)
 {
     memset(wc3_guest_page_map, 0, sizeof wc3_guest_page_map);
@@ -410,13 +486,15 @@ static __attribute__((noinline)) void static_page_map_init(void)
                 wc3_guest_page_map[p] = GUEST_PAGE_OVERLAP;
         }
     }
-    /* Publish after the fill: W2's inline reader loads this with acquire, so it
-     * either takes the canonical function (which builds the map) or sees a
-     * complete map.  The fill is idempotent and runs before guest threads
-     * start (wc3_guest_static_init / wc3_guest_memory_init, and the legacy
-     * boot path), so there is one builder and no lock is needed; a second
-     * *concurrent* builder is not supported -- it would re-enter the leading
-     * memset -- and is not reachable from either init path. */
+    static_union_build();
+    /* Publish the arena union after the fill: W2's inline reader and the
+     * union reader load ready with acquire, so they either take the canonical
+     * function (which builds both tables) or see complete tables.  The fills
+     * are idempotent and run before guest threads start (wc3_guest_static_init
+     * / wc3_guest_memory_init, and the legacy boot path), so there is one
+     * builder and no lock is needed; a second *concurrent* builder is not
+     * supported -- it would re-enter the leading memset -- and is not
+     * reachable from either init path. */
     __atomic_store_n(&wc3_guest_page_map_ready, 1, __ATOMIC_RELEASE);
 }
 
@@ -428,33 +506,62 @@ static __attribute__((noinline)) void static_page_map_init(void)
 
 /* Exact static check.  A range may cross a seam between two arenas that are
  * both mapped and touch (the heap and the HLE heap, the stack and the worker
- * stacks, two adjacent images), so the exact form walks the union instead of
+ * stacks, two adjacent images), so the exact form uses the union instead of
  * requiring one table entry to contain the whole range.  The as-built table
  * coalesced those seams when it seeded its range log; keeping the union here
  * avoids narrowing the accepted set while the page map stays a single-arena
- * fast path.  Gaps still stop the walk, so this cannot accept unmapped holes. */
+ * fast path.  Gaps remain separate, so this cannot accept unmapped holes.
+ * On the published path the union is already sorted and coalesced, so a
+ * binary search replaces the unsorted arena walk; pre-publication callers
+ * keep that exact walk.  An empty request keeps its inclusive upper-bound
+ * contract and uses the published union's closed point coverage. */
 static int static_range_ok(uint32_t base, uint32_t size)
 {
     uint64_t hi = (uint64_t)base + size;
     if (hi > 0x100000000ull) return 0;
+    const int published =
+        __atomic_load_n(&wc3_guest_page_map_ready, __ATOMIC_ACQUIRE) != 0;
     if (size == 0u) {
-        for (size_t i = 0; i < sizeof wc3_guest_arenas / sizeof wc3_guest_arenas[0]; i++) {
-            if (base >= wc3_guest_arenas[i].lo && base <= wc3_guest_arenas[i].hi) return 1;
+        if (!published) {
+            for (size_t i = 0; i < sizeof wc3_guest_arenas / sizeof wc3_guest_arenas[0]; i++) {
+                if (base >= wc3_guest_arenas[i].lo && base <= wc3_guest_arenas[i].hi) return 1;
+            }
+            return 0;
         }
+        /* Every static arena is non-empty (lo < hi), so the historical
+         * inclusive upper-bound contract for an empty request matches the
+         * closed point coverage of the coalesced union. */
+        const unsigned n = g_static_union_count;
+        unsigned first = 0u, last = n;
+        while (first < last) {
+            const unsigned mid = first + ((last - first) >> 1);
+            if (g_static_union[mid].lo <= base)
+                first = mid + 1u;
+            else
+                last = mid;
+        }
+        if (first != 0u)
+            return base <= g_static_union[first - 1u].hi;
         return 0;
     }
 
-    uint64_t cur = base;
-    for (;;) {
-        int advanced = 0;
-        for (size_t i = 0; i < sizeof wc3_guest_arenas / sizeof wc3_guest_arenas[0]; i++) {
-            if (cur < wc3_guest_arenas[i].lo || cur >= wc3_guest_arenas[i].hi) continue;
-            cur = wc3_guest_arenas[i].hi;
-            advanced = 1;
-            if (cur >= hi) return 1;
-        }
-        if (!advanced) return 0;
+    if (!published)
+        return static_range_ok_walk(base, hi);
+
+    const unsigned n = g_static_union_count;
+    unsigned first = 0u, last = n;
+    while (first < last) {
+        const unsigned mid = first + ((last - first) >> 1);
+        if (g_static_union[mid].lo <= base)
+            first = mid + 1u;
+        else
+            last = mid;
     }
+    if (first != 0u) {
+        const Wc3GuestArena *a = &g_static_union[first - 1u];
+        if (hi <= a->hi) return 1;
+    }
+    return 0;
 }
 
 /* Static-layout overlap used by the runtime image allocator.  Unlike the
@@ -490,8 +597,10 @@ int wc3_guest_range_ok(uint32_t base, uint32_t size)
 
     const uint64_t epoch =
         atomic_load_explicit(&g_range_epoch, memory_order_acquire);
-    const uint64_t cached = g_cached_range;
-    if (cached != 0u && g_cached_epoch == epoch) {
+    range_cache_sync_epoch(epoch);
+    for (uint32_t i = 0; i < GUEST_RANGE_CACHE_WAYS; i++) {
+        const uint64_t cached = g_cached_ranges[i];
+        if (cached == 0u) continue;
         uint32_t lo, len;
         range_decode(cached, &lo, &len);
         if (base >= lo && hi <= (uint64_t)lo + len) return 1;
@@ -516,8 +625,7 @@ int wc3_guest_range_ok(uint32_t base, uint32_t size)
                 uint32_t lo, len;
                 range_decode(value, &lo, &len);
                 if (base >= lo && hi <= (uint64_t)lo + len) {
-                    g_cached_range = value;
-                    g_cached_epoch = epoch;
+                    range_cache_store(value);
                     return 1;
                 }
             }
@@ -531,8 +639,7 @@ int wc3_guest_range_ok(uint32_t base, uint32_t size)
         uint32_t lo, len;
         range_decode(value, &lo, &len);
         if (base >= lo && hi <= (uint64_t)lo + len) {
-            g_cached_range = value;
-            g_cached_epoch = epoch;
+            range_cache_store(value);
             return 1;
         }
     }
@@ -542,6 +649,24 @@ int wc3_guest_range_ok(uint32_t base, uint32_t size)
 uint32_t wc3_guest_range_clamp(uint32_t base, uint32_t size)
 {
     if (!size) return 0;
+
+    /* A cached range is a mapped range that is still valid at this epoch:
+     * removals invalidate the cache, additions only widen ranges.  If it
+     * covers the whole request, clamping cannot change the size. */
+    const uint64_t epoch =
+        atomic_load_explicit(&g_range_epoch, memory_order_acquire);
+    range_cache_sync_epoch(epoch);
+    for (uint32_t i = 0; i < GUEST_RANGE_CACHE_WAYS; i++) {
+        const uint64_t cached = g_cached_ranges[i];
+        if (cached == 0u) continue;
+        uint32_t lo, len;
+        range_decode(cached, &lo, &len);
+        const uint64_t hi = (uint64_t)lo + len;
+        if (base >= lo && (uint64_t)base < hi &&
+            size <= (uint64_t)(hi - base))
+            return size;
+    }
+
     uint32_t n = range_count();
 
     /* The as-built clamp had this page fast path.  Keep it while the table

@@ -22,6 +22,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 #include "wc3_debug.h"
 
 #define REG_ROOT "Software\\Blizzard Entertainment\\Warcraft III"
@@ -267,13 +268,32 @@ static int read_guest_string(uint32_t address, char *buffer, size_t capacity)
         buffer[0] = '\0';
         return 1;
     }
-    for (size_t i = 0; i + 1u < capacity; i++) {
+    size_t i = 0u;
+    while (i + 1u < capacity) {
         if (address > UINT32_MAX - (uint32_t)i) return 0;
         const uint32_t at = address + (uint32_t)i;
-        if (!wc3_legacy_guest_ok(at, 1u)) return 0;
-        const char ch = (char)wc3_legacy_rd8g(at);
-        buffer[i] = ch;
-        if (!ch) return 1;
+        uint32_t chunk = (uint32_t)(capacity - 1u - i);
+        if (chunk > 64u) chunk = 64u;
+        const uint64_t room = 0x100000000ull - (uint64_t)at;
+        if ((uint64_t)chunk > room) chunk = (uint32_t)room;
+        if (chunk == 0u) return 0;
+        if (wc3_guest_ok_fast(at, chunk)) {
+            const volatile uint8_t *source =
+                (const volatile uint8_t *)(uintptr_t)guest_host_ptr(at);
+            for (uint32_t j = 0; j < chunk; j++) {
+                const char ch = (char)source[j];
+                buffer[i++] = ch;
+                if (!ch) return 1;
+            }
+        } else {
+            for (uint32_t j = 0; j < chunk; j++) {
+                const uint32_t byte = at + j;
+                if (!wc3_guest_ok_fast(byte, 1u)) return 0;
+                const char ch = (char)guest_ld8(byte);
+                buffer[i++] = ch;
+                if (!ch) return 1;
+            }
+        }
     }
     return 0;
 }
@@ -283,21 +303,43 @@ static void write_guest_string(uint32_t address, const char *text,
 {
     if (!text) text = "";
     const size_t length = strlen(text);
-    for (uint32_t i = 0; i < length && i + 1u < capacity; i++) {
-        if (!wc3_legacy_guest_ok(address + i, 1u)) return;
-        wc3_legacy_wr8g(address + i, (uint8_t)text[i]);
+    uint32_t i = 0u;
+    while (i < length && i + 1u < capacity) {
+        const uint32_t at = address + i;
+        uint32_t chunk = capacity - 1u - i;
+        if (chunk > 64u) chunk = 64u;
+        if ((size_t)chunk > length - i) chunk = (uint32_t)(length - i);
+        const uint64_t room = 0x100000000ull - (uint64_t)at;
+        if ((uint64_t)chunk > room) chunk = (uint32_t)room;
+        if (chunk == 0u) break;
+        if (wc3_guest_ok_fast(at, chunk)) {
+            volatile uint8_t *out =
+                (volatile uint8_t *)(uintptr_t)guest_host_ptr(at);
+            for (uint32_t j = 0; j < chunk; j++)
+                out[j] = (uint8_t)text[i + j];
+            i += chunk;
+        } else {
+            for (uint32_t j = 0; j < chunk; j++) {
+                const uint32_t byte = at + j;
+                if (!wc3_guest_ok_fast(byte, 1u)) return;
+                *(volatile uint8_t *)(uintptr_t)guest_host_ptr(byte) =
+                    (uint8_t)text[i + j];
+            }
+            i += chunk;
+        }
     }
     if (capacity > 0u) {
         const uint32_t at = address + (uint32_t)(length < capacity - 1u
                                                  ? length : capacity - 1u);
-        if (wc3_legacy_guest_ok(at, 1u)) wc3_legacy_wr8g(at, 0u);
+        if (wc3_guest_ok_fast(at, 1u))
+            *(volatile uint8_t *)(uintptr_t)guest_host_ptr(at) = 0u;
     }
 }
 
 static void write_u32(uint32_t address, uint32_t value)
 {
-    if (address && wc3_legacy_guest_ok(address, 4u))
-        wc3_legacy_wr32g(address, value);
+    if (address && wc3_guest_ok_fast(address, 4u))
+        guest_st32(address, value);
 }
 
 static RegKey *find_key_locked(const char *path)
@@ -722,7 +764,7 @@ static void h_open_key(CPU *c)
 
     /* The required output is range-checked before any host lock.  The key and
      * open are still created for an invalid destination and rolled back below. */
-    const int out_valid = out && wc3_legacy_guest_ok(out, 4u);
+    const int out_valid = out && wc3_guest_ok_fast(out, 4u);
 
     pthread_mutex_lock(&g_lock);
     int invalid = 0;
@@ -755,7 +797,7 @@ static void h_open_key(CPU *c)
     copy_text(g_current_key, sizeof g_current_key, path);
     pthread_mutex_unlock(&g_lock);
 
-    wc3_legacy_wr32g(out, handle);
+    guest_st32(out, handle);
     c->eax = REG_SUCCESS;
 }
 
@@ -778,9 +820,9 @@ static void h_create_key(CPU *c)
      * the key and open are still created for an invalid destination and rolled
      * back below.  Keep the original short-circuit: an invalid out is already
      * fatal, so disposition is not checked in that case. */
-    const int out_valid = !out || wc3_legacy_guest_ok(out, 4u);
+    const int out_valid = !out || wc3_guest_ok_fast(out, 4u);
     const int disposition_valid =
-        out_valid && (!disposition || wc3_legacy_guest_ok(disposition, 4u));
+        out_valid && (!disposition || wc3_guest_ok_fast(disposition, 4u));
 
     pthread_mutex_lock(&g_lock);
     int invalid = 0;
@@ -836,7 +878,7 @@ static void h_query_value(CPU *c)
         c->eax = REG_INVALID_PARAMETER;
         return;
     }
-    if (!length_io || !wc3_legacy_guest_ok(length_io, 4u)) {
+    if (!length_io || !wc3_guest_ok_fast(length_io, 4u)) {
         c->eax = REG_INVALID_PARAMETER;
         return;
     }
@@ -888,19 +930,22 @@ static void h_query_value(CPU *c)
     /* Preserve the original guest-visible order: the type is written before
      * length_io is read, so overlapping type_out/length_io behave as before. */
     write_u32(type_out, type);
-    const uint32_t capacity = wc3_legacy_rd32g(length_io);
+    const uint32_t capacity = guest_ld32(length_io);
     uint32_t status = REG_SUCCESS;
     if (!data_out) {
-        wc3_legacy_wr32g(length_io, length);
+        guest_st32(length_io, length);
     } else if (capacity < length) {
-        wc3_legacy_wr32g(length_io, length);
+        guest_st32(length_io, length);
         status = REG_MORE_DATA;
-    } else if (length && !wc3_legacy_guest_ok(data_out, length)) {
+    } else if (length && !wc3_guest_ok_fast(data_out, length)) {
         status = REG_INVALID_PARAMETER;
     } else {
-        for (uint32_t i = 0; i < length; i++)
-            wc3_legacy_wr8g(data_out + i, snapshot[i]);
-        wc3_legacy_wr32g(length_io, length);
+        if (length) {
+            volatile uint8_t *out =
+                (volatile uint8_t *)(uintptr_t)guest_host_ptr(data_out);
+            for (uint32_t i = 0; i < length; i++) out[i] = snapshot[i];
+        }
+        guest_st32(length_io, length);
     }
     c->eax = status;
 #if WC3_DEBUG && WC3_DEBUG_BATTLE_NET
@@ -927,7 +972,7 @@ static void h_set_value(CPU *c)
         c->eax = REG_MORE_DATA;
         return;
     }
-    if (length && (!data || !wc3_legacy_guest_ok(data, length))) {
+    if (length && (!data || !wc3_guest_ok_fast(data, length))) {
         c->eax = REG_INVALID_PARAMETER;
         return;
     }
@@ -935,8 +980,12 @@ static void h_set_value(CPU *c)
     /* Snapshot the caller's bytes before g_lock: the comparison and the store
      * then use the same copy, and no guest memory is touched under the lock. */
     uint8_t snapshot[REG_DATA_MAX];
-    for (uint32_t i = 0; i < length; i++)
-        snapshot[i] = wc3_legacy_rd8g(data + i);
+    if (length) {
+        const volatile uint8_t *source =
+            (const volatile uint8_t *)(uintptr_t)guest_host_ptr(data);
+        for (uint32_t i = 0; i < length; i++)
+            snapshot[i] = source[i];
+    }
 
     pthread_mutex_lock(&g_lock);
     int invalid = 0;
@@ -1125,14 +1174,14 @@ static void h_enum_key(CPU *c)
     char path[REG_PATH_MAX];
 
     if (!name_out || !name_length ||
-        !wc3_legacy_guest_ok(name_length, 4u)) {
+        !wc3_guest_ok_fast(name_length, 4u)) {
         c->eax = REG_INVALID_PARAMETER;
         return;
     }
 
     /* The name capacity is a guest value; read it before the lock so the
      * locked span touches no guest memory. */
-    const uint32_t capacity = wc3_legacy_rd32g(name_length);
+    const uint32_t capacity = guest_ld32(name_length);
 
     pthread_mutex_lock(&g_lock);
     int invalid = 0;
@@ -1158,21 +1207,21 @@ static void h_enum_key(CPU *c)
     pthread_mutex_unlock(&g_lock);
 
     if (capacity < length + 1u) {
-        wc3_legacy_wr32g(name_length, length + 1u);
+        guest_st32(name_length, length + 1u);
         c->eax = REG_MORE_DATA;
         return;
     }
     write_guest_string(name_out, child, capacity);
-    wc3_legacy_wr32g(name_length, length);
+    guest_st32(name_length, length);
 
-    if (class_length && wc3_legacy_guest_ok(class_length, 4u)) {
-        const uint32_t class_capacity = wc3_legacy_rd32g(class_length);
+    if (class_length && wc3_guest_ok_fast(class_length, 4u)) {
+        const uint32_t class_capacity = guest_ld32(class_length);
         if (class_out && class_capacity > 0u &&
-            wc3_legacy_guest_ok(class_out, 1u))
-            wc3_legacy_wr8g(class_out, 0u);
-        wc3_legacy_wr32g(class_length, 0u);
+            wc3_guest_ok_fast(class_out, 1u))
+            *(volatile uint8_t *)(uintptr_t)guest_host_ptr(class_out) = 0u;
+        guest_st32(class_length, 0u);
     }
-    if (last_write && wc3_legacy_guest_ok(last_write, 8u))
+    if (last_write && wc3_guest_ok_fast(last_write, 8u))
         wc3_legacy_guest_zero(last_write, 8u);
 
     c->eax = REG_SUCCESS;
@@ -1230,15 +1279,15 @@ static void h_query_info(CPU *c)
     write_u32(max_name_out, max_name);
     write_u32(max_data_out, max_data);
     write_u32(security_out, 0u);
-    if (last_write && wc3_legacy_guest_ok(last_write, 8u))
+    if (last_write && wc3_guest_ok_fast(last_write, 8u))
         wc3_legacy_guest_zero(last_write, 8u);
 
-    if (class_length && wc3_legacy_guest_ok(class_length, 4u)) {
-        const uint32_t class_capacity = wc3_legacy_rd32g(class_length);
+    if (class_length && wc3_guest_ok_fast(class_length, 4u)) {
+        const uint32_t class_capacity = guest_ld32(class_length);
         if (class_out && class_capacity > 0u &&
-            wc3_legacy_guest_ok(class_out, 1u))
-            wc3_legacy_wr8g(class_out, 0u);
-        wc3_legacy_wr32g(class_length, 0u);
+            wc3_guest_ok_fast(class_out, 1u))
+            *(volatile uint8_t *)(uintptr_t)guest_host_ptr(class_out) = 0u;
+        guest_st32(class_length, 0u);
     }
 
     c->eax = REG_SUCCESS;

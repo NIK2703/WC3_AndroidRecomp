@@ -499,6 +499,20 @@ int hle_android_guest_ok(uint32_t addr, uint32_t size)
     return guest_range(addr, size);
 }
 
+/* The shipping executor validates through wc3_guest_ok_fast().  This host
+ * fixture does not link guest_memory.c; keep the page map unbuilt so the
+ * inline fast path always defers to this out-of-line scan over the same
+ * fixture arena. */
+uint8_t wc3_guest_page_map[WC3_GUEST_PAGE_COUNT];
+int wc3_guest_page_map_ready = 0;
+const Wc3GuestArena wc3_guest_arenas[1] = { { 0u, 0u } };
+const unsigned wc3_guest_arena_count = 0u;
+
+int wc3_guest_ok_scan(uint32_t addr, uint32_t size)
+{
+    return guest_range(addr, size);
+}
+
 int hle_android_guest_committed(uint32_t addr, uint32_t size)
 {
     return guest_range(addr, size);

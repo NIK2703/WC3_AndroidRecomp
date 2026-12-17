@@ -308,8 +308,8 @@ static void thin_query_interface(CPU *c, ThinObj *o)
 {
     uint32_t iidp = thin_arg(c, 1);
     uint32_t outp = thin_arg(c, 2);
-    if (!iidp || !hle_android_guest_ok(iidp, 16) ||
-        !outp || !hle_android_guest_ok(outp, 4)) {
+    if (!iidp || !wc3_guest_ok_fast(iidp, 16) ||
+        !outp || !wc3_guest_ok_fast(outp, 4)) {
         c->eax = D3DERR_INVALIDCALL;
         return;
     }
@@ -322,31 +322,31 @@ static void thin_query_interface(CPU *c, ThinObj *o)
         }
     }
     if (!hit) {
-        wr32g(outp, 0);
+        guest_st32(outp, 0);
         c->eax = E_NOINTERFACE;
         return;
     }
 
     if (hit->iface == -2) {
         /* IUnknown / Resource9: same object, concrete vtable. */
-        wr32g(outp, o->guest);
+        guest_st32(outp, o->guest);
         c->eax = (uint32_t)thin_obj_addref(o->guest);
         return;
     }
     if (hit->iface == -3) {
         int kind = iface_from_type(o->host);
         if (kind < 0) {
-            wr32g(outp, 0);
+            guest_st32(outp, 0);
             c->eax = E_NOINTERFACE;
             return;
         }
         guest_set_iface(o, kind);
-        wr32g(outp, o->guest);
+        guest_st32(outp, o->guest);
         c->eax = (uint32_t)thin_obj_addref(o->guest);
         return;
     }
     if (hit->iface == (int)o->iface) {
-        wr32g(outp, o->guest);
+        guest_st32(outp, o->guest);
         c->eax = (uint32_t)thin_obj_addref(o->guest);
         return;
     }
@@ -357,7 +357,7 @@ static void thin_query_interface(CPU *c, ThinObj *o)
     HRESULT hr = ((IUnknown *)o->host)->QueryInterface(
         *reinterpret_cast<const IID *>(want), &p);
     if (FAILED(hr) || !p) {
-        wr32g(outp, 0);
+        guest_st32(outp, 0);
         c->eax = E_NOINTERFACE;
         return;
     }
@@ -366,11 +366,11 @@ static void thin_query_interface(CPU *c, ThinObj *o)
         /* thin_wrap(take_ref=1) already released the QueryInterface
          * reference on failure; releasing it here would drop DXVK's
          * reference twice and free the object under the device. */
-        wr32g(outp, 0);
+        guest_st32(outp, 0);
         c->eax = E_OUTOFMEMORY;
         return;
     }
-    wr32g(outp, g);
+    guest_st32(outp, g);
     c->eax = D3D_OK;
 }
 
@@ -378,8 +378,8 @@ static void thin_get_container(CPU *c, ThinObj *o)
 {
     uint32_t iidp = thin_arg(c, 1);
     uint32_t outp = thin_arg(c, 2);
-    if (!iidp || !hle_android_guest_ok(iidp, 16) ||
-        !outp || !hle_android_guest_ok(outp, 4)) {
+    if (!iidp || !wc3_guest_ok_fast(iidp, 16) ||
+        !outp || !wc3_guest_ok_fast(outp, 4)) {
         c->eax = D3DERR_INVALIDCALL;
         return;
     }
@@ -404,7 +404,7 @@ static void thin_get_container(CPU *c, ThinObj *o)
         hr = ((IDirect3DSurface9 *)o->host)->GetContainer(
             *reinterpret_cast<const IID *>(want), &p);
     if (FAILED(hr) || !p) {
-        wr32g(outp, 0);
+        guest_st32(outp, 0);
         c->eax = E_NOINTERFACE;
         return;
     }
@@ -414,11 +414,11 @@ static void thin_get_container(CPU *c, ThinObj *o)
          * already released the reference on failure.  The parent was already
          * returned by the native method, so a wrapping failure is exhaustion,
          * not an absent interface. */
-        wr32g(outp, 0);
+        guest_st32(outp, 0);
         c->eax = E_OUTOFMEMORY;
         return;
     }
-    wr32g(outp, g);
+    guest_st32(outp, g);
     c->eax = D3D_OK;
 }
 

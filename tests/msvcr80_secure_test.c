@@ -34,6 +34,7 @@ static Row g_rows[MAX_ROWS];
 static unsigned g_row_count;
 static uint32_t g_args[8];
 static uint8_t g_mem[GUEST_SIZE];
+uintptr_t g_guest_host_base = (uintptr_t)g_mem - GUEST_BASE;
 static int g_failures;
 
 static void *guest_ptr(uint32_t addr, uint32_t size)
@@ -47,6 +48,21 @@ static void *guest_ptr(uint32_t addr, uint32_t size)
 int wc3_legacy_guest_ok(uint32_t addr, uint32_t size)
 {
     return guest_ptr(addr, size) != NULL;
+}
+
+/* Production target modules call wc3_guest_ok_fast() inline.  This host
+ * fixture does not link guest_memory.c; keep the page map unbuilt so the
+ * inline fast path always defers to this out-of-line scan over the same
+ * fixture range validator. */
+typedef struct { uint32_t lo, hi; } Wc3GuestArenaStub;
+uint8_t wc3_guest_page_map[1u << 20];
+int wc3_guest_page_map_ready = 0;
+const Wc3GuestArenaStub wc3_guest_arenas[1] = { { 0u, 0u } };
+const unsigned wc3_guest_arena_count = 0u;
+
+int wc3_guest_ok_scan(uint32_t addr, uint32_t size)
+{
+    return wc3_legacy_guest_ok(addr, size);
 }
 
 uint8_t wc3_legacy_rd8g(uint32_t addr)
@@ -485,6 +501,53 @@ int main(void)
     check(call_strncpy_s(ncpy, last, 1u, SRC_ADDR, 1u) == 34u,
           "ncpy last-byte dst count one ERANGE");
     check(get_guest8(last) == 0u, "ncpy last-byte dst count one cleared");
+
+    /* Strings longer than the 64-byte validation window exercise the chunked
+     * forward copy paths, including a source that ends at the memory edge. */
+    {
+        char long_text[151];
+        for (unsigned i = 0; i < 150u; i++)
+            long_text[i] = (char)('A' + (i % 26u));
+        long_text[150] = 0;
+        put_guest(SRC_ADDR, long_text, sizeof long_text);
+        fill_guest(DST_ADDR, 0xAAu, 160u);
+        check(call_strcpy_s(cpy, DST_ADDR, 160u, SRC_ADDR) == 0u,
+              "long strcpy_s return");
+        check(same_guest(DST_ADDR, long_text, sizeof long_text),
+              "long strcpy_s bytes");
+        check(get_guest8(DST_ADDR + 151u) == 0xAAu,
+              "long strcpy_s no overrun");
+
+        fill_guest(DST_ADDR, 0xAAu, 160u);
+        check(call_strncpy_s(ncpy, DST_ADDR, 160u, SRC_ADDR, 150u) == 0u,
+              "long strncpy_s return");
+        check(same_guest(DST_ADDR, long_text, sizeof long_text),
+              "long strncpy_s bytes");
+
+        fill_guest(DST_ADDR, 0xAAu, 160u);
+        check(call_strncpy_s(ncpy, DST_ADDR, 100u, SRC_ADDR, 0xFFFFFFFFu) ==
+                  80u,
+              "long strncpy_s truncate return");
+        check(same_guest(DST_ADDR, long_text, 99u),
+              "long strncpy_s truncate bytes");
+        check(get_guest8(DST_ADDR + 99u) == 0u,
+              "long strncpy_s truncate terminator");
+        check(get_guest8(DST_ADDR + 100u) == 0xAAu,
+              "long strncpy_s truncate no overrun");
+
+        /* 70 'a's followed by the terminator in the last mapped byte: the
+         * second 64-byte window is rejected and must fall back bytewise. */
+        const uint32_t edge = GUEST_BASE + GUEST_SIZE - 71u;
+        fill_guest(edge, 'a', 70u);
+        fill_guest(edge + 70u, 0u, 1u);
+        fill_guest(DST_ADDR, 0xAAu, 80u);
+        check(call_strcpy_s(cpy, DST_ADDR, 80u, edge) == 0u,
+              "edge strcpy_s return");
+        for (unsigned i = 0; i < 70u; i++)
+            check(get_guest8(DST_ADDR + i) == 'a', "edge strcpy_s bytes");
+        check(get_guest8(DST_ADDR + 70u) == 0u,
+              "edge strcpy_s terminator");
+    }
 
     if (g_failures) {
         printf("msvcr80 secure: %d failure(s)\n", g_failures);

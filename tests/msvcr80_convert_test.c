@@ -31,6 +31,7 @@ static Row g_rows[MAX_ROWS];
 static unsigned g_row_count;
 static uint32_t g_args[8];
 static uint8_t g_mem[GUEST_SIZE];
+uintptr_t g_guest_host_base = (uintptr_t)g_mem - GUEST_BASE;
 static int g_failures;
 
 static void *guest_ptr(uint32_t addr, uint32_t size)
@@ -44,6 +45,21 @@ static void *guest_ptr(uint32_t addr, uint32_t size)
 int wc3_legacy_guest_ok(uint32_t addr, uint32_t size)
 {
     return guest_ptr(addr, size) != NULL;
+}
+
+/* Production target modules call wc3_guest_ok_fast() inline.  This host
+ * fixture does not link guest_memory.c; keep the page map unbuilt so the
+ * inline fast path always defers to this out-of-line scan over the same
+ * fixture range validator. */
+typedef struct { uint32_t lo, hi; } Wc3GuestArenaStub;
+uint8_t wc3_guest_page_map[1u << 20];
+int wc3_guest_page_map_ready = 0;
+const Wc3GuestArenaStub wc3_guest_arenas[1] = { { 0u, 0u } };
+const unsigned wc3_guest_arena_count = 0u;
+
+int wc3_guest_ok_scan(uint32_t addr, uint32_t size)
+{
+    return wc3_legacy_guest_ok(addr, size);
 }
 
 uint8_t wc3_legacy_rd8g(uint32_t addr)
@@ -831,6 +847,71 @@ int main(void)
         check(wc3_legacy_rd8g(OUT_ADDR) == 'A' &&
                   wc3_legacy_rd8g(OUT_ADDR + 1u) == 0xAAu,
               "wcstombs source overrun partial");
+    }
+
+    /* Inputs longer than the 64-byte narrow / 32-unit wide validation window
+     * exercise the chunked readers, including the readable-prefix search at
+     * a mapping edge. */
+    {
+        char long_num[280];
+        memset(long_num, ' ', 100u);
+        memcpy(long_num + 100u, "123", 4u);
+        uint32_t end = 0;
+        check(call_strtol(long_num, 10, &end) == 123u,
+              "strtol long whitespace");
+        check(end_offset(end) == 103u, "strtol long whitespace end");
+
+        memset(long_num, '9', 200u);
+        long_num[200] = 0;
+        check(call_strtoull(long_num, 10, &end) == UINT64_MAX,
+              "strtoull long saturation");
+        check(end_offset(end) == 200u, "strtoull long saturation end");
+
+        memset(long_num, ' ', 100u);
+        memcpy(long_num + 100u, "2.5", 4u);
+        eqd("atof long fraction", call_atof(long_num), 2.5);
+        check(call_strtod(long_num, &end) == 2.5,
+              "strtod long fraction");
+        check(end_offset(end) == 103u, "strtod long fraction end");
+
+        char long_wide[280];
+        memset(long_wide, ' ', 100u);
+        memcpy(long_wide + 100u, "123", 4u);
+        check((uint32_t)call_wide_integer("wcstol", long_wide, 10, &end) ==
+                  123u,
+              "wcstol long whitespace");
+        check(end_offset(end) == 206u, "wcstol long whitespace end");
+
+        static uint16_t long_w[101];
+        for (unsigned i = 0; i < 100u; i++) long_w[i] = 'a' + (i % 26u);
+        long_w[100] = 0;
+        memset(guest_ptr(OUT_ADDR, 128u), 0xAA, 128u);
+        check(call_wcstombs(OUT_ADDR, long_w, 101u, 128u) == 100u,
+              "wcstombs long return");
+        for (unsigned i = 0; i < 100u; i++) {
+            check(wc3_legacy_rd8g(OUT_ADDR + i) ==
+                      (uint8_t)('a' + (i % 26u)),
+                  "wcstombs long bytes");
+        }
+        check(wc3_legacy_rd8g(OUT_ADDR + 100u) == 0u,
+              "wcstombs long terminator");
+
+        /* A short numeric string sitting exactly at the end of the mapped
+         * region exercises the rejected-window readable-prefix path. */
+        const uint32_t last = GUEST_BASE + GUEST_SIZE - 1u;
+        memcpy(guest_ptr(last - 1u, 2u), "12", 2u);
+        memset(g_args, 0, sizeof g_args);
+        g_args[0] = last - 1u;
+        g_args[1] = 0u;
+        g_args[2] = 10u;
+        CPU c;
+        memset(&c, 0, sizeof c);
+        void (*strtol_impl)(CPU *c) = find_impl("strtol");
+        check(strtol_impl != NULL, "strtol boundary impl");
+        if (strtol_impl) {
+            strtol_impl(&c);
+            check(c.eax == 12u, "strtol mapping edge");
+        }
     }
 
     check(call_one("_ismbcspace", 0x20u) == 1u, "ismbcspace space");

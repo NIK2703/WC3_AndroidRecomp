@@ -1,0 +1,44 @@
+diff --git a/src/util/util_bit.h b/src/util/util_bit.h
+--- a/src/util/util_bit.h
++++ b/src/util/util_bit.h
+@@ -844,6 +844,32 @@
+     uint64_t hash = fnv1a_init();
+     size_t idx = 0u;
+ 
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++    while (idx + sizeof(hash) <= size) {
++      uint64_t v;
++      std::memcpy(&v, data + idx, sizeof(v));
++
++      hash = fnv1a_iter(hash, v);
++      idx += sizeof(hash);
++    }
++
++    if (idx < size) {
++      uint64_t v = 0u;
++
++      switch (size - idx) {
++        case 7u: v |= uint64_t(data[idx + 6u]) << 48u; [[fallthrough]];
++        case 6u: v |= uint64_t(data[idx + 5u]) << 40u; [[fallthrough]];
++        case 5u: v |= uint64_t(data[idx + 4u]) << 32u; [[fallthrough]];
++        case 4u: v |= uint64_t(data[idx + 3u]) << 24u; [[fallthrough]];
++        case 3u: v |= uint64_t(data[idx + 2u]) << 16u; [[fallthrough]];
++        case 2u: v |= uint64_t(data[idx + 1u]) <<  8u; [[fallthrough]];
++        case 1u: v |= uint64_t(data[idx + 0u]); break;
++        default: break;
++      }
++
++      hash = fnv1a_iter(hash, v);
++    }
++#else
+     while (idx + sizeof(hash) <= size) {
+       uint64_t v = (uint64_t(data[idx + 0u]) <<  0u)
+                  | (uint64_t(data[idx + 1u]) <<  8u)
+@@ -868,6 +894,7 @@
+ 
+       hash = fnv1a_iter(hash, v);
+     }
++#endif
+ 
+     hash = fnv1a_iter(hash, size);
+     return hash;

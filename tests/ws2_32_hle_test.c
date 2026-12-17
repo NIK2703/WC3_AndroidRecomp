@@ -103,6 +103,7 @@ static uint8_t *g_mem;
 static uint32_t g_heap_used;
 static uint32_t g_free_calls;
 static uint32_t g_alloc_calls;
+static unsigned g_guest_ok_calls;
 
 static uint8_t *guest_ptr(uint32_t addr, uint32_t size)
 {
@@ -114,7 +115,23 @@ static uint8_t *guest_ptr(uint32_t addr, uint32_t size)
 
 int wc3_legacy_guest_ok(uint32_t addr, uint32_t size)
 {
+    g_guest_ok_calls++;
     return guest_ptr(addr, size) != NULL;
+}
+
+/* Production target modules call wc3_guest_ok_fast() inline.  This host
+ * fixture does not link guest_memory.c; keep the page map unbuilt so the
+ * inline fast path always defers to this out-of-line scan over the same
+ * fixture range validator. */
+typedef struct { uint32_t lo, hi; } Wc3GuestArenaStub;
+uint8_t wc3_guest_page_map[1u << 20];
+int wc3_guest_page_map_ready = 0;
+const Wc3GuestArenaStub wc3_guest_arenas[1] = { { 0u, 0u } };
+const unsigned wc3_guest_arena_count = 0u;
+
+int wc3_guest_ok_scan(uint32_t addr, uint32_t size)
+{
+    return wc3_legacy_guest_ok(addr, size);
 }
 
 uint8_t wc3_legacy_rd8g(uint32_t addr)
@@ -1225,8 +1242,12 @@ static int test_acceptex_completion(void)
         SCRATCH_LEN + 0u, SCRATCH_LEN + 4u,
         SCRATCH_LEN + 8u, SCRATCH_LEN + 12u
     };
+    const unsigned ok_before = g_guest_ok_calls;
     c = call_named("mswsock.dll", "GetAcceptExSockaddrs", gas_args, 8u);
     REQUIRE(c.eax == 0u);
+    /* One output-range check, two sockaddr family reads, four output word
+     * checks: accept_write_u32 must not validate the same pointer twice. */
+    REQUIRE(g_guest_ok_calls - ok_before == 7u);
     uint32_t local_ptr = wc3_legacy_rd32g(SCRATCH_LEN + 0u);
     uint32_t local_len = wc3_legacy_rd32g(SCRATCH_LEN + 4u);
     uint32_t remote_ptr = wc3_legacy_rd32g(SCRATCH_LEN + 8u);
@@ -1675,6 +1696,29 @@ static int test_socket_readwrite_completion(void)
     return 0;
 }
 
+static int test_iocp_port_summary(void)
+{
+    /* An unknown handle is absent from the lock-free port summary: CloseHandle
+     * must delegate to the chained handler and GetQueuedCompletionStatus must
+     * delegate to the as-built file-completion path without treating it as a
+     * socket port. */
+    const uint32_t handle = 0x00ABCDEFu;
+    const uint32_t close_args[1] = { handle };
+    CPU c = call_named("KERNEL32.dll", "CloseHandle", close_args, 1u);
+    REQUIRE(c.eax == 1u);
+
+    g_last_gqcs_timeout = 0xDEADBEEFu;
+    g_gqcs_calls = 0u;
+    const uint32_t gqcs_args[5] = { handle, SCRATCH_LOCAL, SCRATCH_REMOTE,
+                                    SCRATCH_OUTLEN, 0u };
+    c = call_named("KERNEL32.dll", "GetQueuedCompletionStatus", gqcs_args, 5u);
+    REQUIRE(c.eax == 0u);
+    REQUIRE(g_gqcs_calls == 1u);
+    REQUIRE(g_last_gqcs_timeout == 0u);
+    REQUIRE(wc3_legacy_get_last_error(NULL) == 258u);
+    return 0;
+}
+
 static int init_memory(void)
 {
 #ifdef _WIN32
@@ -1754,6 +1798,7 @@ int main(void)
     if (!rc && test_wsarecv_keeps_caller_stack() != 0) rc = 1;
     if (!rc && test_wsasend_completion() != 0) rc = 1;
     if (!rc && test_socket_readwrite_completion() != 0) rc = 1;
+    if (!rc && test_iocp_port_summary() != 0) rc = 1;
 
     free_memory();
     if (rc == 0) puts("ws2_32 hle: ok");

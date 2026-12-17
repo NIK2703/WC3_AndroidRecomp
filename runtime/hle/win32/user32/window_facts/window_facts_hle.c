@@ -24,6 +24,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 #include "platform.h"
 
 #define DESKTOP_WINDOW_HANDLE 0x00010000u
@@ -163,19 +164,41 @@ static int read_guest_string(uint32_t address, char *buffer, size_t capacity)
 {
     if (!address || !buffer || capacity < 2u) return 0;
     buffer[0] = '\0';
-    for (size_t i = 0; i + 1u < capacity; i++) {
+    size_t i = 0u;
+    while (i + 1u < capacity) {
         if (address > UINT32_MAX - (uint32_t)i) {
             buffer[i] = '\0';
             return 0;
         }
         const uint32_t at = address + (uint32_t)i;
-        if (!wc3_legacy_guest_ok(at, 1u)) {
+        uint32_t chunk = (uint32_t)(capacity - 1u - i);
+        if (chunk > 64u) chunk = 64u;
+        const uint64_t room = 0x100000000ull - (uint64_t)at;
+        if ((uint64_t)chunk > room) chunk = (uint32_t)room;
+        if (chunk == 0u) {
             buffer[i] = '\0';
             return 0;
         }
-        const char ch = (char)wc3_legacy_rd8g(at);
-        buffer[i] = ch;
-        if (!ch) return 1;
+        if (wc3_guest_ok_fast(at, chunk)) {
+            const volatile uint8_t *source =
+                (const volatile uint8_t *)(uintptr_t)guest_host_ptr(at);
+            for (uint32_t j = 0; j < chunk; j++) {
+                const char ch = (char)source[j];
+                buffer[i++] = ch;
+                if (!ch) return 1;
+            }
+        } else {
+            for (uint32_t j = 0; j < chunk; j++) {
+                const uint32_t byte = at + j;
+                if (!wc3_guest_ok_fast(byte, 1u)) {
+                    buffer[i] = '\0';
+                    return 0;
+                }
+                const char ch = (char)guest_ld8(byte);
+                buffer[i++] = ch;
+                if (!ch) return 1;
+            }
+        }
     }
     buffer[capacity - 1u] = '\0';
     return 0;
@@ -313,24 +336,25 @@ static void record_class(uint32_t atom, const char *name, uint32_t description,
     const uint32_t size = is_ex ? WNDCLASSEXA_SIZE : WNDCLASSA_SIZE;
     const uint32_t base = is_ex ? 4u : 0u;
     const int have_description =
-        description && wc3_legacy_guest_ok(description, size);
+        description && wc3_guest_ok_fast(description, size);
 
     WindowClassFact facts;
     memset(&facts, 0, sizeof facts);
     if (have_description) {
-        facts.style = wc3_legacy_rd32g(description + base + 0u);
-        facts.wnd_proc = wc3_legacy_rd32g(description + base + 4u);
-        facts.cls_extra =
-            (int32_t)wc3_legacy_rd32g(description + base + 8u);
-        facts.wnd_extra =
-            (int32_t)wc3_legacy_rd32g(description + base + 12u);
-        facts.instance = wc3_legacy_rd32g(description + base + 16u);
-        facts.icon = wc3_legacy_rd32g(description + base + 20u);
-        facts.cursor = wc3_legacy_rd32g(description + base + 24u);
-        facts.background = wc3_legacy_rd32g(description + base + 28u);
-        facts.menu_name = wc3_legacy_rd32g(description + base + 32u);
-        facts.class_name_ptr = wc3_legacy_rd32g(description + base + 36u);
-        facts.icon_sm = is_ex ? wc3_legacy_rd32g(description + 44u) : 0u;
+        const volatile uint32_t *desc =
+            (const volatile uint32_t *)(uintptr_t)guest_host_ptr(
+                description + base);
+        facts.style = desc[0];
+        facts.wnd_proc = desc[1];
+        facts.cls_extra = (int32_t)desc[2];
+        facts.wnd_extra = (int32_t)desc[3];
+        facts.instance = desc[4];
+        facts.icon = desc[5];
+        facts.cursor = desc[6];
+        facts.background = desc[7];
+        facts.menu_name = desc[8];
+        facts.class_name_ptr = desc[9];
+        facts.icon_sm = is_ex ? desc[10] : 0u;
     }
 
     pthread_mutex_lock(&g_class_lock);
@@ -468,9 +492,9 @@ static void h_register_class_common(CPU *c, int is_ex)
     char name[WINDOW_TEXT_MAX];
     name[0] = '\0';
     int have_name = 0;
-    if (description && wc3_legacy_guest_ok(description, size)) {
+    if (description && wc3_guest_ok_fast(description, size)) {
         have_name = read_guest_string(
-            wc3_legacy_rd32g(description + name_offset), name, sizeof name);
+            guest_ld32(description + name_offset), name, sizeof name);
     }
 
     if (is_ex) {
@@ -655,16 +679,17 @@ static void h_get_class_name(CPU *c)
     }
 
     if (!name[0] || !buffer || capacity == 0u ||
-        !wc3_legacy_guest_ok(buffer, capacity)) {
+        !wc3_guest_ok_fast(buffer, capacity)) {
         c->eax = 0u;
         return;
     }
 
     const size_t length = strlen(name);
     const size_t copied = length < capacity - 1u ? length : capacity - 1u;
-    for (size_t i = 0; i < copied; i++)
-        wc3_legacy_wr8g(buffer + (uint32_t)i, (uint8_t)name[i]);
-    wc3_legacy_wr8g(buffer + (uint32_t)copied, 0u);
+    volatile uint8_t *out =
+        (volatile uint8_t *)(uintptr_t)guest_host_ptr(buffer);
+    for (size_t i = 0; i < copied; i++) out[i] = (uint8_t)name[i];
+    out[copied] = 0u;
     c->eax = (uint32_t)copied;
 }
 
@@ -685,7 +710,7 @@ static void h_get_window_thread_process_id(CPU *c)
     const uint32_t handle = wc3_legacy_arg32(c, 0u);
     const uint32_t process_id = wc3_legacy_arg32(c, 1u);
 
-    if (process_id && !wc3_legacy_guest_ok(process_id, 4u)) {
+    if (process_id && !wc3_guest_ok_fast(process_id, 4u)) {
         wc3_legacy_set_last_error(c, ERROR_INVALID_PARAMETER);
         c->eax = 0u;
         return;
@@ -693,7 +718,8 @@ static void h_get_window_thread_process_id(CPU *c)
 
     if (handle == DESKTOP_WINDOW_HANDLE) {
         if (process_id)
-            wc3_legacy_wr32g(process_id, g_process_id);
+            *(volatile uint32_t *)(uintptr_t)guest_host_ptr(process_id) =
+                g_process_id;
         c->eax = current_thread_id();
         return;
     }
@@ -718,7 +744,8 @@ static void h_get_window_thread_process_id(CPU *c)
         return;
     }
     if (process_id)
-        wc3_legacy_wr32g(process_id, owner_process);
+        *(volatile uint32_t *)(uintptr_t)guest_host_ptr(process_id) =
+            owner_process;
     c->eax = thread_id;
 }
 
@@ -838,7 +865,7 @@ static void h_get_class_info(CPU *c)
     const uint32_t class_arg = wc3_legacy_arg32(c, 1u);
     const uint32_t out = wc3_legacy_arg32(c, 2u);
 
-    if (!out || !wc3_legacy_guest_ok(out, WNDCLASSA_SIZE)) {
+    if (!out || !wc3_guest_ok_fast(out, WNDCLASSA_SIZE)) {
         wc3_legacy_set_last_error(c, ERROR_INVALID_PARAMETER);
         c->eax = 0u;
         return;
@@ -905,16 +932,18 @@ static void h_get_class_info(CPU *c)
         class_name_ptr = class_arg;
 
     wc3_legacy_guest_zero(out, WNDCLASSA_SIZE);
-    wc3_legacy_wr32g(out + 0u, snapshot.style);
-    wc3_legacy_wr32g(out + 4u, snapshot.wnd_proc);
-    wc3_legacy_wr32g(out + 8u, (uint32_t)snapshot.cls_extra);
-    wc3_legacy_wr32g(out + 12u, (uint32_t)snapshot.wnd_extra);
-    wc3_legacy_wr32g(out + 16u, snapshot.instance);
-    wc3_legacy_wr32g(out + 20u, snapshot.icon);
-    wc3_legacy_wr32g(out + 24u, snapshot.cursor);
-    wc3_legacy_wr32g(out + 28u, snapshot.background);
-    wc3_legacy_wr32g(out + 32u, snapshot.menu_name);
-    wc3_legacy_wr32g(out + 36u, class_name_ptr);
+    volatile uint32_t *dst =
+        (volatile uint32_t *)(uintptr_t)guest_host_ptr(out);
+    dst[0] = snapshot.style;
+    dst[1] = snapshot.wnd_proc;
+    dst[2] = (uint32_t)snapshot.cls_extra;
+    dst[3] = (uint32_t)snapshot.wnd_extra;
+    dst[4] = snapshot.instance;
+    dst[5] = snapshot.icon;
+    dst[6] = snapshot.cursor;
+    dst[7] = snapshot.background;
+    dst[8] = snapshot.menu_name;
+    dst[9] = class_name_ptr;
     c->eax = 1u;
 }
 
@@ -953,28 +982,29 @@ static void h_set_window_placement(CPU *c)
     const uint32_t placement = wc3_legacy_arg32(c, 1u);
 
     if (!placement ||
-        !wc3_legacy_guest_ok(placement, WINDOW_PLACEMENT_SIZE)) {
+        !wc3_guest_ok_fast(placement, WINDOW_PLACEMENT_SIZE)) {
         wc3_legacy_set_last_error(c, ERROR_INVALID_PARAMETER);
         c->eax = 0u;
         return;
     }
-    if (wc3_legacy_rd32g(placement + 0u) != WINDOW_PLACEMENT_SIZE) {
+    const volatile uint32_t *in =
+        (const volatile uint32_t *)(uintptr_t)guest_host_ptr(placement);
+    if (in[0] != WINDOW_PLACEMENT_SIZE) {
         wc3_legacy_set_last_error(c, ERROR_INVALID_PARAMETER);
         c->eax = 0u;
         return;
     }
 
-    const uint32_t flags = wc3_legacy_rd32g(placement + 4u);
-    const uint32_t show_cmd =
-        normalize_show_cmd(wc3_legacy_rd32g(placement + 8u));
-    const int32_t min_x = (int32_t)wc3_legacy_rd32g(placement + 12u);
-    const int32_t min_y = (int32_t)wc3_legacy_rd32g(placement + 16u);
-    const int32_t max_x = (int32_t)wc3_legacy_rd32g(placement + 20u);
-    const int32_t max_y = (int32_t)wc3_legacy_rd32g(placement + 24u);
-    const int32_t left = (int32_t)wc3_legacy_rd32g(placement + 28u);
-    const int32_t top = (int32_t)wc3_legacy_rd32g(placement + 32u);
-    const int32_t right = (int32_t)wc3_legacy_rd32g(placement + 36u);
-    const int32_t bottom = (int32_t)wc3_legacy_rd32g(placement + 40u);
+    const uint32_t flags = in[1];
+    const uint32_t show_cmd = normalize_show_cmd(in[2]);
+    const int32_t min_x = (int32_t)in[3];
+    const int32_t min_y = (int32_t)in[4];
+    const int32_t max_x = (int32_t)in[5];
+    const int32_t max_y = (int32_t)in[6];
+    const int32_t left = (int32_t)in[7];
+    const int32_t top = (int32_t)in[8];
+    const int32_t right = (int32_t)in[9];
+    const int32_t bottom = (int32_t)in[10];
 
     if (right < left || bottom < top) {
         wc3_legacy_set_last_error(c, ERROR_INVALID_PARAMETER);
@@ -1061,7 +1091,7 @@ static void h_get_dlg_item_text(CPU *c)
         c->eax = 0u;
         return;
     }
-    if (!wc3_legacy_guest_ok(buffer, capacity)) {
+    if (!wc3_guest_ok_fast(buffer, capacity)) {
         wc3_legacy_set_last_error(c, ERROR_INVALID_PARAMETER);
         c->eax = 0u;
         return;
@@ -1102,9 +1132,10 @@ static void h_get_dlg_item_text(CPU *c)
 
     const size_t length = strlen(title);
     const size_t copied = length < capacity - 1u ? length : capacity - 1u;
-    for (size_t i = 0; i < copied; i++)
-        wc3_legacy_wr8g(buffer + (uint32_t)i, (uint8_t)title[i]);
-    wc3_legacy_wr8g(buffer + (uint32_t)copied, 0u);
+    volatile uint8_t *out =
+        (volatile uint8_t *)(uintptr_t)guest_host_ptr(buffer);
+    for (size_t i = 0; i < copied; i++) out[i] = (uint8_t)title[i];
+    out[copied] = 0u;
     c->eax = (uint32_t)copied;
 }
 
@@ -1117,7 +1148,7 @@ static void h_set_dlg_item_text(CPU *c)
     title[0] = '\0';
 
     if (text) {
-        if (!wc3_legacy_guest_ok(text, 1u)) {
+        if (!wc3_guest_ok_fast(text, 1u)) {
             wc3_legacy_set_last_error(c, ERROR_INVALID_PARAMETER);
             c->eax = 0u;
             return;
@@ -1163,7 +1194,7 @@ static void h_get_window_placement(CPU *c)
 {
     const uint32_t handle = wc3_legacy_arg32(c, 0u);
     const uint32_t placement = wc3_legacy_arg32(c, 1u);
-    if (!placement || !wc3_legacy_guest_ok(placement, WINDOW_PLACEMENT_SIZE)) {
+    if (!placement || !wc3_guest_ok_fast(placement, WINDOW_PLACEMENT_SIZE)) {
         wc3_legacy_set_last_error(c, ERROR_INVALID_PARAMETER);
         c->eax = 0u;
         return;
@@ -1198,17 +1229,19 @@ static void h_get_window_placement(CPU *c)
     }
 
     wc3_legacy_guest_zero(placement, WINDOW_PLACEMENT_SIZE);
-    wc3_legacy_wr32g(placement + 0u, WINDOW_PLACEMENT_SIZE);
-    wc3_legacy_wr32g(placement + 4u, flags);
-    wc3_legacy_wr32g(placement + 8u, show_cmd);
-    wc3_legacy_wr32g(placement + 12u, (uint32_t)min_x);
-    wc3_legacy_wr32g(placement + 16u, (uint32_t)min_y);
-    wc3_legacy_wr32g(placement + 20u, (uint32_t)max_x);
-    wc3_legacy_wr32g(placement + 24u, (uint32_t)max_y);
-    wc3_legacy_wr32g(placement + 28u, (uint32_t)x);
-    wc3_legacy_wr32g(placement + 32u, (uint32_t)y);
-    wc3_legacy_wr32g(placement + 36u, (uint32_t)(x + (int32_t)width));
-    wc3_legacy_wr32g(placement + 40u, (uint32_t)(y + (int32_t)height));
+    volatile uint32_t *dst =
+        (volatile uint32_t *)(uintptr_t)guest_host_ptr(placement);
+    dst[0] = WINDOW_PLACEMENT_SIZE;
+    dst[1] = flags;
+    dst[2] = show_cmd;
+    dst[3] = (uint32_t)min_x;
+    dst[4] = (uint32_t)min_y;
+    dst[5] = (uint32_t)max_x;
+    dst[6] = (uint32_t)max_y;
+    dst[7] = (uint32_t)x;
+    dst[8] = (uint32_t)y;
+    dst[9] = (uint32_t)(x + (int32_t)width);
+    dst[10] = (uint32_t)(y + (int32_t)height);
     c->eax = 1u;
 }
 
@@ -1232,7 +1265,7 @@ static void h_adjust_window_rect_ex(CPU *c)
     /* The Android target window has no system frame or caption.  Its client
      * rect and window rect are the same rectangle, so the adjustment is
      * identity after validating the guest RECT. */
-    c->eax = rect && wc3_legacy_guest_ok(rect, 16u) ? 1u : 0u;
+    c->eax = rect && wc3_guest_ok_fast(rect, 16u) ? 1u : 0u;
 }
 
 static void h_unregister_class(CPU *c)
@@ -1310,7 +1343,7 @@ static void h_map_window_points(CPU *c)
         return;
     }
     if (!points || count > UINT32_MAX / 8u ||
-        !wc3_legacy_guest_ok(points, count * 8u)) {
+        !wc3_guest_ok_fast(points, count * 8u)) {
         wc3_legacy_set_last_error(c, ERROR_INVALID_PARAMETER);
         c->eax = 0u;
         return;
@@ -1326,12 +1359,13 @@ static void h_map_window_points(CPU *c)
 
     const int32_t dx = from_x - to_x;
     const int32_t dy = from_y - to_y;
+    volatile uint32_t *pt =
+        (volatile uint32_t *)(uintptr_t)guest_host_ptr(points);
     for (uint32_t i = 0; i < count; i++) {
-        const uint32_t at = points + i * 8u;
-        const int32_t x = (int32_t)wc3_legacy_rd32g(at);
-        const int32_t y = (int32_t)wc3_legacy_rd32g(at + 4u);
-        wc3_legacy_wr32g(at, (uint32_t)(x + dx));
-        wc3_legacy_wr32g(at + 4u, (uint32_t)(y + dy));
+        const int32_t x = (int32_t)pt[i * 2u];
+        const int32_t y = (int32_t)pt[i * 2u + 1u];
+        pt[i * 2u] = (uint32_t)(x + dx);
+        pt[i * 2u + 1u] = (uint32_t)(y + dy);
     }
     c->eax = count;
 }
@@ -1388,15 +1422,15 @@ static void h_get_monitor_info(CPU *c)
         c->eax = 0u;
         return;
     }
-    if (!info || !wc3_legacy_guest_ok(info, 4u)) {
+    if (!info || !wc3_guest_ok_fast(info, 4u)) {
         wc3_legacy_set_last_error(c, ERROR_INVALID_PARAMETER);
         c->eax = 0u;
         return;
     }
 
-    const uint32_t size = wc3_legacy_rd32g(info);
+    const uint32_t size = guest_ld32(info);
     if ((size != MONITORINFO_SIZE && size != MONITORINFOEXA_SIZE) ||
-        !wc3_legacy_guest_ok(info, size)) {
+        !wc3_guest_ok_fast(info, size)) {
         wc3_legacy_set_last_error(c, ERROR_INVALID_PARAMETER);
         c->eax = 0u;
         return;
@@ -1408,22 +1442,25 @@ static void h_get_monitor_info(CPU *c)
     }
 
     wc3_legacy_guest_zero(info, size);
-    wc3_legacy_wr32g(info + 0u, size);
-    wc3_legacy_wr32g(info + 4u, 0u);
-    wc3_legacy_wr32g(info + 8u, 0u);
-    wc3_legacy_wr32g(info + 12u, width);
-    wc3_legacy_wr32g(info + 16u, height);
+    volatile uint32_t *dst =
+        (volatile uint32_t *)(uintptr_t)guest_host_ptr(info);
+    dst[0] = size;
+    dst[1] = 0u;
+    dst[2] = 0u;
+    dst[3] = width;
+    dst[4] = height;
     /* Android has no taskbar or separate work area; the game window covers the
      * full display. */
-    wc3_legacy_wr32g(info + 20u, 0u);
-    wc3_legacy_wr32g(info + 24u, 0u);
-    wc3_legacy_wr32g(info + 28u, width);
-    wc3_legacy_wr32g(info + 32u, height);
-    wc3_legacy_wr32g(info + 36u, MONITORINFOF_PRIMARY);
+    dst[5] = 0u;
+    dst[6] = 0u;
+    dst[7] = width;
+    dst[8] = height;
+    dst[9] = MONITORINFOF_PRIMARY;
     if (size == MONITORINFOEXA_SIZE) {
+        volatile uint8_t *name =
+            (volatile uint8_t *)(uintptr_t)guest_host_ptr(info + 40u);
         for (unsigned i = 0; i < sizeof MONITOR_DEVICE_NAME; i++)
-            wc3_legacy_wr8g(info + 40u + i,
-                            (uint8_t)MONITOR_DEVICE_NAME[i]);
+            name[i] = (uint8_t)MONITOR_DEVICE_NAME[i];
     }
     c->eax = 1u;
 }

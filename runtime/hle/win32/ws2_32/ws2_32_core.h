@@ -4,6 +4,8 @@
 #ifndef WC3_HLE_WS2_32_CORE_H
 #define WC3_HLE_WS2_32_CORE_H
 
+#include "guest_memory.h"
+
 
 /* WinSock 2 constants used by the guest. */
 #define WSA_SOCKET_ERROR        0xFFFFFFFFu
@@ -208,6 +210,7 @@ static pthread_mutex_t g_io_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_io_start_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_io_cond = PTHREAD_COND_INITIALIZER;
 static WsaIocpPort g_iocp_ports[WSA_IOCP_PORTS];
+static uint64_t g_iocp_port_bloom;
 static WsaPendingAccept g_pending_accepts[WSA_PENDING_ACCEPTS];
 static WsaPendingIo g_pending_ios[WSA_PENDING_IO];
 static int g_io_worker_started;
@@ -368,7 +371,7 @@ static int ascii_ieq(const char *a, const char *b)
 static int guest_read(uint32_t addr, void *dst, uint32_t size)
 {
     if (!size) return 1;
-    if (!dst || !wc3_legacy_guest_ok(addr, size)) return 0;
+    if (!dst || !wc3_guest_ok_fast(addr, size)) return 0;
     memcpy(dst, (const void *)(uintptr_t)guest_host_ptr(addr), size);
     return 1;
 }
@@ -376,7 +379,7 @@ static int guest_read(uint32_t addr, void *dst, uint32_t size)
 static int guest_write(uint32_t addr, const void *src, uint32_t size)
 {
     if (!size) return 1;
-    if (!src || !wc3_legacy_guest_ok(addr, size)) return 0;
+    if (!src || !wc3_guest_ok_fast(addr, size)) return 0;
     memcpy((void *)(uintptr_t)guest_host_ptr(addr), src, size);
     return 1;
 }
@@ -385,8 +388,8 @@ static int guest_cstr(uint32_t addr, char *dst, uint32_t cap)
 {
     if (!dst || cap == 0u || !addr) return 0;
     for (uint32_t i = 0; i + 1u < cap; i++) {
-        if (!wc3_legacy_guest_ok(addr + i, 1)) return 0;
-        char ch = (char)wc3_legacy_rd8g(addr + i);
+        if (!wc3_guest_ok_fast(addr + i, 1)) return 0;
+        char ch = (char)guest_ld8(addr + i);
         dst[i] = ch;
         if (!ch) return 1;
     }
@@ -399,7 +402,7 @@ static int guest_cstr_write(uint32_t addr, const char *src, uint32_t cap)
     if (!src) src = "";
     size_t n = strlen(src);
     if (!addr || n + 1u > cap) return 0;
-    if (!wc3_legacy_guest_ok(addr, (uint32_t)n + 1u)) return 0;
+    if (!wc3_guest_ok_fast(addr, (uint32_t)n + 1u)) return 0;
     memcpy((void *)(uintptr_t)guest_host_ptr(addr), src, n + 1u);
     return 1;
 }
@@ -682,112 +685,7 @@ static uint32_t socket_accept_context(uint32_t handle)
     return atomic_load_explicit(&slot->accept_context, memory_order_relaxed);
 }
 
-/* ------------------------------------------------------------------ */
-/* completion-port bridge                                              */
-/* ------------------------------------------------------------------ */
-
-/* The as-built HLE owns the completion-port object and the file-I/O queues.
- * Sockets are not GHandle files, so its CreateIoCompletionPort association
- * rejects them.  This bridge keeps the socket-to-port mapping and a private
- * completion queue, and GetQueuedCompletionStatus checks that queue before
- * delegating the file-I/O wait to the as-built implementation. */
-static WsaIocpPort *iocp_find_locked(uint32_t handle)
-{
-    if (!handle) return NULL;
-    for (unsigned i = 0; i < WSA_IOCP_PORTS; i++)
-        if (g_iocp_ports[i].handle == handle) return &g_iocp_ports[i];
-    return NULL;
-}
-
-static int iocp_associate(uint32_t port)
-{
-    if (!port) return 0;
-    pthread_mutex_lock(&g_iocp_lock);
-    WsaIocpPort *p = iocp_find_locked(port);
-    if (!p) {
-        for (unsigned i = 0; i < WSA_IOCP_PORTS; i++) {
-            if (g_iocp_ports[i].handle == 0) {
-                p = &g_iocp_ports[i];
-                break;
-            }
-        }
-    }
-    if (!p) {
-        pthread_mutex_unlock(&g_iocp_lock);
-        return 0;
-    }
-    if (p->handle != port) {
-        p->handle = port;
-        p->head = p->tail = p->count = 0;
-    }
-    p->socket_associated = 1;
-    pthread_mutex_unlock(&g_iocp_lock);
-    return 1;
-}
-
-static int iocp_is_socket_port(uint32_t port)
-{
-    pthread_mutex_lock(&g_iocp_lock);
-    WsaIocpPort *p = iocp_find_locked(port);
-    int yes = p && p->socket_associated;
-    pthread_mutex_unlock(&g_iocp_lock);
-    return yes;
-}
-
-static int iocp_push(uint32_t port, uint32_t bytes, uint32_t key,
-                     uint32_t overlapped, int success, int error)
-{
-    pthread_mutex_lock(&g_iocp_lock);
-    WsaIocpPort *p = iocp_find_locked(port);
-    if (!p || p->count >= WSA_IOCP_QUEUE_DEPTH) {
-#if WC3_DEBUG && WC3_DEBUG_NET
-        if (p)
-            fprintf(stderr, "[net] IOCP queue full port=%08X ov=%08X\n",
-                    (unsigned)port, (unsigned)overlapped);
-#endif
-        pthread_mutex_unlock(&g_iocp_lock);
-        return 0;
-    }
-    WsaIocpEvent *e = &p->events[p->tail];
-    e->bytes = bytes;
-    e->key = key;
-    e->overlapped = overlapped;
-    e->success = success;
-    e->error = error;
-    p->tail = (p->tail + 1u) % WSA_IOCP_QUEUE_DEPTH;
-    p->count++;
-    pthread_mutex_unlock(&g_iocp_lock);
-    return 1;
-}
-
-static int iocp_pop(uint32_t port, WsaIocpEvent *out)
-{
-    if (!out) return 0;
-    pthread_mutex_lock(&g_iocp_lock);
-    WsaIocpPort *p = iocp_find_locked(port);
-    if (!p || p->count == 0) {
-        pthread_mutex_unlock(&g_iocp_lock);
-        return 0;
-    }
-    *out = p->events[p->head];
-    p->head = (p->head + 1u) % WSA_IOCP_QUEUE_DEPTH;
-    p->count--;
-    pthread_mutex_unlock(&g_iocp_lock);
-    return 1;
-}
-
-static void iocp_close_port(uint32_t port)
-{
-    if (!port) return;
-    pthread_mutex_lock(&g_iocp_lock);
-    WsaIocpPort *p = iocp_find_locked(port);
-    if (p) {
-        p->handle = 0;
-        p->socket_associated = 0;
-        p->head = p->tail = p->count = 0;
-    }
-    pthread_mutex_unlock(&g_iocp_lock);
-}
+#include "ws2_32_iocp.h"
 
 static void accept_cancel_listener(uint32_t listener)
 {
@@ -833,10 +731,9 @@ static void accept_finish(WsaPendingAccept *e)
 
 static void accept_post_error(WsaPendingAccept *e, int error)
 {
-    if (e->overlapped &&
-        wc3_legacy_guest_ok(e->overlapped, 20u)) {
-        wc3_legacy_wr32g(e->overlapped, (uint32_t)error);
-        wc3_legacy_wr32g(e->overlapped + 4u, 0u);
+    if (e->overlapped && wc3_guest_ok_fast(e->overlapped, 20u)) {
+        guest_st32(e->overlapped, (uint32_t)error);
+        guest_st32(e->overlapped + 4u, 0u);
     }
     (void)iocp_push(e->port, 0u, e->key, e->overlapped, 0, error);
 }
@@ -922,7 +819,7 @@ static int accept_thread_main(void *arg)
         }
 
         if (e->output && e->output_size &&
-            wc3_legacy_guest_ok(e->output, e->output_size)) {
+            wc3_guest_ok_fast(e->output, e->output_size)) {
             wc3_legacy_guest_zero(e->output, e->output_size);
             if (local_length)
                 guest_write(e->output, local, local_length);
@@ -930,12 +827,11 @@ static int accept_thread_main(void *arg)
                 guest_write(e->output + e->local_length, remote,
                             remote_length);
         }
-        if (e->bytes_ptr && wc3_legacy_guest_ok(e->bytes_ptr, 4u))
-            wc3_legacy_wr32g(e->bytes_ptr, 0u);
-        if (e->overlapped &&
-            wc3_legacy_guest_ok(e->overlapped, 20u)) {
-            wc3_legacy_wr32g(e->overlapped, 0u);
-            wc3_legacy_wr32g(e->overlapped + 4u, 0u);
+        if (e->bytes_ptr && wc3_guest_ok_fast(e->bytes_ptr, 4u))
+            guest_st32(e->bytes_ptr, 0u);
+        if (e->overlapped && wc3_guest_ok_fast(e->overlapped, 20u)) {
+            guest_st32(e->overlapped, 0u);
+            guest_st32(e->overlapped + 4u, 0u);
         }
         (void)iocp_push(e->port, 0u, e->key, e->overlapped, 1, 0);
         break;
@@ -1001,9 +897,9 @@ static void io_finish_locked(WsaPendingIo *e, uint32_t bytes, int success,
 {
     if (!e) return;
     if (!e->cancel) {
-        if (e->overlapped && wc3_legacy_guest_ok(e->overlapped, 20u)) {
-            wc3_legacy_wr32g(e->overlapped, success ? 0u : (uint32_t)error);
-            wc3_legacy_wr32g(e->overlapped + 4u, success ? bytes : 0u);
+        if (e->overlapped && wc3_guest_ok_fast(e->overlapped, 20u)) {
+            guest_st32(e->overlapped, success ? 0u : (uint32_t)error);
+            guest_st32(e->overlapped + 4u, success ? bytes : 0u);
         }
         /* Do not touch lpNumberOfBytes* or lpFlags here.  The 1.27 client
          * passes addresses of StartReceive/StartSend stack locals; those are
@@ -1282,7 +1178,7 @@ static int io_parse_buffers(uint32_t buffers, uint32_t count,
         if (error) *error = WSAEINVAL;
         return 0;
     }
-    if (!buffers || !wc3_legacy_guest_ok(buffers, count * 8u)) return 0;
+    if (!buffers || !wc3_guest_ok_fast(buffers, count * 8u)) return 0;
     uint32_t total = 0;
     for (uint32_t i = 0; i < count; i++) {
         uint32_t desc = buffers + i * 8u;
@@ -1292,7 +1188,7 @@ static int io_parse_buffers(uint32_t buffers, uint32_t count,
             !guest_read(desc + 4u, &ptr, 4u))
             return 0;
         if (len) {
-            if (!ptr || !wc3_legacy_guest_ok(ptr, len))
+            if (!ptr || !wc3_guest_ok_fast(ptr, len))
                 return 0;
             if (len > WSA_IO_MAX_BYTES - total) {
                 if (error) *error = WSAENOBUFS;
@@ -1350,11 +1246,11 @@ static void io_submit(CPU *c, int is_send)
         c->eax = fail_wsa(WSAEOPNOTSUPP);
         return;
     }
-    if (!overlapped || !wc3_legacy_guest_ok(overlapped, 20u)) {
+    if (!overlapped || !wc3_guest_ok_fast(overlapped, 20u)) {
         c->eax = fail_wsa(WSAEINVAL);
         return;
     }
-    if (bytes_ptr && !wc3_legacy_guest_ok(bytes_ptr, 4u)) {
+    if (bytes_ptr && !wc3_guest_ok_fast(bytes_ptr, 4u)) {
         c->eax = fail_wsa(WSAEFAULT);
         return;
     }
@@ -1435,8 +1331,8 @@ static void io_submit(CPU *c, int is_send)
     /* Publish the initial zeroes now, while the caller's stack frame is still
      * alive.  Completion must not write these in/out parameters again: the
      * 1.27 client points them at StartReceive/StartSend stack locals. */
-    if (bytes_ptr) wc3_legacy_wr32g(bytes_ptr, 0u);
-    if (!is_send) wc3_legacy_wr32g(flags_arg, 0u);
+    if (bytes_ptr) guest_st32(bytes_ptr, 0u);
+    if (!is_send) guest_st32(flags_arg, 0u);
 
     WsaPendingIo request;
     memset(&request, 0, sizeof request);
@@ -1511,12 +1407,12 @@ static void socket_file_io(CPU *c, int is_send)
         return;
     }
 
-    if (bytes_ptr && !wc3_legacy_guest_ok(bytes_ptr, 4u)) {
+    if (bytes_ptr && !wc3_guest_ok_fast(bytes_ptr, 4u)) {
         wc3_legacy_set_last_error(c, WSA_ERROR_INVALID_PARAMETER);
         c->eax = 0;
         return;
     }
-    if (length && (!buffer || !wc3_legacy_guest_ok(buffer, length))) {
+    if (length && (!buffer || !wc3_guest_ok_fast(buffer, length))) {
         wc3_legacy_set_last_error(c, WSA_ERROR_INVALID_PARAMETER);
         c->eax = 0;
         return;
@@ -1563,7 +1459,7 @@ static void socket_file_io(CPU *c, int is_send)
                 }
                 total += moved;
             }
-            if (bytes_ptr) wc3_legacy_wr32g(bytes_ptr, total);
+            if (bytes_ptr) guest_st32(bytes_ptr, total);
             c->eax = 1;
         } else {
             uint32_t moved = 0;
@@ -1581,7 +1477,7 @@ static void socket_file_io(CPU *c, int is_send)
                 c->eax = 0;
                 return;
             }
-            if (bytes_ptr) wc3_legacy_wr32g(bytes_ptr, moved);
+            if (bytes_ptr) guest_st32(bytes_ptr, moved);
 #if WC3_DEBUG && (WC3_DEBUG_NET || WC3_DEBUG_BATTLE_NET)
             if (moved)
                 debug_dump_packet("recv", handle,
@@ -1597,7 +1493,7 @@ static void socket_file_io(CPU *c, int is_send)
         return;
     }
 
-    if (!wc3_legacy_guest_ok(overlapped, 20u)) {
+    if (!wc3_guest_ok_fast(overlapped, 20u)) {
         wc3_legacy_set_last_error(c, WSA_ERROR_INVALID_PARAMETER);
         c->eax = 0;
         return;
@@ -1649,7 +1545,7 @@ static void socket_file_io(CPU *c, int is_send)
 
     /* Overlapped ReadFile/WriteFile do not use lpNumberOfBytes*.  The guest
      * passes NULL here, but zero a non-NULL slot before the frame dies. */
-    if (bytes_ptr) wc3_legacy_wr32g(bytes_ptr, 0u);
+    if (bytes_ptr) guest_st32(bytes_ptr, 0u);
 
     int armed = io_arm(&request);
     if (armed != 1) {
@@ -1723,11 +1619,13 @@ static uint32_t alloc_hostent(const char *name, const uint32_t *addresses,
     }
 
     guest_cstr_write(name_copy, name, (uint32_t)strlen(name) + 1u);
-    wc3_legacy_wr32g(hostent + 0, name_copy);
-    wc3_legacy_wr32g(hostent + 4, aliases);
-    wc3_legacy_wr16g(hostent + 8, (uint16_t)WSA_AF_INET);
-    wc3_legacy_wr16g(hostent + 10, 4u);
-    wc3_legacy_wr32g(hostent + 12, addr_list);
+    guest_st32(hostent + 0, name_copy);
+    guest_st32(hostent + 4, aliases);
+    volatile uint16_t *hostent16 =
+        (volatile uint16_t *)(uintptr_t)guest_host_ptr(hostent + 8u);
+    hostent16[0] = (uint16_t)WSA_AF_INET;
+    hostent16[1] = 4u;
+    guest_st32(hostent + 12, addr_list);
 
     for (uint32_t i = 0; i < count; i++) {
         uint32_t addr = wc3_legacy_guest_alloc0(4u);
@@ -1738,10 +1636,10 @@ static uint32_t alloc_hostent(const char *name, const uint32_t *addresses,
             wc3_legacy_guest_free(addr_list);
             return 0;
         }
-        wc3_legacy_wr32g(addr, addresses[i]);
-        wc3_legacy_wr32g(addr_list + i * 4u, addr);
+        guest_st32(addr, addresses[i]);
+        guest_st32(addr_list + i * 4u, addr);
     }
-    wc3_legacy_wr32g(addr_list + count * 4u, 0);
+    guest_st32(addr_list + count * 4u, 0);
     return hostent;
 }
 
@@ -1750,10 +1648,10 @@ static void free_guest_addrinfo(uint32_t head)
     uint32_t p = head;
     unsigned guard = 0;
     while (p && guard++ < 64u) {
-        if (!wc3_legacy_guest_ok(p, WSA_ADDRINFO_SIZE)) break;
-        uint32_t next = wc3_legacy_rd32g(p + 28);
-        uint32_t canon = wc3_legacy_rd32g(p + 24);
-        uint32_t addr = wc3_legacy_rd32g(p + 20);
+        if (!wc3_guest_ok_fast(p, WSA_ADDRINFO_SIZE)) break;
+        uint32_t next = guest_ld32(p + 28);
+        uint32_t canon = guest_ld32(p + 24);
+        uint32_t addr = guest_ld32(p + 20);
         if (canon) wc3_legacy_guest_free(canon);
         if (addr) wc3_legacy_guest_free(addr);
         wc3_legacy_guest_free(p);
@@ -1944,7 +1842,7 @@ static void h_closesocket(CPU *c)
     accept_cancel_accept(handle);
     io_cancel_socket(handle);
 #if WC3_DEBUG && (WC3_DEBUG_NET || WC3_DEBUG_BATTLE_NET)
-    uint32_t ra = wc3_legacy_rd32g(c->esp);
+    uint32_t ra = guest_ld32(c->esp);
 #endif
     int r = g_net ? g_net->close(g_net->ctx, host) : -WC3_NET_ERR_BADF;
     socket_release(handle);

@@ -28,6 +28,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 
 #define MENU_HANDLE_BASE 0x00110000u
 #define MENU_HANDLE_STRIDE 4u
@@ -144,13 +145,32 @@ static int read_guest_string(uint32_t address, char *buffer, size_t capacity)
         buffer[0] = '\0';
         return 1;
     }
-    for (size_t i = 0; i + 1u < capacity; i++) {
+    size_t i = 0u;
+    while (i + 1u < capacity) {
         if (address > UINT32_MAX - (uint32_t)i) return 0;
         const uint32_t at = address + (uint32_t)i;
-        if (!wc3_legacy_guest_ok(at, 1u)) return 0;
-        const char ch = (char)wc3_legacy_rd8g(at);
-        buffer[i] = ch;
-        if (!ch) return 1;
+        uint32_t chunk = (uint32_t)(capacity - 1u - i);
+        if (chunk > 64u) chunk = 64u;
+        const uint64_t room = 0x100000000ull - (uint64_t)at;
+        if ((uint64_t)chunk > room) chunk = (uint32_t)room;
+        if (chunk == 0u) return 0;
+        if (wc3_guest_ok_fast(at, chunk)) {
+            const volatile uint8_t *source =
+                (const volatile uint8_t *)(uintptr_t)guest_host_ptr(at);
+            for (uint32_t j = 0; j < chunk; j++) {
+                const char ch = (char)source[j];
+                buffer[i++] = ch;
+                if (!ch) return 1;
+            }
+        } else {
+            for (uint32_t j = 0; j < chunk; j++) {
+                const uint32_t byte = at + j;
+                if (!wc3_guest_ok_fast(byte, 1u)) return 0;
+                const char ch = (char)guest_ld8(byte);
+                buffer[i++] = ch;
+                if (!ch) return 1;
+            }
+        }
     }
     return 0;
 }
@@ -160,35 +180,57 @@ static void write_guest_string(uint32_t address, const char *text,
 {
     if (!text) text = "";
     const size_t length = strlen(text);
-    for (uint32_t i = 0; i < length && i + 1u < capacity; i++) {
-        if (!wc3_legacy_guest_ok(address + i, 1u)) return;
-        wc3_legacy_wr8g(address + i, (uint8_t)text[i]);
+    uint32_t i = 0u;
+    while (i < length && i + 1u < capacity) {
+        const uint32_t at = address + i;
+        uint32_t chunk = capacity - 1u - i;
+        if (chunk > 64u) chunk = 64u;
+        if ((size_t)chunk > length - i) chunk = (uint32_t)(length - i);
+        const uint64_t room = 0x100000000ull - (uint64_t)at;
+        if ((uint64_t)chunk > room) chunk = (uint32_t)room;
+        if (chunk == 0u) break;
+        if (wc3_guest_ok_fast(at, chunk)) {
+            volatile uint8_t *out =
+                (volatile uint8_t *)(uintptr_t)guest_host_ptr(at);
+            for (uint32_t j = 0; j < chunk; j++)
+                out[j] = (uint8_t)text[i + j];
+            i += chunk;
+        } else {
+            for (uint32_t j = 0; j < chunk; j++) {
+                const uint32_t byte = at + j;
+                if (!wc3_guest_ok_fast(byte, 1u)) return;
+                *(volatile uint8_t *)(uintptr_t)guest_host_ptr(byte) =
+                    (uint8_t)text[i + j];
+            }
+            i += chunk;
+        }
     }
     if (capacity > 0u) {
         const uint32_t at = address + (uint32_t)(length < capacity - 1u
                                                  ? length : capacity - 1u);
-        if (wc3_legacy_guest_ok(at, 1u)) wc3_legacy_wr8g(at, 0u);
+        if (wc3_guest_ok_fast(at, 1u))
+            *(volatile uint8_t *)(uintptr_t)guest_host_ptr(at) = 0u;
     }
 }
 
 static uint32_t read_u32(uint32_t address)
 {
-    return wc3_legacy_rd32g(address);
+    return guest_ld32(address);
 }
 
 static void write_u32(uint32_t address, uint32_t value)
 {
-    if (address && wc3_legacy_guest_ok(address, 4u))
-        wc3_legacy_wr32g(address, value);
+    if (address && wc3_guest_ok_fast(address, 4u))
+        guest_st32(address, value);
 }
 
 static int read_menu_item_info(uint32_t address, MenuItemInfo *info)
 {
     if (!address || !info) return 0;
-    if (!wc3_legacy_guest_ok(address, MENUITEMINFO_MIN_SIZE)) return 0;
+    if (!wc3_guest_ok_fast(address, MENUITEMINFO_MIN_SIZE)) return 0;
     const uint32_t cb_size = read_u32(address);
     if (cb_size < MENUITEMINFO_MIN_SIZE ||
-        !wc3_legacy_guest_ok(address, cb_size))
+        !wc3_guest_ok_fast(address, cb_size))
         return 0;
     if (cb_size > MENUITEMINFO_SIZE) return 0;
 
@@ -645,7 +687,7 @@ static void h_get_menu_item_info(CPU *c)
             } else if (info.text_capacity < required) {
                 write_u32(info_address + 40u, required);
                 success = 0;
-            } else if (!wc3_legacy_guest_ok(info.text_address,
+            } else if (!wc3_guest_ok_fast(info.text_address,
                                             info.text_capacity)) {
                 success = 0;
             } else {

@@ -92,6 +92,21 @@ int wc3_legacy_guest_ok(uint32_t addr, uint32_t size)
     return guest_ptr(addr, size) != NULL;
 }
 
+/* Production target modules call wc3_guest_ok_fast() inline.  This host
+ * fixture does not link guest_memory.c; keep the page map unbuilt so the
+ * inline fast path always defers to this out-of-line scan over the same
+ * fixture range validator. */
+typedef struct { uint32_t lo, hi; } Wc3GuestArenaStub;
+uint8_t wc3_guest_page_map[1u << 20];
+int wc3_guest_page_map_ready = 0;
+const Wc3GuestArenaStub wc3_guest_arenas[1] = { { 0u, 0u } };
+const unsigned wc3_guest_arena_count = 0u;
+
+int wc3_guest_ok_scan(uint32_t addr, uint32_t size)
+{
+    return wc3_legacy_guest_ok(addr, size);
+}
+
 uint8_t wc3_legacy_rd8g(uint32_t addr)
 {
     const void *p = guest_ptr(addr, 1);
@@ -259,11 +274,17 @@ int main(void)
     static const uint16_t wide_world[] = { 'w', 'o', 'r', 'l', 'd', 0 };
     static const uint16_t wide_empty[] = { 0 };
     static const uint16_t wide_z[] = { 'z', 0 };
+    uint16_t wide_long[50];
+    for (int i = 0; i < 40; i++) wide_long[i] = 'a';
+    wide_long[40] = 'b';
+    wide_long[41] = 0;
     put_wide(0x4000, wide_abc);
     put_wide(0x4020, wide_hello);
     put_wide(0x4040, wide_world);
     put_wide(0x4060, wide_empty);
     put_wide(0x4070, wide_z);
+    put_wide(0x4100, wide_long);
+    put_wide(0x4080, (const uint16_t[]){ 'b', 0 });
 
     const uint8_t high1[] = { 0x80, 0 };
     const uint8_t high2[] = { 0x7F, 0 };
@@ -358,8 +379,12 @@ int main(void)
           "wcsrchr terminator");
     CHECK(invoke("wcsrchr", 0x4000, 'z', 0) == 0u, "wcsrchr missing");
     CHECK(invoke("wcsrchr", 0xFFFF, 'a', 0) == 0u, "wcsrchr bad range");
+    CHECK(invoke("wcsrchr", 0x4100, 'b', 0) == 0x4100u + 80u,
+          "wcsrchr across window");
 
     CHECK(invoke("wcsstr", 0x4020, 0x4040, 0) == 0x402Cu, "wcsstr found");
+    CHECK(invoke("wcsstr", 0x4100, 0x4080, 0) == 0x4100u + 80u,
+          "wcsstr across window");
     CHECK(invoke("wcsstr", 0x4040, 0x4040, 0) == 0x4040u, "wcsstr identity");
     CHECK(invoke("wcsstr", 0x4020, 0x4060, 0) == 0x4020u,
           "wcsstr empty needle");
@@ -491,6 +516,23 @@ int main(void)
     CHECK(invoke("strchr", edge, 'w', 0) == 0u,
           "strchr miss stops at the mapped end");
     CHECK(invoke("atoi", edge, 0, 0) == 0u, "atoi stops at the mapped end");
+
+    /* Character-set scans and strstr share the same readable-prefix rule:
+     * a set or needle that runs into the unmapped tail ends there. */
+    put_string(0x540, "xyzq");
+    put_string(0x550, "q");
+    put_string(0x560, "z");
+    put_string(0x570, "xyzq");
+    CHECK(invoke("strpbrk", 0x1F0, edge, 0) == 0u,
+          "strpbrk truncated set stops at mapped end");
+    CHECK(invoke("strpbrk", edge, 0x560, 0) == ARENA_SIZE - 2u,
+          "strpbrk finds byte in truncated haystack");
+    CHECK(invoke("strspn", edge, 0x540, 0) == 4u,
+          "strspn counts through the mapped end");
+    CHECK(invoke("strcspn", edge, 0x550, 0) == 3u,
+          "strcspn stops on readable reject byte");
+    CHECK(invoke("strstr", 0x570, edge, 0) == 0u,
+          "strstr truncated needle cannot match past mapped end");
 
     /* A match needs one readable haystack byte after it: the reader checks
      * that byte before it looks at the needle's NUL, exactly as the per-byte

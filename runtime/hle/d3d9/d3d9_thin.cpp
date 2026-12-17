@@ -44,6 +44,7 @@
 #include "layer_aa.h"
 #include "hle_android_mouse_private.h"
 #include "platform.h"
+#include "guest_memory.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -805,7 +806,7 @@ void *thin_unwrap(uint32_t g)
     /* The handle comes from a guest argument, so it can be anything.  Reading
      * the magic from an unmapped address would fault the host inside a COM
      * call, which is indistinguishable from a renderer bug. */
-    if (!hle_android_guest_ok(g, sizeof(ThinGuestObj))) {
+    if (!wc3_guest_ok_fast(g, sizeof(ThinGuestObj))) {
         THIN_LOG("unmapped guest COM object %08X", g);
         return NULL;
     }
@@ -824,7 +825,7 @@ void *thin_unwrap(uint32_t g)
 
 static uint32_t thin_obj_addref(uint32_t g)
 {
-    if (!g || !hle_android_guest_ok(g, sizeof(ThinGuestObj))) return 0;
+    if (!g || !wc3_guest_ok_fast(g, sizeof(ThinGuestObj))) return 0;
     ThinGuestObj *o = (ThinGuestObj *)guest_host_ptr(g);
     if (o->magic != THIN_MAGIC || o->id >= THIN_MAX_REC) return 0;
     ThinObj *r = &g_rec[o->id];
@@ -837,7 +838,7 @@ static uint32_t thin_obj_addref(uint32_t g)
 
 static uint32_t thin_obj_release(uint32_t g)
 {
-    if (!g || !hle_android_guest_ok(g, sizeof(ThinGuestObj))) return 0;
+    if (!g || !wc3_guest_ok_fast(g, sizeof(ThinGuestObj))) return 0;
     ThinGuestObj *o = (ThinGuestObj *)guest_host_ptr(g);
     if (o->magic != THIN_MAGIC || o->id >= THIN_MAX_REC) return 0;
     ThinObj *r = &g_rec[o->id];
@@ -893,7 +894,7 @@ void thin_drop_out(void *host)
 void thin_after_out(CPU *c, unsigned n, void *host, int iface)
 {
     uint32_t out = thin_arg(c, n);
-    if (!out || !hle_android_guest_ok(out, 4)) {
+    if (!out || !wc3_guest_ok_fast(out, 4)) {
         /* The generated thunk already stored the native HRESULT in eax.  A
          * missing out pointer is a guest bug, but reporting D3D_OK with no
          * write hides it. */
@@ -908,16 +909,16 @@ void thin_after_out(CPU *c, unsigned n, void *host, int iface)
          * (GetSurfaceLevel did exactly that in the heap-exhaustion crash), so
          * propagate the allocation failure as the method result. */
         c->eax = E_OUTOFMEMORY;
-        wr32g(out, 0);
+        guest_st32(out, 0);
         return;
     }
-    wr32g(out, g);
+    guest_st32(out, g);
 }
 
 void thin_out_u32(CPU *c, unsigned n, uint32_t value)
 {
     uint32_t out = thin_arg(c, n);
-    if (out && hle_android_guest_ok(out, 4)) wr32g(out, value);
+    if (out && wc3_guest_ok_fast(out, 4)) guest_st32(out, value);
 }
 
 void thin_forget_host(void *host)
@@ -982,7 +983,7 @@ uintptr_t thin_gptr(CPU *c, unsigned n, size_t size)
     uint32_t a = thin_arg(c, n);
     if (!a) return 0;
     uint32_t want = (uint32_t)(size ? size : 1);
-    if (!hle_android_guest_ok(a, want)) {
+    if (!wc3_guest_ok_fast(a, want)) {
         THIN_LOG("bad guest pointer %08X size %u (arg %u)", a, want, n);
         return 0;
     }
@@ -1319,7 +1320,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
         return;
     case 0x0005: { /* GetAdapterIdentifier */
         uint32_t out = thin_arg(c, 3);
-        if (!out || !hle_android_guest_ok(out, sizeof(AdapterId32))) {
+        if (!out || !wc3_guest_ok_fast(out, sizeof(AdapterId32))) {
             c->eax = D3DERR_INVALIDCALL;
             return;
         }
@@ -1342,7 +1343,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
         int idx = (int)thin_arg(c, 3);
         uint32_t out = thin_arg(c, 4);
         const D3DDISPLAYMODE *m = thin_mode_for(fmt, idx);
-        if (!m || !out || !hle_android_guest_ok(out, sizeof(D3DDISPLAYMODE))) {
+        if (!m || !out || !wc3_guest_ok_fast(out, sizeof(D3DDISPLAYMODE))) {
             c->eax = D3DERR_INVALIDCALL;
             return;
         }
@@ -1352,7 +1353,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
     }
     case 0x0008: { /* GetAdapterDisplayMode */
         uint32_t out = thin_arg(c, 2);
-        if (!out || !hle_android_guest_ok(out, sizeof(D3DDISPLAYMODE))) {
+        if (!out || !wc3_guest_ok_fast(out, sizeof(D3DDISPLAYMODE))) {
             c->eax = D3DERR_INVALIDCALL;
             return;
         }
@@ -1368,7 +1369,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
         return;
     case 0x000e: { /* GetDeviceCaps */
         uint32_t out = thin_arg(c, 3);
-        if (!out || !hle_android_guest_ok(out, sizeof(Caps9))) {
+        if (!out || !wc3_guest_ok_fast(out, sizeof(Caps9))) {
             c->eax = D3DERR_INVALIDCALL;
             return;
         }
@@ -1384,8 +1385,8 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
     case 0x0010: { /* CreateDevice */
         uint32_t ppg = thin_arg(c, 5);
         uint32_t out = thin_arg(c, 6);
-        if (!ppg || !hle_android_guest_ok(ppg, sizeof(PP32)) ||
-            !out || !hle_android_guest_ok(out, 4)) {
+        if (!ppg || !wc3_guest_ok_fast(ppg, sizeof(PP32)) ||
+            !out || !wc3_guest_ok_fast(out, 4)) {
             c->eax = D3DERR_INVALIDCALL;
             return;
         }
@@ -1446,7 +1447,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
                 /* Bind after the wrapper exists: a failed wrapper releases the
                  * CreateDevice reference and clears g_dev. */
                 layer_aa_bind_device(g_dev, w, h);
-                wr32g(out, g);
+                guest_st32(out, g);
                 thin_log_real_caps();
                 hle_android_after_d3d9(c);
                 c->eax = D3D_OK;
@@ -1513,7 +1514,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
         /* Bind after the wrapper exists: a failed wrapper releases the
          * CreateDevice reference and clears g_dev. */
         layer_aa_bind_device(g_dev, w, h);
-        wr32g(out, g);
+        guest_st32(out, g);
         THIN_LOG("CreateDevice -> guest=%08X", g);
         thin_log_real_caps();
         hle_android_after_d3d9(c);
@@ -1527,7 +1528,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
         return;
     case 0x0107: { /* GetDeviceCaps */
         uint32_t out = thin_arg(c, 1);
-        if (!out || !hle_android_guest_ok(out, sizeof(Caps9))) {
+        if (!out || !wc3_guest_ok_fast(out, sizeof(Caps9))) {
             c->eax = D3DERR_INVALIDCALL;
             return;
         }
@@ -1538,7 +1539,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
     }
     case 0x0108: { /* GetDisplayMode */
         uint32_t out = thin_arg(c, 2);
-        if (!out || !hle_android_guest_ok(out, sizeof(D3DDISPLAYMODE))) {
+        if (!out || !wc3_guest_ok_fast(out, sizeof(D3DDISPLAYMODE))) {
             c->eax = D3DERR_INVALIDCALL;
             return;
         }
@@ -1548,7 +1549,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
     }
     case 0x0109: { /* GetCreationParameters */
         uint32_t out = thin_arg(c, 1);
-        if (!out || !hle_android_guest_ok(out, sizeof(Creation32))) {
+        if (!out || !wc3_guest_ok_fast(out, sizeof(Creation32))) {
             c->eax = D3DERR_INVALIDCALL;
             return;
         }
@@ -1562,7 +1563,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
     }
     case 0x010d: { /* CreateAdditionalSwapChain */
         uint32_t ppg = thin_arg(c, 1);
-        if (!ppg || !hle_android_guest_ok(ppg, sizeof(PP32))) {
+        if (!ppg || !wc3_guest_ok_fast(ppg, sizeof(PP32))) {
             c->eax = D3DERR_INVALIDCALL;
             return;
         }
@@ -1596,7 +1597,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
         return;
     case 0x0110: { /* Reset */
         uint32_t ppg = thin_arg(c, 1);
-        if (!ppg || !hle_android_guest_ok(ppg, sizeof(PP32))) {
+        if (!ppg || !wc3_guest_ok_fast(ppg, sizeof(PP32))) {
             c->eax = D3DERR_INVALIDCALL;
             return;
         }
@@ -1667,7 +1668,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
     }
     case 0x0113: { /* GetRasterStatus */
         uint32_t out = thin_arg(c, 2);
-        if (!out || !hle_android_guest_ok(out, sizeof(D3DRASTER_STATUS))) {
+        if (!out || !wc3_guest_ok_fast(out, sizeof(D3DRASTER_STATUS))) {
             c->eax = D3DERR_INVALIDCALL;
             return;
         }
@@ -1707,7 +1708,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
     }
     case 0x0306: { /* GetRasterStatus(D3DRASTER_STATUS *pRasterStatus) */
         uint32_t out = thin_arg(c, 1);
-        if (!out || !hle_android_guest_ok(out, sizeof(D3DRASTER_STATUS))) {
+        if (!out || !wc3_guest_ok_fast(out, sizeof(D3DRASTER_STATUS))) {
             c->eax = D3DERR_INVALIDCALL;
             return;
         }
@@ -1719,7 +1720,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
     }
     case 0x0307: { /* GetDisplayMode */
         uint32_t out = thin_arg(c, 1);
-        if (!out || !hle_android_guest_ok(out, sizeof(D3DDISPLAYMODE))) {
+        if (!out || !wc3_guest_ok_fast(out, sizeof(D3DDISPLAYMODE))) {
             c->eax = D3DERR_INVALIDCALL;
             return;
         }
@@ -1729,7 +1730,7 @@ void thin_hw_call(CPU *c, const ThinSlot *s, ThinObj *o)
     }
     case 0x0309: { /* GetPresentParameters */
         uint32_t out = thin_arg(c, 1);
-        if (!out || !hle_android_guest_ok(out, sizeof(PP32))) {
+        if (!out || !wc3_guest_ok_fast(out, sizeof(PP32))) {
             c->eax = D3DERR_INVALIDCALL;
             return;
         }
@@ -1842,7 +1843,7 @@ static void thin_entry(CPU *c)
     thin_gfx_event(c, s->key);
 
     uint32_t self = thin_arg(c, 0);
-    if (!self || !hle_android_guest_ok(self, sizeof(ThinGuestObj))) {
+    if (!self || !wc3_guest_ok_fast(self, sizeof(ThinGuestObj))) {
         THIN_LOG("null/unmapped this (%s)", hle_describe(c->eip));
         c->eax = D3DERR_INVALIDCALL;
         return;
@@ -1905,7 +1906,7 @@ static void thin_entry(CPU *c)
     }
     if (trace >= 2) {
         THIN_LOG("call %-44s this=%08X ret=%08X tid=%lu",
-                 hle_describe(c->eip), self, rd32g(c->esp),
+                 hle_describe(c->eip), self, guest_ld32(c->esp),
                  (unsigned long)GetCurrentThreadId());
     }
 #endif
@@ -1940,7 +1941,7 @@ static void thin_build_vtables(void)
             s->key = (uint16_t)(f * 256u + i);
             s->hw = (uint16_t)thin_method_hw(s->key);
             e->fwd = s;
-            wr32g(vtable + i * 4u, GUEST_HLE_BASE +
+            guest_st32(vtable + i * 4u, GUEST_HLE_BASE +
                   (uint32_t)(e - g_hle) * HLE_STRIDE);
         }
     }

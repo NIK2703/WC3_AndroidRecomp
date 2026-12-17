@@ -1780,6 +1780,7 @@ TESTS = {
     "corpus_flag_policy": test_corpus_flag_policy,
     "pass5_build_guards": test_pass5_build_guards,
     "thin_split": test_thin_split,
+    "thin_lock_switch": test_thin_lock_switch,
     "pass6_build_guards": test_pass6_build_guards,
     "pass7_build_guards": test_pass7_build_guards,
     "audio_tap": test_audio_tap,

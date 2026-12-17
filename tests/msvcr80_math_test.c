@@ -34,9 +34,21 @@ typedef struct Row {
 static Row g_rows[MAX_ROWS];
 static unsigned g_row_count;
 static uint32_t g_args[16];
-static uint32_t g_exponent;
-static uint32_t g_dtest_bits[2];
+static uint8_t g_math_arena[DTEST_ADDR + 8u];
+uintptr_t g_guest_host_base = (uintptr_t)g_math_arena;
 static int g_failures;
+
+static void math_store32(uint32_t addr, uint32_t value)
+{
+    memcpy(g_math_arena + addr, &value, sizeof value);
+}
+
+static uint32_t math_load32(uint32_t addr)
+{
+    uint32_t value;
+    memcpy(&value, g_math_arena + addr, sizeof value);
+    return value;
+}
 
 int wc3_legacy_hle_override(const char *dll, const char *name,
                             void (*impl)(CPU *c))
@@ -71,15 +83,30 @@ int wc3_legacy_guest_ok(uint32_t addr, uint32_t size)
     return 0;
 }
 
+/* Production target modules call wc3_guest_ok_fast() inline.  This host
+ * fixture does not link guest_memory.c; keep the page map unbuilt so the
+ * inline fast path always defers to this out-of-line scan over the same
+ * fixture range validator. */
+typedef struct { uint32_t lo, hi; } Wc3GuestArenaStub;
+uint8_t wc3_guest_page_map[1u << 20];
+int wc3_guest_page_map_ready = 0;
+const Wc3GuestArenaStub wc3_guest_arenas[1] = { { 0u, 0u } };
+const unsigned wc3_guest_arena_count = 0u;
+
+int wc3_guest_ok_scan(uint32_t addr, uint32_t size)
+{
+    return wc3_legacy_guest_ok(addr, size);
+}
+
 void wc3_legacy_wr32g(uint32_t addr, uint32_t value)
 {
-    if (addr == EXP_ADDR) g_exponent = value;
+    if (addr == EXP_ADDR) math_store32(addr, value);
 }
 
 uint32_t wc3_legacy_rd32g(uint32_t addr)
 {
-    if (addr == DTEST_ADDR) return g_dtest_bits[0];
-    if (addr == DTEST_ADDR + 4u) return g_dtest_bits[1];
+    if (addr == DTEST_ADDR) return math_load32(addr);
+    if (addr == DTEST_ADDR + 4u) return math_load32(addr);
     return 0;
 }
 
@@ -238,8 +265,8 @@ static uint32_t call_dtest(uint64_t bits)
         g_failures++;
         return 0xDEADBEEFu;
     }
-    g_dtest_bits[0] = (uint32_t)bits;
-    g_dtest_bits[1] = (uint32_t)(bits >> 32);
+    math_store32(DTEST_ADDR, (uint32_t)bits);
+    math_store32(DTEST_ADDR + 4u, (uint32_t)(bits >> 32));
     clear_args();
     g_args[0] = DTEST_ADDR;
     CPU c;
@@ -338,21 +365,22 @@ int main(void)
     eqd("_hypot zero", call_cdecl_2("_hypot", 0.0, 0.0), 0.0);
 
     {
-        g_exponent = 0xDEADBEEFu;
+        math_store32(EXP_ADDR, 0xDEADBEEFu);
         eqd("frexp 6.25", call_frexp(6.25, EXP_ADDR), 0.78125);
-        check(g_exponent == 3u, "frexp exponent 6.25");
+        check(math_load32(EXP_ADDR) == 3u, "frexp exponent 6.25");
 
-        g_exponent = 0xDEADBEEFu;
+        math_store32(EXP_ADDR, 0xDEADBEEFu);
         eqd("frexp zero", call_frexp(0.0, EXP_ADDR), 0.0);
-        check(g_exponent == 0u, "frexp exponent zero");
+        check(math_load32(EXP_ADDR) == 0u, "frexp exponent zero");
 
-        g_exponent = 0xDEADBEEFu;
+        math_store32(EXP_ADDR, 0xDEADBEEFu);
         eqd("frexp negative", call_frexp(-0.75, EXP_ADDR), -0.75);
-        check(g_exponent == 0u, "frexp exponent negative");
+        check(math_load32(EXP_ADDR) == 0u, "frexp exponent negative");
 
-        g_exponent = 0xDEADBEEFu;
+        math_store32(EXP_ADDR, 0xDEADBEEFu);
         eqd("frexp bad pointer", call_frexp(6.25, 0xFFFFu), 0.78125);
-        check(g_exponent == 0xDEADBEEFu, "frexp bad pointer untouched");
+        check(math_load32(EXP_ADDR) == 0xDEADBEEFu,
+              "frexp bad pointer untouched");
     }
 
     /* _dtest classifies the double pointed to by the guest argument. */

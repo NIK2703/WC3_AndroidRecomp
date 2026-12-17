@@ -13,6 +13,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 
 #define WINDOW_STATION_HANDLE 0x00170000u
 #define DESKTOP_HANDLE 0x00170004u
@@ -57,10 +58,11 @@ static int write_utf16(uint32_t destination, uint32_t capacity,
                        const uint16_t *text)
 {
     const uint32_t required = utf16_bytes(text);
-    if (capacity < required || !wc3_legacy_guest_ok(destination, required))
+    if (capacity < required || !wc3_guest_ok_fast(destination, required))
         return 0;
-    for (uint32_t i = 0; i < required / 2u; i++)
-        wc3_legacy_wr16g(destination + i * 2u, text[i]);
+    volatile uint16_t *out =
+        (volatile uint16_t *)(uintptr_t)guest_host_ptr(destination);
+    for (uint32_t i = 0; i < required / 2u; i++) out[i] = text[i];
     return 1;
 }
 
@@ -93,7 +95,7 @@ static void h_get_user_object_information(CPU *c)
         fail_with(c, ERROR_INVALID_HANDLE);
         return;
     }
-    if (!needed_pointer || !wc3_legacy_guest_ok(needed_pointer, 4u)) {
+    if (!needed_pointer || !wc3_guest_ok_fast(needed_pointer, 4u)) {
         fail_with(c, ERROR_INVALID_PARAMETER);
         return;
     }
@@ -108,7 +110,7 @@ static void h_get_user_object_information(CPU *c)
         const uint16_t *text = index == UOI_NAME ? name : type;
         const uint32_t required = utf16_bytes(text);
         if (!information || length < required) {
-            wc3_legacy_wr32g(needed_pointer, required);
+            guest_st32(needed_pointer, required);
             fail_with(c, ERROR_INSUFFICIENT_BUFFER);
             return;
         }
@@ -123,18 +125,19 @@ static void h_get_user_object_information(CPU *c)
     if (index == UOI_FLAGS) {
         const uint32_t required = 12u;
         if (!information || length < required) {
-            wc3_legacy_wr32g(needed_pointer, required);
+            guest_st32(needed_pointer, required);
             fail_with(c, ERROR_INSUFFICIENT_BUFFER);
             return;
         }
-        if (!wc3_legacy_guest_ok(information, required)) {
+        if (!wc3_guest_ok_fast(information, required)) {
             fail_with(c, ERROR_INVALID_PARAMETER);
             return;
         }
-        wc3_legacy_wr32g(information + 0u, 0u);
-        wc3_legacy_wr32g(information + 4u, 0u);
-        wc3_legacy_wr32g(information + 8u,
-                         is_station ? WSF_VISIBLE : 0u);
+        volatile uint32_t *out =
+            (volatile uint32_t *)(uintptr_t)guest_host_ptr(information);
+        out[0] = 0u;
+        out[1] = 0u;
+        out[2] = is_station ? WSF_VISIBLE : 0u;
         c->eax = 1u;
         return;
     }
@@ -142,15 +145,15 @@ static void h_get_user_object_information(CPU *c)
     if (index == UOI_HEAPSIZE) {
         const uint32_t required = 4u;
         if (!information || length < required) {
-            wc3_legacy_wr32g(needed_pointer, required);
+            guest_st32(needed_pointer, required);
             fail_with(c, ERROR_INSUFFICIENT_BUFFER);
             return;
         }
-        if (!wc3_legacy_guest_ok(information, required)) {
+        if (!wc3_guest_ok_fast(information, required)) {
             fail_with(c, ERROR_INVALID_PARAMETER);
             return;
         }
-        wc3_legacy_wr32g(information, 0u);
+        guest_st32(information, 0u);
         c->eax = 1u;
         return;
     }
@@ -158,15 +161,15 @@ static void h_get_user_object_information(CPU *c)
     if (index == UOI_IO) {
         const uint32_t required = 4u;
         if (!information || length < required) {
-            wc3_legacy_wr32g(needed_pointer, required);
+            guest_st32(needed_pointer, required);
             fail_with(c, ERROR_INSUFFICIENT_BUFFER);
             return;
         }
-        if (!wc3_legacy_guest_ok(information, required)) {
+        if (!wc3_guest_ok_fast(information, required)) {
             fail_with(c, ERROR_INVALID_PARAMETER);
             return;
         }
-        wc3_legacy_wr32g(information, 0u);
+        guest_st32(information, 0u);
         c->eax = 1u;
         return;
     }

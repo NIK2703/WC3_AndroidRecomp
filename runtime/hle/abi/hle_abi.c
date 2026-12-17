@@ -7,27 +7,20 @@
 
 /* The guest HLE window has HLE_MAX slots, but only a small startup subset is
  * overridden by the new HLE modules.  Keep those entries dense and map a guest
- * slot to its dense index; HLE_FAST_UNBOUND means the legacy path owns it. */
+ * slot to its dense index; zero means the legacy path owns it.  Storing
+ * index + 1 lets the static zero-filled table represent "unbound", so the hot
+ * call path needs no separate ready flag or initialisation pass. */
 #define HLE_FAST_MAX 4096u
-#define HLE_FAST_UNBOUND 0xFFFFu
 
-_Static_assert(HLE_FAST_MAX <= 0xFFFFu,
-               "fast registry index must fit the uint16_t sentinel");
+_Static_assert(HLE_FAST_MAX < 0xFFFFu,
+               "stored index + 1 must fit in uint16_t");
 
 static HleEntry g_fast_entry[HLE_FAST_MAX];
 static uint16_t g_fast_slot_to_index[HLE_MAX];
 static uint32_t g_fast_count;
-static int g_fast_ready;
 #if WC3_DEBUG
 static uint32_t g_fast_calls[HLE_FAST_MAX];
 #endif
-
-static void hle_fast_init(void)
-{
-    for (uint32_t i = 0; i < HLE_MAX; i++)
-        g_fast_slot_to_index[i] = HLE_FAST_UNBOUND;
-    g_fast_ready = 1;
-}
 
 #if WC3_DEBUG
 static int hle_ascii_lower(int ch)
@@ -217,14 +210,16 @@ void wc3_hle_fast_bind(uint32_t slot, void (*impl)(CPU *), uint16_t argc,
                        uint8_t cdecl_abi)
 {
     if (slot >= HLE_MAX || !impl) return;
-    if (!g_fast_ready) hle_fast_init();
 
-    uint16_t index = g_fast_slot_to_index[slot];
+    uint16_t stored = g_fast_slot_to_index[slot];
+    uint16_t index;
     int is_new = 0;
-    if (index == HLE_FAST_UNBOUND) {
+    if (stored == 0u) {
         if (g_fast_count >= HLE_FAST_MAX) return;
         index = (uint16_t)g_fast_count;
         is_new = 1;
+    } else {
+        index = (uint16_t)(stored - 1u);
     }
 
     HleEntry *e = &g_fast_entry[index];
@@ -237,17 +232,18 @@ void wc3_hle_fast_bind(uint32_t slot, void (*impl)(CPU *), uint16_t argc,
         ((e->flags & HLE_CALL_CDECL) ? 0u : (uint32_t)argc * 4u);
 
     if (is_new) {
-        g_fast_slot_to_index[slot] = index;
+        g_fast_slot_to_index[slot] = (uint16_t)(index + 1u);
         g_fast_count = (uint32_t)index + 1u;
     }
 }
 
 int wc3_hle_fast_call_slot(uint32_t slot, uint32_t thunk, CPU *c)
 {
-    if (!g_fast_ready || !c || slot >= HLE_MAX) return 0;
+    if (!c || slot >= HLE_MAX) return 0;
 
-    uint16_t index = g_fast_slot_to_index[slot];
-    if (index == HLE_FAST_UNBOUND) return 0;
+    uint16_t stored = g_fast_slot_to_index[slot];
+    if (stored == 0u) return 0;
+    uint16_t index = (uint16_t)(stored - 1u);
 
     HleEntry *e = &g_fast_entry[index];
 #if WC3_DEBUG

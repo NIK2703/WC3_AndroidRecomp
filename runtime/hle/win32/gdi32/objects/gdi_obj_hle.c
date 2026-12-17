@@ -18,6 +18,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 
 #define REGION_HANDLE_BASE 0x000F0000u
 #define REGION_HANDLE_STRIDE 4u
@@ -413,12 +414,12 @@ static int is_pen_handle(uint32_t handle)
 
 static int32_t read_i32(uint32_t address)
 {
-    return (int32_t)wc3_legacy_rd32g(address);
+    return (int32_t)guest_ld32(address);
 }
 
 static int read_guest_rect(uint32_t address, GdiRect *rect)
 {
-    if (!rect || !address || !wc3_legacy_guest_ok(address, 16u)) return 0;
+    if (!rect || !address || !wc3_guest_ok_fast(address, 16u)) return 0;
     rect->left = read_i32(address);
     rect->top = read_i32(address + 4u);
     rect->right = read_i32(address + 8u);
@@ -792,9 +793,11 @@ static void h_move_to_ex(CPU *c)
     }
 
     /* Guest memory is written only after all host locks are released. */
-    if (have_position && old && wc3_legacy_guest_ok(old, 8u)) {
-        wc3_legacy_wr32g(old, (uint32_t)old_x);
-        wc3_legacy_wr32g(old + 4u, (uint32_t)old_y);
+    if (have_position && old && wc3_guest_ok_fast(old, 8u)) {
+        volatile uint32_t *out =
+            (volatile uint32_t *)(uintptr_t)guest_host_ptr(old);
+        out[0] = (uint32_t)old_x;
+        out[1] = (uint32_t)old_y;
     }
     c->eax = have_position ? 1u : 0u;
 }

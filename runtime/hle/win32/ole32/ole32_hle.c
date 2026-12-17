@@ -29,6 +29,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 #include "platform.h"
 #include "wc3_debug.h"
 #include "ole32_hle.h"
@@ -131,17 +132,21 @@ static const uint32_t clsid_filtergraph[4] = {
 
 static int guid_is(uint32_t va, const uint32_t want[4])
 {
-    if (!va || !wc3_legacy_guest_ok(va, 16u)) return 0;
+    if (!va || !wc3_guest_ok_fast(va, 16u)) return 0;
+    const volatile uint32_t *g =
+        (const volatile uint32_t *)(uintptr_t)guest_host_ptr(va);
     for (unsigned i = 0; i < 4u; i++)
-        if (wc3_legacy_rd32g(va + i * 4u) != want[i]) return 0;
+        if (g[i] != want[i]) return 0;
     return 1;
 }
 
 static int object_kind(uint32_t self)
 {
-    if (!self || !wc3_legacy_guest_ok(self, DS_OBJ_SIZE)) return -1;
-    if (wc3_legacy_rd32g(self + 4u) != DS_MAGIC) return -1;
-    uint32_t kind = wc3_legacy_rd32g(self + 8u);
+    if (!self || !wc3_guest_ok_fast(self, DS_OBJ_SIZE)) return -1;
+    const volatile uint32_t *ob =
+        (const volatile uint32_t *)(uintptr_t)guest_host_ptr(self);
+    if (ob[1] != DS_MAGIC) return -1;
+    uint32_t kind = ob[2];
     return kind < DS_KINDS ? (int)kind : -1;
 }
 
@@ -215,48 +220,48 @@ static int ds_create_objects(void)
         ob[kind] = wc3_legacy_guest_alloc0(DS_OBJ_SIZE);
         if (!vt[kind] || !ob[kind]) goto fail;
 
+        volatile uint32_t *table =
+            (volatile uint32_t *)(uintptr_t)guest_host_ptr(vt[kind]);
         for (unsigned slot = 0; slot < DS_VT_SLOTS; slot++)
-            wc3_legacy_wr32g(vt[kind] + slot * 4u, 0u);
-        wc3_legacy_wr32g(vt[kind] + DS_VT_QI * 4u, g_common_thunk[0]);
-        wc3_legacy_wr32g(vt[kind] + DS_VT_ADDREF * 4u, g_common_thunk[1]);
-        wc3_legacy_wr32g(vt[kind] + DS_VT_RELEASE * 4u, g_common_thunk[2]);
+            table[slot] = 0u;
+        table[DS_VT_QI] = g_common_thunk[0];
+        table[DS_VT_ADDREF] = g_common_thunk[1];
+        table[DS_VT_RELEASE] = g_common_thunk[2];
 
         switch (kind) {
         case DS_GRAPH:
-            wc3_legacy_wr32g(vt[kind] + DS_GRAPH_RENDERFILE * 4u,
-                             g_thunk[DS_GRAPH][DS_GRAPH_RENDERFILE]);
+            table[DS_GRAPH_RENDERFILE] =
+                g_thunk[DS_GRAPH][DS_GRAPH_RENDERFILE];
             break;
         case DS_EVENT:
-            wc3_legacy_wr32g(vt[kind] + DS_EVENT_GETEVENT * 4u,
-                             g_thunk[DS_EVENT][DS_EVENT_GETEVENT]);
-            wc3_legacy_wr32g(vt[kind] + DS_EVENT_FREEEVENT * 4u,
-                             g_thunk[DS_EVENT][DS_EVENT_FREEEVENT]);
-            wc3_legacy_wr32g(vt[kind] + DS_EVENT_SETNOTIFY * 4u,
-                             g_thunk[DS_EVENT][DS_EVENT_SETNOTIFY]);
+            table[DS_EVENT_GETEVENT] = g_thunk[DS_EVENT][DS_EVENT_GETEVENT];
+            table[DS_EVENT_FREEEVENT] =
+                g_thunk[DS_EVENT][DS_EVENT_FREEEVENT];
+            table[DS_EVENT_SETNOTIFY] =
+                g_thunk[DS_EVENT][DS_EVENT_SETNOTIFY];
             break;
         case DS_CONTROL:
-            wc3_legacy_wr32g(vt[kind] + DS_CONTROL_RUN * 4u,
-                             g_thunk[DS_CONTROL][DS_CONTROL_RUN]);
-            wc3_legacy_wr32g(vt[kind] + DS_CONTROL_STOP * 4u,
-                             g_thunk[DS_CONTROL][DS_CONTROL_STOP]);
+            table[DS_CONTROL_RUN] = g_thunk[DS_CONTROL][DS_CONTROL_RUN];
+            table[DS_CONTROL_STOP] = g_thunk[DS_CONTROL][DS_CONTROL_STOP];
             break;
         case DS_VIDEO:
-            wc3_legacy_wr32g(vt[kind] + DS_VIDEO_WINDOWSTYLE * 4u,
-                             g_thunk[DS_VIDEO][DS_VIDEO_WINDOWSTYLE]);
-            wc3_legacy_wr32g(vt[kind] + DS_VIDEO_OWNER * 4u,
-                             g_thunk[DS_VIDEO][DS_VIDEO_OWNER]);
-            wc3_legacy_wr32g(vt[kind] + DS_VIDEO_MESSAGEDRAIN * 4u,
-                             g_thunk[DS_VIDEO][DS_VIDEO_MESSAGEDRAIN]);
-            wc3_legacy_wr32g(vt[kind] + DS_VIDEO_SETPOSITION * 4u,
-                             g_thunk[DS_VIDEO][DS_VIDEO_SETPOSITION]);
+            table[DS_VIDEO_WINDOWSTYLE] =
+                g_thunk[DS_VIDEO][DS_VIDEO_WINDOWSTYLE];
+            table[DS_VIDEO_OWNER] = g_thunk[DS_VIDEO][DS_VIDEO_OWNER];
+            table[DS_VIDEO_MESSAGEDRAIN] =
+                g_thunk[DS_VIDEO][DS_VIDEO_MESSAGEDRAIN];
+            table[DS_VIDEO_SETPOSITION] =
+                g_thunk[DS_VIDEO][DS_VIDEO_SETPOSITION];
             break;
         default:
             break;
         }
 
-        wc3_legacy_wr32g(ob[kind], vt[kind]);
-        wc3_legacy_wr32g(ob[kind] + 4u, DS_MAGIC);
-        wc3_legacy_wr32g(ob[kind] + 8u, kind);
+        volatile uint32_t *obj =
+            (volatile uint32_t *)(uintptr_t)guest_host_ptr(ob[kind]);
+        obj[0] = vt[kind];
+        obj[1] = DS_MAGIC;
+        obj[2] = kind;
     }
 
     for (unsigned kind = 0; kind < DS_KINDS; kind++) {
@@ -282,14 +287,14 @@ static void h_qi(CPU *c)
     uint32_t self = wc3_legacy_arg32(c, 0);
     uint32_t riid = wc3_legacy_arg32(c, 1);
     uint32_t ppv = wc3_legacy_arg32(c, 2);
-    if (!ppv || !wc3_legacy_guest_ok(ppv, 4u)) {
+    if (!ppv || !wc3_guest_ok_fast(ppv, 4u)) {
         c->eax = DS_E_POINTER;
         return;
     }
-    wc3_legacy_wr32g(ppv, 0u);
+    guest_st32(ppv, 0u);
 
     int kind = object_kind(self);
-    if (kind < 0 || !riid || !wc3_legacy_guest_ok(riid, 16u)) {
+    if (kind < 0 || !riid || !wc3_guest_ok_fast(riid, 16u)) {
         c->eax = DS_E_POINTER;
         return;
     }
@@ -325,7 +330,7 @@ static void h_qi(CPU *c)
         return;
     }
     if (g_refs != 0xFFFFFFFFu) g_refs++;
-    wc3_legacy_wr32g(ppv, g_obj[target]);
+    guest_st32(ppv, g_obj[target]);
     c->eax = DS_S_OK;
 }
 
@@ -354,8 +359,9 @@ static void h_render_file(CPU *c)
     if (wide) {
         unsigned units = 0;
         while (units < 1024u &&
-               wc3_legacy_guest_ok(wide + units * 2u, 2u) &&
-               wc3_legacy_rd16g(wide + units * 2u))
+               wc3_guest_ok_fast(wide + units * 2u, 2u) &&
+               *(const volatile uint16_t *)(uintptr_t)guest_host_ptr(
+                   wide + units * 2u))
             units++;
         fprintf(stderr, "[ole32] RenderFile wide=%08X units=%u%s\n",
                 wide, units,
@@ -433,12 +439,12 @@ static void h_get_event(CPU *c)
     }
     atomic_store(&g_event_posted, 0);
 
-    if (code_ptr && wc3_legacy_guest_ok(code_ptr, 4u))
-        wc3_legacy_wr32g(code_ptr, code);
-    if (p1_ptr && wc3_legacy_guest_ok(p1_ptr, 4u))
-        wc3_legacy_wr32g(p1_ptr, 0u);
-    if (p2_ptr && wc3_legacy_guest_ok(p2_ptr, 4u))
-        wc3_legacy_wr32g(p2_ptr, 0u);
+    if (code_ptr && wc3_guest_ok_fast(code_ptr, 4u))
+        guest_st32(code_ptr, code);
+    if (p1_ptr && wc3_guest_ok_fast(p1_ptr, 4u))
+        guest_st32(p1_ptr, 0u);
+    if (p2_ptr && wc3_guest_ok_fast(p2_ptr, 4u))
+        guest_st32(p2_ptr, 0u);
 #if WC3_DEBUG && WC3_DEBUG_HLE
     fprintf(stderr, "[ole32] GetEvent -> %u\n", code);
 #endif
@@ -499,11 +505,11 @@ static void h_co_create_instance(CPU *c)
     uint32_t ppv = wc3_legacy_arg32(c, 4);
     uint32_t riid = wc3_legacy_arg32(c, 3);
 
-    if (!ppv || !wc3_legacy_guest_ok(ppv, 4u)) {
+    if (!ppv || !wc3_guest_ok_fast(ppv, 4u)) {
         c->eax = DS_E_POINTER;
         return;
     }
-    wc3_legacy_wr32g(ppv, 0u);
+    guest_st32(ppv, 0u);
 
     if (outer) {
         c->eax = DS_CLASS_E_NOAGGREGATION;
@@ -526,7 +532,7 @@ static void h_co_create_instance(CPU *c)
         return;
     }
     g_refs = 1;
-    wc3_legacy_wr32g(ppv, g_obj[DS_GRAPH]);
+    guest_st32(ppv, g_obj[DS_GRAPH]);
 #if WC3_DEBUG && WC3_DEBUG_HLE
     fprintf(stderr, "[ole32] CoCreateInstance -> graph %08X\n",
             g_obj[DS_GRAPH]);
@@ -542,15 +548,17 @@ static int wide_to_utf8(uint32_t src, char *dst, size_t cap)
     size_t o = 0;
     if (!src) return -1;
 
+    const volatile uint16_t *wide =
+        (const volatile uint16_t *)(uintptr_t)guest_host_ptr(src);
     for (unsigned i = 0; i < 4096u; i++) {
-        if (!wc3_legacy_guest_ok(src + i * 2u, 2u)) return -1;
-        uint32_t u = wc3_legacy_rd16g(src + i * 2u);
+        if (!wc3_guest_ok_fast(src + i * 2u, 2u)) return -1;
+        uint32_t u = wide[i];
         if (!u) break;
 
         uint32_t cp = u;
         if (u >= 0xD800u && u <= 0xDBFFu) {
-            if (!wc3_legacy_guest_ok(src + (i + 1u) * 2u, 2u)) return -1;
-            uint32_t low = wc3_legacy_rd16g(src + (i + 1u) * 2u);
+            if (!wc3_guest_ok_fast(src + (i + 1u) * 2u, 2u)) return -1;
+            uint32_t low = wide[i + 1u];
             if (low >= 0xDC00u && low <= 0xDFFFu) {
                 cp = 0x10000u + ((u - 0xD800u) << 10) + (low - 0xDC00u);
                 i++;

@@ -330,6 +330,10 @@ forbid "$swapchain3" 'SynchronizePresent'
 forbid "$swapchain3" 'm_presentStatus'
 need "$sleep_h3" 'defined(_WIN32) && !defined(__ANDROID__)'
 need "$sleep3" 'clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME'
+need "$dxvk3/src/util/util_bit.h" 'DXVK_ARCH_ARM64_NEON'
+need "$dxvk3/src/util/util_bit.h" 'vmaxvq_u32'
+need "$dxvk3/src/util/util_bit.h" '__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__'
+need "$dxvk3/src/util/util_bit.h" 'switch (size - idx)'
 
 for ff in vert frag frag_sample; do
     h=$dxvk3/build-win64-ucrt/src/d3d9/libd3d9.a.p/d3d9_fixed_function_$ff.h
@@ -354,6 +358,8 @@ need "$dxvk1/src/d3d9/d3d9_swapchain.cpp" 'the frame was displayed, so that resu
 need "$dxvk1/src/dxvk/dxvk_graphics.cpp" 'filterUnused'
 need "$dxvk1/src/dxvk/dxvk_graphics.cpp" 'maxVertexInputAttributes'
 need "$dxvk1/src/dxvk/dxvk_graphics.cpp" 'm_vsIn & (1u << attribute.location())'
+need "$dxvk1/src/util/util_bit.h" 'DXVK_ARCH_ARM64_NEON'
+need "$dxvk1/src/util/util_bit.h" 'vmaxvq_u32'
 
 # DXVK 1.10.3 optional-feature compatibility.  Forced VkPhysicalDeviceFeatures
 # flags come from adapter support; BC is additionally requested when the BC
@@ -443,6 +449,10 @@ need "$ll_device_h_d3d9" 'm_ffCachedLights'
 need "$ll_memory" 'wc3_lowmem.h'
 need "$ll_sleep" 'clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME'
 need "$ll_presenter" 'keeping swapchain'
+need "$dxvk_ll/src/util/util_bit.h" 'DXVK_ARCH_ARM64_NEON'
+need "$dxvk_ll/src/util/util_bit.h" 'vmaxvq_u32'
+need "$dxvk_ll/src/util/util_bit.h" '__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__'
+need "$dxvk_ll/src/util/util_bit.h" 'switch (size - idx)'
 need "$ll_presenter" 'm_lastSignaled = frameId'
 forbid "$ll_presenter" 'if (m_hasPresentWait) {'
 need "$ll_fixed" 'must be SPIR-V 1.3'

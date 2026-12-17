@@ -747,8 +747,20 @@ static inline uint32_t flags_dec32(CPU *c, uint32_t a) {
 }
 
 /* ---- width-generic flag helpers (sz in {1,2,4}); used by generated code ---- */
-static inline uint32_t mask_sz(int sz) { return sz == 1 ? 0xFFu : sz == 2 ? 0xFFFFu : 0xFFFFFFFFu; }
-static inline uint32_t sign_sz(int sz) { return sz == 1 ? 0x80u : sz == 2 ? 0x8000u : 0x80000000u; }
+/* Width in bytes -> all-ones mask.  A variable right shift selects 0xFF /
+ * 0xFFFF / 0xFFFFFFFF in one shift instead of two compare+csel chains; for
+ * compile-time sz both forms fold to the same constant. */
+static inline uint32_t mask_sz(int sz) {
+    return 0xFFFFFFFFu >> ((4 - sz) << 3);
+}
+/* The sign bit of a width's all-ones mask: 0xFF -> 0x80, 0xFFFF -> 0x8000,
+ * 0xFFFFFFFF -> 0x80000000.  Deriving it from mask_sz() lets an outlined
+ * helper that already computed `m` reuse it instead of selecting a second
+ * three-way constant table; for compile-time sz both still fold. */
+static inline uint32_t sign_sz(int sz) {
+    const uint32_t m = mask_sz(sz);
+    return m ^ (m >> 1);
+}
 
 /* Flagless arithmetic: used when the lifter proved every written flag dead.
  * ADC/SBB still read CF because it is an input, not a flag they write. */

@@ -221,7 +221,14 @@ static void sleep_trace_wait_cap(const char *who, uint32_t h, int32_t ms,
 
 #endif
 
-static void h_wait_mutex(CPU *c, GMutex *mx, int32_t ms, uint32_t ra)
+#if WC3_DEBUG && (WC3_DEBUG_HLE || WC3_DEBUG_HLE_SYNC || WC3_DEBUG_HLE_SLEEP)
+static uint32_t wait_retaddr(CPU *c)
+{
+    return guest_ok(c->esp, 4) ? rd32g(c->esp) : 0;
+}
+#endif
+
+static void h_wait_mutex(CPU *c, GMutex *mx, int32_t ms)
 {
     pthread_t self = pthread_self();
 
@@ -253,7 +260,8 @@ static void h_wait_mutex(CPU *c, GMutex *mx, int32_t ms, uint32_t ra)
 
 #if WC3_DEBUG && WC3_DEBUG_HLE_SLEEP
     sleep_trace_wait_cap("mutex",
-        MUTEX_BASE + (uint32_t)(mx - g_mutexes) * 4u, ms, ra, c->esp);
+        MUTEX_BASE + (uint32_t)(mx - g_mutexes) * 4u, ms,
+        wait_retaddr(c), c->esp);
 #endif
     if (ms < 0 || ms > WAIT_CAP_MS) ms = WAIT_CAP_MS;
 
@@ -268,11 +276,13 @@ static void h_wait_mutex(CPU *c, GMutex *mx, int32_t ms, uint32_t ra)
         if (rc == ETIMEDOUT && mx->owner_valid &&
             !pthread_equal(mx->owner, self)) {
             pthread_mutex_unlock(&mx->m);
+#if WC3_DEBUG && WC3_DEBUG_HLE_SYNC
             if (g_wait_timeouts++ < 8)
                 fprintf(stderr, "[hle] WaitForSingleObject(mutex %08X) timed out "
                                 "after %d ms ra=%08X esp=%08X\n",
                         MUTEX_BASE + (uint32_t)(mx - g_mutexes) * 4u,
-                        (int)ms, ra, c->esp);
+                        (int)ms, wait_retaddr(c), c->esp);
+#endif
             c->eax = 258;
             return;
         }
@@ -297,14 +307,16 @@ static void h_wait_one(CPU *c)
 {
     uint32_t h = arg32(c, 0);
     int32_t  ms = (int32_t)arg32(c, 1);
-    uint32_t ra = guest_ok(c->esp, 4) ? rd32g(c->esp) : 0;
+#if WC3_DEBUG && (WC3_DEBUG_HLE || WC3_DEBUG_HLE_SYNC || WC3_DEBUG_HLE_SLEEP)
+    uint32_t ra = wait_retaddr(c);
+#endif
     WC3_TRACE_SCOPE("wc3.wait.one");
 #if WC3_DEBUG && WC3_DEBUG_HLE
     watch_note_wait(ra, h, 0, 1);
 #endif
     GMutex *mx = mutex_ref(h);
     if (mx) {
-        h_wait_mutex(c, mx, ms, ra);
+        h_wait_mutex(c, mx, ms);
         mutex_unref(mx);
 #if WC3_DEBUG && WC3_DEBUG_HLE_SYNC
         sync_trace_wait1(h, ms, ra, c->eax);
@@ -404,10 +416,12 @@ static void h_wait_one(CPU *c)
         return;
     }
     if (!sig) {
+#if WC3_DEBUG && WC3_DEBUG_HLE_SYNC
         if (g_wait_timeouts++ < 8)
             fprintf(stderr, "[hle] WaitForSingleObject(%08X) timed out after %d ms "
                             "ra=%08X esp=%08X\n",
                     h, (int)ms, ra, c->esp);
+#endif
         /* A timeout is a *result*, not a failure: the guest is expected to
          * handle it.  This used to flip every later wait to pass-through after
          * the third one, which is what turned Storm's read-ahead thread into a
@@ -518,11 +532,13 @@ static void h_wait_many(CPU *c)
     uint32_t hp = arg32(c, 1);
     int wait_all = arg32(c, 2) != 0;
     int32_t ms = (int32_t)arg32(c, 3);
-    uint32_t ra = guest_ok(c->esp, 4) ? rd32g(c->esp) : 0;
+#if WC3_DEBUG && (WC3_DEBUG_HLE || WC3_DEBUG_HLE_SYNC)
+    uint32_t ra = wait_retaddr(c);
+#endif
     WC3_TRACE_SCOPE("wc3.wait.many");
 
     if (n == 0 || n > 64u || !guest_ok(hp, n * 4u)) {
-#if WC3_DEBUG
+#if WC3_DEBUG && WC3_DEBUG_HLE_SYNC
         if (g_wait_many_log++ < 16)
             fprintf(stderr, "[hle] WaitForMultipleObjects bad args n=%u "
                             "handles=%08X all=%d ra=%08X\n",
@@ -587,7 +603,7 @@ static void h_wait_many(CPU *c)
         if (!wait_all) {
             for (uint32_t i = 0; i < n; i++) {
                 if (wait_item_acquire(&it[i])) {
-#if WC3_DEBUG
+#if WC3_DEBUG && WC3_DEBUG_HLE_SYNC
                     if (g_wait_many_log++ < 16)
                         fprintf(stderr, "[hle] WaitForMultipleObjects n=%u "
                                         "all=0 -> %u h0=%08X h1=%08X ra=%08X\n",
@@ -603,7 +619,7 @@ static void h_wait_many(CPU *c)
             uint32_t got = 0;
             while (got < n && wait_item_acquire(&it[got])) got++;
             if (got == n) {
-#if WC3_DEBUG
+#if WC3_DEBUG && WC3_DEBUG_HLE_SYNC
                 if (g_wait_many_log++ < 16)
                     fprintf(stderr, "[hle] WaitForMultipleObjects n=%u "
                                     "all=1 -> 0 ra=%08X\n", n, ra);
@@ -622,7 +638,7 @@ static void h_wait_many(CPU *c)
         }
 
         if (deadline && (uint64_t)hle_now_ms() >= deadline) {
-#if WC3_DEBUG
+#if WC3_DEBUG && WC3_DEBUG_HLE_SYNC
             if (g_wait_many_timeouts++ < 8)
                 fprintf(stderr, "[hle] WaitForMultipleObjects n=%u all=%d "
                                 "timed out after %d ms ra=%08X esp=%08X\n",

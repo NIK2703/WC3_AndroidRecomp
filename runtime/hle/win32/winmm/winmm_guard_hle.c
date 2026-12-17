@@ -10,6 +10,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 #include "winmm_guard_hle.h"
 
 #define GUARD_MMSYSERR_INVALHANDLE 5u
@@ -23,8 +24,8 @@ static void guard_get_num_devs(CPU *c)
 static void guard_get_dev_caps(CPU *c)
 {
     uint32_t caps = wc3_legacy_arg32(c, 1);
-    if (caps && wc3_legacy_guest_ok(caps, 4u))
-        wc3_legacy_wr32g(caps, 0u);
+    if (caps && wc3_guest_ok_fast(caps, 4u))
+        guest_st32(caps, 0u);
     c->eax = GUARD_MMSYSERR_NODRIVER;
 }
 

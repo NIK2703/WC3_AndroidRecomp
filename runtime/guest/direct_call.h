@@ -184,8 +184,7 @@ static inline void wc3_guest_leave(CPU *c, const Wc3DispFrame *saved)
     /* The callee's host frame is finished.  Drain its tail target at the
      * caller's depth, then restore the caller's transition state. */
     c->disp_depth = saved->depth;
-    wc3_guest_drain(c);
-    c->disp_depth = saved->depth;
+    WC3_CLEAN_DRAIN_AFTER(c, c->disp_depth = saved->depth);
     c->disp_pending_valid = saved->pending_valid;
     c->disp_pending_kind = saved->pending_kind;
     c->disp_pending_target = saved->pending_target;

@@ -33,7 +33,14 @@ _Static_assert(HLE_STRIDE == WC3_LEGACY_HLE_STRIDE,
  * they stay on the debug path, where hle_call() remains the source of truth.
  * Missing-import logging is likewise diagnostic and is intentionally absent
  * from release. */
-static void legacy_call_direct(uint32_t slot, uint32_t thunk, CPU *c)
+/* Keep the as-built call out of wc3_legacy_hle_call()'s frame.  Inlined, its
+ * save/restore set (x22/x23 and the adjacent edi/ebp pair) inflated the
+ * prologue/epilogue of every target-module HLE call that returns from the
+ * fast slot above it.  With its own frame the fast path saves only the three
+ * registers it needs and the legacy path pays its own call only when taken. */
+static __attribute__((noinline)) void legacy_call_direct(uint32_t slot,
+                                                         uint32_t thunk,
+                                                         CPU *c)
 {
     HleEnt *e = &g_hle[slot];
     if (!e->fn) return;

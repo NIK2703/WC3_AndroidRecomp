@@ -25,6 +25,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 #include "platform.h"
 #include "wc3_debug.h"
 
@@ -39,7 +40,7 @@ static int address_argument(CPU *c, unsigned addr_index, unsigned len_index,
     *len = wc3_legacy_arg32(c, len_index);
     if (!*addr || *len < WSA_SOCKADDR_IN_SIZE || *len > WC3_NET_ADDR_MAX)
         return 0;
-    return wc3_legacy_guest_ok(*addr, *len) ? 1 : 0;
+    return wc3_guest_ok_fast(*addr, *len) ? 1 : 0;
 }
 
 static void h_bind(CPU *c)
@@ -147,7 +148,7 @@ static void h_accept(CPU *c)
     if (len_ptr) {
         if (!guest_read(len_ptr, &len, 4u) ||
             len < WSA_SOCKADDR_IN_SIZE || len > WC3_NET_ADDR_MAX ||
-            !wc3_legacy_guest_ok(addr, len)) {
+            !wc3_guest_ok_fast(addr, len)) {
             c->eax = fail_wsa(WSAEFAULT);
             return;
         }
@@ -188,7 +189,7 @@ static void h_getpeername(CPU *c)
     uint32_t len = 0;
     if (!guest_read(len_ptr, &len, 4u) ||
         len < WSA_SOCKADDR_IN_SIZE || len > WC3_NET_ADDR_MAX ||
-        !wc3_legacy_guest_ok(addr, len)) {
+        !wc3_guest_ok_fast(addr, len)) {
         c->eax = fail_wsa(WSAEFAULT);
         return;
     }
@@ -211,7 +212,7 @@ static void h_getsockname(CPU *c)
     uint32_t len = 0;
     if (!guest_read(len_ptr, &len, 4u) ||
         len < WSA_SOCKADDR_IN_SIZE || len > WC3_NET_ADDR_MAX ||
-        !wc3_legacy_guest_ok(addr, len)) {
+        !wc3_guest_ok_fast(addr, len)) {
         c->eax = fail_wsa(WSAEFAULT);
         return;
     }
@@ -235,7 +236,7 @@ static void h_send(CPU *c)
         c->eax = fail_wsa(WSAEOPNOTSUPP);
         return;
     }
-    if (len && (!buf || !wc3_legacy_guest_ok(buf, len))) {
+    if (len && (!buf || !wc3_guest_ok_fast(buf, len))) {
         c->eax = fail_wsa(WSAEFAULT);
         return;
     }
@@ -267,7 +268,7 @@ static void h_recv(CPU *c)
         c->eax = fail_wsa(WSAEOPNOTSUPP);
         return;
     }
-    if (len && (!buf || !wc3_legacy_guest_ok(buf, len))) {
+    if (len && (!buf || !wc3_guest_ok_fast(buf, len))) {
         c->eax = fail_wsa(WSAEFAULT);
         return;
     }
@@ -308,9 +309,9 @@ static void h_sendto(CPU *c)
     }
     uint32_t addr = wc3_legacy_arg32(c, 4);
     uint32_t addr_len = wc3_legacy_arg32(c, 5);
-    if ((len && (!buf || !wc3_legacy_guest_ok(buf, len))) ||
+    if ((len && (!buf || !wc3_guest_ok_fast(buf, len))) ||
         !addr || addr_len < WSA_SOCKADDR_IN_SIZE || addr_len > WC3_NET_ADDR_MAX ||
-        !wc3_legacy_guest_ok(addr, addr_len)) {
+        !wc3_guest_ok_fast(addr, addr_len)) {
         c->eax = fail_wsa(WSAEFAULT);
         return;
     }
@@ -344,7 +345,7 @@ static void h_recvfrom(CPU *c)
     }
     uint32_t addr = wc3_legacy_arg32(c, 4);
     uint32_t addr_len_ptr = wc3_legacy_arg32(c, 5);
-    if (len && (!buf || !wc3_legacy_guest_ok(buf, len))) {
+    if (len && (!buf || !wc3_guest_ok_fast(buf, len))) {
         c->eax = fail_wsa(WSAEFAULT);
         return;
     }
@@ -357,7 +358,7 @@ static void h_recvfrom(CPU *c)
     if (addr_len_ptr) {
         if (!guest_read(addr_len_ptr, &addr_len, 4u) ||
             addr_len > WC3_NET_ADDR_MAX ||
-            (addr && !wc3_legacy_guest_ok(addr, addr_len))) {
+            (addr && !wc3_guest_ok_fast(addr, addr_len))) {
             c->eax = fail_wsa(WSAEFAULT);
             return;
         }
@@ -455,11 +456,11 @@ static void h_setsockopt(CPU *c)
     uint32_t value = wc3_legacy_arg32(c, 3);
     uint32_t length = wc3_legacy_arg32(c, 4);
     if (level == WSA_SOL_SOCKET && option == WSA_SO_UPDATE_ACCEPT_CONTEXT) {
-        if (!value || length < 4u || !wc3_legacy_guest_ok(value, 4u)) {
+        if (!value || length < 4u || !wc3_guest_ok_fast(value, 4u)) {
             c->eax = fail_wsa(WSAEFAULT);
             return;
         }
-        uint32_t listener = wc3_legacy_rd32g(value);
+        uint32_t listener = guest_ld32(value);
         uint32_t expected = socket_accept_context(handle);
         if (!expected || expected != listener) {
             c->eax = fail_wsa(WSAEINVAL);
@@ -476,7 +477,7 @@ static void h_setsockopt(CPU *c)
         return;
     }
     if (!value || length > WSA_IOCTL_MAX ||
-        (length && !wc3_legacy_guest_ok(value, length))) {
+        (length && !wc3_guest_ok_fast(value, length))) {
         c->eax = fail_wsa(WSAEFAULT);
         return;
     }
@@ -519,7 +520,7 @@ static void h_getsockopt(CPU *c)
         return;
     }
     if (capacity > WSA_IOCTL_MAX) capacity = WSA_IOCTL_MAX;
-    if (capacity < 4u || !wc3_legacy_guest_ok(value, capacity)) {
+    if (capacity < 4u || !wc3_guest_ok_fast(value, capacity)) {
         c->eax = fail_wsa(WSAEFAULT);
         return;
     }
@@ -562,12 +563,12 @@ static void h_ioctlsocket(CPU *c)
     if (!socket_from_arg(c, 0, &host)) { c->eax = WSA_SOCKET_ERROR; return; }
     uint32_t command = wc3_legacy_arg32(c, 1);
     uint32_t argp = wc3_legacy_arg32(c, 2);
-    if (!argp || !wc3_legacy_guest_ok(argp, 4u)) {
+    if (!argp || !wc3_guest_ok_fast(argp, 4u)) {
         c->eax = fail_wsa(WSAEFAULT);
         return;
     }
     if (command == WSA_FIONBIO) {
-        uint32_t enable = wc3_legacy_rd32g(argp);
+        uint32_t enable = guest_ld32(argp);
         int r = g_net->set_nonblocking(g_net->ctx, host, enable ? 1 : 0);
         c->eax = r < 0 ? fail_net(r) : 0;
         return;
@@ -576,7 +577,7 @@ static void h_ioctlsocket(CPU *c)
         uint32_t bytes = 0;
         int r = g_net->bytes_available(g_net->ctx, host, &bytes);
         if (r < 0) { c->eax = fail_net(r); return; }
-        wc3_legacy_wr32g(argp, bytes);
+        guest_st32(argp, bytes);
         c->eax = 0;
         return;
     }
@@ -584,7 +585,7 @@ static void h_ioctlsocket(CPU *c)
         int mark = 0;
         int r = g_net->at_mark(g_net->ctx, host, &mark);
         if (r < 0) { c->eax = fail_net(r); return; }
-        wc3_legacy_wr32g(argp, mark ? 1u : 0u);
+        guest_st32(argp, mark ? 1u : 0u);
         c->eax = 0;
         return;
     }
@@ -598,11 +599,11 @@ static int fdset_from_guest(uint32_t guest, Wc3NetFdSet *out,
     if (!guest) return 0;
     uint32_t count = 0;
     if (!guest_read(guest, &count, 4u) || count > WSA_FD_SETSIZE ||
-        !wc3_legacy_guest_ok(guest, 4u + count * 4u))
+        !wc3_guest_ok_fast(guest, 4u + count * 4u))
         return WSAEFAULT;
     out->count = count;
     for (uint32_t i = 0; i < count; i++) {
-        uint32_t handle = wc3_legacy_rd32g(guest + 4u + i * 4u);
+        uint32_t handle = guest_ld32(guest + 4u + i * 4u);
         Wc3NetSocket host = 0;
         if (!socket_lookup(handle, &host)) return WSAENOTSOCK;
         out->fd[i] = host;
@@ -626,7 +627,7 @@ static void select_set_write(WsaSelectSet *set)
     if (!set || !set->present || !set->guest_addr) return;
     uint32_t count = set->host.count;
     if (count > WSA_FD_SETSIZE) count = WSA_FD_SETSIZE;
-    wc3_legacy_wr32g(set->guest_addr, count);
+    guest_st32(set->guest_addr, count);
     for (uint32_t i = 0; i < count; i++) {
         uint32_t guest_handle = 0;
         for (uint32_t j = 0; j < WSA_FD_SETSIZE; j++) {
@@ -638,7 +639,7 @@ static void select_set_write(WsaSelectSet *set)
                 break;
             }
         }
-        wc3_legacy_wr32g(set->guest_addr + 4u + i * 4u, guest_handle);
+        guest_st32(set->guest_addr + 4u + i * 4u, guest_handle);
     }
 }
 
@@ -743,7 +744,7 @@ static void h_gethostname(CPU *c)
 {
     uint32_t name = wc3_legacy_arg32(c, 0);
     uint32_t length = wc3_legacy_arg32(c, 1);
-    if (!name || !length || !wc3_legacy_guest_ok(name, length)) {
+    if (!name || !length || !wc3_guest_ok_fast(name, length)) {
         c->eax = fail_wsa(WSAEFAULT);
         return;
     }
@@ -826,11 +827,11 @@ static void h_getaddrinfo(CPU *c)
         c->eax = WSAEINVAL;
         return;
     }
-    if (!result_ptr || !wc3_legacy_guest_ok(result_ptr, 4u)) {
+    if (!result_ptr || !wc3_guest_ok_fast(result_ptr, 4u)) {
         c->eax = WSAEINVAL;
         return;
     }
-    wc3_legacy_wr32g(result_ptr, 0u);
+    guest_st32(result_ptr, 0u);
 
     Wc3NetResolveHints hints;
     memset(&hints, 0, sizeof hints);
@@ -895,23 +896,24 @@ static void h_getaddrinfo(CPU *c)
             if (canon) guest_cstr_write(canon, info[i].canonname,
                                         (uint32_t)n + 1u);
         }
-        wc3_legacy_wr32g(entry + 0, guest_flags);
-        wc3_legacy_wr32g(entry + 4, (uint32_t)(info[i].family ==
-                                                       WC3_NET_AF_INET
-                                                   ? WSA_AF_INET
-                                                   : WSA_AF_INET6));
-        wc3_legacy_wr32g(entry + 8, (uint32_t)info[i].socktype);
-        wc3_legacy_wr32g(entry + 12, (uint32_t)info[i].protocol);
-        wc3_legacy_wr32g(entry + 16, info[i].addr_length);
-        wc3_legacy_wr32g(entry + 20, addr);
-        wc3_legacy_wr32g(entry + 24, canon);
-        wc3_legacy_wr32g(entry + 28, 0);
+        volatile uint32_t *out =
+            (volatile uint32_t *)(uintptr_t)guest_host_ptr(entry);
+        out[0] = guest_flags;
+        out[1] = (uint32_t)(info[i].family == WC3_NET_AF_INET
+                                ? WSA_AF_INET
+                                : WSA_AF_INET6);
+        out[2] = (uint32_t)info[i].socktype;
+        out[3] = (uint32_t)info[i].protocol;
+        out[4] = info[i].addr_length;
+        out[5] = addr;
+        out[6] = canon;
+        out[7] = 0;
         if (!head) head = entry;
-        else wc3_legacy_wr32g(tail + 28, entry);
+        else guest_st32(tail + 28, entry);
         tail = entry;
     }
     if (!head) { c->eax = WSAHOST_NOT_FOUND; return; }
-    wc3_legacy_wr32g(result_ptr, head);
+    guest_st32(result_ptr, head);
 #if WC3_DEBUG && WC3_DEBUG_NET
     fprintf(stderr, "[net] getaddrinfo(%s,%s) -> %u\n", node, service,
             (unsigned)count);
@@ -937,7 +939,7 @@ static void h_wsastartup(CPU *c)
 {
     uint32_t version = wc3_legacy_arg32(c, 0);
     uint32_t data = wc3_legacy_arg32(c, 1);
-    if (!data || !wc3_legacy_guest_ok(data, 400u)) {
+    if (!data || !wc3_guest_ok_fast(data, 400u)) {
         c->eax = WSAEFAULT;
         return;
     }
@@ -965,15 +967,17 @@ static void h_wsastartup(CPU *c)
     }
     g_wsa_version = offered;
     wc3_legacy_guest_zero(data, 400u);
-    wc3_legacy_wr16g(data + 0, offered);
-    wc3_legacy_wr16g(data + 2, 0x0202u);
+    volatile uint16_t *hdr16 =
+        (volatile uint16_t *)(uintptr_t)guest_host_ptr(data);
+    hdr16[0] = offered;
+    hdr16[1] = 0x0202u;
     guest_cstr_write(data + 4u,
                      offered >= 0x0200u ? "WinSock 2.0" : "WinSock 1.1",
                      257u);
     guest_cstr_write(data + 261u, "Running", 129u);
-    wc3_legacy_wr16g(data + 390u, 0u);
-    wc3_legacy_wr16g(data + 392u, 1472u);
-    wc3_legacy_wr32g(data + 396u, 0u);
+    hdr16[195] = 0u;
+    hdr16[196] = 1472u;
+    guest_st32(data + 396u, 0u);
     g_wsa_error = 0;
 #if WC3_DEBUG && WC3_DEBUG_NET
     fprintf(stderr, "[net] WSAStartup(0x%04X) -> 0x%04X\n",
@@ -1003,12 +1007,12 @@ static void h_wsafdisset(CPU *c)
     uint32_t set = wc3_legacy_arg32(c, 1);
     uint32_t count = 0;
     if (!set || !guest_read(set, &count, 4u) || count > WSA_FD_SETSIZE ||
-        !wc3_legacy_guest_ok(set, 4u + count * 4u)) {
+        !wc3_guest_ok_fast(set, 4u + count * 4u)) {
         c->eax = 0;
         return;
     }
     for (uint32_t i = 0; i < count; i++) {
-        if (wc3_legacy_rd32g(set + 4u + i * 4u) == handle) {
+        if (guest_ld32(set + 4u + i * 4u) == handle) {
             c->eax = 1;
             return;
         }
@@ -1042,7 +1046,7 @@ static void h_wsarecvex(CPU *c)
         c->eax = fail_wsa(WSAEOPNOTSUPP);
         return;
     }
-    if (len && (!buf || !wc3_legacy_guest_ok(buf, len))) {
+    if (len && (!buf || !wc3_guest_ok_fast(buf, len))) {
         c->eax = fail_wsa(WSAEFAULT);
         return;
     }
@@ -1105,19 +1109,19 @@ static void h_wsaioctl(CPU *c)
 
     if (bytes_ptr) write_ioctl_bytes(bytes_ptr, 0);
     if (inlen > WSA_IOCTL_MAX || outlen > WSA_IOCTL_MAX ||
-        (inlen && (!inbuf || !wc3_legacy_guest_ok(inbuf, inlen))) ||
-        (outlen && (!outbuf || !wc3_legacy_guest_ok(outbuf, outlen)))) {
+        (inlen && (!inbuf || !wc3_guest_ok_fast(inbuf, inlen))) ||
+        (outlen && (!outbuf || !wc3_guest_ok_fast(outbuf, outlen)))) {
         c->eax = fail_wsa(WSAEFAULT);
         return;
     }
 
     if (command == WSA_SIO_SET_COMPATIBILITY_MODE) {
         if (inlen != 4u || !inbuf ||
-            !wc3_legacy_guest_ok(inbuf, 4u)) {
+            !wc3_guest_ok_fast(inbuf, 4u)) {
             c->eax = fail_wsa(WSAEINVAL);
             return;
         }
-        uint32_t mode = wc3_legacy_rd32g(inbuf);
+        uint32_t mode = guest_ld32(inbuf);
 #if WC3_DEBUG && WC3_DEBUG_NET
         fprintf(stderr, "[net] WSAIoctl(compatibility mode=%u)\n",
                 (unsigned)mode);
@@ -1212,15 +1216,17 @@ static void h_wsaioctl(CPU *c)
             c->eax = fail_wsa(WSAEFAULT);
             return;
         }
-        wc3_legacy_wr32g(outbuf, n);
+        guest_st32(outbuf, n);
         uint32_t addr_base = outbuf + 4u + n * 8u;
         uint32_t written = 0;
         for (uint32_t i = 0; i < count; i++) {
             if (!(interfaces[i].flags & WC3_NET_IF_UP)) continue;
             uint32_t entry = outbuf + 4u + written * 8u;
             uint32_t addr = addr_base + written * WSA_SOCKADDR_IN_SIZE;
-            wc3_legacy_wr32g(entry + 0, addr);
-            wc3_legacy_wr32g(entry + 4, WSA_SOCKADDR_IN_SIZE);
+            volatile uint32_t *slot =
+                (volatile uint32_t *)(uintptr_t)guest_host_ptr(entry);
+            slot[0] = addr;
+            slot[1] = WSA_SOCKADDR_IN_SIZE;
             write_sockaddr_in(addr, interfaces[i].address, 0);
             written++;
         }
@@ -1352,8 +1358,8 @@ static void h_accept_ex(CPU *c)
 
 #if WC3_DEBUG && WC3_DEBUG_NET
     uint32_t event = 0;
-    if (overlapped && wc3_legacy_guest_ok(overlapped, 20u))
-        event = wc3_legacy_rd32g(overlapped + 16u);
+    if (overlapped && wc3_guest_ok_fast(overlapped, 20u))
+        event = guest_ld32(overlapped + 16u);
     fprintf(stderr,
             "[net] AcceptEx call listener=%08X accept=%08X recv=%u local=%u "
             "remote=%u ov=%08X event=%08X\n",
@@ -1389,24 +1395,24 @@ static void h_accept_ex(CPU *c)
     }
     uint64_t total = (uint64_t)receive_length + local_length + remote_length;
     if (total > 0xFFFFFFFFu || !output ||
-        !wc3_legacy_guest_ok(output, (uint32_t)total)) {
+        !wc3_guest_ok_fast(output, (uint32_t)total)) {
         ACCEPT_EX_REJECT("bad output buffer");
         c->eax = fail_bool(WSAEFAULT);
         return;
     }
-    if (bytes_ptr && !wc3_legacy_guest_ok(bytes_ptr, 4u)) {
+    if (bytes_ptr && !wc3_guest_ok_fast(bytes_ptr, 4u)) {
         ACCEPT_EX_REJECT("bad bytes pointer");
         c->eax = fail_bool(WSAEFAULT);
         return;
     }
-    if (!overlapped || !wc3_legacy_guest_ok(overlapped, 20u)) {
+    if (!overlapped || !wc3_guest_ok_fast(overlapped, 20u)) {
         ACCEPT_EX_REJECT("bad overlapped");
         c->eax = fail_bool(WSAEINVAL);
         return;
     }
     /* Completion through an OVERLAPPED event is deliberately not emulated;
      * the 1.27 listener uses a completion port and leaves hEvent zero. */
-    if (wc3_legacy_rd32g(overlapped + 16u) != 0u) {
+    if (guest_ld32(overlapped + 16u) != 0u) {
         ACCEPT_EX_REJECT("overlapped event unsupported");
         c->eax = fail_bool(WSAEOPNOTSUPP);
         return;
@@ -1467,14 +1473,15 @@ static void h_accept_ex(CPU *c)
 
 static void accept_write_u32(uint32_t guest, uint32_t value)
 {
-    if (guest && wc3_legacy_guest_ok(guest, 4u))
-        guest_write(guest, &value, 4u);
+    if (guest && wc3_guest_ok_fast(guest, 4u))
+        guest_st32(guest, value);
 }
 
 static uint32_t accept_sockaddr_length(uint32_t guest, uint32_t reserved)
 {
-    if (!guest || !wc3_legacy_guest_ok(guest, 2u)) return 0;
-    uint16_t family = wc3_legacy_rd16g(guest);
+    if (!guest || !wc3_guest_ok_fast(guest, 2u)) return 0;
+    uint16_t family =
+        *(const volatile uint16_t *)(uintptr_t)guest_host_ptr(guest);
     if (family == WSA_AF_INET)
         return reserved < WSA_SOCKADDR_IN_SIZE ? reserved
                                                : WSA_SOCKADDR_IN_SIZE;
@@ -1497,7 +1504,7 @@ static void h_get_accept_ex_sockaddrs(CPU *c)
 
     uint64_t total = (uint64_t)receive_length + local_length + remote_length;
     if (!output || total > 0xFFFFFFFFu ||
-        !wc3_legacy_guest_ok(output, (uint32_t)total)) {
+        !wc3_guest_ok_fast(output, (uint32_t)total)) {
         accept_write_u32(local_ptr_out, 0u);
         accept_write_u32(local_len_out, 0u);
         accept_write_u32(remote_ptr_out, 0u);
@@ -1570,7 +1577,7 @@ static void completion_clear_outputs(CPU *c)
  * before returning. */
 static void set_guest_arg32(CPU *c, unsigned index, uint32_t value)
 {
-    if (c) wc3_legacy_wr32g(c->esp + 4u + index * 4u, value);
+    if (c) guest_st32(c->esp + 4u + index * 4u, value);
 }
 
 static void completion_deliver(CPU *c, const WsaIocpEvent *event)
@@ -1597,7 +1604,13 @@ static void h_get_queued_completion(CPU *c)
 {
     uint32_t port = wc3_legacy_arg32(c, 0);
     uint32_t timeout = wc3_legacy_arg32(c, 4);
-    if (!iocp_is_socket_port(port)) {
+    WsaIocpEvent event;
+    int socket_port = 0;
+    if (iocp_socket_port_pop(port, &event, &socket_port)) {
+        completion_deliver(c, &event);
+        return;
+    }
+    if (!socket_port) {
         if (previous_get_queued_completion)
             previous_get_queued_completion(c);
         else {
@@ -1605,12 +1618,6 @@ static void h_get_queued_completion(CPU *c)
             wc3_legacy_set_last_error(c, WSA_WAIT_TIMEOUT);
             c->eax = 0;
         }
-        return;
-    }
-
-    WsaIocpEvent event;
-    if (iocp_pop(port, &event)) {
-        completion_deliver(c, &event);
         return;
     }
 
@@ -1803,12 +1810,12 @@ static void h_get_module_file_name_a(CPU *c)
     if (!buffer || !capacity) { c->eax = 0; return; }
     uint32_t copy = (uint32_t)n;
     if (copy >= capacity) copy = capacity - 1u;
-    if (!wc3_legacy_guest_ok(buffer, copy + 1u)) {
+    if (!wc3_guest_ok_fast(buffer, copy + 1u)) {
         c->eax = 0;
         return;
     }
     if (copy) memcpy((void *)(uintptr_t)guest_host_ptr(buffer), name, copy);
-    wc3_legacy_wr8g(buffer + copy, 0);
+    *(volatile uint8_t *)(uintptr_t)guest_host_ptr(buffer + copy) = 0u;
     c->eax = copy;
 }
 

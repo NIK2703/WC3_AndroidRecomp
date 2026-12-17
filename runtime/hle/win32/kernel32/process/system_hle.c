@@ -21,6 +21,7 @@
 #include "cpu.h"
 #include "guest_layout.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 
 /* GetVersion packs major/minor into the low word and the build into the high
  * word: 5.1 build 2600. */
@@ -38,29 +39,35 @@ static void h_get_version(CPU *c)
 static void h_get_version_ex(CPU *c)
 {
     const uint32_t p = wc3_legacy_arg32(c, 0);
-    if (!p || !wc3_legacy_guest_ok(p, 4)) {
+    if (!p || !wc3_guest_ok_fast(p, 4)) {
         c->eax = 0;
         return;
     }
-    const uint32_t size = wc3_legacy_rd32g(p);
+    const uint32_t size = guest_ld32(p);
     if (size < OSVERSIONINFOA_SIZE || size > OSVERSIONINFO_MAX_SIZE ||
-        !wc3_legacy_guest_ok(p, size)) {
+        !wc3_guest_ok_fast(p, size)) {
         c->eax = 0;
         return;
     }
 
     wc3_legacy_guest_zero(p, size);
-    wc3_legacy_wr32g(p + 0, size);
-    wc3_legacy_wr32g(p + 4, 5);      /* dwMajorVersion */
-    wc3_legacy_wr32g(p + 8, 1);      /* dwMinorVersion */
-    wc3_legacy_wr32g(p + 12, 2600);  /* dwBuildNumber */
-    wc3_legacy_wr32g(p + 16, 2);     /* VER_PLATFORM_WIN32_NT */
+    volatile uint32_t *fields =
+        (volatile uint32_t *)(uintptr_t)guest_host_ptr(p);
+    fields[0] = size;
+    fields[1] = 5;      /* dwMajorVersion */
+    fields[2] = 1;      /* dwMinorVersion */
+    fields[3] = 2600;   /* dwBuildNumber */
+    fields[4] = 2;      /* VER_PLATFORM_WIN32_NT */
     if (size >= OSVERSIONINFOEXA_SIZE) {
-        wc3_legacy_wr16g(p + 148, 0); /* wServicePackMajor */
-        wc3_legacy_wr16g(p + 150, 0); /* wServicePackMinor */
-        wc3_legacy_wr16g(p + 152, 0); /* wSuiteMask */
-        wc3_legacy_wr8g(p + 154, 1);  /* wProductType = VER_NT_WORKSTATION */
-        wc3_legacy_wr8g(p + 155, 0);  /* wReserved */
+        volatile uint16_t *tail =
+            (volatile uint16_t *)(uintptr_t)guest_host_ptr(p + 148);
+        volatile uint8_t *bytes =
+            (volatile uint8_t *)(uintptr_t)guest_host_ptr(p + 154);
+        tail[0] = 0;    /* wServicePackMajor */
+        tail[1] = 0;    /* wServicePackMinor */
+        tail[2] = 0;    /* wSuiteMask */
+        bytes[0] = 1;   /* wProductType = VER_NT_WORKSTATION */
+        bytes[1] = 0;   /* wReserved */
     }
     c->eax = 1;
 }
@@ -68,18 +75,22 @@ static void h_get_version_ex(CPU *c)
 static void h_get_system_info(CPU *c)
 {
     const uint32_t p = wc3_legacy_arg32(c, 0);
-    if (p && wc3_legacy_guest_ok(p, 36)) {
+    if (p && wc3_guest_ok_fast(p, 36)) {
         wc3_legacy_guest_zero(p, 36);
-        wc3_legacy_wr16g(p + 0, 0);          /* wProcessorArchitecture = x86 */
-        wc3_legacy_wr32g(p + 4, 0x1000);     /* dwPageSize */
-        wc3_legacy_wr32g(p + 8, 0x00400000); /* lpMinimumApplicationAddress */
-        wc3_legacy_wr32g(p + 12, 0x7FFEFFFF);/* lpMaximumApplicationAddress */
-        wc3_legacy_wr32g(p + 16, 3);         /* dwActiveProcessorMask */
-        wc3_legacy_wr32g(p + 20, 4);         /* dwNumberOfProcessors */
-        wc3_legacy_wr32g(p + 24, 1);         /* dwProcessorType = 586 */
-        wc3_legacy_wr32g(p + 28, 0x10000);   /* dwAllocationGranularity */
-        wc3_legacy_wr16g(p + 32, 6);         /* wProcessorLevel */
-        wc3_legacy_wr16g(p + 34, 0x3A09);    /* wProcessorRevision */
+        volatile uint32_t *words =
+            (volatile uint32_t *)(uintptr_t)guest_host_ptr(p);
+        volatile uint16_t *halves =
+            (volatile uint16_t *)(uintptr_t)guest_host_ptr(p);
+        halves[0] = 0;            /* wProcessorArchitecture = x86 */
+        words[1] = 0x1000;        /* dwPageSize */
+        words[2] = 0x00400000;    /* lpMinimumApplicationAddress */
+        words[3] = 0x7FFEFFFF;    /* lpMaximumApplicationAddress */
+        words[4] = 3;             /* dwActiveProcessorMask */
+        words[5] = 4;             /* dwNumberOfProcessors */
+        words[6] = 1;             /* dwProcessorType = 586 */
+        words[7] = 0x10000;       /* dwAllocationGranularity */
+        halves[16] = 6;           /* wProcessorLevel */
+        halves[17] = 0x3A09;      /* wProcessorRevision */
     }
     c->eax = 0;
 }
@@ -87,19 +98,21 @@ static void h_get_system_info(CPU *c)
 static void h_global_memory_status(CPU *c)
 {
     const uint32_t p = wc3_legacy_arg32(c, 0);
-    if (p && wc3_legacy_guest_ok(p, 32)) {
+    if (p && wc3_guest_ok_fast(p, 32)) {
         wc3_legacy_guest_zero(p, 32);
         /* MEMORYSTATUS.dwLength is the size of the structure (32), not 2048.
          * The as-built value made the size field disagree with the buffer it
          * had just filled. */
-        wc3_legacy_wr32g(p + 0, 32);         /* dwLength */
-        wc3_legacy_wr32g(p + 4, 55);         /* dwMemoryLoad */
-        wc3_legacy_wr32g(p + 8, 0x7FFFFFFF); /* dwTotalPhys */
-        wc3_legacy_wr32g(p + 12, 0x3FFFFFFF);/* dwAvailPhys */
-        wc3_legacy_wr32g(p + 16, 0xFFFFFFFF);/* dwTotalPageFile */
-        wc3_legacy_wr32g(p + 20, 0x7FFFFFFF);/* dwAvailPageFile */
-        wc3_legacy_wr32g(p + 24, 0x7FFFFFFF);/* dwTotalVirtual */
-        wc3_legacy_wr32g(p + 28, 0x3FFFFFFF);/* dwAvailVirtual */
+        volatile uint32_t *words =
+            (volatile uint32_t *)(uintptr_t)guest_host_ptr(p);
+        words[0] = 32;          /* dwLength */
+        words[1] = 55;          /* dwMemoryLoad */
+        words[2] = 0x7FFFFFFF;  /* dwTotalPhys */
+        words[3] = 0x3FFFFFFF;  /* dwAvailPhys */
+        words[4] = 0xFFFFFFFF;  /* dwTotalPageFile */
+        words[5] = 0x7FFFFFFF;  /* dwAvailPageFile */
+        words[6] = 0x7FFFFFFF;  /* dwTotalVirtual */
+        words[7] = 0x3FFFFFFF;  /* dwAvailVirtual */
     }
     c->eax = 0;
 }
@@ -107,7 +120,7 @@ static void h_global_memory_status(CPU *c)
 static void h_get_startup_info(CPU *c)
 {
     const uint32_t p = wc3_legacy_arg32(c, 0);
-    if (p && wc3_legacy_guest_ok(p, 68)) wc3_legacy_guest_zero(p, 68);
+    if (p && wc3_guest_ok_fast(p, 68)) wc3_legacy_guest_zero(p, 68);
     c->eax = 0;
 }
 
@@ -116,12 +129,15 @@ static int wide_unit_ok(uint32_t base, uint32_t index)
     if (index > UINT32_MAX / 2u) return 0;
     const uint32_t off = index * 2u;
     return base <= UINT32_MAX - off &&
-           wc3_legacy_guest_ok(base + off, 2);
+           wc3_guest_ok_fast(base + off, 2);
 }
 
 static uint16_t wide_unit(uint32_t base, uint32_t index)
 {
-    return wide_unit_ok(base, index) ? wc3_legacy_rd16g(base + index * 2u) : 0;
+    return wide_unit_ok(base, index)
+        ? *(const volatile uint16_t *)(uintptr_t)guest_host_ptr(
+              base + index * 2u)
+        : 0;
 }
 
 static int wide_name_equals(uint32_t name, const char *ascii)

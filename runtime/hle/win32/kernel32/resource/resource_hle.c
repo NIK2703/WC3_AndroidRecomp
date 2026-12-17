@@ -18,6 +18,7 @@
 #include "cpu.h"
 #include "guest_layout.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 
 #define RESOURCE_RECORD_MAGIC 0x43525352u /* 'RSRC' */
 #define RESOURCE_RECORD_SIZE 16u
@@ -32,15 +33,15 @@ typedef struct ResourceName {
 
 static int read_u16(uint32_t address, uint16_t *out)
 {
-    if (!out || !wc3_legacy_guest_ok(address, 2u)) return 0;
-    *out = wc3_legacy_rd16g(address);
+    if (!out || !wc3_guest_ok_fast(address, 2u)) return 0;
+    *out = *(const volatile uint16_t *)(uintptr_t)guest_host_ptr(address);
     return 1;
 }
 
 static int read_u32(uint32_t address, uint32_t *out)
 {
-    if (!out || !wc3_legacy_guest_ok(address, 4u)) return 0;
-    *out = wc3_legacy_rd32g(address);
+    if (!out || !wc3_guest_ok_fast(address, 4u)) return 0;
+    *out = *(const volatile uint32_t *)(uintptr_t)guest_host_ptr(address);
     return 1;
 }
 
@@ -66,12 +67,33 @@ static int parse_decimal_id(const char *text, uint32_t *out)
 static int read_guest_string(uint32_t address, char *out, uint32_t capacity)
 {
     if (!address || !out || capacity < 2u) return 0;
-    for (uint32_t i = 0; i + 1u < capacity; i++) {
+    uint32_t i = 0u;
+    while (i + 1u < capacity) {
         if (address > UINT32_MAX - i) return 0;
-        if (!wc3_legacy_guest_ok(address + i, 1u)) return 0;
-        const char ch = (char)wc3_legacy_rd8g(address + i);
-        out[i] = ch;
-        if (!ch) return 1;
+        const uint32_t at = address + i;
+        uint32_t chunk = capacity - 1u - i;
+        if (chunk > 64u) chunk = 64u;
+        const uint64_t room = 0x100000000ull - (uint64_t)at;
+        if ((uint64_t)chunk > room) chunk = (uint32_t)room;
+        if (chunk == 0u) return 0;
+
+        if (wc3_guest_ok_fast(at, chunk)) {
+            const volatile uint8_t *source =
+                (const volatile uint8_t *)(uintptr_t)guest_host_ptr(at);
+            for (uint32_t j = 0; j < chunk; j++) {
+                const char ch = (char)source[j];
+                out[i++] = ch;
+                if (!ch) return 1;
+            }
+        } else {
+            for (uint32_t j = 0; j < chunk; j++) {
+                const uint32_t byte = at + j;
+                if (!wc3_guest_ok_fast(byte, 1u)) return 0;
+                const char ch = (char)guest_ld8(byte);
+                out[i++] = ch;
+                if (!ch) return 1;
+            }
+        }
     }
     return 0;
 }
@@ -140,7 +162,7 @@ static int pe_resource_root(uint32_t module, uint32_t *root_out,
     if (resource_rva > UINT32_MAX - module) return 0;
     const uint32_t root = module + resource_rva;
     if (resource_size > UINT32_MAX - root ||
-        !wc3_legacy_guest_ok(root, resource_size))
+        !wc3_guest_ok_fast(root, resource_size))
         return 0;
 
     *root_out = root;
@@ -184,11 +206,13 @@ static int resource_string_matches(uint32_t root, uint32_t size,
     if ((uint32_t)length > RESOURCE_NAME_MAX) return 0;
     const uint32_t bytes = (uint32_t)length * 2u;
     if (bytes > size - name_offset - 2u) return 0;
-    if (!wc3_legacy_guest_ok(root + name_offset + 2u, bytes)) return 0;
+    if (!wc3_guest_ok_fast(root + name_offset + 2u, bytes)) return 0;
 
+    const volatile uint16_t *units =
+        (const volatile uint16_t *)(uintptr_t)guest_host_ptr(
+            root + name_offset + 2u);
     for (uint32_t i = 0; i < length; i++) {
-        const uint16_t unit = wc3_legacy_rd16g(root + name_offset + 2u +
-                                               i * 2u);
+        const uint16_t unit = units[i];
         if (unit > 0xFFu || wanted->text[i] == '\0' ||
             ascii_lower((char)unit) != ascii_lower(wanted->text[i]))
             return 0;
@@ -264,12 +288,14 @@ static int resource_find_language(uint32_t root, uint32_t size,
 static int resource_record_read(uint32_t record, uint32_t *module,
                                 uint32_t *data, uint32_t *size)
 {
-    if (!record || !wc3_legacy_guest_ok(record, RESOURCE_RECORD_SIZE))
+    if (!record || !wc3_guest_ok_fast(record, RESOURCE_RECORD_SIZE))
         return 0;
-    if (wc3_legacy_rd32g(record) != RESOURCE_RECORD_MAGIC) return 0;
-    if (module) *module = wc3_legacy_rd32g(record + 4u);
-    if (data) *data = wc3_legacy_rd32g(record + 8u);
-    if (size) *size = wc3_legacy_rd32g(record + 12u);
+    const volatile uint32_t *rec =
+        (const volatile uint32_t *)(uintptr_t)guest_host_ptr(record);
+    if (rec[0] != RESOURCE_RECORD_MAGIC) return 0;
+    if (module) *module = rec[1];
+    if (data) *data = rec[2];
+    if (size) *size = rec[3];
     return 1;
 }
 
@@ -316,14 +342,16 @@ static void h_find_resource_a(CPU *c)
         return;
     if (data_rva > UINT32_MAX - module) return;
     const uint32_t data = module + data_rva;
-    if (!wc3_legacy_guest_ok(data, data_size)) return;
+    if (!wc3_guest_ok_fast(data, data_size)) return;
 
     const uint32_t record = wc3_legacy_guest_alloc0(RESOURCE_RECORD_SIZE);
     if (!record) return;
-    wc3_legacy_wr32g(record, RESOURCE_RECORD_MAGIC);
-    wc3_legacy_wr32g(record + 4u, module);
-    wc3_legacy_wr32g(record + 8u, data);
-    wc3_legacy_wr32g(record + 12u, data_size);
+    volatile uint32_t *rec =
+        (volatile uint32_t *)(uintptr_t)guest_host_ptr(record);
+    rec[0] = RESOURCE_RECORD_MAGIC;
+    rec[1] = module;
+    rec[2] = data;
+    rec[3] = data_size;
     c->eax = record;
 }
 

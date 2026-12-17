@@ -20,6 +20,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 
 /* A chunked reader over guest memory (CP-5).
  *
@@ -31,9 +32,9 @@
  * The per-byte contract is unchanged.  A byte that is not mapped still reads
  * as 0 (or reports "not readable" through bstr_read), and an address that
  * wraps the 32-bit space is still not readable.  The window is only trusted
- * after wc3_legacy_guest_ok() accepted the whole run, so a window never spans
+ * after wc3_guest_ok_fast() accepted the whole run, so a window never spans
  * into an unmapped page.  When the run is rejected, the readable prefix is
- * found with exponential + binary search: wc3_legacy_guest_ok(a, n) is
+ * found with exponential + binary search: wc3_guest_ok_fast(a, n) is
  * monotone in n (ok(a, 8) implies ok(a, k) for every k < 8), so the first
  * unreadable byte costs O(log window) validator calls instead of one call per
  * byte.  That is what makes a 512-byte window safe: a string that ends at a
@@ -66,7 +67,7 @@ static void bstr_load(BStr *s, uint32_t off)
     const uint32_t room = bstr_room(s->base, off);
     uint32_t want = room < BSTR_WINDOW ? room : BSTR_WINDOW;
     uint32_t got = 0;
-    if (want && wc3_legacy_guest_ok(s->base + off, want)) {
+    if (want && wc3_guest_ok_fast(s->base + off, want)) {
         got = want;
     } else if (want) {
         /* Longest readable prefix, in O(log want) validator calls.  The
@@ -76,21 +77,21 @@ static void bstr_load(BStr *s, uint32_t off)
          * which the first unreadable byte sits. */
         uint32_t step = 1;
         while (got + step <= want &&
-               wc3_legacy_guest_ok(s->base + off + got, step)) {
+               wc3_guest_ok_fast(s->base + off + got, step)) {
             got += step;
             step <<= 1;
         }
         if (got < want) {
             uint32_t bad = got + step <= want ? got + step : want;
             if (bad == want &&
-                wc3_legacy_guest_ok(s->base + off + got, want - got)) {
+                wc3_guest_ok_fast(s->base + off + got, want - got)) {
                 /* The exponential step overshot before the edge; the tail
                  * is readable as a whole. */
                 got = want;
             } else {
                 while (got + 1 < bad) {
                     uint32_t mid = got + (bad - got) / 2;
-                    if (wc3_legacy_guest_ok(s->base + off + got, mid - got))
+                    if (wc3_guest_ok_fast(s->base + off + got, mid - got))
                         got = mid;
                     else
                         bad = mid;
@@ -158,19 +159,23 @@ static void h_strncpy(CPU *c)
     const uint32_t dst = wc3_legacy_arg32(c, 0);
     const uint32_t src = wc3_legacy_arg32(c, 1);
     const uint32_t n = wc3_legacy_arg32(c, 2);
-    if (n && dst && wc3_legacy_guest_ok(dst, n)) {
+    if (n && dst && wc3_guest_ok_fast(dst, n)) {
+        /* The destination range was accepted above, so its host address is
+         * writable for all n bytes; keep the per-byte source readability rule
+         * from BStr unchanged. */
+        uint8_t *out = (uint8_t *)(uintptr_t)guest_host_ptr(dst);
         BStr s;
         bstr_init(&s, src);
         uint32_t i = 0;
         for (; i < n; i++) {
             const uint8_t ch = bstr_at(&s, i);
-            wc3_legacy_wr8g(dst + i, ch);
+            *((volatile uint8_t *)(out + i)) = ch;
             if (!ch) {
                 i++;
                 break;
             }
         }
-        for (; i < n; i++) wc3_legacy_wr8g(dst + i, 0);
+        if (i < n) memset(out + i, 0, n - i);
     }
     c->eax = dst;
 }
@@ -262,17 +267,14 @@ static void h_strrchr(CPU *c)
     c->eax = found;
 }
 
-static int match_at(uint32_t hay, uint32_t needle, uint32_t offset)
+static int match_at(BStr *h, BStr *n, uint32_t offset)
 {
-    BStr h, n;
-    bstr_init(&h, hay);
-    bstr_init(&n, needle);
     for (uint32_t j = 0;; j++) {
         if (j > UINT32_MAX - offset) return 0;
         const uint32_t ho = offset + j;
         uint8_t hc = 0, nc = 0;
-        if (!bstr_read(&h, ho, &hc)) return 0;
-        if (!bstr_read(&n, j, &nc)) return 0;
+        if (!bstr_read(h, ho, &hc)) return 0;
+        if (!bstr_read(n, j, &nc)) return 0;
         if (!nc) return 1;
         if (hc != nc) return 0;
     }
@@ -284,17 +286,21 @@ static void h_strstr(CPU *c)
     const uint32_t needle = wc3_legacy_arg32(c, 1);
     c->eax = 0;
     if (!hay) return;
-    if (!needle || !wc3_legacy_guest_ok(needle, 1) ||
-        !wc3_legacy_rd8g(needle)) {
+    if (!needle || !wc3_guest_ok_fast(needle, 1) ||
+        !guest_ld8(needle)) {
         c->eax = hay; /* empty needle, including the empty haystack */
         return;
     }
-    BStr r;
-    bstr_init(&r, hay);
+    /* One reader per string keeps the validated window across attempts;
+     * rebuilding BStr at every haystack position revalidated the same bytes
+     * on each step. */
+    BStr h, n;
+    bstr_init(&h, hay);
+    bstr_init(&n, needle);
     for (uint32_t i = 0;; i++) {
         uint8_t cur = 0;
-        if (!bstr_read(&r, i, &cur)) return;
-        if (match_at(hay, needle, i)) {
+        if (!bstr_read(&h, i, &cur)) return;
+        if (match_at(&h, &n, i)) {
             c->eax = hay + i;
             return;
         }
@@ -302,17 +308,24 @@ static void h_strstr(CPU *c)
     }
 }
 
-static int accept_has(uint32_t set, uint8_t ch)
+/* A character-set scan built once per call instead of once per haystack
+ * character.  The readable-prefix rule is the same: a NUL or unreadable byte
+ * ends the set. */
+static void accept_build(BStr *set, uint32_t bits[8])
 {
-    if (!set) return 0;
-    BStr r;
-    bstr_init(&r, set);
+    for (unsigned i = 0; i < 8; i++) bits[i] = 0;
+    if (!set->base) return;
     for (uint32_t i = 0;; i++) {
         uint8_t cur = 0;
-        if (!bstr_read(&r, i, &cur)) return 0;
-        if (!cur) return 0;
-        if (cur == ch) return 1;
+        if (!bstr_read(set, i, &cur)) return;
+        if (!cur) return;
+        bits[cur >> 5] |= 1u << (cur & 31u);
     }
+}
+
+static int accept_has(const uint32_t bits[8], uint8_t ch)
+{
+    return (bits[ch >> 5] & (1u << (ch & 31u))) != 0;
 }
 
 static void h_strpbrk(CPU *c)
@@ -321,13 +334,16 @@ static void h_strpbrk(CPU *c)
     const uint32_t accept = wc3_legacy_arg32(c, 1);
     c->eax = 0;
     if (!s || !accept) return;
-    BStr r;
+    BStr r, set;
     bstr_init(&r, s);
+    bstr_init(&set, accept);
+    uint32_t bits[8];
+    accept_build(&set, bits);
     for (uint32_t i = 0;; i++) {
         uint8_t cur = 0;
         if (!bstr_read(&r, i, &cur)) return;
         if (!cur) return;
-        if (accept_has(accept, cur)) {
+        if (accept_has(bits, cur)) {
             c->eax = s + i;
             return;
         }
@@ -343,12 +359,15 @@ static void h_strspn(CPU *c)
         c->eax = 0;
         return;
     }
-    BStr r;
+    BStr r, set;
     bstr_init(&r, s);
+    bstr_init(&set, accept);
+    uint32_t bits[8];
+    accept_build(&set, bits);
     for (;; n++) {
         uint8_t cur = 0;
         if (!bstr_read(&r, n, &cur)) break;
-        if (!cur || !accept_has(accept, cur)) break;
+        if (!cur || !accept_has(bits, cur)) break;
     }
     c->eax = n;
 }
@@ -362,12 +381,15 @@ static void h_strcspn(CPU *c)
         c->eax = 0;
         return;
     }
-    BStr r;
+    BStr r, set;
     bstr_init(&r, s);
+    bstr_init(&set, reject);
+    uint32_t bits[8];
+    accept_build(&set, bits);
     for (;; n++) {
         uint8_t cur = 0;
         if (!bstr_read(&r, n, &cur)) break;
-        if (!cur || accept_has(reject, cur)) break;
+        if (!cur || accept_has(bits, cur)) break;
     }
     c->eax = n;
 }
@@ -394,11 +416,12 @@ static void h_strupr(CPU *c)
     if (s) {
         BStr r;
         bstr_init(&r, s);
+        uint8_t *p = (uint8_t *)(uintptr_t)guest_host_ptr(s);
         for (uint32_t i = 0;; i++) {
             uint8_t cur = 0;
             if (!bstr_read(&r, i, &cur)) break;
             if (!cur) break;
-            wc3_legacy_wr8g(s + i, ascii_upper(cur));
+            *((volatile uint8_t *)(p + i)) = ascii_upper(cur);
         }
     }
     c->eax = s;
@@ -410,12 +433,13 @@ static void h_strlwr(CPU *c)
     if (s) {
         BStr r;
         bstr_init(&r, s);
+        uint8_t *p = (uint8_t *)(uintptr_t)guest_host_ptr(s);
         for (uint32_t i = 0;; i++) {
             uint8_t cur = 0;
             if (!bstr_read(&r, i, &cur)) break;
             if (!cur) break;
             if (cur >= 'A' && cur <= 'Z') cur = (uint8_t)(cur + ('a' - 'A'));
-            wc3_legacy_wr8g(s + i, cur);
+            *((volatile uint8_t *)(p + i)) = cur;
         }
     }
     c->eax = s;
@@ -481,8 +505,10 @@ static void h_strdup(CPU *c)
 
     const uint32_t p = wc3_legacy_guest_alloc(len + 1u);
     if (!p) return;
-    for (uint32_t i = 0; i <= len; i++)
-        wc3_legacy_wr8g(p + i, wc3_legacy_rd8g(s + i));
+    /* BStr read every byte through the terminator, so the source run and the
+     * freshly allocated destination are both mapped for len + 1 bytes. */
+    memcpy((void *)(uintptr_t)guest_host_ptr(p),
+           (const void *)(uintptr_t)guest_host_ptr(s), len + 1u);
     c->eax = p;
 }
 
@@ -560,12 +586,11 @@ static void h_itoa(CPU *c)
     if (value < 0) *--p = '-';
 
     const uint32_t len = (uint32_t)(tmp + sizeof tmp - p);
-    if (!wc3_legacy_guest_ok(dst, len)) {
+    if (!wc3_guest_ok_fast(dst, len)) {
         c->eax = 0;
         return;
     }
-    for (uint32_t i = 0; i < len; i++)
-        wc3_legacy_wr8g(dst + i, (uint8_t)p[i]);
+    memcpy((void *)(uintptr_t)guest_host_ptr(dst), p, len);
     c->eax = dst;
 }
 
@@ -615,13 +640,10 @@ static void h_memchr(CPU *c)
     const uint8_t ch = (uint8_t)wc3_legacy_arg32(c, 1);
     const uint32_t n = wc3_legacy_arg32(c, 2);
     c->eax = 0;
-    if (!s || !n || !wc3_legacy_guest_ok(s, n)) return;
-    for (uint32_t i = 0; i < n; i++) {
-        if (wc3_legacy_rd8g(s + i) == ch) {
-            c->eax = s + i;
-            return;
-        }
-    }
+    if (!s || !n || !wc3_guest_ok_fast(s, n)) return;
+    const uint8_t *p = (const uint8_t *)(uintptr_t)guest_host_ptr(s);
+    const uint8_t *hit = memchr(p, (int)ch, n);
+    if (hit) c->eax = s + (uint32_t)(hit - p);
 }
 
 static void h_isalnum(CPU *c)
@@ -693,12 +715,35 @@ static void wstr_load(WStr *s, uint32_t index)
     const uint32_t room = bstr_room(s->base, off) / 2u;
     uint32_t want = room < WSTR_WINDOW ? room : WSTR_WINDOW;
     uint32_t got = 0;
-    if (want && wc3_legacy_guest_ok(s->base + off, want * 2u)) {
+    if (want && wc3_guest_ok_fast(s->base + off, want * 2u)) {
         got = want;
-    } else {
-        while (got < want &&
-               wc3_legacy_guest_ok(s->base + off + got * 2u, 2u))
-            got++;
+    } else if (want) {
+        /* Same readable-prefix rule as bstr_load(), in 2-byte units: find the
+         * longest validated prefix of the window with O(log want) validator
+         * calls instead of one call per unit. */
+        uint32_t step = 1;
+        while (got + step <= want &&
+               wc3_guest_ok_fast(s->base + off + got * 2u, step * 2u)) {
+            got += step;
+            step <<= 1;
+        }
+        if (got < want) {
+            uint32_t bad = got + step <= want ? got + step : want;
+            if (bad == want &&
+                wc3_guest_ok_fast(s->base + off + got * 2u,
+                                    (want - got) * 2u)) {
+                got = want;
+            } else {
+                while (got + 1 < bad) {
+                    uint32_t mid = got + (bad - got) / 2u;
+                    if (wc3_guest_ok_fast(s->base + off + got * 2u,
+                                            (mid - got) * 2u))
+                        got = mid;
+                    else
+                        bad = mid;
+                }
+            }
+        }
     }
     s->at = index;
     s->len = got;
@@ -710,7 +755,9 @@ static int wstr_read(WStr *s, uint32_t index, uint16_t *out)
     if (!s->base || index > UINT32_MAX / 2u) return 0;
     if (index < s->at || index - s->at >= s->len) wstr_load(s, index);
     if (index - s->at >= s->len) return 0;
-    *out = wc3_legacy_rd16g(s->base + index * 2u);
+    /* The window above already proved both bytes readable; this is the same
+     * volatile 16-bit load wc3_legacy_rd16g() performs. */
+    *out = *(volatile uint16_t *)(uintptr_t)guest_host_ptr(s->base + index * 2u);
     return 1;
 }
 
@@ -731,16 +778,13 @@ static void h_wcsrchr(CPU *c)
     c->eax = found;
 }
 
-static int wide_prefix_at(uint32_t text, uint32_t needle, uint32_t offset)
+static int wide_prefix_at(WStr *t, WStr *n, uint32_t offset)
 {
-    WStr t, n;
-    wstr_init(&t, text);
-    wstr_init(&n, needle);
     for (uint32_t i = 0;; i++) {
         uint16_t want = 0, got = 0;
-        if (!wstr_read(&n, i, &want)) return 0;
+        if (!wstr_read(n, i, &want)) return 0;
         if (offset > UINT32_MAX - i) return 0;
-        if (!wstr_read(&t, offset + i, &got)) return 0;
+        if (!wstr_read(t, offset + i, &got)) return 0;
         if (got != want) return 0;
         if (!want) return 1;
     }
@@ -768,7 +812,7 @@ static void h_wcsstr(CPU *c)
     for (uint32_t i = 0;; i++) {
         uint16_t unit = 0;
         if (!wstr_read(&t, i, &unit)) break;
-        if (wide_prefix_at(text, needle, i)) {
+        if (wide_prefix_at(&t, &n, i)) {
             c->eax = text + i * 2u;
             return;
         }

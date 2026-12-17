@@ -16,6 +16,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 
 #define PALETTE_HANDLE_BASE 0x00120000u
 #define PALETTE_HANDLE_STRIDE 4u
@@ -147,15 +148,17 @@ static PaletteDcState *ensure_dc_state(uint32_t hdc)
 static void h_create_palette(CPU *c)
 {
     const uint32_t logpalette = wc3_legacy_arg32(c, 0u);
-    if (!logpalette || !wc3_legacy_guest_ok(logpalette, 4u)) {
+    if (!logpalette || !wc3_guest_ok_fast(logpalette, 4u)) {
         c->eax = 0u;
         return;
     }
-    const uint16_t version = wc3_legacy_rd16g(logpalette);
-    const uint16_t count = wc3_legacy_rd16g(logpalette + 2u);
+    const volatile uint16_t *header =
+        (const volatile uint16_t *)(uintptr_t)guest_host_ptr(logpalette);
+    const uint16_t version = header[0];
+    const uint16_t count = header[1];
     if (version != LOGPALETTE_VERSION || count == 0u ||
         count > PALETTE_ENTRY_MAX ||
-        !wc3_legacy_guest_ok(logpalette, 4u + (uint32_t)count * 4u)) {
+        !wc3_guest_ok_fast(logpalette, 4u + (uint32_t)count * 4u)) {
         c->eax = 0u;
         return;
     }
@@ -166,12 +169,13 @@ static void h_create_palette(CPU *c)
     uint8_t green_snapshot[PALETTE_ENTRY_MAX];
     uint8_t blue_snapshot[PALETTE_ENTRY_MAX];
     uint8_t flags_snapshot[PALETTE_ENTRY_MAX];
+    const volatile uint8_t *palette_bytes =
+        (const volatile uint8_t *)(uintptr_t)guest_host_ptr(logpalette + 4u);
     for (uint32_t i = 0; i < count; i++) {
-        const uint32_t entry = logpalette + 4u + i * 4u;
-        red_snapshot[i] = wc3_legacy_rd8g(entry + 0u);
-        green_snapshot[i] = wc3_legacy_rd8g(entry + 1u);
-        blue_snapshot[i] = wc3_legacy_rd8g(entry + 2u);
-        flags_snapshot[i] = wc3_legacy_rd8g(entry + 3u);
+        red_snapshot[i] = palette_bytes[i * 4u + 0u];
+        green_snapshot[i] = palette_bytes[i * 4u + 1u];
+        blue_snapshot[i] = palette_bytes[i * 4u + 2u];
+        flags_snapshot[i] = palette_bytes[i * 4u + 3u];
     }
 
     pthread_mutex_lock(&g_palette_table_lock);
@@ -218,7 +222,7 @@ static void h_set_palette_entries(CPU *c)
     const uint32_t count = wc3_legacy_arg32(c, 2u);
     const uint32_t entries = wc3_legacy_arg32(c, 3u);
     if (count == 0u || count > PALETTE_ENTRY_MAX || !entries ||
-        !wc3_legacy_guest_ok(entries, count * 4u)) {
+        !wc3_guest_ok_fast(entries, count * 4u)) {
         c->eax = 0u;
         return;
     }
@@ -229,12 +233,13 @@ static void h_set_palette_entries(CPU *c)
     uint8_t green_snapshot[PALETTE_ENTRY_MAX];
     uint8_t blue_snapshot[PALETTE_ENTRY_MAX];
     uint8_t flags_snapshot[PALETTE_ENTRY_MAX];
+    const volatile uint8_t *source =
+        (const volatile uint8_t *)(uintptr_t)guest_host_ptr(entries);
     for (uint32_t i = 0; i < count; i++) {
-        const uint32_t entry = entries + i * 4u;
-        red_snapshot[i] = wc3_legacy_rd8g(entry + 0u);
-        green_snapshot[i] = wc3_legacy_rd8g(entry + 1u);
-        blue_snapshot[i] = wc3_legacy_rd8g(entry + 2u);
-        flags_snapshot[i] = wc3_legacy_rd8g(entry + 3u);
+        red_snapshot[i] = source[i * 4u + 0u];
+        green_snapshot[i] = source[i * 4u + 1u];
+        blue_snapshot[i] = source[i * 4u + 2u];
+        flags_snapshot[i] = source[i * 4u + 3u];
     }
 
     pthread_mutex_lock(&g_palette_table_lock);
@@ -364,17 +369,18 @@ static void h_get_system_palette_entries(CPU *c)
     }
     if (count > SYSTEM_PALETTE_COUNT - start)
         count = SYSTEM_PALETTE_COUNT - start;
-    if (!wc3_legacy_guest_ok(entries, count * 4u)) {
+    if (!wc3_guest_ok_fast(entries, count * 4u)) {
         c->eax = 0u;
         return;
     }
+    volatile uint8_t *out =
+        (volatile uint8_t *)(uintptr_t)guest_host_ptr(entries);
     for (uint32_t i = 0; i < count; i++) {
         const SystemPaletteEntry *source = &g_system_palette[start + i];
-        const uint32_t destination = entries + i * 4u;
-        wc3_legacy_wr8g(destination + 0u, source->red);
-        wc3_legacy_wr8g(destination + 1u, source->green);
-        wc3_legacy_wr8g(destination + 2u, source->blue);
-        wc3_legacy_wr8g(destination + 3u, 0u);
+        out[i * 4u + 0u] = source->red;
+        out[i * 4u + 1u] = source->green;
+        out[i * 4u + 2u] = source->blue;
+        out[i * 4u + 3u] = 0u;
     }
     c->eax = count;
 }

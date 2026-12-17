@@ -26,6 +26,7 @@
 #include "cpu.h"
 #include "file_hle.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 #include "platform.h"
 #include "wc3_debug.h"
 
@@ -208,9 +209,9 @@ static FILE *std_file(int index)
 static Stream *stream_acquire(uint32_t record)
 {
     ensure_streams();
-    if (!record || !wc3_legacy_guest_ok(record, 8u)) return NULL;
+    if (!record || !wc3_guest_ok_fast(record, 8u)) return NULL;
 
-    const uint32_t slot = wc3_legacy_rd32g(record + 4u);
+    const uint32_t slot = guest_ld32(record + 4u);
     if (slot >= STREAM_LIMIT) return NULL;
 
     Stream *stream = &g_streams[slot];
@@ -221,7 +222,7 @@ static Stream *stream_acquire(uint32_t record)
      * under the slot lock, so O-34 keeps guest memory outside host locks. */
     const uint64_t generation = atomic_load_explicit(
         &stream->generation, memory_order_relaxed);
-    if (wc3_legacy_rd32g(record) != STREAM_MAGIC) return NULL;
+    if (guest_ld32(record) != STREAM_MAGIC) return NULL;
 
     pthread_mutex_lock(&stream->lock);
     if (stream->closed ||
@@ -340,8 +341,8 @@ static uint32_t stream_new(int fd, int std_index, int mode)
         return 0;
     }
 
-    wc3_legacy_wr32g(record, STREAM_MAGIC);
-    wc3_legacy_wr32g(record + 4u, slot);
+    guest_st32(record, STREAM_MAGIC);
+    guest_st32(record + 4u, slot);
     return record;
 }
 
@@ -352,8 +353,8 @@ static uint32_t stream_new(int fd, int std_index, int mode)
 static void stream_finish(Stream *stream, uint32_t record)
 {
     stream->closed = 1;
-    if (record && wc3_legacy_guest_ok(record, 4u))
-        wc3_legacy_wr32g(record, 0u);
+    if (record && wc3_guest_ok_fast(record, 4u))
+        guest_st32(record, 0u);
     pthread_mutex_unlock(&stream->lock);
 
     pthread_mutex_lock(&g_stream_lock);
@@ -580,7 +581,7 @@ static int save_trace_path(const char *path)
 static void save_trace_note(uint32_t record, const char *path)
 {
     if (!record || !path) return;
-    const uint32_t slot = wc3_legacy_rd32g(record + 4u);
+    const uint32_t slot = guest_ld32(record + 4u);
     if (slot >= STREAM_LIMIT) return;
     pthread_mutex_lock(&g_stream_lock);
     snprintf(g_streams[slot].save_path, STREAM_PATH_MAX, "%s", path);
@@ -632,9 +633,11 @@ static int read_wide_string(uint32_t address, uint16_t *buffer, size_t capacity)
         if (units > room) units = (uint32_t)room;
         if (units == 0u) return 0;
 
-        if (wc3_legacy_guest_ok(at, units * 2u)) {
+        const volatile uint16_t *wide =
+            (const volatile uint16_t *)(uintptr_t)guest_host_ptr(at);
+        if (wc3_guest_ok_fast(at, units * 2u)) {
             for (uint32_t j = 0; j < units; j++) {
-                const uint16_t ch = wc3_legacy_rd16g(at + j * 2u);
+                const uint16_t ch = wide[j];
                 buffer[i++] = ch;
                 if (!ch) return 1;
             }
@@ -643,8 +646,8 @@ static int read_wide_string(uint32_t address, uint16_t *buffer, size_t capacity)
              * all-or-nothing result: walk its wide units one at a time. */
             for (uint32_t j = 0; j < units; j++) {
                 const uint32_t unit = at + j * 2u;
-                if (!wc3_legacy_guest_ok(unit, 2u)) return 0;
-                const uint16_t ch = wc3_legacy_rd16g(unit);
+                if (!wc3_guest_ok_fast(unit, 2u)) return 0;
+                const uint16_t ch = wide[j];
                 buffer[i++] = ch;
                 if (!ch) return 1;
             }
@@ -765,10 +768,10 @@ static size_t format_guest(char *out, size_t cap, const char *fmt,
             char text[1024];
             text[0] = '\0';
             if (wide)
-                (void)format_wide_string(wc3_legacy_rd32g(ap), text,
+                (void)format_wide_string(guest_ld32(ap), text,
                                          sizeof text);
             else
-                (void)read_guest_cstring(wc3_legacy_rd32g(ap), text,
+                (void)read_guest_cstring(guest_ld32(ap), text,
                                          sizeof text);
             spec[s] = 's';
             spec[s + 1u] = '\0';
@@ -779,7 +782,7 @@ static size_t format_guest(char *out, size_t cap, const char *fmt,
         case 'c':
             spec[s] = 'c';
             spec[s + 1u] = '\0';
-            snprintf(tmp, sizeof tmp, spec, (int)wc3_legacy_rd32g(ap));
+            snprintf(tmp, sizeof tmp, spec, (int)guest_ld32(ap));
             ap += 4u;
             break;
         case 'd':
@@ -789,13 +792,13 @@ static size_t format_guest(char *out, size_t cap, const char *fmt,
             spec[s + 2u] = 'd';
             spec[s + 3u] = '\0';
             if (i64) {
-                const uint64_t v = (uint64_t)wc3_legacy_rd32g(ap) |
-                                   ((uint64_t)wc3_legacy_rd32g(ap + 4u) << 32);
+                const uint64_t v = (uint64_t)guest_ld32(ap) |
+                                   ((uint64_t)guest_ld32(ap + 4u) << 32);
                 snprintf(tmp, sizeof tmp, spec, (long long)(int64_t)v);
                 ap += 8u;
             } else {
                 snprintf(tmp, sizeof tmp, spec,
-                         (long long)(int32_t)wc3_legacy_rd32g(ap));
+                         (long long)(int32_t)guest_ld32(ap));
                 ap += 4u;
             }
             break;
@@ -808,18 +811,18 @@ static size_t format_guest(char *out, size_t cap, const char *fmt,
             spec[s + 2u] = conv;
             spec[s + 3u] = '\0';
             if (i64) {
-                const uint64_t v = (uint64_t)wc3_legacy_rd32g(ap) |
-                                   ((uint64_t)wc3_legacy_rd32g(ap + 4u) << 32);
+                const uint64_t v = (uint64_t)guest_ld32(ap) |
+                                   ((uint64_t)guest_ld32(ap + 4u) << 32);
                 snprintf(tmp, sizeof tmp, spec, (unsigned long long)v);
                 ap += 8u;
             } else {
                 snprintf(tmp, sizeof tmp, spec,
-                         (unsigned long long)wc3_legacy_rd32g(ap));
+                         (unsigned long long)guest_ld32(ap));
                 ap += 4u;
             }
             break;
         case 'p':
-            snprintf(tmp, sizeof tmp, "%08X", wc3_legacy_rd32g(ap));
+            snprintf(tmp, sizeof tmp, "%08X", guest_ld32(ap));
             ap += 4u;
             break;
         case 'f':
@@ -830,8 +833,8 @@ static size_t format_guest(char *out, size_t cap, const char *fmt,
         case 'E':
         case 'a':
         case 'A': {
-            const uint64_t bits = (uint64_t)wc3_legacy_rd32g(ap) |
-                                  ((uint64_t)wc3_legacy_rd32g(ap + 4u) << 32);
+            const uint64_t bits = (uint64_t)guest_ld32(ap) |
+                                  ((uint64_t)guest_ld32(ap + 4u) << 32);
             double value;
             memcpy(&value, &bits, sizeof value);
             spec[s] = conv;
@@ -841,9 +844,9 @@ static size_t format_guest(char *out, size_t cap, const char *fmt,
             break;
         }
         case 'n': {
-            const uint32_t pointer = wc3_legacy_rd32g(ap);
-            if (pointer && wc3_legacy_guest_ok(pointer, 4u))
-                wc3_legacy_wr32g(pointer, (uint32_t)o);
+            const uint32_t pointer = guest_ld32(ap);
+            if (pointer && wc3_guest_ok_fast(pointer, 4u))
+                guest_st32(pointer, (uint32_t)o);
             ap += 4u;
             continue;
         }
@@ -929,8 +932,8 @@ static void h_fopen_s(CPU *c)
                                         sizeof mode))
         record = open_stream(path, mode);
 
-    if (out_pointer && wc3_legacy_guest_ok(out_pointer, 4u))
-        wc3_legacy_wr32g(out_pointer, record);
+    if (out_pointer && wc3_guest_ok_fast(out_pointer, 4u))
+        guest_st32(out_pointer, record);
     c->eax = record ? 0u : 2u; /* ENOENT is the as-built fallback */
 }
 
@@ -971,7 +974,7 @@ static void h_fread(CPU *c)
     if (!size || !count) return;
     const uint64_t total = (uint64_t)size * count;
     if (total > 0x7FFFFFFFu) return;
-    if (!wc3_legacy_guest_ok(buffer, (uint32_t)total)) return;
+    if (!wc3_guest_ok_fast(buffer, (uint32_t)total)) return;
 
     Stream *stream = stream_acquire(record);
     if (!stream) return;
@@ -1000,7 +1003,7 @@ static void h_fwrite(CPU *c)
     if (!size || !count) return;
     const uint64_t total = (uint64_t)size * count;
     if (total > 0x7FFFFFFFu) return;
-    if (!wc3_legacy_guest_ok(buffer, (uint32_t)total)) return;
+    if (!wc3_guest_ok_fast(buffer, (uint32_t)total)) return;
 
     Stream *stream = stream_acquire(record);
     if (!stream) return;
@@ -1123,21 +1126,55 @@ static void h_fputs(CPU *c)
     stream_trace_begin(&trace, stream);
 #endif
 
-    for (;;) {
+    int ended = 0;
+    while (!ended) {
         if (at >= STREAM_STRING_LIMIT || at > UINT32_MAX - string)
             goto done;
         const uint32_t address = string + at;
-        if (!wc3_legacy_guest_ok(address, 1u)) goto done;
-        const char ch = (char)wc3_legacy_rd8g(address);
-        if (!ch) break;
-        chunk[used++] = ch;
-        at++;
-        if (used == sizeof chunk) {
-            uint32_t put = 0;
-            if (stream_write(stream, chunk, (uint32_t)used, &put) != 0 ||
-                put != used)
-                goto done;
-            used = 0;
+        uint32_t window = STREAM_STRING_LIMIT - at;
+        if (window > 64u) window = 64u;
+        const uint64_t room = 0x100000000ull - (uint64_t)address;
+        if ((uint64_t)window > room) window = (uint32_t)room;
+        if (window == 0u) goto done;
+
+        if (wc3_guest_ok_fast(address, window)) {
+            const volatile uint8_t *source =
+                (const volatile uint8_t *)(uintptr_t)guest_host_ptr(address);
+            for (uint32_t j = 0; j < window; j++) {
+                const char ch = (char)source[j];
+                if (!ch) {
+                    ended = 1;
+                    break;
+                }
+                chunk[used++] = ch;
+                at++;
+                if (used == sizeof chunk) {
+                    uint32_t put = 0;
+                    if (stream_write(stream, chunk, (uint32_t)used, &put) != 0 ||
+                        put != used)
+                        goto done;
+                    used = 0;
+                }
+            }
+        } else {
+            for (uint32_t j = 0; j < window; j++) {
+                const uint32_t byte = string + at;
+                if (!wc3_guest_ok_fast(byte, 1u)) goto done;
+                const char ch = (char)guest_ld8(byte);
+                if (!ch) {
+                    ended = 1;
+                    break;
+                }
+                chunk[used++] = ch;
+                at++;
+                if (used == sizeof chunk) {
+                    uint32_t put = 0;
+                    if (stream_write(stream, chunk, (uint32_t)used, &put) != 0 ||
+                        put != used)
+                        goto done;
+                    used = 0;
+                }
+            }
         }
     }
     if (used) {
@@ -1162,10 +1199,12 @@ static void h_fgets(CPU *c)
 
     c->eax = 0u;
     if (!string || count <= 0 ||
-        !wc3_legacy_guest_ok(string, (uint32_t)count))
+        !wc3_guest_ok_fast(string, (uint32_t)count))
         return;
+    volatile uint8_t *out =
+        (volatile uint8_t *)(uintptr_t)guest_host_ptr(string);
     if (count == 1) {
-        wc3_legacy_wr8g(string, 0u);
+        out[0] = 0u;
         c->eax = string;
         return;
     }
@@ -1190,13 +1229,13 @@ static void h_fgets(CPU *c)
             if (at == 0) goto done;
             break;
         }
-        wc3_legacy_wr8g(string + (uint32_t)at, ch);
+        out[at] = ch;
         if (ch == '\n') {
             at++;
             break;
         }
     }
-    wc3_legacy_wr8g(string + (uint32_t)at, 0u);
+    out[at] = 0u;
     if (!failed) c->eax = string;
 done:
     pthread_mutex_unlock(&stream->lock);

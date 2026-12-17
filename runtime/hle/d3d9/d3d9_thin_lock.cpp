@@ -524,7 +524,7 @@ static int low_buffer_usable(void *ptr, uint32_t off, uint32_t size,
         LK_INC(reject_range);
         return 0;
     }
-    if (hle_android_guest_ok(gva, size)) return 1;
+    if (wc3_guest_ok_fast(gva, size)) return 1;
     if (gva < off || !total) {
         LK_INC(reject_range);
         return 0;
@@ -540,7 +540,7 @@ static int low_buffer_usable(void *ptr, uint32_t off, uint32_t size,
         return 0;
     }
     LK_INC(range_reg_calls);
-    return hle_android_guest_ok(gva, size);
+    return wc3_guest_ok_fast(gva, size);
 }
 
 /* ------------------------------------------------------------------ */
@@ -623,10 +623,13 @@ struct ThinShadow {
 static ThinShadow g_shadow[THIN_SHADOW_MAX];
 
 /* A recorded direct range is never removed while the shadow is alive, so a
- * hit is safe for any subset of the pointer/size pair that was validated. */
+ * hit is safe for any subset of the pointer/size pair that was validated.
+ * The product switch stays authoritative: a shadow that was warmed before
+ * the switch was checked must not bypass "off means staging". */
 static int low_cached(const ThinShadow *s, const void *ptr, uint32_t n)
 {
-    return s->low_ptr == ptr && n <= s->low_size;
+    return s->low_ptr == ptr && n <= s->low_size &&
+           wc3_direct_upload_enabled();
 }
 
 static void low_cache(ThinShadow *s, void *ptr, uint32_t n)
@@ -1091,11 +1094,11 @@ uint32_t thin_lock_rect(CPU *c, ThinObj *o, int kind, uint32_t sub,
                         uint32_t guest_out, int is_box)
 {
     if (!o->host) return D3DERR_INVALIDCALL;
-    if (guest_out && !hle_android_guest_ok(guest_out,
+    if (guest_out && !wc3_guest_ok_fast(guest_out,
                                            is_box ? sizeof(LockedBox32)
                                                   : sizeof(LockedRect32)))
         return D3DERR_INVALIDCALL;
-    if (guest_rect && !hle_android_guest_ok(guest_rect,
+    if (guest_rect && !wc3_guest_ok_fast(guest_rect,
                                             is_box ? sizeof(D3DBOX)
                                                    : sizeof(RECT)))
         return D3DERR_INVALIDCALL;
@@ -1528,7 +1531,7 @@ uint32_t thin_lock_buffer(CPU *c, ThinObj *o, uint32_t off, uint32_t size,
 {
     (void)c;
     if (!o->host) return D3DERR_INVALIDCALL;
-    if (guest_out && !hle_android_guest_ok(guest_out, 4))
+    if (guest_out && !wc3_guest_ok_fast(guest_out, 4))
         return D3DERR_INVALIDCALL;
 
     ThinShadow *s = shadow_find(o->host, THIN_LK_BUFFER, 0, 1);
@@ -1584,7 +1587,7 @@ uint32_t thin_lock_buffer(CPU *c, ThinObj *o, uint32_t off, uint32_t size,
                                         (ptrdiff_t)off -
                                         (ptrdiff_t)s->lock_off)
                 : (uint32_t)(uintptr_t)(s->staging + off);
-            wr32g(guest_out, p);
+            guest_st32(guest_out, p);
         }
         return D3D_OK;
     }
@@ -1671,7 +1674,7 @@ uint32_t thin_lock_buffer(CPU *c, ThinObj *o, uint32_t off, uint32_t size,
         uint32_t p = direct
             ? (uint32_t)(uintptr_t)ptr
             : (uint32_t)(uintptr_t)(s->staging + off);
-        wr32g(guest_out, p);
+        guest_st32(guest_out, p);
     }
     thin_count(THIN_STAT_LOCK);
     return D3D_OK;

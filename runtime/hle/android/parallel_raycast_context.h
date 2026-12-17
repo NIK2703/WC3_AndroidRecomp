@@ -115,10 +115,10 @@ static int alloc_ctx(RayCtx *ctx, unsigned index)
     if (!ctx->stack_base || !ctx->teb || !ctx->scratch ||
         !ctx->vertex_globals)
         goto fail;
-    if (!hle_android_guest_ok(ctx->stack_base, RAY_STACK_SIZE) ||
-        !hle_android_guest_ok(ctx->teb, RAY_TEB_SIZE) ||
-        !hle_android_guest_ok(ctx->scratch, RAY_SCRATCH_SIZE) ||
-        !hle_android_guest_ok(ctx->vertex_globals, VERTEX_GLOBALS_SIZE))
+    if (!wc3_guest_ok_fast(ctx->stack_base, RAY_STACK_SIZE) ||
+        !wc3_guest_ok_fast(ctx->teb, RAY_TEB_SIZE) ||
+        !wc3_guest_ok_fast(ctx->scratch, RAY_SCRATCH_SIZE) ||
+        !wc3_guest_ok_fast(ctx->vertex_globals, VERTEX_GLOBALS_SIZE))
         goto fail;
 
     memset(guest_host_ptr(ctx->stack_base), 0, RAY_STACK_SIZE);
@@ -264,8 +264,8 @@ static int vertex_span_ok(uint32_t ptr, uint32_t stride, uint32_t count,
     if (!ptr || !count) return 0;
     uint64_t last = (uint64_t)ptr + (uint64_t)(count - 1u) * stride;
     if (last + element_size > 0x100000000ull) return 0;
-    if (!hle_android_guest_ok(ptr, element_size)) return 0;
-    return hle_android_guest_ok((uint32_t)last, element_size);
+    if (!wc3_guest_ok_fast(ptr, element_size)) return 0;
+    return wc3_guest_ok_fast((uint32_t)last, element_size);
 }
 
 static int vertex_frame_ok(const CPU *c)
@@ -273,7 +273,7 @@ static int vertex_frame_ok(const CPU *c)
     if (c->ebp < VERTEX_FRAME_BELOW) return 0;
     if (c->ebp > 0xFFFFFFFFu - VERTEX_FRAME_ABOVE) return 0;
     uint32_t lo = c->ebp - VERTEX_FRAME_BELOW;
-    if (!hle_android_guest_ok(lo, VERTEX_FRAME_COPY)) return 0;
+    if (!wc3_guest_ok_fast(lo, VERTEX_FRAME_COPY)) return 0;
     if (c->esp < lo || c->esp > c->ebp + VERTEX_FRAME_ABOVE) return 0;
     return 1;
 }
@@ -297,7 +297,7 @@ static int prepare_vertex_ctx(RayCtx *ctx, const RayJob *job)
 
     if (dst_lo < ctx->stack_base) return 0;
 #if WC3_DEBUG && WC3_DEBUG_PERF && WC3_PARALLEL_VERTEX_VALIDATE
-    if (!hle_android_guest_ok(dst_lo, VERTEX_FRAME_COPY)) return 0;
+    if (!wc3_guest_ok_fast(dst_lo, VERTEX_FRAME_COPY)) return 0;
 #endif
     memcpy(guest_host_ptr(dst_lo), guest_host_ptr(lo),
            VERTEX_FRAME_COPY);
@@ -420,7 +420,7 @@ static int triangle_frame_ok(const CPU *c)
     if (c->ebp < TRIANGLE_FRAME_BELOW) return 0;
     if (c->ebp > 0xFFFFFFFFu - TRIANGLE_FRAME_ABOVE) return 0;
     uint32_t lo = c->ebp - TRIANGLE_FRAME_BELOW;
-    if (!hle_android_guest_ok(lo, TRIANGLE_FRAME_COPY)) return 0;
+    if (!wc3_guest_ok_fast(lo, TRIANGLE_FRAME_COPY)) return 0;
     if (c->esp < lo || c->esp > c->ebp + TRIANGLE_FRAME_ABOVE) return 0;
     return 1;
 }
@@ -429,7 +429,7 @@ static int triangle_index_span_ok(uint32_t ptr, uint32_t tri_count)
 {
     uint64_t bytes = (uint64_t)tri_count * TRIANGLE_INDEX_STRIDE;
     if (!ptr || !tri_count || bytes > 0xFFFFFFFFu) return 0;
-    return hle_android_guest_ok(ptr, (uint32_t)bytes);
+    return wc3_guest_ok_fast(ptr, (uint32_t)bytes);
 }
 
 /* The loop reads exactly three vertices per triangle, but not necessarily
@@ -450,7 +450,7 @@ static int triangle_vertex_span_ok(uint32_t vertex, uint32_t indices,
     uint64_t lo = (uint64_t)vertex + (uint64_t)min_index * 12u;
     uint64_t hi = (uint64_t)vertex + (uint64_t)max_index * 12u + 12u;
     if (hi > 0x100000000ull || hi <= lo) return 0;
-    return hle_android_guest_ok((uint32_t)lo, (uint32_t)(hi - lo));
+    return wc3_guest_ok_fast((uint32_t)lo, (uint32_t)(hi - lo));
 }
 
 /* Validation shared by the normal slow path and the debug A/B probe.  The
@@ -460,8 +460,8 @@ static int triangle_args_ok(const CPU *c, uint32_t tri_count, uint32_t indices,
                             uint32_t index_ptr)
 {
     if (!best_ptr || !index_ptr) return 0;
-    if (!hle_android_guest_ok(best_ptr, 4u) ||
-        !hle_android_guest_ok(index_ptr, 4u))
+    if (!wc3_guest_ok_fast(best_ptr, 4u) ||
+        !wc3_guest_ok_fast(index_ptr, 4u))
         return 0;
     if (!triangle_frame_ok(c)) return 0;
     if (!triangle_index_span_ok(indices, tri_count)) return 0;
@@ -494,7 +494,7 @@ static int prepare_triangle_ctx(RayCtx *ctx, const RayJob *job,
     dst_lo = ctx->stack_top - TRIANGLE_FRAME_COPY;
     if (dst_lo < ctx->stack_base) return 0;
 #if WC3_DEBUG && WC3_DEBUG_PERF && WC3_PARALLEL_TRIANGLE_VALIDATE
-    if (!hle_android_guest_ok(dst_lo, TRIANGLE_FRAME_COPY)) return 0;
+    if (!wc3_guest_ok_fast(dst_lo, TRIANGLE_FRAME_COPY)) return 0;
 #endif
     memcpy(guest_host_ptr(dst_lo), guest_host_ptr(lo),
            TRIANGLE_FRAME_COPY);

@@ -32,6 +32,7 @@ static AddRow g_additions[MAX_ROWS];
 static unsigned g_addition_count;
 static uint32_t g_args[12];
 static uint8_t g_memory[GUEST_SIZE];
+uintptr_t g_guest_host_base = (uintptr_t)g_memory - GUEST_BASE;
 static uint32_t g_next_atom = 0xC001u;
 static uint32_t g_next_handle = 0x00020004u;
 static unsigned g_old_register_calls;
@@ -184,6 +185,21 @@ int wc3_legacy_guest_ok(uint32_t address, uint32_t size)
     if (address < GUEST_BASE) return 0;
     const uint64_t end = (uint64_t)address + size;
     return end <= (uint64_t)GUEST_BASE + GUEST_SIZE;
+}
+
+/* Production target modules call wc3_guest_ok_fast() inline.  This host
+ * fixture does not link guest_memory.c; keep the page map unbuilt so the
+ * inline fast path always defers to this out-of-line scan over the same
+ * fixture range validator. */
+typedef struct { uint32_t lo, hi; } Wc3GuestArenaStub;
+uint8_t wc3_guest_page_map[1u << 20];
+int wc3_guest_page_map_ready = 0;
+const Wc3GuestArenaStub wc3_guest_arenas[1] = { { 0u, 0u } };
+const unsigned wc3_guest_arena_count = 0u;
+
+int wc3_guest_ok_scan(uint32_t addr, uint32_t size)
+{
+    return wc3_legacy_guest_ok(addr, size);
 }
 
 uint8_t wc3_legacy_rd8g(uint32_t address)

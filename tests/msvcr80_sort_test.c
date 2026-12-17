@@ -46,7 +46,8 @@ typedef struct Row {
 static Row g_rows[MAX_ROWS];
 static unsigned g_row_count;
 static uint32_t g_args[8];
-static uint8_t g_mem[GUEST_SIZE];
+_Alignas(16) static uint8_t g_mem[GUEST_SIZE];
+uintptr_t g_guest_host_base = (uintptr_t)g_mem - GUEST_BASE;
 static int g_failures;
 static unsigned g_dispatch_count;
 static unsigned g_resolved_count;
@@ -54,6 +55,7 @@ static unsigned g_fallback_count;
 static unsigned g_free_count;
 static unsigned g_copy_count;
 static unsigned g_move_count;
+static unsigned g_frame_ok_calls;
 static unsigned g_bad_frame;
 static uint32_t g_scratch_next = SCRATCH_ADDR;
 /* Largest block the stub hands out.  The tests lower it to force the
@@ -80,7 +82,23 @@ static void *guest_ptr(uint32_t addr, uint32_t size)
 
 int wc3_legacy_guest_ok(uint32_t addr, uint32_t size)
 {
+    if (addr == STACK_TOP - 12u && size == 12u) g_frame_ok_calls++;
     return guest_ptr(addr, size) != NULL;
+}
+
+/* Production target modules call wc3_guest_ok_fast() inline.  This host
+ * fixture does not link guest_memory.c; keep the page map unbuilt so the
+ * inline fast path always defers to this out-of-line scan over the same
+ * fixture range validator. */
+typedef struct { uint32_t lo, hi; } Wc3GuestArenaStub;
+uint8_t wc3_guest_page_map[1u << 20];
+int wc3_guest_page_map_ready = 0;
+const Wc3GuestArenaStub wc3_guest_arenas[1] = { { 0u, 0u } };
+const unsigned wc3_guest_arena_count = 0u;
+
+int wc3_guest_ok_scan(uint32_t addr, uint32_t size)
+{
+    return wc3_legacy_guest_ok(addr, size);
 }
 
 uint32_t wc3_legacy_rd32g(uint32_t addr)
@@ -334,8 +352,8 @@ static void get_bytes(uint32_t addr, void *data, uint32_t size)
     memcpy(data, guest_ptr(addr, size), size);
 }
 
-static uint32_t call_qsort(uint32_t base, uint32_t count, uint32_t width,
-                           uint32_t compare)
+static uint32_t call_qsort_at(uint32_t base, uint32_t count, uint32_t width,
+                              uint32_t compare, uint32_t esp)
 {
     void (*impl)(CPU *c) = find_impl("qsort");
     if (!impl) {
@@ -349,10 +367,16 @@ static uint32_t call_qsort(uint32_t base, uint32_t count, uint32_t width,
     g_args[3] = compare;
     CPU c;
     memset(&c, 0, sizeof c);
-    c.esp = STACK_TOP;
+    c.esp = esp;
     impl(&c);
-    check(c.esp == STACK_TOP, "qsort did not restore esp");
+    check(c.esp == esp, "qsort did not restore esp");
     return c.eax;
+}
+
+static uint32_t call_qsort(uint32_t base, uint32_t count, uint32_t width,
+                           uint32_t compare)
+{
+    return call_qsort_at(base, count, width, compare, STACK_TOP);
 }
 
 /* --- the real call shape: pointer array + 24-byte records -----------------
@@ -831,6 +855,45 @@ int main(void)
                   "twin-only input: merge matches that reversal");
         }
         check(g_bad_frame == 0u, "game comparator frames");
+    }
+
+    {
+        /* The comparator frame address is established once per sort call:
+         * every comparison in this call reuses the accepted frame. */
+        const int32_t input[] = { 5, 1, 4, 2, 3 };
+        const int32_t expected[] = { 1, 2, 3, 4, 5 };
+        int32_t output[5];
+        const unsigned frame_ok_before = g_frame_ok_calls;
+        put_bytes(ARRAY_ADDR, input, sizeof input);
+        check(call_qsort(ARRAY_ADDR, 5, 4, CMP_VA) == 0u,
+              "qsort frame cache call");
+        get_bytes(ARRAY_ADDR, output, sizeof output);
+        check(memcmp(output, expected, sizeof expected) == 0,
+              "qsort frame cache order");
+        check(g_frame_ok_calls == frame_ok_before + 1u,
+              "qsort validates one comparator frame per call");
+    }
+
+    {
+        /* An unmapped comparator frame is rejected on the first comparison
+         * before any comparator runs or either array word moves. */
+        const int32_t input[] = { 2, 1 };
+        int32_t output[2];
+        const unsigned before_dispatch = g_dispatch_count;
+        const unsigned before_free = g_free_count;
+        const unsigned before_frame = g_frame_ok_calls;
+        put_bytes(ARRAY_ADDR, input, sizeof input);
+        check(call_qsort_at(ARRAY_ADDR, 2, 4, CMP_VA, GUEST_BASE - 12u) == 0u,
+              "qsort rejects unmapped comparator frame");
+        get_bytes(ARRAY_ADDR, output, sizeof output);
+        check(output[0] == 2 && output[1] == 1,
+              "qsort unmapped frame leaves array unchanged");
+        check(g_dispatch_count == before_dispatch,
+              "qsort unmapped frame runs no comparator");
+        check(g_free_count == before_free + 1u,
+              "qsort unmapped frame releases scratch");
+        check(g_frame_ok_calls == before_frame,
+              "qsort unmapped frame never becomes accepted");
     }
 
     if (g_failures) {

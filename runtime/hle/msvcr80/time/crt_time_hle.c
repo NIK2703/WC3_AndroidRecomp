@@ -20,6 +20,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 #include "platform.h"
 
 #define NS_PER_SEC 1000000000ull
@@ -224,29 +225,32 @@ static int local_tm(int64_t seconds, GuestTm *out)
 static uint32_t tm_slot(uint32_t *slot)
 {
     if (!*slot) *slot = wc3_legacy_guest_alloc(TM_SIZE);
-    if (!*slot || !wc3_legacy_guest_ok(*slot, TM_SIZE)) return 0;
+    if (!*slot || !wc3_guest_ok_fast(*slot, TM_SIZE)) return 0;
     return *slot;
 }
 
 static void write_tm(uint32_t addr, const GuestTm *tm)
 {
-    wc3_legacy_wr32g(addr + 0u, (uint32_t)tm->sec);
-    wc3_legacy_wr32g(addr + 4u, (uint32_t)tm->min);
-    wc3_legacy_wr32g(addr + 8u, (uint32_t)tm->hour);
-    wc3_legacy_wr32g(addr + 12u, (uint32_t)tm->mday);
-    wc3_legacy_wr32g(addr + 16u, (uint32_t)tm->mon);
-    wc3_legacy_wr32g(addr + 20u, (uint32_t)tm->year);
-    wc3_legacy_wr32g(addr + 24u, (uint32_t)tm->wday);
-    wc3_legacy_wr32g(addr + 28u, (uint32_t)tm->yday);
-    wc3_legacy_wr32g(addr + 32u, (uint32_t)tm->isdst);
+    volatile uint32_t *out =
+        (volatile uint32_t *)(uintptr_t)guest_host_ptr(addr);
+    out[0] = (uint32_t)tm->sec;
+    out[1] = (uint32_t)tm->min;
+    out[2] = (uint32_t)tm->hour;
+    out[3] = (uint32_t)tm->mday;
+    out[4] = (uint32_t)tm->mon;
+    out[5] = (uint32_t)tm->year;
+    out[6] = (uint32_t)tm->wday;
+    out[7] = (uint32_t)tm->yday;
+    out[8] = (uint32_t)tm->isdst;
 }
 
 static int read_time64_arg(const CPU *c, unsigned index, int64_t *value)
 {
     const uint32_t addr = wc3_legacy_arg32(c, index);
-    if (!addr || !wc3_legacy_guest_ok(addr, 8)) return 0;
-    *value = (int64_t)((uint64_t)wc3_legacy_rd32g(addr) |
-                       ((uint64_t)wc3_legacy_rd32g(addr + 4u) << 32));
+    if (!addr || !wc3_guest_ok_fast(addr, 8)) return 0;
+    const volatile uint32_t *in =
+        (const volatile uint32_t *)(uintptr_t)guest_host_ptr(addr);
+    *value = (int64_t)((uint64_t)in[0] | ((uint64_t)in[1] << 32));
     return 1;
 }
 
@@ -260,9 +264,11 @@ static void h_time64(CPU *c)
 
     const uint64_t seconds = realtime_seconds();
     const uint32_t out = wc3_legacy_arg32(c, 0);
-    if (out && wc3_legacy_guest_ok(out, 8)) {
-        wc3_legacy_wr32g(out, (uint32_t)seconds);
-        wc3_legacy_wr32g(out + 4, (uint32_t)(seconds >> 32));
+    if (out && wc3_guest_ok_fast(out, 8)) {
+        volatile uint32_t *dst =
+            (volatile uint32_t *)(uintptr_t)guest_host_ptr(out);
+        dst[0] = (uint32_t)seconds;
+        dst[1] = (uint32_t)(seconds >> 32);
     }
     c->eax = (uint32_t)seconds;
     c->edx = (uint32_t)(seconds >> 32);
@@ -277,9 +283,10 @@ static void h_ctime64(CPU *c)
 
     const uint32_t timer = wc3_legacy_arg32(c, 0);
     int64_t seconds;
-    if (timer && wc3_legacy_guest_ok(timer, 8)) {
-        seconds = (int64_t)((uint64_t)wc3_legacy_rd32g(timer) |
-                            ((uint64_t)wc3_legacy_rd32g(timer + 4) << 32));
+    if (timer && wc3_guest_ok_fast(timer, 8)) {
+        const volatile uint32_t *in =
+            (const volatile uint32_t *)(uintptr_t)guest_host_ptr(timer);
+        seconds = (int64_t)((uint64_t)in[0] | ((uint64_t)in[1] << 32));
     } else {
         const uint64_t now = realtime_seconds();
         if (now > (uint64_t)INT64_MAX) {
@@ -317,20 +324,21 @@ static void h_ctime64(CPU *c)
 
     if (!g_ctime_buffer)
         g_ctime_buffer = wc3_legacy_guest_alloc(CTIME_BUFFER_SIZE);
-    if (!g_ctime_buffer || !wc3_legacy_guest_ok(g_ctime_buffer,
+    if (!g_ctime_buffer || !wc3_guest_ok_fast(g_ctime_buffer,
                                                 (uint32_t)length)) {
         c->eax = 0;
         return;
     }
-    for (int i = 0; i < length; i++)
-        wc3_legacy_wr8g(g_ctime_buffer + (uint32_t)i, (uint8_t)buf[i]);
+    volatile uint8_t *out =
+        (volatile uint8_t *)(uintptr_t)guest_host_ptr(g_ctime_buffer);
+    for (int i = 0; i < length; i++) out[i] = (uint8_t)buf[i];
     c->eax = g_ctime_buffer;
 }
 
 static void h_ftime64(CPU *c)
 {
     const uint32_t out = wc3_legacy_arg32(c, 0);
-    if (!out || !wc3_legacy_guest_ok(out, 16)) {
+    if (!out || !wc3_guest_ok_fast(out, 16)) {
         c->eax = 0;
         return;
     }
@@ -363,12 +371,16 @@ static void h_ftime64(CPU *c)
     if (timezone_minutes < INT16_MIN) timezone_minutes = INT16_MIN;
     if (timezone_minutes > INT16_MAX) timezone_minutes = INT16_MAX;
 
-    wc3_legacy_wr32g(out, (uint32_t)seconds);
-    wc3_legacy_wr32g(out + 4u, (uint32_t)(seconds >> 32));
-    wc3_legacy_wr16g(out + 8u, millitm);
-    wc3_legacy_wr16g(out + 10u, (uint16_t)(int16_t)timezone_minutes);
-    wc3_legacy_wr16g(out + 12u, 0u);
-    wc3_legacy_wr16g(out + 14u, 0u);
+    volatile uint32_t *dst =
+        (volatile uint32_t *)(uintptr_t)guest_host_ptr(out);
+    volatile uint16_t *tail =
+        (volatile uint16_t *)(uintptr_t)guest_host_ptr(out + 8u);
+    dst[0] = (uint32_t)seconds;
+    dst[1] = (uint32_t)(seconds >> 32);
+    tail[0] = millitm;
+    tail[1] = (uint16_t)(int16_t)timezone_minutes;
+    tail[2] = 0u;
+    tail[3] = 0u;
     c->eax = 0;
 }
 
@@ -414,7 +426,7 @@ static void h_localtime64_s(CPU *c)
     int64_t seconds = 0;
     GuestTm tm;
 
-    if (!out || !wc3_legacy_guest_ok(out, TM_SIZE) ||
+    if (!out || !wc3_guest_ok_fast(out, TM_SIZE) ||
         !read_time64_arg(c, 1u, &seconds) || !local_tm(seconds, &tm)) {
         c->eax = 22u; /* EINVAL */
         return;

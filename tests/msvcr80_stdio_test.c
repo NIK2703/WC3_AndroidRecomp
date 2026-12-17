@@ -94,6 +94,21 @@ int wc3_legacy_guest_ok(uint32_t addr, uint32_t size)
     return size <= GUEST_SIZE - addr;
 }
 
+/* Production target modules call wc3_guest_ok_fast() inline.  This host
+ * fixture does not link guest_memory.c; keep the page map unbuilt so the
+ * inline fast path always defers to this out-of-line scan over the same
+ * fixture range validator. */
+typedef struct { uint32_t lo, hi; } Wc3GuestArenaStub;
+uint8_t wc3_guest_page_map[1u << 20];
+int wc3_guest_page_map_ready = 0;
+const Wc3GuestArenaStub wc3_guest_arenas[1] = { { 0u, 0u } };
+const unsigned wc3_guest_arena_count = 0u;
+
+int wc3_guest_ok_scan(uint32_t addr, uint32_t size)
+{
+    return wc3_legacy_guest_ok(addr, size);
+}
+
 uint8_t wc3_legacy_rd8g(uint32_t addr)
 {
     return addr < GUEST_SIZE ? g_guest[addr] : 0u;
@@ -422,6 +437,7 @@ static void reset_fake(void)
     g_platform.locale.from_wide = fake_from_wide;
     g_heap_at = HEAP_ADDR;
     memset(g_guest, 0, sizeof g_guest);
+    g_guest_host_base = (uintptr_t)g_guest;
 }
 
 static uint32_t record_slot(uint32_t record)
@@ -630,6 +646,47 @@ int main(void)
     check(wc3_legacy_rd8g(STRING_ADDR) == 0u, "fgets n=1 terminates");
     check(call1(fclose_impl, lines) == 0u, "lines close");
 
+    /* Strings longer than the 64-byte validation window exercise the chunked
+     * fputs reader and the direct fgets destination stores. */
+    put_at(PATH_ADDR, "C:\\long.txt");
+    put_at(MODE_ADDR, "w+b");
+    const uint32_t long_stream = call2(fopen_impl, PATH_ADDR, MODE_ADDR);
+    check(long_stream != 0u, "long fopen");
+    for (unsigned i = 0; i < 150u; i++)
+        g_guest[STRING_ADDR + i] = (uint8_t)('a' + (i % 26u));
+    g_guest[STRING_ADDR + 150u] = '\n';
+    g_guest[STRING_ADDR + 151u] = 0u;
+    check(call2(fputs_impl, STRING_ADDR, long_stream) == 0u, "long fputs");
+    check(g_file.size == 151u, "long fputs size");
+    check(memcmp(g_file.data, g_guest + STRING_ADDR, 151u) == 0,
+          "long fputs bytes");
+    check(call3(fseek_impl, long_stream, 0u, 0u) == 0u, "long seek");
+    memset(g_guest + OUT_ADDR, 0xCC, 200u);
+    check(call3(fgets_impl, OUT_ADDR, 180u, long_stream) == OUT_ADDR,
+          "long fgets return");
+    check(memcmp(g_guest + OUT_ADDR, g_guest + STRING_ADDR, 151u) == 0,
+          "long fgets bytes");
+    check(g_guest[OUT_ADDR + 151u] == 0u, "long fgets terminator");
+    check(g_guest[OUT_ADDR + 152u] == 0xCCu, "long fgets no overrun");
+    check(call3(fgets_impl, OUT_ADDR, 180u, long_stream) == 0u,
+          "long fgets eof");
+    check(call1(fclose_impl, long_stream) == 0u, "long close");
+
+    /* A string ending near the guest memory edge exercises the rejected
+     * chunk fallback: 69 bytes with the terminator at the last mapped byte. */
+    put_at(PATH_ADDR, "C:\\edge.txt");
+    put_at(MODE_ADDR, "w+b");
+    const uint32_t edge_stream = call2(fopen_impl, PATH_ADDR, MODE_ADDR);
+    check(edge_stream != 0u, "edge fopen");
+    const uint32_t edge = GUEST_SIZE - 70u;
+    memset(g_guest + edge, 'E', 69u);
+    g_guest[GUEST_SIZE - 1u] = 0u;
+    check(call2(fputs_impl, edge, edge_stream) == 0u, "edge fputs");
+    check(g_file.size == 69u, "edge fputs size");
+    for (unsigned i = 0; i < 69u; i++)
+        check(g_file.data[i] == 'E', "edge fputs bytes");
+    check(call1(fclose_impl, edge_stream) == 0u, "edge close");
+
     /* _wfopen converts the UTF-16 path and mode through Wc3LocaleApi. */
     put_wide(WIDE_PATH_ADDR, "Z:\\save\\wide.txt");
     put_wide(WIDE_MODE_ADDR, "wb");
@@ -637,6 +694,28 @@ int main(void)
     check(wide != 0u, "_wfopen record");
     check(strcmp(g_last_path, "/save/wide.txt") == 0, "_wfopen path");
     check(call1(fclose_impl, wide) == 0u, "_wfopen close");
+
+    /* A wide path longer than the 32-unit validation window exercises the
+     * chunked wide reader in _wfopen. */
+    {
+        char long_path[96];
+        char expected[96];
+        memcpy(long_path, "Z:\\save\\", 8u);
+        memcpy(expected, "/save/", 6u);
+        for (unsigned i = 0; i < 60u; i++) {
+            long_path[8u + i] = 'p';
+            expected[6u + i] = 'p';
+        }
+        memcpy(long_path + 68u, ".bin", 5u);
+        memcpy(expected + 66u, ".bin", 5u);
+        put_wide(WIDE_PATH_ADDR, long_path);
+        put_wide(WIDE_MODE_ADDR, "wb");
+        const uint32_t long_wide =
+            call2(wfopen_impl, WIDE_PATH_ADDR, WIDE_MODE_ADDR);
+        check(long_wide != 0u, "_wfopen long record");
+        check(strcmp(g_last_path, expected) == 0, "_wfopen long path");
+        check(call1(fclose_impl, long_wide) == 0u, "_wfopen long close");
+    }
 
     /* Standard stream records from __iob_func map to fd 0..2. */
     wc3_legacy_wr32g(OUT_ADDR, 0x47465354u);

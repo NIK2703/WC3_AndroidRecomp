@@ -139,7 +139,7 @@ public class Wc3GameActivity extends GameActivity {
 
     /* Rebind the IME callbacks after GameActivity's native init has copied
      * its default onTextInputEvent into GameTextInput.  See ime_install(). */
-    private static native void nativeImeInstall(long handle);
+    private native void nativeImeInstall();
 
     /* Backspace forwarding for the empty-editor case.  Returns false when no
      * guest text field is active, so the key keeps its normal GameActivity
@@ -260,8 +260,10 @@ public class Wc3GameActivity extends GameActivity {
         }
         super.onCreate(savedInstanceState);
         /* initializeNativeCode has finished by now; bind the project's text
-         * callback deterministically instead of racing android_main. */
-        nativeImeInstall(getGameActivityNativeHandle());
+         * callback deterministically instead of racing android_main.  Do not
+         * use getGameActivityNativeHandle(): game-activity 4.4.2 returns 0
+         * from it while the native handle is alive. */
+        nativeImeInstall();
         sNativeStarted = true;
         applyDisplayCutoutMode();
         applyImmersiveMode();

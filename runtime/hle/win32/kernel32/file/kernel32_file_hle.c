@@ -43,6 +43,7 @@
 #include "cpu.h"
 #include "file_hle.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 #include "wc3_debug.h"
 
 #define FILE_PATH_MAX 512u
@@ -98,10 +99,12 @@ static int w3l_war3_exe_name(const char *name)
 static void w3l_patch_find_data(uint32_t dst)
 {
     char name[260];
-    if (!dst || !wc3_legacy_guest_ok(dst, 318u)) return;
+    if (!dst || !wc3_guest_ok_fast(dst, 318u)) return;
+    const volatile uint8_t *name_bytes =
+        (const volatile uint8_t *)(uintptr_t)guest_host_ptr(dst + 44u);
     size_t i = 0;
     for (; i + 1u < sizeof name; i++) {
-        char ch = (char)wc3_legacy_rd8g(dst + 44u + (uint32_t)i);
+        char ch = (char)name_bytes[i];
         name[i] = ch;
         if (!ch) break;
     }
@@ -109,11 +112,12 @@ static void w3l_patch_find_data(uint32_t dst)
     if (!w3l_war3_exe_name(name)) return;
 
     const uint64_t ft = W3L_WAR3_FILETIME;
+    const uintptr_t base = (uintptr_t)guest_host_ptr(dst);
     static const uint32_t offsets[] = { 4u, 12u, 20u };
     for (unsigned k = 0; k < sizeof offsets / sizeof offsets[0]; k++) {
-        uint32_t at = dst + offsets[k];
-        wc3_legacy_wr32g(at, (uint32_t)ft);
-        wc3_legacy_wr32g(at + 4u, (uint32_t)(ft >> 32));
+        const uint32_t at = offsets[k];
+        *(volatile uint32_t *)(base + at) = (uint32_t)ft;
+        *(volatile uint32_t *)(base + at + 4u) = (uint32_t)(ft >> 32);
     }
 }
 
@@ -282,9 +286,9 @@ static void file_trace_forget(uint32_t handle)
 #if WC3_DEBUG && WC3_DEBUG_HLE
 static uint64_t verify_read_filetime(uint32_t ptr)
 {
-    if (!ptr || !wc3_legacy_guest_ok(ptr, 8u)) return 0;
-    return ((uint64_t)wc3_legacy_rd32g(ptr + 4u) << 32) |
-           (uint64_t)wc3_legacy_rd32g(ptr);
+    if (!ptr || !wc3_guest_ok_fast(ptr, 8u)) return 0;
+    return ((uint64_t)guest_ld32(ptr + 4u) << 32) |
+           (uint64_t)guest_ld32(ptr);
 }
 #endif
 #endif
@@ -564,20 +568,22 @@ static uint32_t install_temp_path(CPU *c, const char *host)
 
     address = wc3_legacy_guest_alloc((uint32_t)length + 1u);
     if (!address) return 0;
-    if (!wc3_legacy_guest_ok(address, (uint32_t)length + 1u)) {
+    if (!wc3_guest_ok_fast(address, (uint32_t)length + 1u)) {
         wc3_legacy_guest_free(address);
         return 0;
     }
+    volatile uint8_t *out =
+        (volatile uint8_t *)(uintptr_t)guest_host_ptr(address);
     for (size_t i = 0; i < length; i++)
-        wc3_legacy_wr8g(address + (uint32_t)i, (uint8_t)guest_path[i]);
-    wc3_legacy_wr8g(address + (uint32_t)length, 0);
+        out[i] = (uint8_t)guest_path[i];
+    out[length] = 0;
 
     const uint32_t slot = c->esp + 4u;
-    if (slot < c->esp || !wc3_legacy_guest_ok(slot, 4u)) {
+    if (slot < c->esp || !wc3_guest_ok_fast(slot, 4u)) {
         wc3_legacy_guest_free(address);
         return 0;
     }
-    wc3_legacy_wr32g(slot, address);
+    guest_st32(slot, address);
     return address;
 }
 
@@ -641,7 +647,7 @@ static void chained_create_file(CPU *c)
         VERIFY_LOG("CreateFileA \"%s\" access=%08X share=%u disp=%u flags=%08X "
                    "-> h=%08X last=%u ra=%08X\n",
                    opened, access, share, disposition, flags, c->eax,
-                   wc3_legacy_get_last_error(c), wc3_legacy_rd32g(c->esp));
+                   wc3_legacy_get_last_error(c), guest_ld32(c->esp));
     }
 #endif
 #if WC3_DEBUG && WC3_DEBUG_BATTLE_NET
@@ -650,7 +656,7 @@ static void chained_create_file(CPU *c)
                       "flags=%08X -> h=%08X last=%u ra=%08X\n",
                       opened, access, share, disposition, flags, c->eax,
                       wc3_legacy_get_last_error(c),
-                      wc3_legacy_rd32g(c->esp));
+                      guest_ld32(c->esp));
     }
 #endif
 #if WC3_DEBUG && (WC3_DEBUG_HLE || WC3_DEBUG_BATTLE_NET)
@@ -706,14 +712,14 @@ static void chained_get_attributes(CPU *c)
     if (trace && verify_path(host)) {
         VERIFY_LOG("GetFileAttributesA \"%s\" -> attr=%08X last=%u ra=%08X\n",
                    host, c->eax, wc3_legacy_get_last_error(c),
-                   wc3_legacy_rd32g(c->esp));
+                   guest_ld32(c->esp));
     }
 #endif
 #if WC3_DEBUG && WC3_DEBUG_BATTLE_NET
     if (trace && battle_net_path(host)) {
         BNET_FILE_LOG("GetFileAttributesA \"%s\" -> attr=%08X last=%u ra=%08X\n",
                       host, c->eax, wc3_legacy_get_last_error(c),
-                      wc3_legacy_rd32g(c->esp));
+                      guest_ld32(c->esp));
     }
 #endif
 }
@@ -767,10 +773,10 @@ static void chained_read_file(CPU *c)
     previous(c);
     if (tracked) {
         uint32_t bytes = 0;
-        if (got && wc3_legacy_guest_ok(got, 4u))
-            bytes = wc3_legacy_rd32g(got);
-        else if (overlapped && wc3_legacy_guest_ok(overlapped, 20u))
-            bytes = wc3_legacy_rd32g(overlapped + 4u);
+        if (got && wc3_guest_ok_fast(got, 4u))
+            bytes = guest_ld32(got);
+        else if (overlapped && wc3_guest_ok_fast(overlapped, 20u))
+            bytes = guest_ld32(overlapped + 4u);
 #if WC3_DEBUG && WC3_DEBUG_HLE
         if (verify_path(path))
             VERIFY_LOG("ReadFile h=%08X -> ret=%u bytes=%u last=%u\n",
@@ -835,8 +841,8 @@ static void chained_get_file_size(CPU *c)
     previous(c);
     if (tracked) {
         uint32_t high = 0;
-        if (high_ptr && wc3_legacy_guest_ok(high_ptr, 4u))
-            high = wc3_legacy_rd32g(high_ptr);
+        if (high_ptr && wc3_guest_ok_fast(high_ptr, 4u))
+            high = guest_ld32(high_ptr);
 #if WC3_DEBUG && WC3_DEBUG_HLE
         if (verify_path(path))
             VERIFY_LOG("GetFileSize h=%08X -> lo=%u hi=%u last=%u path=\"%s\"\n",
@@ -867,8 +873,8 @@ static void chained_set_file_pointer(CPU *c)
     previous(c);
     if (tracked) {
         uint32_t high = 0;
-        if (high_ptr && wc3_legacy_guest_ok(high_ptr, 4u))
-            high = wc3_legacy_rd32g(high_ptr);
+        if (high_ptr && wc3_guest_ok_fast(high_ptr, 4u))
+            high = guest_ld32(high_ptr);
 #if WC3_DEBUG && WC3_DEBUG_HLE
         if (verify_path(path))
             VERIFY_LOG("SetFilePointer h=%08X lo=%u hi=%08X method=%u -> "

@@ -24,6 +24,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 
 /* Largest chunk to validate with one guest_ok() call.  The chunk stays inside
  * the 32-bit address space and never exceeds the caller's byte budget. */
@@ -35,6 +36,19 @@ static uint32_t guest_string_chunk(uint32_t address, uint32_t remaining)
     return chunk;
 }
 
+/* A byte access inside a range already accepted by wc3_guest_ok_fast().
+ * The inline volatile forms are exactly what wc3_legacy_rd8g/wr8g perform,
+ * without paying one host call per character of the 64-byte chunk. */
+static inline uint8_t guest_string_ld8(uint32_t address)
+{
+    return guest_ld8(address);
+}
+
+static inline void guest_string_st8(uint32_t address, uint8_t value)
+{
+    *(volatile uint8_t *)(uintptr_t)guest_host_ptr(address) = value;
+}
+
 static void h_lstrlen_a(CPU *c)
 {
     uint32_t p = wc3_legacy_arg32(c, 0);
@@ -42,9 +56,11 @@ static void h_lstrlen_a(CPU *c)
 
     while (p) {
         const uint32_t chunk = guest_string_chunk(p, UINT32_MAX);
-        if (wc3_legacy_guest_ok(p, chunk)) {
+        if (wc3_guest_ok_fast(p, chunk)) {
+            const volatile uint8_t *s =
+                (const volatile uint8_t *)guest_host_ptr(p);
             for (uint32_t j = 0; j < chunk; j++) {
-                if (!wc3_legacy_rd8g(p + j)) {
+                if (!s[j]) {
                     c->eax = n;
                     return;
                 }
@@ -53,7 +69,7 @@ static void h_lstrlen_a(CPU *c)
             p += chunk;
         } else {
             for (uint32_t j = 0; j < chunk; j++) {
-                if (!wc3_legacy_guest_ok(p, 1u) || !wc3_legacy_rd8g(p)) {
+                if (!wc3_guest_ok_fast(p, 1u) || !guest_string_ld8(p)) {
                     c->eax = n;
                     return;
                 }
@@ -75,7 +91,9 @@ static void h_lstrcpyn_a(CPU *c)
     const uint32_t src = wc3_legacy_arg32(c, 1);
     const uint32_t max = wc3_legacy_arg32(c, 2);
 
-    if (dst && max && wc3_legacy_guest_ok(dst, max)) {
+    if (dst && max && wc3_guest_ok_fast(dst, max)) {
+        volatile uint8_t *out =
+            (volatile uint8_t *)guest_host_ptr(dst);
         uint32_t i = 0;
         while (i + 1u < max) {
             if (!src || src > UINT32_MAX - i) break;
@@ -83,35 +101,37 @@ static void h_lstrcpyn_a(CPU *c)
             const uint32_t chunk = guest_string_chunk(at, max - 1u - i);
             int stop = 0;
 
-            if (wc3_legacy_guest_ok(at, chunk)) {
+            if (wc3_guest_ok_fast(at, chunk)) {
+                const volatile uint8_t *in =
+                    (const volatile uint8_t *)guest_host_ptr(at);
                 for (uint32_t j = 0; j < chunk; j++) {
-                    const uint8_t ch = wc3_legacy_rd8g(at + j);
+                    const uint8_t ch = in[j];
                     if (!ch) {
                         stop = 1;
                         break;
                     }
-                    wc3_legacy_wr8g(dst + i, ch);
+                    out[i] = ch;
                     i++;
                 }
             } else {
                 for (uint32_t j = 0; j < chunk; j++) {
                     const uint32_t byte = at + j;
-                    if (!wc3_legacy_guest_ok(byte, 1u)) {
+                    if (!wc3_guest_ok_fast(byte, 1u)) {
                         stop = 1;
                         break;
                     }
-                    const uint8_t ch = wc3_legacy_rd8g(byte);
+                    const uint8_t ch = guest_string_ld8(byte);
                     if (!ch) {
                         stop = 1;
                         break;
                     }
-                    wc3_legacy_wr8g(dst + i, ch);
+                    out[i] = ch;
                     i++;
                 }
             }
             if (stop) break;
         }
-        wc3_legacy_wr8g(dst + i, 0);
+        out[i] = 0;
     }
     c->eax = dst;
 }
@@ -121,7 +141,7 @@ static void h_lstrcat_a(CPU *c)
     const uint32_t dst = wc3_legacy_arg32(c, 0);
     const uint32_t src = wc3_legacy_arg32(c, 1);
 
-    if (!dst || !src || !wc3_legacy_guest_ok(dst, 1)) {
+    if (!dst || !src || !wc3_guest_ok_fast(dst, 1)) {
         c->eax = dst;
         return;
     }
@@ -130,9 +150,11 @@ static void h_lstrcat_a(CPU *c)
     int found = 0;
     while (!found) {
         const uint32_t chunk = guest_string_chunk(end, UINT32_MAX);
-        if (wc3_legacy_guest_ok(end, chunk)) {
+        if (wc3_guest_ok_fast(end, chunk)) {
+            const volatile uint8_t *p =
+                (const volatile uint8_t *)guest_host_ptr(end);
             for (uint32_t j = 0; j < chunk; j++) {
-                if (!wc3_legacy_rd8g(end)) {
+                if (!p[j]) {
                     found = 1;
                     break;
                 }
@@ -145,11 +167,11 @@ static void h_lstrcat_a(CPU *c)
         } else {
             int bad = 0;
             for (uint32_t j = 0; j < chunk; j++) {
-                if (!wc3_legacy_guest_ok(end, 1u)) {
+                if (!wc3_guest_ok_fast(end, 1u)) {
                     bad = 1;
                     break;
                 }
-                if (!wc3_legacy_rd8g(end)) {
+                if (!guest_string_ld8(end)) {
                     found = 1;
                     break;
                 }
@@ -165,7 +187,7 @@ static void h_lstrcat_a(CPU *c)
             }
         }
     }
-    if (!wc3_legacy_guest_ok(end, 1)) {
+    if (!wc3_guest_ok_fast(end, 1)) {
         c->eax = dst;
         return;
     }
@@ -178,32 +200,51 @@ static void h_lstrcat_a(CPU *c)
         const uint32_t dst_chunk = guest_string_chunk(dst_at, UINT32_MAX);
         if (chunk > dst_chunk) chunk = dst_chunk;
 
-        if (wc3_legacy_guest_ok(src_at, chunk)) {
-            for (uint32_t j = 0; j < chunk; j++) {
-                const uint8_t ch = wc3_legacy_rd8g(src_at + j);
-                if (!wc3_legacy_guest_ok(dst_at + j, 1u)) {
-                    c->eax = dst;
-                    return;
+        if (wc3_guest_ok_fast(src_at, chunk)) {
+            const volatile uint8_t *in =
+                (const volatile uint8_t *)guest_host_ptr(src_at);
+            if (wc3_guest_ok_fast(dst_at, chunk)) {
+                volatile uint8_t *out =
+                    (volatile uint8_t *)guest_host_ptr(dst_at);
+                for (uint32_t j = 0; j < chunk; j++) {
+                    const uint8_t ch = in[j];
+                    out[j] = ch;
+                    if (!ch) {
+                        c->eax = dst;
+                        return;
+                    }
                 }
-                wc3_legacy_wr8g(dst_at + j, ch);
-                if (!ch) {
-                    c->eax = dst;
-                    return;
+            } else {
+                /* The destination chunk crosses an unmapped edge: keep the
+                 * per-byte destination check and the source-first read order
+                 * of the original path. */
+                for (uint32_t j = 0; j < chunk; j++) {
+                    const uint8_t ch = in[j];
+                    if (!wc3_guest_ok_fast(dst_at + j, 1u)) {
+                        c->eax = dst;
+                        return;
+                    }
+                    guest_string_st8(dst_at + j, ch);
+                    if (!ch) {
+                        c->eax = dst;
+                        return;
+                    }
                 }
             }
         } else {
             for (uint32_t j = 0; j < chunk; j++) {
-                if (!wc3_legacy_guest_ok(src_at + j, 1u)) {
-                    wc3_legacy_wr8g(dst_at + j, 0);
+                if (!wc3_guest_ok_fast(src_at + j, 1u)) {
+                    if (wc3_guest_ok_fast(dst_at + j, 1u))
+                        guest_string_st8(dst_at + j, 0);
                     c->eax = dst;
                     return;
                 }
-                const uint8_t ch = wc3_legacy_rd8g(src_at + j);
-                if (!wc3_legacy_guest_ok(dst_at + j, 1u)) {
+                const uint8_t ch = guest_string_ld8(src_at + j);
+                if (!wc3_guest_ok_fast(dst_at + j, 1u)) {
                     c->eax = dst;
                     return;
                 }
-                wc3_legacy_wr8g(dst_at + j, ch);
+                guest_string_st8(dst_at + j, ch);
                 if (!ch) {
                     c->eax = dst;
                     return;
@@ -236,9 +277,11 @@ static void h_is_bad_string_ptr_a(CPU *c)
         const uint32_t at = p + i;
         const uint32_t chunk = guest_string_chunk(at, max - i);
 
-        if (wc3_legacy_guest_ok(at, chunk)) {
+        if (wc3_guest_ok_fast(at, chunk)) {
+            const volatile uint8_t *s =
+                (const volatile uint8_t *)guest_host_ptr(at);
             for (uint32_t j = 0; j < chunk; j++) {
-                if (!wc3_legacy_rd8g(at + j)) {
+                if (!s[j]) {
                     c->eax = 0;
                     return;
                 }
@@ -248,11 +291,11 @@ static void h_is_bad_string_ptr_a(CPU *c)
              * unmapped page; the result stays all-or-nothing. */
             for (uint32_t j = 0; j < chunk; j++) {
                 const uint32_t byte = at + j;
-                if (!wc3_legacy_guest_ok(byte, 1u)) {
+                if (!wc3_guest_ok_fast(byte, 1u)) {
                     c->eax = 1;
                     return;
                 }
-                if (!wc3_legacy_rd8g(byte)) {
+                if (!guest_string_ld8(byte)) {
                     c->eax = 0;
                     return;
                 }
@@ -279,15 +322,15 @@ static void h_get_cp_info(CPU *c)
 {
     const uint32_t cp = wc3_legacy_arg32(c, 0);
     const uint32_t out = wc3_legacy_arg32(c, 1);
-    if (!out || !wc3_legacy_guest_ok(out, 20)) {
+    if (!out || !wc3_guest_ok_fast(out, 20)) {
         c->eax = 0;
         return;
     }
     wc3_legacy_guest_zero(out, 20);
     const uint32_t max_char_size =
         (cp == 65001u) ? 4u : (cp == 1200u || cp == 1201u) ? 2u : 1u;
-    wc3_legacy_wr32g(out, max_char_size);
-    wc3_legacy_wr8g(out + 4, '?');
+    *(volatile uint32_t *)(uintptr_t)guest_host_ptr(out) = max_char_size;
+    *(volatile uint8_t *)(uintptr_t)guest_host_ptr(out + 4) = (uint8_t)'?';
     c->eax = 1;
 }
 

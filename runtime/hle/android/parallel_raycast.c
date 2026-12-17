@@ -96,6 +96,7 @@
 #include "parallel_phase.h"
 
 #include "hle_android.h"
+#include "guest_memory.h"
 #include "wc3_debug.h"
 #include "guest_host.h"
 
@@ -538,7 +539,7 @@ static __attribute__((noinline)) int vertex_try_slow(CPU *c,
     /* The setup block leaves the object pointer in [ebp-4] and the loop kind
      * in [ctx+0x224].  Check it so a future call-site change fails closed. */
     uint32_t obj = rd32(c->ebp - 4u);
-    if (!obj || !hle_android_guest_ok(obj, 0x228u))
+    if (!obj || !wc3_guest_ok_fast(obj, 0x228u))
         WC3_VERTEX_GUARD_FAIL(VG_OBJ);
     uint32_t mode = rd32(obj + 0x224u);
     if ((kind == WC3_VERTEX_COPY && mode != 0u) ||
@@ -1629,8 +1630,8 @@ static __attribute__((noinline)) void raycast_try_slow(CPU *c,
     }
 #endif
     if (array == 0 || array_bytes > 0xFFFFFFFFu ||
-        !hle_android_guest_ok(container, RAY_CONTAINER_COPY) ||
-        !hle_android_guest_ok(array, (uint32_t)array_bytes)) {
+        !wc3_guest_ok_fast(container, RAY_CONTAINER_COPY) ||
+        !wc3_guest_ok_fast(array, (uint32_t)array_bytes)) {
         call_direct(c, fn);
 #if WC3_DEBUG && WC3_DEBUG_PARALLEL
         par_note_seq(total, now_ns() - par_t0);

@@ -1050,6 +1050,16 @@ static inline void wc3_mixer_stats(Wc3PcmMixer *m, uint32_t *active,
         WC3_SINC_RUN(SNAPP, BITS8, split, WC3_SINC_TAPS, t - split);         \
     } while (0)
 
+/* Same saturation, expressed without |x|: `x > 1` and `x < -1` select
+ * exactly the values the old `|x| > 1` test did (NaN and +-0 satisfy
+ * neither), and both write the same +-1. */
+static inline float wc3_mixer_saturate(float x)
+{
+    if (x > 1.0f) return 1.0f;
+    if (x < -1.0f) return -1.0f;
+    return x;
+}
+
 static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
                                         uint32_t frames)
 {
@@ -1347,34 +1357,83 @@ static inline uint32_t wc3_mixer_render(Wc3PcmMixer *m, void *dst,
             continue;
         }
 
-        for (uint32_t f = 0; f < n; f++) {
-            float left = mix[f * 2u];
-            float right = mix[f * 2u + 1u];
-            for (unsigned ch = 0; ch < out_ch; ch++) {
-                float x;
-                if (out_ch == 1u) x = (left + right) * 0.5f;
-                else x = ch < 2u ? (ch ? right : left) : 0.0f;
+        /* Output format and channel count are fixed by wc3_mixer_init() for
+         * the whole render, so write the common mono/stereo device layouts
+         * without the per-channel layout test inside the sample loop.  Every
+         * branch performs the same saturate-then-store sequence, in the same
+         * order (left before right), as the generic loop below. */
 #if WC3_DEBUG && WC3_DEBUG_AUDIO
-                float ax = x < 0.0f ? -x : x;
-                if (ax > peak) peak = ax;
-                if (ax > 1.0f) clipped++;
+#define WC3_MIXER_TRACK_OUT(x)                                            \
+        do {                                                              \
+            float ax_ = (x) < 0.0f ? -(x) : (x);                          \
+            if (ax_ > peak) peak = ax_;                                   \
+            if (ax_ > 1.0f) clipped++;                                    \
+        } while (0)
+#else
+#define WC3_MIXER_TRACK_OUT(x) ((void)0)
 #endif
-                /* Same saturation, expressed without |x|: `x > 1` and
-                 * `x < -1` select exactly the values the old `|x| > 1` test
-                 * did (NaN and +-0 satisfy neither), and both write the same
-                 * +-1. */
-                if (x > 1.0f) x = 1.0f;
-                else if (x < -1.0f) x = -1.0f;
+        if (out_ch == 2u) {
+            if (float_output) {
+                for (uint32_t f = 0; f < n; f++) {
+                    float left = mix[f * 2u];
+                    float right = mix[f * 2u + 1u];
+                    WC3_MIXER_TRACK_OUT(left);
+                    WC3_MIXER_TRACK_OUT(right);
+                    left = wc3_mixer_saturate(left);
+                    right = wc3_mixer_saturate(right);
+                    size_t off = (size_t)(done + f) * 2u;
+                    memcpy(out + off * sizeof left, &left, sizeof left);
+                    memcpy(out + (off + 1u) * sizeof right, &right,
+                           sizeof right);
+                }
+            } else {
+                for (uint32_t f = 0; f < n; f++) {
+                    float left = mix[f * 2u];
+                    float right = mix[f * 2u + 1u];
+                    WC3_MIXER_TRACK_OUT(left);
+                    WC3_MIXER_TRACK_OUT(right);
+                    left = wc3_mixer_saturate(left);
+                    right = wc3_mixer_saturate(right);
+                    int16_t sl = (int16_t)(left * 32767.0f);
+                    int16_t sr = (int16_t)(right * 32767.0f);
+                    size_t off = (size_t)(done + f) * 2u;
+                    memcpy(out + off * sizeof sl, &sl, sizeof sl);
+                    memcpy(out + (off + 1u) * sizeof sr, &sr, sizeof sr);
+                }
+            }
+        } else if (out_ch == 1u) {
+            for (uint32_t f = 0; f < n; f++) {
+                float x = (mix[f * 2u] + mix[f * 2u + 1u]) * 0.5f;
+                WC3_MIXER_TRACK_OUT(x);
+                x = wc3_mixer_saturate(x);
+                size_t off = (size_t)(done + f);
                 if (float_output) {
-                    size_t off = (size_t)(done + f) * out_ch + ch;
                     memcpy(out + off * sizeof x, &x, sizeof x);
                 } else {
                     int16_t s = (int16_t)(x * 32767.0f);
-                    size_t off = (size_t)(done + f) * out_ch + ch;
                     memcpy(out + off * sizeof s, &s, sizeof s);
                 }
             }
+        } else {
+            for (uint32_t f = 0; f < n; f++) {
+                float left = mix[f * 2u];
+                float right = mix[f * 2u + 1u];
+                for (unsigned ch = 0; ch < out_ch; ch++) {
+                    float x = ch < 2u ? (ch ? right : left) : 0.0f;
+                    WC3_MIXER_TRACK_OUT(x);
+                    x = wc3_mixer_saturate(x);
+                    if (float_output) {
+                        size_t off = (size_t)(done + f) * out_ch + ch;
+                        memcpy(out + off * sizeof x, &x, sizeof x);
+                    } else {
+                        int16_t s = (int16_t)(x * 32767.0f);
+                        size_t off = (size_t)(done + f) * out_ch + ch;
+                        memcpy(out + off * sizeof s, &s, sizeof s);
+                    }
+                }
+            }
         }
+#undef WC3_MIXER_TRACK_OUT
         done += n;
     }
 

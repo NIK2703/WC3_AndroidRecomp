@@ -14,7 +14,7 @@ the final link.
 | `low-latency/build-win64-ucrt/` | the same recipe for the low-latency fork (201 translation units) |
 | `1.10.3/build-win64-ucrt/` | the same recipe for the legacy backend |
 | `shim/` | the POSIX Win32 surface (`dxvk_shim/*.h` + `dxvk_win32.cpp`) used by all three trees, the shared low-memory window, and the 1.10.3 Vulkan fallback header |
-| `patches/` | provenance snapshots of the upstream diffs, both WC3 D3D9 compatibility patches, Android debug/pacing/present patches, both WC3 low-memory placed mapping patches, and the low-latency Android adaptation |
+| `patches/` | provenance snapshots of the upstream diffs, both WC3 D3D9 compatibility patches, Android debug/pacing/present patches, both WC3 low-memory placed mapping patches, the ARM64 bit-utility and FNV-1a hash patches, and the low-latency Android adaptation |
 | `VENDOR_COMMIT` | exact upstream and submodule revisions |
 
 The source trees are snapshots of the working trees used by the old build, so
@@ -207,6 +207,30 @@ The launcher writes `WC3_DXVK_VERSION=ll`.  The isolated archive is
 A forced low-latency failure does not fall back to 3.1.1 or 1.10.3: the
 selection is an explicit compatibility choice and a silent backend swap would
 hide it.
+
+## ARM64 bit utilities
+
+`patches/dxvk-3.1.1-arm64-bit-util.patch` (replayed on low-latency) and
+`patches/dxvk-1.10.3-arm64-bit-util.patch` carry upstream commit `3d584633`
+("Add ARM64 NEON support for bit utilities in util_bit.h").  The 3.1.1 and
+low-latency trees use NEON for `bclear`, `bcmpeq` and `bcndcpy`; 1.10.3 only
+has `bcmpeq`, so its snapshot is the same comparison path.  `bcmpeq` compares
+the same bytes as the previous `memcmp`/`_mm_cmpeq_epi8` implementation, and
+`bclear` still zeroes any trailing bytes with `std::memset` when the size is
+not a multiple of 64.  The build scripts pin the `DXVK_ARCH_ARM64_NEON` and
+`vmaxvq_u32` markers.
+
+## FNV-1a hash tail
+
+`patches/dxvk-3.1.1-fnv1a-hash.patch` (replayed on low-latency) replaces the
+little-endian `fnv1a_hash` block and tail byte assembly in `util_bit.h` with a
+`std::memcpy` block load and a bounded `switch` for the 1..7 byte tail.  The
+previous `idx % 8` tail loop was auto-vectorized by clang into a 96-byte stack
+frame with spilled NEON registers.  The result is bit-identical; big-endian
+builds keep the original loop.  The build scripts pin the
+`__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__` and `switch (size - idx)` markers.
+The microbenchmark and `report-only` caveat are in
+`../../docs/research/FNV1A_HASH_OPT_2026-12-17.md`.
 
 ## WC3 low-memory placed mapping
 

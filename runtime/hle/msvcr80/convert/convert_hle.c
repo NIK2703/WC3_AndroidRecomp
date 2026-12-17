@@ -34,9 +34,11 @@
 
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 
 #define ATOF_BUFFER 1024u
 
@@ -57,12 +59,148 @@ typedef struct ParsedInteger {
 
 static void set_edx_eax(CPU *c, uint64_t value);
 
-static int byte_at(uint32_t base, uint32_t offset, uint8_t *out)
+/* Chunked readers over guest memory.  The per-byte contract is the same as
+ * byte_at()/the old rd8g/rd16g loop: an unreadable byte ends the run, a
+ * wrapping address is rejected, and a window is trusted only after the range
+ * validator accepted the whole run.  A rejected window finds its readable
+ * prefix with exponential + binary search, so a string ending at a mapping
+ * edge still costs O(log window) validator calls instead of one per byte. */
+#define CONVERT_BYTE_WINDOW 64u
+#define CONVERT_WIDE_WINDOW 32u
+
+typedef struct ByteReader {
+    uint32_t base;
+    uint32_t at;
+    uint32_t len;
+} ByteReader;
+
+typedef struct WideReader {
+    uint32_t base;
+    uint32_t at;
+    uint32_t len;
+} WideReader;
+
+static void byte_reader_init(ByteReader *r, uint32_t base)
 {
-    if (!base || base > UINT32_MAX - offset) return 0;
-    if (!wc3_legacy_guest_ok(base + offset, 1)) return 0;
-    *out = wc3_legacy_rd8g(base + offset);
+    r->base = base;
+    r->at = 0;
+    r->len = 0;
+}
+
+static uint32_t byte_reader_room(uint32_t base, uint32_t off)
+{
+    if (off > UINT32_MAX - base) return 0;
+    return (uint32_t)(0x100000000ull - (uint64_t)(base + off));
+}
+
+static void byte_reader_load(ByteReader *r, uint32_t off)
+{
+    const uint32_t room = byte_reader_room(r->base, off);
+    uint32_t want = room < CONVERT_BYTE_WINDOW ? room : CONVERT_BYTE_WINDOW;
+    uint32_t got = 0;
+    if (want && wc3_guest_ok_fast(r->base + off, want)) {
+        got = want;
+    } else if (want) {
+        uint32_t step = 1;
+        while (got + step <= want &&
+               wc3_guest_ok_fast(r->base + off + got, step)) {
+            got += step;
+            step <<= 1;
+        }
+        if (got < want) {
+            uint32_t bad = got + step <= want ? got + step : want;
+            if (bad == want &&
+                wc3_guest_ok_fast(r->base + off + got, want - got)) {
+                got = want;
+            } else {
+                while (got + 1 < bad) {
+                    uint32_t mid = got + (bad - got) / 2u;
+                    if (wc3_guest_ok_fast(r->base + off + got, mid - got))
+                        got = mid;
+                    else
+                        bad = mid;
+                }
+            }
+        }
+    }
+    r->at = off;
+    r->len = got;
+}
+
+static int byte_reader_read(ByteReader *r, uint32_t off, uint8_t *out)
+{
+    if (!r->base) return 0;
+    if (off < r->at || off - r->at >= r->len) byte_reader_load(r, off);
+    if (off - r->at >= r->len) return 0;
+    *out = guest_ld8(r->base + off);
     return 1;
+}
+
+static void wide_reader_init(WideReader *r, uint32_t base)
+{
+    r->base = base;
+    r->at = 0;
+    r->len = 0;
+}
+
+static uint32_t wide_reader_room(uint32_t base, uint32_t off)
+{
+    if (off > UINT32_MAX - base) return 0;
+    const uint32_t bytes =
+        (uint32_t)(0x100000000ull - (uint64_t)(base + off));
+    return bytes / 2u;
+}
+
+static void wide_reader_load(WideReader *r, uint32_t index)
+{
+    const uint32_t off = index * 2u;
+    const uint32_t room = wide_reader_room(r->base, off);
+    uint32_t want = room < CONVERT_WIDE_WINDOW ? room : CONVERT_WIDE_WINDOW;
+    uint32_t got = 0;
+    if (want && wc3_guest_ok_fast(r->base + off, want * 2u)) {
+        got = want;
+    } else if (want) {
+        uint32_t step = 1;
+        while (got + step <= want &&
+               wc3_guest_ok_fast(r->base + off + got * 2u, step * 2u)) {
+            got += step;
+            step <<= 1;
+        }
+        if (got < want) {
+            uint32_t bad = got + step <= want ? got + step : want;
+            if (bad == want &&
+                wc3_guest_ok_fast(r->base + off + got * 2u,
+                                    (want - got) * 2u)) {
+                got = want;
+            } else {
+                while (got + 1 < bad) {
+                    uint32_t mid = got + (bad - got) / 2u;
+                    if (wc3_guest_ok_fast(r->base + off + got * 2u,
+                                            (mid - got) * 2u))
+                        got = mid;
+                    else
+                        bad = mid;
+                }
+            }
+        }
+    }
+    r->at = index;
+    r->len = got;
+}
+
+static int wide_reader_read(WideReader *r, uint32_t index, uint16_t *out)
+{
+    if (!r->base || index > UINT32_MAX / 2u) return 0;
+    if (index < r->at || index - r->at >= r->len)
+        wide_reader_load(r, index);
+    if (index - r->at >= r->len) return 0;
+    *out = *(volatile uint16_t *)(uintptr_t)guest_host_ptr(r->base + index * 2u);
+    return 1;
+}
+
+static int byte_at(ByteReader *r, uint32_t offset, uint8_t *out)
+{
+    return byte_reader_read(r, offset, out);
 }
 
 static int ascii_space(uint8_t ch)
@@ -84,12 +222,14 @@ static int digit_value(uint8_t ch)
 static ParsedInteger parse_integer(uint32_t text, int base)
 {
     ParsedInteger r = { text, 0u, 0, 0, 0 };
+    ByteReader reader;
+    byte_reader_init(&reader, text);
     uint32_t offset = 0;
     uint8_t ch;
 
-    while (byte_at(text, offset, &ch) && ascii_space(ch)) offset++;
+    while (byte_at(&reader, offset, &ch) && ascii_space(ch)) offset++;
 
-    if (byte_at(text, offset, &ch) && (ch == '+' || ch == '-')) {
+    if (byte_at(&reader, offset, &ch) && (ch == '+' || ch == '-')) {
         r.negative = ch == '-';
         offset++;
     }
@@ -102,21 +242,21 @@ static ParsedInteger parse_integer(uint32_t text, int base)
 
     if (radix == 0 || radix == 16) {
         uint8_t zero, marker, digit;
-        if (byte_at(text, offset, &zero) && zero == '0' &&
-            byte_at(text, offset + 1u, &marker) &&
+        if (byte_at(&reader, offset, &zero) && zero == '0' &&
+            byte_at(&reader, offset + 1u, &marker) &&
             (marker == 'x' || marker == 'X') &&
-            byte_at(text, offset + 2u, &digit) &&
+            byte_at(&reader, offset + 2u, &digit) &&
             digit_value(digit) >= 0 && digit_value(digit) < 16) {
             radix = 16;
             offset += 2u;
         } else if (radix == 0) {
-            radix = (byte_at(text, offset, &zero) && zero == '0') ? 8 : 10;
+            radix = (byte_at(&reader, offset, &zero) && zero == '0') ? 8 : 10;
         }
     }
 
     uint64_t value = 0;
     for (;;) {
-        if (!byte_at(text, offset, &ch)) break;
+        if (!byte_at(&reader, offset, &ch)) break;
         const int digit = digit_value(ch);
         if (digit < 0 || digit >= radix) break;
         if (!r.overflow) {
@@ -143,11 +283,13 @@ static ParsedInteger parse_integer(uint32_t text, int base)
 
 static uint32_t copy_guest_text(uint32_t text, char *buffer, uint32_t capacity)
 {
+    ByteReader reader;
+    byte_reader_init(&reader, text);
     uint32_t length = 0;
 
     while (length + 1u < capacity) {
         uint8_t ch;
-        if (!byte_at(text, length, &ch)) break;
+        if (!byte_at(&reader, length, &ch)) break;
         buffer[length++] = (char)ch;
         if (!ch) break;
     }
@@ -163,11 +305,11 @@ static uint32_t copy_guest_wide(uint32_t text, char *buffer, uint32_t capacity)
         if (capacity) buffer[0] = 0;
         return 0;
     }
+    WideReader reader;
+    wide_reader_init(&reader, text);
     while (units + 1u < capacity) {
-        const uint32_t off = units * 2u;
-        if (text > UINT32_MAX - off || !wc3_legacy_guest_ok(text + off, 2))
-            break;
-        const uint16_t ch = wc3_legacy_rd16g(text + off);
+        uint16_t ch;
+        if (!wide_reader_read(&reader, units, &ch)) break;
         if (!ch) break;
         buffer[units] = ch <= 0x7Fu ? (char)ch : (char)0xFF;
         units++;
@@ -189,8 +331,9 @@ static int parse_wide_integer(uint32_t text, int base, ParsedInteger *parsed)
         parsed->digits = 0;
         return 0;
     }
-    for (uint32_t i = 0; i <= units; i++)
-        wc3_legacy_wr8g(scratch + i, (uint8_t)buffer[i]);
+    /* The scratch allocation carries units + 1 bytes; copy the ASCII form
+     * in one run instead of one volatile guest store per byte. */
+    memcpy((void *)(uintptr_t)guest_host_ptr(scratch), buffer, units + 1u);
 
     *parsed = parse_integer(scratch, base);
     if (parsed->digits) {
@@ -210,8 +353,8 @@ static void h_wcstol(CPU *c)
     ParsedInteger r;
 
     (void)parse_wide_integer(text, (int)wc3_legacy_arg32(c, 2), &r);
-    if (endptr && wc3_legacy_guest_ok(endptr, 4))
-        wc3_legacy_wr32g(endptr, r.end);
+    if (endptr && wc3_guest_ok_fast(endptr, 4))
+        guest_st32(endptr, r.end);
     if (!r.digits) {
         c->eax = 0;
         return;
@@ -233,8 +376,8 @@ static void h_wcstoul(CPU *c)
     ParsedInteger r;
 
     (void)parse_wide_integer(text, (int)wc3_legacy_arg32(c, 2), &r);
-    if (endptr && wc3_legacy_guest_ok(endptr, 4))
-        wc3_legacy_wr32g(endptr, r.end);
+    if (endptr && wc3_guest_ok_fast(endptr, 4))
+        guest_st32(endptr, r.end);
     if (!r.digits) {
         c->eax = 0;
         return;
@@ -253,8 +396,8 @@ static void h_wcstoll(CPU *c)
     ParsedInteger r;
 
     (void)parse_wide_integer(text, (int)wc3_legacy_arg32(c, 2), &r);
-    if (endptr && wc3_legacy_guest_ok(endptr, 4))
-        wc3_legacy_wr32g(endptr, r.end);
+    if (endptr && wc3_guest_ok_fast(endptr, 4))
+        guest_st32(endptr, r.end);
     if (!r.digits) {
         set_edx_eax(c, 0u);
         return;
@@ -277,8 +420,8 @@ static void h_wcstoull(CPU *c)
     ParsedInteger r;
 
     (void)parse_wide_integer(text, (int)wc3_legacy_arg32(c, 2), &r);
-    if (endptr && wc3_legacy_guest_ok(endptr, 4))
-        wc3_legacy_wr32g(endptr, r.end);
+    if (endptr && wc3_guest_ok_fast(endptr, 4))
+        guest_st32(endptr, r.end);
     if (!r.digits) {
         set_edx_eax(c, 0u);
         return;
@@ -300,14 +443,14 @@ static void h_wcstod(CPU *c)
     const uint32_t units = copy_guest_wide(text, buffer, WIDE_BUFFER);
     const double value = strtod(buffer, &host_end);
 
-    if (endptr && wc3_legacy_guest_ok(endptr, 4)) {
+    if (endptr && wc3_guest_ok_fast(endptr, 4)) {
         uint32_t consumed = 0;
         if (host_end && host_end >= buffer) {
             const size_t offset = (size_t)(host_end - buffer);
             if (offset > units) consumed = units;
             else consumed = (uint32_t)offset;
         }
-        wc3_legacy_wr32g(endptr, text + consumed * 2u);
+        guest_st32(endptr, text + consumed * 2u);
     }
     fpush(c, x87_from_f64(value));
 }
@@ -335,14 +478,14 @@ static void h_strtod(CPU *c)
     const uint32_t length = copy_guest_text(text, buffer, ATOF_BUFFER);
     const double value = strtod(buffer, &host_end);
 
-    if (endptr && wc3_legacy_guest_ok(endptr, 4)) {
+    if (endptr && wc3_guest_ok_fast(endptr, 4)) {
         uint32_t consumed = 0;
         if (host_end && host_end >= buffer) {
             const size_t offset = (size_t)(host_end - buffer);
             if (offset > length) consumed = length;
             else consumed = (uint32_t)offset;
         }
-        wc3_legacy_wr32g(endptr, text + consumed);
+        guest_st32(endptr, text + consumed);
     }
 
     fpush(c, x87_from_f64(value));
@@ -354,8 +497,8 @@ static void h_strtol(CPU *c)
     const uint32_t endptr = wc3_legacy_arg32(c, 1);
     const ParsedInteger r = parse_integer(text, (int)wc3_legacy_arg32(c, 2));
 
-    if (endptr && wc3_legacy_guest_ok(endptr, 4))
-        wc3_legacy_wr32g(endptr, r.end);
+    if (endptr && wc3_guest_ok_fast(endptr, 4))
+        guest_st32(endptr, r.end);
 
     if (!r.digits) {
         c->eax = 0;
@@ -383,8 +526,8 @@ static void h_strtoll(CPU *c)
     const uint32_t endptr = wc3_legacy_arg32(c, 1);
     const ParsedInteger r = parse_integer(text, (int)wc3_legacy_arg32(c, 2));
 
-    if (endptr && wc3_legacy_guest_ok(endptr, 4))
-        wc3_legacy_wr32g(endptr, r.end);
+    if (endptr && wc3_guest_ok_fast(endptr, 4))
+        guest_st32(endptr, r.end);
 
     if (!r.digits) {
         set_edx_eax(c, 0u);
@@ -407,8 +550,8 @@ static void h_strtoull(CPU *c)
     const uint32_t endptr = wc3_legacy_arg32(c, 1);
     const ParsedInteger r = parse_integer(text, (int)wc3_legacy_arg32(c, 2));
 
-    if (endptr && wc3_legacy_guest_ok(endptr, 4))
-        wc3_legacy_wr32g(endptr, r.end);
+    if (endptr && wc3_guest_ok_fast(endptr, 4))
+        guest_st32(endptr, r.end);
 
     if (!r.digits) {
         set_edx_eax(c, 0u);
@@ -427,8 +570,8 @@ static void h_strtoul(CPU *c)
     const uint32_t endptr = wc3_legacy_arg32(c, 1);
     const ParsedInteger r = parse_integer(text, (int)wc3_legacy_arg32(c, 2));
 
-    if (endptr && wc3_legacy_guest_ok(endptr, 4))
-        wc3_legacy_wr32g(endptr, r.end);
+    if (endptr && wc3_guest_ok_fast(endptr, 4))
+        guest_st32(endptr, r.end);
 
     if (!r.digits) {
         c->eax = 0;
@@ -450,15 +593,15 @@ static void h_wcstombs(CPU *c)
     /* A null destination asks only for the C-locale length.  The count is
      * ignored in that form, matching the CRT. */
     if (!dst) {
+        WideReader reader;
+        wide_reader_init(&reader, src);
         uint32_t units = 0;
         for (;;) {
-            const uint32_t off = units * 2u;
-            if (units > 0x7FFFFFFFu || src > UINT32_MAX - off ||
-                !wc3_legacy_guest_ok(src + off, 2)) {
+            uint16_t wc;
+            if (!wide_reader_read(&reader, units, &wc)) {
                 c->eax = WIDE_FAIL;
                 return;
             }
-            const uint16_t wc = wc3_legacy_rd16g(src + off);
             if (!wc) {
                 c->eax = units;
                 return;
@@ -471,28 +614,52 @@ static void h_wcstombs(CPU *c)
         }
     }
 
+    WideReader reader;
+    wide_reader_init(&reader, src);
+    uint32_t dst_window_end = 0;
+    int dst_per_byte = 0;
     for (uint32_t i = 0; i < count; i++) {
-        const uint32_t off = i * 2u;
-        if (i > 0x7FFFFFFFu || src > UINT32_MAX - off ||
-            !wc3_legacy_guest_ok(src + off, 2)) {
+        uint16_t wc;
+        if (!wide_reader_read(&reader, i, &wc)) {
             c->eax = WIDE_FAIL;
             return;
         }
-        const uint16_t wc = wc3_legacy_rd16g(src + off);
         if (wc > 0xFFu) {
             c->eax = WIDE_FAIL;
             return;
         }
-        if (dst > UINT32_MAX - i || !wc3_legacy_guest_ok(dst + i, 1)) {
+        if (dst > UINT32_MAX - i) {
             c->eax = WIDE_FAIL;
             return;
         }
+        const uint32_t dst_at = dst + i;
+        if (!dst_per_byte) {
+            if (i >= dst_window_end) {
+                uint32_t chunk = count - i;
+                if (chunk > CONVERT_BYTE_WINDOW)
+                    chunk = CONVERT_BYTE_WINDOW;
+                if (wc3_guest_ok_fast(dst_at, chunk)) {
+                    dst_window_end = i + chunk;
+                } else {
+                    dst_per_byte = 1;
+                    if (!wc3_guest_ok_fast(dst_at, 1u)) {
+                        c->eax = WIDE_FAIL;
+                        return;
+                    }
+                }
+            }
+        } else if (!wc3_guest_ok_fast(dst_at, 1u)) {
+            c->eax = WIDE_FAIL;
+            return;
+        }
+        volatile uint8_t *out =
+            (volatile uint8_t *)guest_host_ptr(dst_at);
         if (!wc) {
-            wc3_legacy_wr8g(dst + i, 0u);
+            *out = 0u;
             c->eax = i;
             return;
         }
-        wc3_legacy_wr8g(dst + i, (uint8_t)wc);
+        *out = (uint8_t)wc;
     }
     c->eax = count;
 }

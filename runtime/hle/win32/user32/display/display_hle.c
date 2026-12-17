@@ -20,6 +20,7 @@
 
 #include "cpu.h"
 #include "hle_bridge.h"
+#include "guest_memory.h"
 
 #define DEVMODEA_SIZE 156u
 #define DEVMODE_DM_SIZE_OFFSET 36u
@@ -50,19 +51,22 @@
 
 static int write_devmode(uint32_t dm, uint32_t width, uint32_t height)
 {
-    if (!dm || !wc3_legacy_guest_ok(dm, DEVMODEA_SIZE))
+    if (!dm || !wc3_guest_ok_fast(dm, DEVMODEA_SIZE))
         return 0;
 
     wc3_legacy_guest_zero(dm, DEVMODEA_SIZE);
-    wc3_legacy_wr16g(dm + DEVMODE_DM_SIZE_OFFSET, (uint16_t)DEVMODEA_SIZE);
-    wc3_legacy_wr32g(dm + DEVMODE_DM_FIELDS_OFFSET,
-                     DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT |
-                         DM_DISPLAYFREQUENCY);
-    wc3_legacy_wr32g(dm + DEVMODE_BITS_PER_PEL_OFFSET, 32);
-    wc3_legacy_wr32g(dm + DEVMODE_PELS_WIDTH_OFFSET, width);
-    wc3_legacy_wr32g(dm + DEVMODE_PELS_HEIGHT_OFFSET, height);
-    wc3_legacy_wr32g(dm + DEVMODE_DISPLAY_FREQUENCY_OFFSET,
-                     display_refresh_hz());
+    volatile uint16_t *dm16 =
+        (volatile uint16_t *)(uintptr_t)guest_host_ptr(dm);
+    volatile uint32_t *dm32 =
+        (volatile uint32_t *)(uintptr_t)guest_host_ptr(dm);
+    dm16[DEVMODE_DM_SIZE_OFFSET / 2u] = (uint16_t)DEVMODEA_SIZE;
+    dm32[DEVMODE_DM_FIELDS_OFFSET / 4u] =
+        DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT |
+            DM_DISPLAYFREQUENCY;
+    dm32[DEVMODE_BITS_PER_PEL_OFFSET / 4u] = 32;
+    dm32[DEVMODE_PELS_WIDTH_OFFSET / 4u] = width;
+    dm32[DEVMODE_PELS_HEIGHT_OFFSET / 4u] = height;
+    dm32[DEVMODE_DISPLAY_FREQUENCY_OFFSET / 4u] = display_refresh_hz();
     return 1;
 }
 
@@ -72,7 +76,7 @@ static void enumerate_settings(CPU *c)
     const uint32_t dm = wc3_legacy_arg32(c, 2);
     uint32_t width = 0, height = 0;
 
-    if (!dm || !wc3_legacy_guest_ok(dm, DEVMODEA_SIZE)) {
+    if (!dm || !wc3_guest_ok_fast(dm, DEVMODEA_SIZE)) {
         c->eax = 0;
         return;
     }
@@ -98,15 +102,17 @@ static void enumerate_devices(CPU *c)
     const uint32_t index = wc3_legacy_arg32(c, 1);
     const uint32_t device = wc3_legacy_arg32(c, 2);
 
-    if (index != 0 || !device || !wc3_legacy_guest_ok(device,
+    if (index != 0 || !device || !wc3_guest_ok_fast(device,
                                                       ENUM_DEVICE_BYTES)) {
         c->eax = 0;
         return;
     }
 
     wc3_legacy_guest_zero(device, ENUM_DEVICE_BYTES);
+    volatile uint8_t *out =
+        (volatile uint8_t *)(uintptr_t)guest_host_ptr(device);
     for (unsigned i = 0; i < sizeof DISPLAY_NAME; i++)
-        wc3_legacy_wr8g(device + i, (uint8_t)DISPLAY_NAME[i]);
+        out[i] = (uint8_t)DISPLAY_NAME[i];
     c->eax = 1;
 }
 
@@ -118,13 +124,15 @@ static void apply_mode(CPU *c, uint32_t dm, uint32_t flags)
         c->eax = DISP_CHANGE_SUCCESSFUL;
         return;
     }
-    if (!wc3_legacy_guest_ok(dm, DEVMODEA_SIZE)) {
+    if (!wc3_guest_ok_fast(dm, DEVMODEA_SIZE)) {
         c->eax = DISP_CHANGE_BADMODE;
         return;
     }
 
-    const uint32_t width = wc3_legacy_rd32g(dm + DEVMODE_PELS_WIDTH_OFFSET);
-    const uint32_t height = wc3_legacy_rd32g(dm + DEVMODE_PELS_HEIGHT_OFFSET);
+    const volatile uint32_t *dm32 =
+        (const volatile uint32_t *)(uintptr_t)guest_host_ptr(dm);
+    const uint32_t width = dm32[DEVMODE_PELS_WIDTH_OFFSET / 4u];
+    const uint32_t height = dm32[DEVMODE_PELS_HEIGHT_OFFSET / 4u];
     if (!width || !height) {
         c->eax = DISP_CHANGE_SUCCESSFUL;
         return;
