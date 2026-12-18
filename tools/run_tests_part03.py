@@ -435,60 +435,6 @@ def test_native_press_barrier() -> int:
             "mouse buttons do not advance the input epoch under the queue lock")
     if "hle_android_input_epoch_bump" not in dt:
         errors.append("direct-touch enqueue does not advance the input epoch")
-    # Read-only gateway state queries are lock-free snapshots.  The applied
-    # input barrier asks pending_ready() at every event boundary; taking
-    # g_pending_lock there serialized the guest path behind pending-sequence
-    # updates.  Every mutation of kind/move_ready must publish the atomic
-    # flags once, after the state is final (never an intermediate clear+arm).
-    for fn_name, flag in (
-            ("static int pending_active(void)", "PENDING_FLAG_ACTIVE"),
-            ("static int pending_ready(void)", "PENDING_FLAG_READY"),
-            ("int hle_android_mouse_press_pending(void)",
-             "PENDING_FLAG_PRESS")):
-        fn = ha.split(fn_name, 1)
-        if len(fn) != 2:
-            errors.append(f"gateway read-only query missing: {fn_name}")
-            continue
-        body = fn[1].split("\n}\n", 1)[0]
-        if "pthread_mutex_lock" in body:
-            errors.append(f"gateway read-only query takes pending lock: {fn_name}")
-        if ("__atomic_load_n(&g_pending_flags" not in body or
-                flag not in body):
-            errors.append(f"gateway query is not a lock-free flag read: {fn_name}")
-    for fn_name, call in (
-            ("static int pending_cancel_locked(",
-             "pending_publish_flags_locked(a)"),
-            ("static void pending_arm_locked(",
-             "pending_publish_flags_locked(a)"),
-            ("static int pending_take_locked(",
-             "pending_publish_flags_locked(a)"),
-            ("static void pending_note_move_post(",
-             "pending_publish_flags_locked(&g_pending_action)")):
-        fn = ha.split(fn_name, 1)
-        if len(fn) != 2:
-            errors.append(f"gateway state transition missing: {fn_name}")
-        elif call not in fn[1].split("\n}\n", 1)[0]:
-            errors.append(
-                f"gateway state transition does not publish flags: {fn_name}")
-    cursor_fn = ha.split("static void u_get_cursor_pos(", 1)
-    if len(cursor_fn) != 2 or "pending_publish_flags_locked(&g_pending_action)" not in (
-            cursor_fn[1].split("\n}\n", 1)[0]):
-        errors.append("idle cursor pass does not publish the ready flag")
-    # Clearing the raw fields must not publish by itself: replacement is one
-    # transition, so lock-free readers never see a transient inactive state.
-    clear_fn = ha.split("static void pending_clear_locked(", 1)
-    if len(clear_fn) != 2 or "pending_publish_flags_locked" in (
-            clear_fn[1].split("\n}\n", 1)[0]):
-        errors.append("pending_clear_locked publishes an intermediate state")
-    press_fn = ha.split("void hle_android_mouse_press(float", 1)
-    if len(press_fn) != 2:
-        errors.append("universal native press missing")
-    else:
-        press_body = press_fn[1].split("\n}\n", 1)[0]
-        if "pending_arm_locked(&g_pending_action" not in press_body:
-            errors.append("universal native press does not arm the sequence")
-        if "pending_cancel_locked(" in press_body:
-            errors.append("native press publishes two states during replacement")
     # Attack-move is a direct native point order.  The old synthetic A plus
     # deferred click must not survive: it depended on target mode appearing on
     # a later guest update.  Pin the seven-argument wrapper and the live
@@ -724,9 +670,8 @@ def test_native_press_barrier() -> int:
         block = grid_fn[1].split("\n}\n", 1)[0]
         if "DT_GRID_BUTTON_VISIBLE" not in block:
             errors.append("grid hit test lost the +0x90 visibility check")
-        if ("dt_console_rect_read_known(button" not in block or
-                "dt_console_rect_read(button" in block):
-            errors.append("grid hit test repeats the button range guard")
+        if "dt_console_rect_read(button" not in block:
+            errors.append("grid hit test uses the +0x54 rect snapshot gate")
     for token in ("dt_grid_snapshot(", "wc3_hle_direct_touch_grid_rect",
                   "wc3_dt_grid_release_select("):
         if token not in dt:
@@ -937,156 +882,6 @@ def test_direct_touch_wiring() -> int:
              "dt_command_snapshot", "dt_grid_snapshot",
              "dt_inventory_snapshot"),
             "snapshot all")
-
-    # Every field dt_snapshot_all() publishes is a dword below
-    # DT_UI_MINIMAP_CONTAINER, so one committed-window query proves each
-    # per-field guard would pass.  The shortcut must stay a shortcut: exactly
-    # one readability query in dt_snapshot_all, and each snapshot keeps the
-    # original guard for the partial-object path.
-    if snapshot:
-        if ("dt_guest_readable(ui, DT_UI_MINIMAP_CONTAINER + 4u)" not in
-                snapshot or snapshot.count("dt_guest_readable(") != 1):
-            errors.append("dt_snapshot_all does not validate the UI window once")
-        if "dt_grid_layout(" in snapshot:
-            errors.append("dt_snapshot_all bypasses the in-range grid layout")
-    for marker, label, guard in (
-        ("static void dt_portrait_snapshot(", "portrait",
-         "dt_guest_readable(ui + DT_UI_PORTRAIT, 4u)"),
-        ("static void dt_minimap_snapshot(", "minimap",
-         "dt_guest_readable(ui + DT_UI_MINIMAP, 4u)"),
-        ("static void dt_minimap_panel_snapshot(", "minimap panel",
-         "dt_guest_readable(ui + DT_UI_MINIMAP_CONTAINER, 4u)"),
-        ("static void dt_command_snapshot(", "command",
-         "dt_guest_readable(ui + DT_UI_COMMAND_BAR, 4u)"),
-        ("static void dt_inventory_snapshot(", "inventory",
-         "dt_guest_readable(ui + DT_UI_INFO_BAR, 4u)"),
-        ("static void dt_hero_snapshot(", "hero",
-         "dt_guest_readable(ui + DT_UI_HERO_BAR, 4u)"),
-        ("static void dt_peon_snapshot(", "peon",
-         "dt_guest_readable(ui + DT_UI_PEON_BAR, 4u)"),
-    ):
-        block = function_body(marker)
-        if not block:
-            errors.append(f"{label} snapshot definition missing")
-        elif ("int ui_ready" not in block or "!ui_ready" not in block or
-              guard not in block):
-            errors.append(f"{label} snapshot dropped the partial-object guard")
-    grid_snapshot = function_body("static void dt_grid_snapshot(")
-    if not grid_snapshot:
-        errors.append("grid snapshot definition missing")
-    elif ("int ui_ready" not in grid_snapshot or
-          "dt_grid_layout_impl(ui, &rows, &cols, &row_array, ui_ready)"
-          not in grid_snapshot or
-          "dt_grid_layout(" in grid_snapshot):
-        errors.append("grid snapshot repeats the grid layout range guard")
-    grid_impl = function_body("static int dt_grid_layout_impl(")
-    grid_public = function_body("int dt_grid_layout(")
-    if not grid_impl or not grid_public:
-        errors.append("grid layout impl/wrapper missing")
-    else:
-        if ("!ui_ready" not in grid_impl or
-                "dt_guest_readable(ui + DT_UI_INFO_BAR, 4u)" not in grid_impl):
-            errors.append("grid layout impl dropped the partial-object guard")
-        if ("dt_grid_layout_impl(" not in grid_public or
-                "row_array_out, 0)" not in grid_public):
-            errors.append("public grid layout lost its own UI guard")
-
-    # The beacon snapshot runs on the same pump boundary and already knows
-    # CGameUI and [ui, ui + DT_UI_MINIMAP_CONTAINER + 4) are committed.  Its
-    # in-UI helper must not repeat dt_minimap_object()/DT_UI_GLOBAL checks,
-    # while the public event-path reader keeps every guard it had.
-    beacon_snapshot = function_body("static void dt_beacon_snapshot(")
-    beacon_helper = function_body("static int dt_beacon_signal_rect_in_ui(")
-    beacon_public = function_body("int dt_beacon_signal_rect(")
-    if not (beacon_snapshot and beacon_helper and beacon_public):
-        errors.append("beacon signal helpers missing")
-    else:
-        if ("ui_ready" not in beacon_snapshot or
-                "dt_beacon_signal_rect_in_ui(" not in beacon_snapshot or
-                "dt_beacon_signal_rect(width" not in beacon_snapshot):
-            errors.append("beacon snapshot drops the pre-validated UI shortcut")
-        if ("DT_UI_GLOBAL" in beacon_helper or
-                "dt_minimap_object(" in beacon_helper or
-                "dt_guest_readable(minimap" not in beacon_helper or
-                "dt_console_rect_snapshot(button" not in beacon_helper):
-            errors.append("beacon in-UI helper revalidates the UI window or drops object guards")
-        if ("dt_minimap_object(" not in beacon_public or
-                "dt_guest_readable(DT_UI_GLOBAL, 4u)" not in beacon_public or
-                "dt_guest_readable(ui + DT_UI_SIGNAL_BUTTON, 4u)" not in
-                beacon_public or
-                "dt_beacon_signal_rect_in_ui(" not in beacon_public):
-            errors.append("public beacon rect lost its UI guards")
-
-    # dt_minimap_camera_apply() resolves the minimap through
-    # dt_minimap_object(), which already validates
-    # [minimap, DT_MINIMAP_MATRIX + DT_MINIMAP_MATRIX_SIZE).  The move helper
-    # must not repeat the nested 0x74C readability query.
-    minimap_move = function_body("static int dt_minimap_camera_move(")
-    minimap_apply = function_body("void dt_minimap_camera_apply(")
-    if not (minimap_move and minimap_apply):
-        errors.append("minimap camera helpers missing")
-    else:
-        if "dt_guest_readable(minimap" in minimap_move:
-            errors.append("minimap camera move repeats the validated matrix guard")
-        if ("dt_minimap_object()" not in minimap_apply or
-                "dt_minimap_camera_move(" not in minimap_apply):
-            errors.append("minimap camera apply lost the matrix-validated lookup")
-
-    # Frame snapshots already validated the containing object range must not
-    # repeat hle_android_guest_committed() for the +0x44 frame subwindow.  The
-    # external readers keep the guard; the in-range helpers only read.
-    frame_read = function_body("int dt_frame_rect_read(")
-    frame_read_in = function_body("static int dt_frame_rect_read_in_range(")
-    frame_snap = function_body("static int dt_frame_rect_snapshot(")
-    frame_snap_in = function_body("static int dt_frame_rect_snapshot_in_range(")
-    console_read_in = function_body("static int dt_console_rect_read_in_range(")
-    console_snap_in = function_body("static int dt_console_rect_snapshot_in_range(")
-    if not (frame_read and frame_read_in and frame_snap and frame_snap_in and
-            console_read_in and console_snap_in):
-        errors.append("in-range HUD frame helpers missing")
-    else:
-        if ("dt_guest_readable(frame, DT_FRAME_RECT + 20u)" not in frame_read or
-                "dt_frame_rect_read_in_range(" not in frame_read):
-            errors.append("frame rect reader lost its range guard or delegation")
-        if ("dt_guest_readable(frame, DT_FRAME_RECT + 20u)" not in frame_snap or
-                "dt_frame_rect_snapshot_in_range(" not in frame_snap or
-                "dt_frame_rect_read(" in frame_snap):
-            errors.append("frame snapshot repeats the frame range check")
-        for block, label in ((frame_read_in, "frame rect read"),
-                             (frame_snap_in, "frame snapshot"),
-                             (console_read_in, "console rect read"),
-                             (console_snap_in, "console snapshot")):
-            if "dt_guest_readable(" in block:
-                errors.append(f"{label} in-range helper revalidates the range")
-        if "dt_frame_rect_read_in_range(" not in frame_snap_in:
-            errors.append("frame snapshot in-range helper bypasses the rect body")
-        if "dt_frame_rect_read_in_range(" not in console_read_in:
-            errors.append("console read in-range helper bypasses the rect body")
-        if "dt_frame_rect_snapshot_in_range(" not in console_snap_in:
-            errors.append("console snapshot in-range helper bypasses visibility")
-
-    for marker, expected, forbidden, label in (
-        ("static void dt_portrait_snapshot(",
-         "dt_console_rect_snapshot_in_range(portrait",
-         "dt_console_rect_snapshot(portrait", "portrait snapshot"),
-        ("static void dt_grid_snapshot(",
-         "dt_console_rect_read_in_range(button",
-         "dt_console_rect_read(button", "grid snapshot"),
-        ("static void dt_inventory_snapshot(",
-         "dt_console_rect_read_in_range(button",
-         "dt_console_rect_read(button", "inventory snapshot"),
-        ("static void dt_hero_snapshot(",
-         "dt_console_rect_read_in_range(slot",
-         "dt_console_rect_read(slot", "hero snapshot"),
-        ("static void dt_peon_snapshot(",
-         "dt_console_rect_read_in_range(peon",
-         "dt_console_rect_read(peon", "peon snapshot"),
-    ):
-        block = function_body(marker)
-        if not block:
-            errors.append(f"{label} definition missing")
-        elif expected not in block or forbidden in block:
-            errors.append(f"{label} repeats a frame range check")
 
     # Start/reset clear the same eight frames through one entry point.  Keep
     # the order and count pinned so a future publisher cannot be cleared at
@@ -1493,19 +1288,15 @@ def test_direct_touch_wiring() -> int:
         "static Wc3DirectTouchRoute dt_route_snapshot_from_probe(")
     context = function_body("static int dt_context_from_probe(")
     route_wrapper = function_body(
-        "static Wc3DirectTouchRoute dt_route_snapshot(")
+        "static Wc3DirectTouchRoute dt_route_snapshot(void)")
     context_wrapper = function_body("static int dt_context_impl(")
     pump = function_body("static void dt_pump_routes(")
-    pump_probe = function_body("static void dt_pump_routes_from_probe(")
     if (not route or not context or not route_wrapper or not context_wrapper
-            or not pump or not pump_probe):
+            or not pump):
         errors.append("route/context/pump definition missing")
     else:
-        if ("dt_ui_probe_from_known_window(&probe, ui, ui_global_ok,"
-                not in route_wrapper):
-            errors.append("physical route wrapper does not use the resolved UI probe")
-        if "dt_ui_probe(&probe)" in route_wrapper:
-            errors.append("physical route wrapper re-probes DT_UI_GLOBAL")
+        if "dt_ui_probe(&probe)" not in route_wrapper:
+            errors.append("physical route wrapper does not use dt_ui_probe")
         if "dt_ui_probe(&probe)" not in context_wrapper:
             errors.append("semantic context wrapper does not use dt_ui_probe")
         if "dt_ui_probe(" in route:
@@ -1518,114 +1309,10 @@ def test_direct_touch_wiring() -> int:
             errors.append("semantic context lost the manager+0x60 gate")
         if "dt_ui_probe(&probe)" not in pump:
             errors.append("pump route does not use one shared UI probe")
-        if "dt_pump_routes_from_probe(c, ctx, &probe, pause_menu," not in pump:
-            errors.append("pump route bypasses the shared probe helper")
-        if "dt_ready_route_from_probe(" not in pump_probe:
+        if "dt_ready_route_from_probe(" not in pump:
             errors.append("pump route bypasses the shared readiness probe")
-        if "dt_route_snapshot_from_probe(" not in pump_probe:
+        if "dt_route_snapshot_from_probe(" not in pump:
             errors.append("pump route bypasses the shared physical probe")
-
-    idle_context = function_body("static void dt_sync_idle_context(")
-    if not idle_context:
-        errors.append("idle context definition missing")
-    else:
-        if "dt_world_from_ui(" in idle_context:
-            errors.append("idle path re-probes the UI window through the helper")
-        require_order(
-            idle_context,
-            ("dt_guest_readable(DT_UI_GLOBAL, 4)",
-             "dt_guest_readable(ui, DT_UI_WORLD_FRAME + 4u)",
-             "wc3_rd32g(ui + DT_UI_WORLD_FRAME)",
-             "dt_world_global_fallback()",
-             "dt_snapshot_all(ui",
-             "dt_route_snapshot(ui, ui_global_ok, ui_window_ok)"),
-            "idle context route reuse")
-    if "dt_pause_menu_from_ui(ui, ui_window_ok)" not in route_wrapper:
-        errors.append("physical route wrapper ignores the resolved pause check")
-    if "dt_pause_menu_active(" in route_wrapper:
-        errors.append("physical route wrapper re-reads DT_UI_GLOBAL for pause")
-    if "dt_ui_probe_from_known_window(" not in route_wrapper:
-        errors.append("physical route wrapper bypasses the resolved probe")
-
-    service = function_body("void wc3_hle_direct_touch_service(")
-    if not service:
-        errors.append("direct-touch service entry missing")
-    else:
-        if "dt_world_from_ui(cur_ui)" in service:
-            errors.append("active service re-probes the UI window through the helper")
-        require_order(
-            service,
-            ("dt_guest_readable(DT_UI_GLOBAL, 4)",
-             "dt_guest_readable(cur_ui, DT_UI_WORLD_FRAME + 4u)",
-             "wc3_rd32g(cur_ui + DT_UI_WORLD_FRAME)",
-             "dt_world_global_fallback()",
-             "dt_snapshot_all(cur_ui",
-             "dt_ui_probe_from_known_window(&pump_probe, cur_ui,",
-             "dt_pump_routes_from_probe(c, &ctx, &pump_probe, 0, &route,"),
-            "active service route reuse")
-        if "dt_pump_routes(c, &ctx, pause_menu, &route, &physical)" not in service:
-            errors.append("active service context-change reset lost fresh probe")
-        if "dt_context(&probe)" in service:
-            errors.append("event loop re-probes through the context wrapper")
-        require_order(
-            service,
-            ("dt_ui_probe(&event_probe)",
-             "dt_context_from_probe(&probe, 1, &event_probe)",
-             "pause_menu = dt_pause_menu_sync()",
-             "dt_pump_routes_from_probe(c, &next_ctx, &event_probe,"),
-            "event probe reuse")
-
-    target_live = function_body("static int dt_target_mode_live(")
-    if not target_live:
-        errors.append("target-mode live predicate missing")
-    else:
-        if "ui_window_ok" not in target_live or \
-                "DT_UI_CAMERA_MODE + 4u" not in target_live:
-            errors.append("target-mode live predicate lost its range guard")
-    if "dt_target_mode_live(target_ctx.ui, probe->ui_ok)" not in dt:
-        errors.append("target route does not reuse the validated UI probe")
-    if "dt_target_mode_live(ctx.ui, 1)" not in dt:
-        errors.append("field target tap repeats the validated UI range guard")
-
-    # dt_ui_probe already validated [ui, ui + DT_UI_WORLD_FRAME + 4).  Reading
-    # the world through dt_world_from_ui() repeated that host range query on
-    # every probe; the probe reads the field directly and keeps the same
-    # DT_WORLD_GLOBAL fallback when the field is zero.
-    ui_probe = function_body(
-        "static void dt_ui_probe_from_known_window(DtUiProbe *probe, uint32_t ui,")
-    ui_probe_from_ui = function_body(
-        "static void dt_ui_probe_from_ui(DtUiProbe *probe, uint32_t ui,")
-    world_ui = function_body("static uint32_t dt_world_from_ui(")
-    world_fallback = function_body("static uint32_t dt_world_global_fallback(")
-    if not ui_probe or not ui_probe_from_ui or not world_ui or not world_fallback:
-        errors.append("UI/world probe helpers missing")
-    else:
-        probe_body = ui_probe.split("{", 1)[1]
-        if ("dt_ui_probe(" in probe_body or
-                "dt_world_from_ui(" in probe_body):
-            errors.append("UI probe re-enters the world readability helper")
-        require_order(
-            ui_probe,
-            ("if (!ui_global_ok) return;",
-             "probe->ui_global_ok = 1;",
-             "if (!ui_window_ok &&",
-             "dt_guest_readable(ui, DT_UI_WORLD_FRAME + 4u)",
-             "probe->ui_ok = 1;",
-             "wc3_rd32g(ui + DT_UI_WORLD_FRAME)",
-             "if (!probe->world) probe->world = dt_world_global_fallback()"),
-            "UI probe world read")
-        if "dt_ui_probe_from_known_window(probe, ui, 1, ui_window_ok)" not in ui_probe_from_ui:
-            errors.append("UI probe wrapper bypasses the shared known-window probe")
-        if "ui && dt_guest_readable(ui, DT_UI_WORLD_FRAME + 4u)" not in ui_probe_from_ui:
-            errors.append("UI probe wrapper lost the unvalidated window check")
-        if "dt_guest_readable(DT_WORLD_GLOBAL, 4u)" not in world_fallback:
-            errors.append("world global fallback lost its readability gate")
-        require_order(
-            world_ui,
-            ("dt_guest_readable(ui, DT_UI_WORLD_FRAME + 4u)",
-             "wc3_rd32g(ui + DT_UI_WORLD_FRAME)",
-             "dt_world_global_fallback()"),
-            "world-from-UI helper")
 
     # Boundary semantics stay explicit: the field is inclusive, the HUD
     # rectangles are half-open.
@@ -1711,279 +1398,6 @@ def test_direct_touch_wiring() -> int:
     if "g_native_down" in field_file or "g_native_release.left" in field_file:
         errors.append("field unit reads native button state directly")
 
-    # The per-unit UI lookups run inside already validated windows.  The
-    # window-aware target-mode helper must keep the original range guard on
-    # its unproven path; inventory and command reuse the resolved UI pointer
-    # instead of re-reading DT_UI_GLOBAL and rechecking the same window.
-    mode_window = function_body("uint32_t dt_grid_target_mode_window(")
-    mode_wrapper = function_body("uint32_t dt_grid_target_mode(")
-    targeting_wrapper = function_body("int dt_grid_targeting(")
-    if not mode_window or not mode_wrapper or not targeting_wrapper:
-        errors.append("window-aware target-mode helper missing")
-    else:
-        require_order(
-            mode_window,
-            ("if (!ui || (!ui_window_ok &&",
-             "!dt_guest_readable(ui, DT_UI_TARGET_MODE + 4u)",
-             "wc3_rd32g(ui + DT_UI_TARGET_MODE)",
-             "wc3_rd32g(ui + DT_UI_ACTIVE_MODE) == target"),
-            "target-mode window guard")
-        if "dt_grid_target_mode_window(ui, 0)" not in mode_wrapper:
-            errors.append("target-mode wrapper bypasses the guarded helper")
-        if "dt_grid_target_mode(ui) != 0" not in targeting_wrapper:
-            errors.append("target-mode predicate bypasses the guarded helper")
-
-    # A button guarded through a wider committed window can read its rect
-    # without repeating the host range query; the unproven paths keep every
-    # original guard.  The grid layout window follows the same contract.
-    grid_layout_impl = function_body("static int dt_grid_layout_impl(")
-    grid_layout_window = function_body("int dt_grid_layout_window(")
-    grid_layout_public = function_body("int dt_grid_layout(")
-    grid_button = function_body("static uint32_t dt_grid_button_at(")
-    grid_hit = function_body("int dt_grid_hit(")
-    if not (grid_layout_impl and grid_layout_window and grid_layout_public and
-            grid_button and grid_hit):
-        errors.append("grid layout window helper or hit-test missing")
-    else:
-        require_order(
-            grid_layout_impl,
-            ("if (!ui || (!ui_ready &&",
-             "!dt_guest_readable(ui + DT_UI_INFO_BAR, 4u)",
-             "wc3_rd32g(ui + DT_UI_INFO_BAR)"),
-            "grid layout window guard")
-        if ("dt_grid_layout_impl(" not in grid_layout_window or
-                "ui_window_ok)" not in grid_layout_window):
-            errors.append("grid layout window helper drops the window flag")
-        if "row_array_out, 0)" not in grid_layout_public:
-            errors.append("public grid layout lost its own UI guard")
-        require_order(
-            grid_button,
-            ("ui_window_ok, uint32_t *holder_out",
-             "dt_grid_layout_window(ui, &rows, &cols, &row_array,",
-             "ui_window_ok))",
-             "dt_guest_readable(button, DT_GRID_BUTTON_UNIT + 4u)",
-             "dt_console_rect_read_known(button"),
-            "grid button known-window rect read")
-        if ("dt_console_rect_read(button" in grid_button or
-                "dt_grid_layout(" in grid_button):
-            errors.append("grid button repeats a validated range guard")
-        require_order(
-            grid_hit,
-            ("dt_live_ui_ready(&ui)",
-             "dt_grid_button_at(c, ui, nx, ny, width, height, 1,"),
-            "grid hit validated window")
-        if "dt_grid_button_at(" not in grid_hit or "height, 1," not in grid_hit:
-            errors.append("grid hit does not pass the validated UI window")
-
-    console_known = function_body("int dt_console_rect_read_known(")
-    console_in_range = function_body("static int dt_console_rect_read_in_range(")
-    if not console_known or not console_in_range:
-        errors.append("console rect known-window helper missing")
-    else:
-        if "dt_console_rect_read_in_range(" not in console_known:
-            errors.append("console known-window helper bypasses the rect body")
-        if "dt_guest_readable(" in console_known:
-            errors.append("console known-window helper repeats the range guard")
-        if "dt_guest_readable(" in console_in_range:
-            errors.append("console in-range helper repeats the range guard")
-
-    live_ready = function_body("int dt_live_ui_ready(")
-    live_fields = function_body("static int dt_live_ui_fields_live(")
-    live_field = function_body("int dt_live_ui_ready_field(")
-    if not (live_ready and live_fields and live_field):
-        errors.append("live UI window helpers missing")
-    else:
-        require_order(
-            live_field,
-            ("dt_guest_readable(DT_UI_GLOBAL, 4u)",
-             "dt_guest_readable(ui, wide_end)",
-             "dt_live_ui_fields_live(ui)",
-             "dt_live_ui_ready(&ready_ui)",
-             "dt_guest_readable(ready_ui + field_offset, 4u)",
-             "*ui_out = ready_ui"),
-            "live UI extended window guard")
-        if ("!ui || !dt_guest_readable(ui, DT_UI_INFO_BAR + 4u)" not in
-                live_ready or "dt_live_ui_fields_live(ui)" not in live_ready):
-            errors.append("live UI readiness lost its primary guard")
-        for token in ("DT_UI_WORLD_FRAME", "DT_UI_CLICK_GATE",
-                      "DT_UI_SELECT_MODE"):
-            if token not in live_fields:
-                errors.append(f"live UI fields helper drops {token}")
-
-    cmd_btn = function_body("static uint32_t dt_command_button_at(")
-    if not cmd_btn:
-        errors.append("command button hit-test missing")
-    else:
-        require_order(
-            cmd_btn,
-            ("if (!bar ||",
-             "(!bar_window_ok &&",
-             "!dt_guest_readable(bar, DT_CMD_ROW_ARRAY + 4u)",
-             "wc3_rd32g(bar + DT_CMD_ROWS)",
-             "wc3_rd32g(bar + DT_CMD_ROW_ARRAY)",
-             "dt_guest_readable(button, DT_CMD_BUTTON_DATA + 4u)",
-             "dt_console_rect_read_known(button"),
-            "command button bar/data window guard")
-        if cmd_btn.count("dt_guest_readable(bar, DT_CMD_ROW_ARRAY + 4u)") != 1:
-            errors.append("command button repeats the bar range guard")
-        if "dt_console_rect_read(button" in cmd_btn:
-            errors.append("command button repeats the button range guard")
-
-    cmd_entry = function_body("static int dt_command_entry(")
-    if not cmd_entry:
-        errors.append("command entry helper missing")
-    else:
-        require_order(
-            cmd_entry,
-            ("int data_window_ok",
-             "if (!data ||",
-             "(!data_window_ok &&",
-             "!dt_guest_readable(data, DT_CMD_DATA_FLAGS + 8u)",
-             "wc3_rd32g(data + DT_CMD_DATA_FLAGS + i * 4u)"),
-            "command entry data window guard")
-        if cmd_entry.count(
-                "dt_guest_readable(data, DT_CMD_DATA_FLAGS + 8u)") != 1:
-            errors.append("command entry repeats the data range guard")
-
-    for label, marker in (
-            ("commit", "static int dt_command_commit("),
-            ("autocast", "static int dt_command_try_autocast("),
-            ("tap", "static int dt_command_tap_click("),
-            ("pointer", "int dt_command_pointer(")):
-        block = function_body(marker)
-        if not block or "dt_command_button_at(" not in block or \
-                "height, 1," not in block:
-            errors.append(
-                f"command {label} does not reuse the validated bar window")
-    if dt.count("dt_command_entry(data, DT_CMD_ENTRY_RIGHT, 1)") != 2:
-        errors.append("command right-entry read does not reuse the data window")
-    if "dt_command_entry(data, DT_CMD_ENTRY_LEFT, 0)" not in dt:
-        errors.append("command diagnostic entry read lost its data guard")
-
-    cmd_finish = function_body("static void dt_command_finish(")
-    if not cmd_finish:
-        errors.append("command finish missing")
-    else:
-        require_order(
-            cmd_finish,
-            ("dt_context(&portrait_ctx)",
-             "dt_grid_target_mode_window(portrait_ctx.ui, 1)"),
-            "command portrait target-mode window reuse")
-        if "dt_grid_target_mode(portrait_ctx.ui)" in cmd_finish:
-            errors.append("command finish rechecks the portrait target range")
-
-    inv_slot = function_body("static int dt_inventory_slot_at(")
-    inv_finish_known = function_body("static void dt_inventory_finish(")
-    if not inv_slot or not inv_finish_known:
-        errors.append("inventory slot helper or finish missing")
-    else:
-        require_order(
-            inv_slot,
-            ("(!bar_window_ok && !dt_guest_readable(bar, DT_INV_ARRAY + 4u))",
-             "dt_guest_readable(button, DT_INV_BUTTON_DATA + 4u)",
-             "dt_console_rect_read_known(button"),
-            "inventory slot known-window rect read")
-        if "dt_console_rect_read(button" in inv_slot:
-            errors.append("inventory slot repeats the button range guard")
-        require_order(
-            inv_finish_known,
-            ("dt_inventory_slot_at(bar, ev->x, ev->y, width, height, 0, 0,",
-             "dt_console_rect_read_known(dest_button"),
-            "inventory finish destination rect reuse")
-        if "dt_console_rect_read(dest_button" in inv_finish_known:
-            errors.append("inventory finish repeats the destination range guard")
-
-    inv_bar = function_body("static uint32_t dt_inventory_bar_from_ui(")
-    inv_ctx = function_body("static int dt_inventory_context(")
-    inv_alive = function_body("static int dt_inventory_bar_alive(")
-    inv_finish = function_body("static void dt_inventory_finish(")
-    if not inv_bar or not inv_ctx or not inv_alive or not inv_finish:
-        errors.append("inventory UI-bar helper or caller missing")
-    else:
-        require_order(
-            inv_bar,
-            ("if (!ui || (!ui_window_ok &&",
-             "!dt_guest_readable(ui, DT_UI_INFO_BAR + 4u)",
-             "wc3_rd32g(ui + DT_UI_INFO_BAR)",
-             "dt_guest_readable(infobar, DT_INFO_INVENTORY + 4u)",
-             "wc3_rd32g(infobar + DT_INFO_INVENTORY)"),
-            "inventory bar window guard")
-        require_order(
-            inv_ctx,
-            ("dt_live_ui_ready(&ui)",
-             "dt_grid_target_mode_window(ui, 1)",
-             "dt_inventory_bar_from_ui(ui, 1)"),
-            "inventory context reuse")
-        if "dt_grid_targeting(" in inv_ctx:
-            errors.append("inventory context rechecks target-mode range")
-        require_order(
-            inv_alive,
-            ("dt_live_ui_ready(&ui)",
-             "dt_inventory_bar_from_ui(ui, 1) == bar"),
-            "inventory alive reuse")
-        if "dt_inventory_bar_from_ui(ui, 1) == bar" not in inv_finish:
-            errors.append("inventory finish re-probes the live UI bar")
-    if "dt_inventory_live_bar(" in dt:
-        errors.append("inventory re-reads DT_UI_GLOBAL for the bar")
-
-    cmd_bar = function_body("static uint32_t dt_command_bar_from_ui(")
-    cmd_ctx = function_body("static int dt_command_context(")
-    if not cmd_bar or not cmd_ctx:
-        errors.append("command UI-bar helper or context missing")
-    else:
-        require_order(
-            cmd_bar,
-            ("if (!ui || (!ui_window_ok &&",
-             "!dt_guest_readable(ui, DT_UI_COMMAND_BAR + 4u)",
-             "wc3_rd32g(ui + DT_UI_COMMAND_BAR)"),
-            "command bar window guard")
-        require_order(
-            cmd_ctx,
-            ("dt_guest_readable(DT_UI_GLOBAL, 4u)",
-             "wc3_rd32g(DT_UI_GLOBAL)",
-             "dt_guest_readable(ui, DT_UI_COMMAND_BAR + 4u)",
-             "wc3_rd32g(ui + DT_UI_WORLD_FRAME)",
-             "wc3_rd32g(ui + DT_UI_SELECT_MODE)",
-             "dt_grid_target_mode_window(ui, 1)",
-             "dt_command_bar_from_ui(ui, 1)"),
-            "command context window reuse")
-        if "dt_grid_targeting(" in cmd_ctx:
-            errors.append("command context rechecks target-mode range")
-        if "dt_command_live_bar(" in dt:
-            errors.append("command re-reads DT_UI_GLOBAL for the bar")
-
-    cmd_modes = function_body("static int dt_command_modes_read(")
-    cmd_target = function_body("static int dt_command_targeting(")
-    if not cmd_modes or not cmd_target:
-        errors.append("command mode-window helper or targeting check missing")
-    else:
-        require_order(
-            cmd_modes,
-            ("dt_guest_readable(ui + DT_UI_ACTIVE_MODE,",
-             "DT_UI_CAMERA_MODE + 4u - DT_UI_ACTIVE_MODE",
-             "wc3_rd32g(ui + DT_UI_ACTIVE_MODE)",
-             "wc3_rd32g(ui + DT_UI_SELECT_MODE)",
-             "wc3_rd32g(ui + DT_UI_CAMERA_MODE)",
-             "dt_ui_mode_read(ui, DT_UI_ACTIVE_MODE)",
-             "dt_ui_mode_read(ui, DT_UI_SELECT_MODE)",
-             "dt_ui_mode_read(ui, DT_UI_CAMERA_MODE)"),
-            "command mode window guard")
-        require_order(
-            cmd_target,
-            ("dt_guest_readable(DT_UI_GLOBAL, 4u)",
-             "wc3_rd32g(DT_UI_GLOBAL)",
-             "dt_command_modes_read(ui, &active, &select, &camera)"),
-            "command targeting mode read")
-        if "dt_ui_mode_read(" in cmd_target:
-            errors.append("command targeting rechecks each mode field")
-
-    hero_ptr = function_body("int dt_hero_pointer(")
-    if hero_ptr:
-        if "dt_grid_target_mode_window(ui, 1)" not in hero_ptr:
-            errors.append("hero pointer does not reuse the validated UI window")
-        if "dt_grid_target_mode(ui)" in hero_ptr:
-            errors.append("hero pointer rechecks the target-mode range")
-
     if errors:
         for line in errors:
             print(f"direct-touch-wiring: {line}", file=sys.stderr)
@@ -2061,7 +1475,7 @@ def test_inventory_gesture() -> int:
         block = pointer[1].split("\n}\n", 1)[0]
         if "WC3_DIRECT_TOUCH_ROUTE_NATIVE" not in block:
             errors.append("inventory pointer does not require the NATIVE route")
-        if "height, 1, 1, NULL)" not in block:
+        if "height, 1, NULL)" not in block:
             errors.append("inventory press does not require an occupied slot")
         if "dt_native_right_click(" not in block:
             errors.append("inventory pointer never takes the item")
@@ -2127,14 +1541,8 @@ def test_hero_target() -> int:
         errors.append("hero hit-test missing")
     else:
         block = hero_at[1].split("\n}\n", 1)[0]
-        if "dt_live_ui_ready_field(&ui, DT_UI_HERO_BAR)" not in block:
-            errors.append("hero hit-test does not share the UI window check")
-        if "dt_guest_readable(ui + DT_UI_HERO_BAR" in block:
-            errors.append("hero hit-test repeats the UI hero-bar guard")
-        if "dt_console_rect_read_known(slot" not in block:
+        if "dt_console_rect_read(" not in block:
             errors.append("hero hit-test does not apply the DDC scale")
-        if "dt_console_rect_read(slot" in block:
-            errors.append("hero hit-test repeats the slot range guard")
         if "dt_frame_rect_read(" in block:
             errors.append("hero hit-test bypasses the DDC scale")
         if "DT_HERO_SLOT_VISIBLE" not in block:
@@ -2147,10 +1555,8 @@ def test_hero_target() -> int:
         block = pointer[1].split("\n}\n", 1)[0]
         if "WC3_DIRECT_TOUCH_ROUTE_NATIVE" not in block:
             errors.append("hero pointer does not require the NATIVE route")
-        if "dt_grid_target_mode_window(ui, 1)" not in block:
+        if "dt_grid_target_mode(" not in block:
             errors.append("hero pointer does not gate on a live target mode")
-        if "dt_grid_target_mode(ui)" in block:
-            errors.append("hero pointer rechecks the target-mode range")
         if "dt_grid_target(" not in block:
             errors.append("hero pointer bypasses the 0x50065 target path")
 

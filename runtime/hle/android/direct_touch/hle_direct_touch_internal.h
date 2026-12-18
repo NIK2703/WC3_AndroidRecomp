@@ -264,24 +264,12 @@ void dt_snapshot_clear_all(void);
 
 int dt_grid_layout(uint32_t ui, uint32_t *rows_out, uint32_t *cols_out,
                    uint32_t *row_array_out);
-/* Grid layout from a caller that already proved [ui, DT_UI_INFO_BAR + 4)
- * committed (dt_live_ui_ready()); the unproven path keeps the range check. */
-int dt_grid_layout_window(uint32_t ui, uint32_t *rows_out,
-                          uint32_t *cols_out, uint32_t *row_array_out,
-                          int ui_window_ok);
 int dt_frame_rect_read(uint32_t frame, uint32_t width, uint32_t height,
                        float *out_left, float *out_top, float *out_right,
                        float *out_bottom);
 int dt_console_rect_read(uint32_t frame, uint32_t width, uint32_t height,
                          float *out_left, float *out_top, float *out_right,
                          float *out_bottom);
-/* Console rect read for a caller that already proved
- * [frame, frame + DT_FRAME_RECT + 20) committed; it keeps the rect parse and
- * console scale without repeating the host range query. */
-int dt_console_rect_read_known(uint32_t frame, uint32_t width,
-                               uint32_t height, float *out_left,
-                               float *out_top, float *out_right,
-                               float *out_bottom);
 int dt_beacon_signal_rect(uint32_t width, uint32_t height, float *left,
                           float *top, float *right, float *bottom);
 uint32_t dt_minimap_object(void);
@@ -366,13 +354,7 @@ void dt_camera_pan_apply(CPU *c, const DtContext *ctx,
  * command unit uses the same context and portrait resolution for a targeted
  * drag released over the portrait. */
 int dt_live_ui_ready(uint32_t *ui_out);
-/* Resolve the live UI and require one additional UI field at field_offset to
- * be readable.  A single wider committed-range check covers both windows when
- * possible; a partially committed UI falls back to dt_live_ui_ready() plus
- * the original field guard. */
-int dt_live_ui_ready_field(uint32_t *ui_out, uint32_t field_offset);
 uint32_t dt_grid_target_mode(uint32_t ui);
-uint32_t dt_grid_target_mode_window(uint32_t ui, int ui_window_ok);
 int dt_grid_targeting(uint32_t ui);
 uint32_t dt_unit_holder(CPU *c, uint32_t unit);
 uint32_t dt_selection(CPU *c, const DtContext *ctx);

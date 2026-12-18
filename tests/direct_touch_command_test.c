@@ -194,15 +194,6 @@ int dt_console_rect_read(uint32_t frame, uint32_t width, uint32_t height,
     return 1;
 }
 
-int dt_console_rect_read_known(uint32_t frame, uint32_t width,
-                               uint32_t height, float *out_left,
-                               float *out_top, float *out_right,
-                               float *out_bottom)
-{
-    return dt_console_rect_read(frame, width, height, out_left, out_top,
-                                out_right, out_bottom);
-}
-
 /* The battlefield rectangle from direct_touch_event.h. */
 int dt_field_contains(float nx, float ny)
 {
@@ -233,12 +224,6 @@ uint32_t dt_grid_target_mode(uint32_t ui)
 {
     (void)ui;
     return g_active_mode == DT_TEST_TARGET_MODE ? DT_TEST_TARGET_MODE : 0u;
-}
-
-uint32_t dt_grid_target_mode_window(uint32_t ui, int ui_window_ok)
-{
-    (void)ui_window_ok;
-    return dt_grid_target_mode(ui);
 }
 
 int dt_grid_targeting(uint32_t ui)
@@ -436,7 +421,6 @@ static Wc3DirectTouchEvent *ev_cancel(uint32_t p)
 static void enter_target_mode(void)
 {
     g_active_mode = DT_TEST_TARGET_MODE;
-    wc3_wr32g(DT_VA_UI + DT_UI_ACTIVE_MODE, g_active_mode);
 }
 
 /* ---- scenarios --------------------------------------------------------- */
@@ -968,11 +952,9 @@ static void test_foreign_context_is_native(void)
 
     /* A live command target mode owns the contact. */
     g_active_mode = DT_TEST_TARGET_MODE;
-    wc3_wr32g(DT_VA_UI + DT_UI_ACTIVE_MODE, g_active_mode);
     CHECK(!dt_command_pointer(NULL, ev_down(1, BTN_CX(0), BTN_CY), 1000, 1000));
 
     g_active_mode = DT_TEST_SELECT_MODE;
-    wc3_wr32g(DT_VA_UI + DT_UI_ACTIVE_MODE, g_active_mode);
     CHECK(!dt_command_pointer(NULL, ev_down(1, 0.40f, 0.20f), 1000, 1000));
     CHECK(g_log_n == 0);
 }

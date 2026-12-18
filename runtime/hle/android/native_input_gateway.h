@@ -33,14 +33,12 @@ void hle_android_mouse_press_replay(float nx, float ny, int button);
 
 /* Guest-thread click that posts only while no newer user input has advanced
  * the input epoch past `expected_epoch`.  The epoch check and both button
- * messages share one g_uq_lock critical section: a Win32 input that wins the
+ * messages share one g_uq_lock critical section: a new input that wins the
  * lock first cancels the click, while a click that wins is queued before that
- * input.  A direct-touch input bumps the epoch atomically before queueing its
- * event; a click that passed the check before that bump is applied by the
- * service's applied-input barrier before the event resolves.  Returns 1 when
- * the click was posted, 0 when a newer input won.  The move is posted before
- * the lock because motion is not a command.  This is the deferred field-click
- * confirmation path, not a replacement for the synthetic replay above. */
+ * input.  Returns 1 when the click was posted, 0 when a newer input won.  The
+ * move is posted before the lock because motion is not a command.  This is
+ * the deferred field-click confirmation path, not a replacement for the
+ * synthetic replay above. */
 int hle_android_mouse_click_if_epoch(float nx, float ny, int button,
                                      uint32_t expected_epoch);
 

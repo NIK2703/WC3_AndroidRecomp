@@ -72,7 +72,8 @@ static uint32_t dt_hero_unit_at(float nx, float ny, uint32_t width,
     if (ui_out) *ui_out = 0;
 
     uint32_t ui = 0;
-    if (!dt_live_ui_ready_field(&ui, DT_UI_HERO_BAR)) return 0;
+    if (!dt_live_ui_ready(&ui)) return 0;
+    if (!dt_guest_readable(ui + DT_UI_HERO_BAR, 4u)) return 0;
     const uint32_t bar = wc3_rd32g(ui + DT_UI_HERO_BAR);
     if (!bar || !dt_guest_readable(bar, DT_HERO_ROW_ARRAY + 4u)) return 0;
     const uint32_t row_array = wc3_rd32g(bar + DT_HERO_ROW_ARRAY);
@@ -99,10 +100,8 @@ static uint32_t dt_hero_unit_at(float nx, float ny, uint32_t width,
         float top = 0.0f;
         float right = 0.0f;
         float bottom = 0.0f;
-        /* The slot guard above (DT_HERO_SLOT_VISIBLE + 4) covers the frame
-         * rect window, so the read skips the duplicate host range query. */
-        if (!dt_console_rect_read_known(slot, width, height, &left, &top,
-                                        &right, &bottom)) {
+        if (!dt_console_rect_read(slot, width, height, &left, &top, &right,
+                                  &bottom)) {
             continue;
         }
         if (!wc3_dt_button_rect_hit(nx, ny, left, top, right, bottom)) {
@@ -139,10 +138,7 @@ int dt_hero_pointer(CPU *c, const Wc3DirectTouchEvent *ev,
             dt_hero_unit_at(ev->x, ev->y, width, height, &ui);
         if (!unit) return 0;
 
-        /* dt_hero_unit_at() resolved ui through dt_live_ui_ready(), whose
-         * committed window [ui, DT_UI_INFO_BAR + 4) covers the target-mode
-         * words, and it makes no guest call between them. */
-        const uint32_t target = dt_grid_target_mode_window(ui, 1);
+        const uint32_t target = dt_grid_target_mode(ui);
         if (!target) return 0;
 
         /* The hero bar stores a CUnit, not a handle holder.  Heroes keep the

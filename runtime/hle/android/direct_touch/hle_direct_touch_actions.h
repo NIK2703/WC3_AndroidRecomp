@@ -1184,14 +1184,6 @@ Wc3DtDecision dt_decide_target(
  * underneath.  Hit-testing a cell only needs this half of the context, so it
  * must not wait on player/selection resolution.
  */
-static int dt_live_ui_fields_live(uint32_t ui)
-{
-    if (!wc3_rd32g(ui + DT_UI_WORLD_FRAME)) return 0;
-    if (!wc3_rd32g(ui + DT_UI_CLICK_GATE)) return 0;
-    if (!wc3_rd32g(ui + DT_UI_SELECT_MODE)) return 0;
-    return 1;
-}
-
 int dt_live_ui_ready(uint32_t *ui_out)
 {
     if (!ui_out) return 0;
@@ -1200,54 +1192,20 @@ int dt_live_ui_ready(uint32_t *ui_out)
     if (!dt_guest_readable(DT_UI_GLOBAL, 4u)) return 0;
     const uint32_t ui = wc3_rd32g(DT_UI_GLOBAL);
     if (!ui || !dt_guest_readable(ui, DT_UI_INFO_BAR + 4u)) return 0;
-    if (!dt_live_ui_fields_live(ui)) return 0;
+    if (!wc3_rd32g(ui + DT_UI_WORLD_FRAME)) return 0;
+    if (!wc3_rd32g(ui + DT_UI_CLICK_GATE)) return 0;
+    if (!wc3_rd32g(ui + DT_UI_SELECT_MODE)) return 0;
 
     *ui_out = ui;
     return 1;
 }
 
-/* Same live-UI predicate plus one additional UI field at field_offset.  The
- * wide range check replaces the separate field query when the whole span is
- * committed; the partial-object path keeps the original two-step guards. */
-int dt_live_ui_ready_field(uint32_t *ui_out, uint32_t field_offset)
+uint32_t dt_grid_target_mode(uint32_t ui)
 {
-    if (!ui_out) return 0;
-    *ui_out = 0;
-
-    if (!dt_guest_readable(DT_UI_GLOBAL, 4u)) return 0;
-    const uint32_t ui = wc3_rd32g(DT_UI_GLOBAL);
-    if (!ui) return 0;
-
-    const uint32_t live_end = DT_UI_INFO_BAR + 4u;
-    const uint32_t field_end = field_offset + 4u;
-    const uint32_t wide_end = field_end > live_end ? field_end : live_end;
-    if (dt_guest_readable(ui, wide_end)) {
-        if (!dt_live_ui_fields_live(ui)) return 0;
-        *ui_out = ui;
-        return 1;
-    }
-
-    uint32_t ready_ui = 0;
-    if (!dt_live_ui_ready(&ready_ui)) return 0;
-    if (!dt_guest_readable(ready_ui + field_offset, 4u)) return 0;
-    *ui_out = ready_ui;
-    return 1;
-}
-
-/* A caller that already proved [ui, end) committed can skip this nested
- * target-mode range check; otherwise keep the original guard. */
-uint32_t dt_grid_target_mode_window(uint32_t ui, int ui_window_ok)
-{
-    if (!ui || (!ui_window_ok &&
-                !dt_guest_readable(ui, DT_UI_TARGET_MODE + 4u))) return 0;
+    if (!ui || !dt_guest_readable(ui, DT_UI_TARGET_MODE + 4u)) return 0;
     const uint32_t target = wc3_rd32g(ui + DT_UI_TARGET_MODE);
     if (!target) return 0;
     return wc3_rd32g(ui + DT_UI_ACTIVE_MODE) == target ? target : 0;
-}
-
-uint32_t dt_grid_target_mode(uint32_t ui)
-{
-    return dt_grid_target_mode_window(ui, 0);
 }
 
 int dt_grid_targeting(uint32_t ui)
@@ -1913,10 +1871,7 @@ static int dt_field_target_tap_ready(CPU *c, float x, float y,
      * button, so only the strict semantic context applies there. */
     if (!(c ? dt_target_context(&ctx) : dt_context(&ctx))) return 0;
     if (!dt_field_contains(x, y)) return 0;
-    /* dt_target_context() just returned a probe with ui_ok, which proves
-     * [ui, DT_UI_WORLD_FRAME + 4) is committed and covers the camera-mode
-     * word without another host range query. */
-    if (!dt_target_mode_live(ctx.ui, 1)) return 0;
+    if (!dt_target_mode_live(ctx.ui)) return 0;
     /* An open pause menu leaves a stale target mode.  That click belongs to
      * the menu and must take the gateway.  A paused game is not a reason to
      * drop a native target confirmation: dt_tap() already drops semantic
