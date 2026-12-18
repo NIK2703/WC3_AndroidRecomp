@@ -115,14 +115,19 @@ static int dt_inventory_has_item(uint32_t entry, uint32_t button)
  * occupied slots for the gesture source; the destination search accepts an
  * empty slot so a drag can move the item into it.  The rect is read without
  * the frame visibility test because the six inventory buttons stay laid out
- * even when an individual slot has no item icon.
- */
+ * even when an individual slot has no item icon.  bar_window_ok says the
+ * caller just validated [bar, bar + DT_INV_ARRAY + 4) in the same host
+ * segment; the unproven path keeps the original bar guard. */
 static int dt_inventory_slot_at(uint32_t bar, float nx, float ny,
                                 uint32_t width, uint32_t height,
-                                int need_item, uint32_t *button_out)
+                                int need_item, int bar_window_ok,
+                                uint32_t *button_out)
 {
     if (button_out) *button_out = 0;
-    if (!bar || !dt_guest_readable(bar, DT_INV_ARRAY + 4u)) return -1;
+    if (!bar ||
+        (!bar_window_ok && !dt_guest_readable(bar, DT_INV_ARRAY + 4u))) {
+        return -1;
+    }
     const uint32_t cap = wc3_rd32g(bar + DT_INV_CAP);
     if (!cap || cap > DT_INV_MAX_SLOTS) return -1;
     const uint32_t array = wc3_rd32g(bar + DT_INV_ARRAY);
@@ -141,8 +146,9 @@ static int dt_inventory_slot_at(uint32_t bar, float nx, float ny,
         float top = 0.0f;
         float right = 0.0f;
         float bottom = 0.0f;
-        if (!dt_console_rect_read(button, width, height, &left, &top,
-                                  &right, &bottom)) {
+        /* The button guard above already covers the frame rect window. */
+        if (!dt_console_rect_read_known(button, width, height, &left, &top,
+                                        &right, &bottom)) {
             continue;
         }
         if (!wc3_dt_button_rect_hit(nx, ny, left, top, right, bottom)) {
@@ -247,7 +253,7 @@ static void dt_inventory_finish(const Wc3DirectTouchEvent *ev,
 
     uint32_t dest_button = 0;
     const int dest_slot = picked
-        ? dt_inventory_slot_at(bar, ev->x, ev->y, width, height, 0,
+        ? dt_inventory_slot_at(bar, ev->x, ev->y, width, height, 0, 0,
                                &dest_button)
         : -1;
     float dest_left = 0.0f;
@@ -256,9 +262,10 @@ static void dt_inventory_finish(const Wc3DirectTouchEvent *ev,
     float dest_bottom = 0.0f;
     int dest_rect_ok = 0;
     if (dest_slot >= 0 && dest_button) {
-        dest_rect_ok = dt_console_rect_read(dest_button, width, height,
-                                            &dest_left, &dest_top,
-                                            &dest_right, &dest_bottom);
+        /* dt_inventory_slot_at() validated the destination button window. */
+        dest_rect_ok = dt_console_rect_read_known(dest_button, width, height,
+                                                  &dest_left, &dest_top,
+                                                  &dest_right, &dest_bottom);
     }
 
     const int inside_field = dt_field_contains(ev->x, ev->y);
@@ -332,7 +339,7 @@ int dt_inventory_pointer(const Wc3DirectTouchEvent *ev,
         uint32_t bar = 0;
         if (!dt_inventory_context(&bar)) return 0;
         const int slot = dt_inventory_slot_at(bar, ev->x, ev->y, width,
-                                              height, 1, NULL);
+                                              height, 1, 1, NULL);
         if (slot < 0) return 0;
 
         g_inv.active = 1;
@@ -357,7 +364,7 @@ int dt_inventory_pointer(const Wc3DirectTouchEvent *ev,
              * native right click, so the guest dispatches the right click
              * before the confirming left click instead of after it. */
             const int slot = dt_inventory_slot_at(g_inv.bar, ev->x, ev->y,
-                                                  width, height, 0, NULL);
+                                                  width, height, 0, 0, NULL);
             if (slot == (int)g_inv.slot) return 1;
             if (!dt_inventory_bar_alive(g_inv.bar)) {
                 dt_trace("inv-context", g_inv.slot, 0);

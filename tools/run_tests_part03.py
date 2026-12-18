@@ -724,8 +724,9 @@ def test_native_press_barrier() -> int:
         block = grid_fn[1].split("\n}\n", 1)[0]
         if "DT_GRID_BUTTON_VISIBLE" not in block:
             errors.append("grid hit test lost the +0x90 visibility check")
-        if "dt_console_rect_read(button" not in block:
-            errors.append("grid hit test uses the +0x54 rect snapshot gate")
+        if ("dt_console_rect_read_known(button" not in block or
+                "dt_console_rect_read(button" in block):
+            errors.append("grid hit test repeats the button range guard")
     for token in ("dt_grid_snapshot(", "wc3_hle_direct_touch_grid_rect",
                   "wc3_dt_grid_release_select("):
         if token not in dt:
@@ -1732,6 +1733,81 @@ def test_direct_touch_wiring() -> int:
         if "dt_grid_target_mode(ui) != 0" not in targeting_wrapper:
             errors.append("target-mode predicate bypasses the guarded helper")
 
+    # A button guarded through a wider committed window can read its rect
+    # without repeating the host range query; the unproven paths keep every
+    # original guard.  The grid layout window follows the same contract.
+    grid_layout_impl = function_body("static int dt_grid_layout_impl(")
+    grid_layout_window = function_body("int dt_grid_layout_window(")
+    grid_layout_public = function_body("int dt_grid_layout(")
+    grid_button = function_body("static uint32_t dt_grid_button_at(")
+    grid_hit = function_body("int dt_grid_hit(")
+    if not (grid_layout_impl and grid_layout_window and grid_layout_public and
+            grid_button and grid_hit):
+        errors.append("grid layout window helper or hit-test missing")
+    else:
+        require_order(
+            grid_layout_impl,
+            ("if (!ui || (!ui_ready &&",
+             "!dt_guest_readable(ui + DT_UI_INFO_BAR, 4u)",
+             "wc3_rd32g(ui + DT_UI_INFO_BAR)"),
+            "grid layout window guard")
+        if ("dt_grid_layout_impl(" not in grid_layout_window or
+                "ui_window_ok)" not in grid_layout_window):
+            errors.append("grid layout window helper drops the window flag")
+        if "row_array_out, 0)" not in grid_layout_public:
+            errors.append("public grid layout lost its own UI guard")
+        require_order(
+            grid_button,
+            ("ui_window_ok, uint32_t *holder_out",
+             "dt_grid_layout_window(ui, &rows, &cols, &row_array,",
+             "ui_window_ok))",
+             "dt_guest_readable(button, DT_GRID_BUTTON_UNIT + 4u)",
+             "dt_console_rect_read_known(button"),
+            "grid button known-window rect read")
+        if ("dt_console_rect_read(button" in grid_button or
+                "dt_grid_layout(" in grid_button):
+            errors.append("grid button repeats a validated range guard")
+        require_order(
+            grid_hit,
+            ("dt_live_ui_ready(&ui)",
+             "dt_grid_button_at(c, ui, nx, ny, width, height, 1,"),
+            "grid hit validated window")
+        if "dt_grid_button_at(" not in grid_hit or "height, 1," not in grid_hit:
+            errors.append("grid hit does not pass the validated UI window")
+
+    console_known = function_body("int dt_console_rect_read_known(")
+    console_in_range = function_body("static int dt_console_rect_read_in_range(")
+    if not console_known or not console_in_range:
+        errors.append("console rect known-window helper missing")
+    else:
+        if "dt_console_rect_read_in_range(" not in console_known:
+            errors.append("console known-window helper bypasses the rect body")
+        if "dt_guest_readable(" in console_known:
+            errors.append("console known-window helper repeats the range guard")
+        if "dt_guest_readable(" in console_in_range:
+            errors.append("console in-range helper repeats the range guard")
+
+    inv_slot = function_body("static int dt_inventory_slot_at(")
+    inv_finish_known = function_body("static void dt_inventory_finish(")
+    if not inv_slot or not inv_finish_known:
+        errors.append("inventory slot helper or finish missing")
+    else:
+        require_order(
+            inv_slot,
+            ("(!bar_window_ok && !dt_guest_readable(bar, DT_INV_ARRAY + 4u))",
+             "dt_guest_readable(button, DT_INV_BUTTON_DATA + 4u)",
+             "dt_console_rect_read_known(button"),
+            "inventory slot known-window rect read")
+        if "dt_console_rect_read(button" in inv_slot:
+            errors.append("inventory slot repeats the button range guard")
+        require_order(
+            inv_finish_known,
+            ("dt_inventory_slot_at(bar, ev->x, ev->y, width, height, 0, 0,",
+             "dt_console_rect_read_known(dest_button"),
+            "inventory finish destination rect reuse")
+        if "dt_console_rect_read(dest_button" in inv_finish_known:
+            errors.append("inventory finish repeats the destination range guard")
+
     inv_bar = function_body("static uint32_t dt_inventory_bar_from_ui(")
     inv_ctx = function_body("static int dt_inventory_context(")
     inv_alive = function_body("static int dt_inventory_bar_alive(")
@@ -1900,7 +1976,7 @@ def test_inventory_gesture() -> int:
         block = pointer[1].split("\n}\n", 1)[0]
         if "WC3_DIRECT_TOUCH_ROUTE_NATIVE" not in block:
             errors.append("inventory pointer does not require the NATIVE route")
-        if "height, 1, NULL)" not in block:
+        if "height, 1, 1, NULL)" not in block:
             errors.append("inventory press does not require an occupied slot")
         if "dt_native_right_click(" not in block:
             errors.append("inventory pointer never takes the item")

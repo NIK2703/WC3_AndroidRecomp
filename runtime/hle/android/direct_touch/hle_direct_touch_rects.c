@@ -391,6 +391,15 @@ static int dt_console_rect_read_in_range(uint32_t frame, uint32_t width,
     return 1;
 }
 
+int dt_console_rect_read_known(uint32_t frame, uint32_t width,
+                               uint32_t height, float *out_left,
+                               float *out_top, float *out_right,
+                               float *out_bottom)
+{
+    return dt_console_rect_read_in_range(frame, width, height, out_left,
+                                         out_top, out_right, out_bottom);
+}
+
 static int dt_console_rect_snapshot_in_range(uint32_t frame, uint32_t width,
                                              uint32_t height,
                                              float *out_left,
@@ -707,6 +716,14 @@ static int dt_grid_layout_impl(uint32_t ui, uint32_t *rows_out,
     *cols_out = cols;
     *row_array_out = row_array;
     return 1;
+}
+
+int dt_grid_layout_window(uint32_t ui, uint32_t *rows_out,
+                          uint32_t *cols_out, uint32_t *row_array_out,
+                          int ui_window_ok)
+{
+    return dt_grid_layout_impl(ui, rows_out, cols_out, row_array_out,
+                               ui_window_ok);
 }
 
 int dt_grid_layout(uint32_t ui, uint32_t *rows_out, uint32_t *cols_out,
