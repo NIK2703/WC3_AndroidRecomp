@@ -61,7 +61,9 @@ and reserved future stages:
     {"manifest": "xmm_local.json", "enabled": false},
     {"manifest": "xmm_lane.json", "enabled": false},
     "w3l_compat.json",
+    "selection_profile.json",
     "selection.json",
+    {"manifest": "selection_dual.json", "enabled": false},
     "leaf_call.json",
     {"manifest": "local_base.json", "enabled": false},
     "parallel_raycast.json"
@@ -79,8 +81,7 @@ and reserved future stages:
             "leaf_call", "parallel_raycast"]
   },
   "reserved": [
-    {"id": "guest_data", "kind": "data", "reason": "guest-memory data overlay"},
-    {"id": "link_wrappers", "kind": "link", "reason": "link-time wrapper map"}
+    {"id": "guest_data", "kind": "data", "reason": "guest-memory data overlay"}
   ]
 }
 ```
@@ -126,9 +127,10 @@ reported as an external dependency in `overlay.json`.
   one input path per line), `{out_dir}` and `{report}` are available.  The
   engine must write every selected input under `{out_dir}`, using either the
   preserved relative path or a unique basename (`output_layout: flat`).
-- `once`: one engine call after the chunk stages.  Used by `gate` and
-  `prepare` stages; `data` and `link` are reserved for guest-data and link-map
-  outputs.  A `prepare` stage writes files under `{state}` and declares them in
+- `once`: one engine call after the chunk stages.  Used by `gate`,
+  `prepare`, `data` and `link` stages; `data` remains reserved for
+  guest-memory overlays, while `link` is the merge-level `selection_dual`
+  stage.  A `prepare` stage writes files under `{state}` and declares them in
   `command.outputs`; later stages read them through the same `{state}` path.
   `command.inputs_args` repeats a flag before every input path, which is how a
   whole-corpus index such as `return_address_elide` is built once.
@@ -192,7 +194,9 @@ The manifest form writes a text file with one report path per line and passes
 | `xmm_local` | per_chunk | all | Block/lazy local-XMM lowering. |
 | `xmm_lane` | per_chunk | all | Upper-lane zero reuse. |
 | `w3l_compat` | per_chunk | targets | Declared W3L compatibility profile. |
+| `selection_profile` | per_chunk | all | Fail-closed adaptive-profile hooks (`wc3_sel_profile_*`) in both dual branches; union coverage. |
 | `selection` | per_chunk | all | 12/24/40 selection delta; union coverage. |
+| `selection_dual` | once | once | Deterministic merge of OFF/ON overlay into dual-body wrappers (`kind: link`); CMake calls it directly. |
 | `leaf_call` | batch | all | Direct-call rewriting over the whole corpus. |
 | `parallel_raycast` | batch | all | Parallel-raycast rewriting after `leaf_call`. |
 | `local_base` | batch | all | Per-function snapshot of the write-once guest base; enabled in the product build. |
@@ -216,7 +220,11 @@ options default them ON for every configure that has `WC3_PATCH_PIPELINE` (and
 extra flag; `-DWC3_GPR_LOCAL=OFF`, `-DWC3_EBP_HOST=OFF` and
 `-DWC3_GPR_HOST=OFF` remain the A/B opt-outs.  Select the other stages
 explicitly, or use the `raw` pipeline for a pre-save split base.
-Guest-data and link-map stages remain reserved.
+Guest-data stages remain reserved.  `selection_profile` and
+`selection_dual` (the `link`-kind merge of the OFF and ON overlays into the
+debug-only `WC3_SELECTION_DUAL` build) are disabled registry entries driven
+explicitly by CMake when that option is enabled; `patch_pipeline.py apply`
+rejects `data`/`link` stages and CMake invokes `selection_dual` directly.
 
 ## Proof status
 

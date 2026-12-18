@@ -616,7 +616,7 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
     jboolean keyboard_mouse_enabled,
     jint double_tap_timeout_ms,
     jint long_press_timeout_ms, jint tap_click_delay_ms,
-    jboolean hide_cursor, jboolean parallel_execution,
+    jint selection_cap, jboolean hide_cursor, jboolean parallel_execution,
     jint overlay_opacity_percent, jboolean grid_enabled,
     jint grid_darken_percent, jint grid_cycle_seconds, jstring present_scale,
     jstring present_mode, jint present_buffers, jstring worker_cpus,
@@ -626,9 +626,9 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
     /* JNI has no type checking between two jstring parameters.  Keep this
      * order identical to Wc3GameActivity.nativeApplyLaunchSettings: id before
      * root, DXVK version and config path, then the two gesture flags, the
-     * hardware-only flag and the timers, the SIMPLE tap delay, the hideCursor
-     * toggle, the derived parallelExecution flag, the overlay opacity percent,
-     * then the grid toggle, darken percent
+     * hardware-only flag and the timers, the SIMPLE tap delay, the selection
+     * cap (12/24/40), the hideCursor toggle, the derived parallelExecution
+     * flag, the overlay opacity percent, then the grid toggle, darken percent
      * and cycle seconds, the presentation scale string, the screen present
      * mode string plus buffering count, the comma-separated worker CPU list,
      * the main-thread CPU, the direct-upload toggle, the D-pad visibility
@@ -652,6 +652,25 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
     g_overlay_opacity_percent = (int)overlay_opacity_percent;
     g_show_dpad = show_dpad ? 1 : 0;
     g_pan_speed_percent = (int)pan_speed_percent;
+    /* The selection cap is a runtime choice over the adaptive corpus:
+     * 12 keeps the exact original 6x2 path, 24 selects the 8x3 panel and 40
+     * the 10x4 panel.  Anything else falls back to the product default 12.
+     * The boot check treats 12 as ORIG and only changes the profile when the
+     * selected cap differs from 12.  Release builds keep the exact unpatched
+     * corpus and must not carry the selection marker string. */
+#if defined(WC3_SELECTION_PROFILE) ||                                      \
+    (defined(WC3_SELECTION_DUAL) && WC3_SELECTION_DUAL)
+    {
+        char selection_cap_value[4];
+        int cap = (selection_cap == 24 || selection_cap == 40)
+                      ? (int)selection_cap
+                      : 12;
+        snprintf(selection_cap_value, sizeof selection_cap_value, "%d", cap);
+        setenv("WC3_SELECTION_CAP", selection_cap_value, 1);
+    }
+#else
+    (void)selection_cap;
+#endif
     /* Direct-touch one-finger pan speed, in percent of the native 1:1 drag.
      * Zero keeps a diagnostic launch's own value; the camera unit clamps
      * 100..400 and latches the value on the first camera gesture. */

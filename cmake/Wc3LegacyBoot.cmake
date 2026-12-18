@@ -241,16 +241,26 @@ endif()
 # 40-entry layout and the runtime cap accepts only 24/40; standard 12-unit
 # play and network sessions use the unpatched WC3_SELECTION=OFF build.
 if(WC3_SELECTION)
-    add_library(wc3_selection STATIC
+    set(_wc3_selection_sources
         "${WC3_ROOT}/runtime/features/selection.c")
+    if(WC3_SELECTION_DUAL)
+        list(APPEND _wc3_selection_sources
+            "${WC3_ROOT}/runtime/features/selection_profile.c")
+    endif()
+    add_library(wc3_selection STATIC ${_wc3_selection_sources})
     target_include_directories(wc3_selection PRIVATE
         "${WC3_ROOT}/runtime/features"
         "${WC3_ROOT}/runtime/cpu"
         "${WC3_ROOT}/runtime/guest"
-        "${WC3_ROOT}/runtime/diag")
+        "${WC3_ROOT}/runtime/diag"
+        "${WC3_ROOT}/runtime/platform")
     target_compile_definitions(wc3_selection PRIVATE
         GVA_DELTA=0
         WC3_DEBUG=${WC3_DEBUG_DEFINE})
+    if(WC3_SELECTION_DUAL)
+        target_compile_definitions(wc3_selection PRIVATE
+            WC3_SELECTION_DUAL=1)
+    endif()
     target_compile_options(wc3_selection PRIVATE
         -fno-strict-aliasing
         -fwrapv
@@ -360,10 +370,19 @@ if(WC3_DEBUG)
     target_compile_definitions(wc3_hle_modules PRIVATE WC3_DEBUG=1)
 endif()
 if(WC3_SELECTION)
-    # The selection corpus is an offline debug lab profile.  The network HLE
-    # checks this definition and refuses every guest socket operation.
-    target_compile_definitions(wc3_hle_modules PRIVATE
-        WC3_SELECTION_PROFILE=1)
+    target_include_directories(wc3_hle_modules PRIVATE
+        "${WC3_ROOT}/runtime/features")
+    if(WC3_SELECTION_DUAL)
+        # Adaptive dual-body debug variant: socket paths set the sticky
+        # NET_BIT and fail closed only when the profile is already SEL.
+        target_compile_definitions(wc3_hle_modules PRIVATE
+            WC3_SELECTION_DUAL=1)
+    else()
+        # The selection corpus is an offline debug lab profile.  The network
+        # HLE checks this definition and refuses every guest socket operation.
+        target_compile_definitions(wc3_hle_modules PRIVATE
+            WC3_SELECTION_PROFILE=1)
+    endif()
 endif()
 if(WC3_W3L_COMPAT AND WC3_W3L_PROFILE STREQUAL "rubattle")
     target_compile_definitions(wc3_hle_modules PRIVATE
@@ -738,8 +757,13 @@ if(WC3_SELECTION)
     target_link_libraries(wc3gameactivity PRIVATE wc3_selection)
     target_include_directories(wc3gameactivity PRIVATE
         "${WC3_ROOT}/runtime/features")
-    target_compile_definitions(wc3gameactivity PRIVATE
-        WC3_SELECTION_PROFILE=1)
+    if(WC3_SELECTION_DUAL)
+        target_compile_definitions(wc3gameactivity PRIVATE
+            WC3_SELECTION_DUAL=1)
+    else()
+        target_compile_definitions(wc3gameactivity PRIVATE
+            WC3_SELECTION_PROFILE=1)
+    endif()
     # The marker is otherwise a candidate for section GC; keep the member and
     # the string visible for the build_app.ps1 artifact check.
     target_link_options(wc3gameactivity PRIVATE

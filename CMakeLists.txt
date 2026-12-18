@@ -821,6 +821,27 @@ if(WC3_SELECTION)
         "fixed 40-entry layout, guest network blocked")
 endif()
 
+option(WC3_SELECTION_DUAL
+       "Merge OFF/ON selection bodies into one debug-only adaptive corpus"
+       OFF)
+if(WC3_SELECTION_DUAL)
+    if(NOT WC3_SELECTION)
+        message(FATAL_ERROR
+            "WC3_SELECTION_DUAL=ON requires WC3_SELECTION=ON")
+    endif()
+    if(NOT WC3_DEBUG)
+        message(FATAL_ERROR
+            "WC3_SELECTION_DUAL=ON requires WC3_DEBUG=ON")
+    endif()
+    if(NOT WC3_PATCH_PIPELINE)
+        message(FATAL_ERROR
+            "WC3_SELECTION_DUAL=ON requires WC3_PATCH_PIPELINE=ON")
+    endif()
+    message(STATUS
+        "selection: dual-body adaptive debug profile, "
+        "runtime ORIG/SEL selection")
+endif()
+
 # MSVC /GS guard specialization: three guard functions, 24 651 call sites.
 # Enabled in the product configuration on 2026-11-21 by explicit user request.
 # No PM-19 device A/B has been run yet, so this is an adoption by request, not

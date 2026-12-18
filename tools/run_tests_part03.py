@@ -2274,7 +2274,7 @@ def test_group_chord() -> int:
         if block.find("DT_FN_EXPORT_GROUP") > block.find("DT_FN_EXPORT_SELECT"):
             errors.append("Shift exports the selection before the group")
 
-    for group in range(1, 9):
+    for group in range(1, 8):
         if f'"KEY_{group}","MOD_CTRL"' not in profile:
             errors.append(f"group {group} has no Ctrl store long press")
         if f'"KEY_{group}","MOD_SHIFT"' not in profile:

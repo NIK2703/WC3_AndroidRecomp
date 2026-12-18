@@ -1704,3 +1704,129 @@ def test_frame_limit() -> int:
     """T0: frame-rate cap contract from settings/JNI to the Present pacer."""
     return run([sys.executable,
                 str(ROOT / "tools" / "analysis" / "check_frame_limit.py")])
+
+
+def test_selection_profile() -> int:
+    """T0: adaptive dual-body state machine, net guards and save markers."""
+    cc = gcc()
+    if not cc:
+        print("selection_profile: unavailable (no host C compiler)")
+        return 2
+    problems: list[str] = []
+    hle = (ROOT / "runtime" / "hle" / "win32" / "ws2_32" /
+           "ws2_32_hle.c").read_text(encoding="utf-8", errors="replace")
+    core = (ROOT / "runtime" / "hle" / "win32" / "ws2_32" /
+            "ws2_32_core.h").read_text(encoding="utf-8", errors="replace")
+    n_hle = len(re.findall(
+        r'if \(WC3_SEL_NET_REFUSE\(c,', hle))
+    n_core = len(re.findall(
+        r'if \(WC3_SEL_NET_REFUSE\(c,', core))
+    if n_hle != 12 or n_core != 2:
+        problems.append(
+            f"network points: ws2_32_hle={n_hle} (want 12), "
+            f"ws2_32_core={n_core} (want 2)")
+    if "wc3_sel_profile_net_enter(c, call)" not in core:
+        problems.append("ws2_32_core.h dual branch does not call the profile")
+    if "#define WC3_SEL_NET_REFUSE(c, call) ((void)0, 0)" not in core:
+        problems.append("ws2_32_core.h release path is not a no-op")
+    if core.count("#if defined(WC3_SELECTION_DUAL) && WC3_SELECTION_DUAL") < 1:
+        problems.append("ws2_32_core.h dual guard missing")
+    host = (ROOT / "apps" / "android_gameactivity" / "src" / "main" /
+            "cpp" / "host_shell.c").read_text(
+                encoding="utf-8", errors="replace")
+    if '#include "selection_profile.h"' not in host:
+        problems.append("host_shell.c dual include missing")
+    if host.count("wc3_sel_profile_boot_check();") < 1:
+        problems.append("host_shell.c dual boot check missing")
+    strict_boot = host.find("wc3_selection_boot_check();")
+    strict_branch = host.find("#elif defined(WC3_SELECTION_PROFILE)")
+    if host.count("wc3_selection_boot_check();") != 1 or \
+            strict_branch < 0 or strict_boot < strict_branch:
+        problems.append(
+            "host_shell.c strict selection boot check must stay only in "
+            "the non-dual WC3_SELECTION_PROFILE branch")
+    contract = (ROOT / "apps" / "android_gameactivity" / "app" / "src" /
+                "main" / "java" / "wc3" / "recomp" / "launch" /
+                "LaunchContract.kt").read_text(
+                    encoding="utf-8", errors="replace")
+    if "KEY_SELECTION_CAP" not in contract or \
+            "DEFAULT_SELECTION_CAP = 12" not in contract:
+        problems.append("LaunchContract.kt selection cap setting missing")
+    overlay = (ROOT / "apps" / "android_gameactivity" / "src" / "main" /
+               "cpp" / "host_shell_overlay.h").read_text(
+                   encoding="utf-8", errors="replace")
+    if 'setenv("WC3_SELECTION_CAP"' not in overlay or \
+            "jint selection_cap" not in overlay:
+        problems.append(
+            "host_shell_overlay.h does not publish WC3_SELECTION_CAP")
+    profile_src = (ROOT / "runtime" / "features" /
+                   "selection_profile.c").read_text(
+                       encoding="utf-8", errors="replace")
+    if "WC3_SELECTION_CAP" not in profile_src:
+        problems.append("selection_profile.c boot check lost the env name")
+    if "0x6F06A270u" not in profile_src:
+        problems.append("selection_profile.c no longer reinitialises the "
+                        "embedded pool with L_6F06A270")
+    if "0x2C8u" not in profile_src or "0x108u" not in profile_src:
+        problems.append("selection_profile.c lost the pool strides "
+                        "0x2C8/0x108")
+    if "0x40u" not in profile_src:
+        problems.append("selection_profile.c lost the 0x40 block capacity")
+    for banned in ("0x6F05320Eu", "0x6F053110u", "0x6F053194u",
+                   "0x6F04EEC0u", "0x6F157610u"):
+        if banned in profile_src:
+            problems.append("selection_profile.c invokes the forbidden "
+                            f"manager teardown/recreate path {banned}")
+    if "sd_manager_pool_empty" not in profile_src:
+        problems.append("selection_profile.c lost the empty-pool guard")
+    if "FS_WR32(" in profile_src:
+        problems.append("selection_profile.c must not synthesize an SEH "
+                        "frame for the pool initializer")
+    cmake_src = (ROOT / "CMakeLists.txt").read_text(
+        encoding="utf-8", errors="replace")
+    relifted = (ROOT / "cmake" / "Wc3ReliftedCorpus.cmake").read_text(
+        encoding="utf-8", errors="replace")
+    boot_cmake = (ROOT / "cmake" / "Wc3LegacyBoot.cmake").read_text(
+        encoding="utf-8", errors="replace")
+    if "option(WC3_SELECTION_DUAL" not in cmake_src:
+        problems.append("CMakeLists.txt WC3_SELECTION_DUAL option missing")
+    if "runtime/features/selection_profile.c" not in boot_cmake:
+        problems.append("Wc3LegacyBoot.cmake dual helper unit missing")
+    if "WC3_SELECTION_DUAL=1" not in boot_cmake:
+        problems.append("Wc3LegacyBoot.cmake dual compile definition missing")
+    if "WC3_SELECTION_DUAL_EXE" not in relifted or \
+            "selection_dual.json" not in relifted:
+        problems.append("Wc3ReliftedCorpus.cmake dual merge wiring missing")
+    if '--patch selection_profile' not in relifted:
+        problems.append("Wc3ReliftedCorpus.cmake profile stage missing")
+    if problems:
+        for problem in problems:
+            print(f"selection_profile: {problem}", file=sys.stderr)
+        return 1
+
+    BUILD.mkdir(parents=True, exist_ok=True)
+    include = [
+        "-I" + str(ROOT / "runtime" / "cpu"),
+        "-I" + str(ROOT / "runtime" / "guest"),
+        "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "features"),
+        "-I" + str(ROOT / "runtime" / "diag"),
+    ]
+    common = [
+        cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+        *include,
+        str(ROOT / "runtime" / "features" / "selection_profile.c"),
+        str(ROOT / "tests" / "selection_profile_test.c"),
+        "-pthread",
+    ]
+    for name, debug in (("selection_profile_test_debug.exe", 1),
+                        ("selection_profile_test_release.exe", 0)):
+        exe = BUILD / name
+        rc = run([*common, f"-DWC3_DEBUG={debug}",
+                  "-DWC3_DEBUG_SELECTION=0", "-o", str(exe)])
+        if rc != 0:
+            return rc
+        rc = run([str(exe)])
+        if rc != 0:
+            return rc
+    return 0

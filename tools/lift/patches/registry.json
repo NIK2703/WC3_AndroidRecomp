@@ -33,7 +33,12 @@
       "enabled": false
     },
     "w3l_compat.json",
+    "selection_profile.json",
     "selection.json",
+    {
+      "manifest": "selection_dual.json",
+      "enabled": false
+    },
     "leaf_call.json",
     "x87_fpsr.json",
     {
@@ -64,11 +69,6 @@
       "id": "guest_data",
       "kind": "data",
       "reason": "guest-memory data overlay"
-    },
-    {
-      "id": "link_wrappers",
-      "kind": "link",
-      "reason": "link-time wrapper map"
     }
   ],
   "pipelines": {

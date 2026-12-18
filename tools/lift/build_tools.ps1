@@ -122,6 +122,8 @@ $targets = @(
     @{ out = 'return_address_elide.exe'; src = @('return_address_elide.c', 'sha256.c'); dir = $csrcLocal },
     @{ out = 'w3l_compat.exe'; src = @('w3l_compat.c', 'sha256.c'); dir = $csrcLocal },
     @{ out = 'selection.exe'; src = @('selection.c', 'sha256.c'); dir = $csrcLocal },
+    @{ out = 'selection_profile.exe'; src = @('selection_profile.c', 'sha256.c'); dir = $csrcLocal },
+    @{ out = 'selection_dual.exe'; src = @('selection_dual.c', 'sha256.c', 'dirwalk.c'); dir = $csrcLocal },
     @{ out = 'ccache_wrapper.exe'; src = @('ccache_wrapper.c'); dir = $csrcLocal },
     @{ out = 'dxvk_isolate_archive_elf.exe'; src = @('dxvk_isolate_archive_elf.c'); dir = $csrcLocal },
     @{ out = 'flag_read_audit.exe'; src = @('flag_read_audit.c'); dir = $csrcLocal },
@@ -476,6 +478,18 @@ void L_00401000(CPU *c)
     if ($LASTEXITCODE -ne 0 -or -not ($selOut -match 'self-test: OK')) {
         $selOut | ForEach-Object { Write-Host $_ }
         throw 'selection self-test failed'
+    }
+    $sp = Join-Path $bin 'selection_profile.exe'
+    $spOut = & $sp --self-test 2>&1
+    if ($LASTEXITCODE -ne 0 -or -not ($spOut -match 'self-test: OK')) {
+        $spOut | ForEach-Object { Write-Host $_ }
+        throw 'selection_profile self-test failed'
+    }
+    $sd = Join-Path $bin 'selection_dual.exe'
+    $sdOut = & $sd --self-test 2>&1
+    if ($LASTEXITCODE -ne 0 -or -not ($sdOut -match 'self-test: OK')) {
+        $sdOut | ForEach-Object { Write-Host $_ }
+        throw 'selection_dual self-test failed'
     }
     $cw = Join-Path $bin 'ccache_wrapper.exe'
     $cwSelf = & $cw --self-test 2>&1

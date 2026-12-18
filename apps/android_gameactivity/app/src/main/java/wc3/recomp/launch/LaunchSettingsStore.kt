@@ -37,6 +37,22 @@ class LaunchSettingsStore(context: Context) {
                     ?.let { listOf(it.id) })
                 .orEmpty()
         }
+        /* The new key is an integer 12/24/40.  A preference saved by a build
+         * that only had the boolean switch is migrated once: true was the
+         * 24-unit mode, false was the original 12.  An unknown integer falls
+         * back to 12. */
+        val selectionCap = if (prefs.contains(KEY_SELECTION_CAP)) {
+            LaunchContract.normalizeSelectionCap(
+                prefs.getInt(
+                    KEY_SELECTION_CAP,
+                    LaunchContract.DEFAULT_SELECTION_CAP
+                )
+            )
+        } else if (prefs.getBoolean(LEGACY_KEY_SELECTION_24, false)) {
+            LaunchContract.SELECTION_CAP_24
+        } else {
+            LaunchContract.DEFAULT_SELECTION_CAP
+        }
         /* The explicit mode string is authoritative when present.  A file
          * written by a build that predates it is migrated from the two legacy
          * booleans; keyboard/mouse did not exist there, so both false is
@@ -99,6 +115,9 @@ class LaunchSettingsStore(context: Context) {
                 KEY_LONG_PRESS_TIMEOUT_MS,
                 LaunchContract.DEFAULT_LONG_PRESS_TIMEOUT_MS
             ),
+            /* An absent preference keeps the original 12-unit cap; 24 and 40
+             * are opt-in through the settings dropdown. */
+            selectionCap = selectionCap,
             hideCursor = prefs.getBoolean(
                 KEY_HIDE_CURSOR, LaunchContract.DEFAULT_HIDE_CURSOR
             ),
@@ -201,6 +220,8 @@ class LaunchSettingsStore(context: Context) {
 
     fun save(settings: LaunchSettings): Boolean {
         val workerCpus = normalizedWorkerCpus(settings.workerCpus)
+        val selectionCap =
+            LaunchContract.normalizeSelectionCap(settings.selectionCap)
         return prefs.edit()
             .putString(KEY_GAME_DIR, settings.gameDir)
             .putInt(KEY_WIDTH, settings.width)
@@ -229,6 +250,8 @@ class LaunchSettingsStore(context: Context) {
             )
             .putInt(KEY_DOUBLE_TAP_TIMEOUT_MS, settings.doubleTapTimeoutMs)
             .putInt(KEY_LONG_PRESS_TIMEOUT_MS, settings.longPressTimeoutMs)
+            .putInt(KEY_SELECTION_CAP, selectionCap)
+            .remove(LEGACY_KEY_SELECTION_24)
             .putBoolean(KEY_HIDE_CURSOR, settings.hideCursor)
             .putBoolean(KEY_SHOW_DPAD, settings.showDpad)
             .putBoolean(KEY_PARALLEL_EXECUTION, workerCpus.size >= 2)
@@ -296,6 +319,8 @@ class LaunchSettingsStore(context: Context) {
         const val KEY_GESTURE_MODE = "gesture_mode"
         const val KEY_DOUBLE_TAP_TIMEOUT_MS = "double_tap_timeout_ms"
         const val KEY_LONG_PRESS_TIMEOUT_MS = "long_press_timeout_ms"
+        const val KEY_SELECTION_CAP = "selection_cap"
+        const val LEGACY_KEY_SELECTION_24 = "selection_24"
         const val KEY_HIDE_CURSOR = "hide_cursor"
         const val KEY_OVERLAY_OPACITY_PERCENT = "overlay_opacity_percent"
         const val KEY_PAN_SPEED_PERCENT = "pan_speed_percent"

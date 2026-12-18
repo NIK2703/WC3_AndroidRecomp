@@ -11,7 +11,8 @@
   "after": [
     "xmm_local",
     "xmm_lane",
-    "w3l_compat"
+    "w3l_compat",
+    "selection_profile"
   ],
   "command": {
     "args": [

@@ -39,6 +39,12 @@ data class LaunchSettings(
      * 50..200 in 10 ms steps; the native product helper repeats the clamp. */
     val doubleTapTimeoutMs: Int = LaunchContract.DEFAULT_DOUBLE_TAP_TIMEOUT_MS,
     val longPressTimeoutMs: Int = LaunchContract.DEFAULT_LONG_PRESS_TIMEOUT_MS,
+    /* Unit-selection runtime cap: 12 (the original product default), 24 or
+     * 40.  The 6x2 panel is used up to 12 units, 8x3 for 13..24 and 10x4 for
+     * 25..40.  The adaptive corpus switches only when the cap differs from
+     * 12; otherwise every wrapper stays on the exact original path.  Applied
+     * on the next game launch, not to an already running host. */
+    val selectionCap: Int = LaunchContract.DEFAULT_SELECTION_CAP,
     /* True suppresses CCursorFrame::Render in the guest.  Touch input still
      * works; only the game-drawn cursor sprite is skipped.  Applied on the
      * next game launch. */
@@ -181,6 +187,10 @@ data class LaunchSettings(
         putInt(LaunchContract.KEY_DOUBLE_TAP_TIMEOUT_MS, doubleTapTimeoutMs)
         putInt(LaunchContract.KEY_LONG_PRESS_TIMEOUT_MS, longPressTimeoutMs)
         putInt(LaunchContract.KEY_TAP_CLICK_DELAY_MS, LaunchContract.TAP_CLICK_DELAY_MS)
+        putInt(
+            LaunchContract.KEY_SELECTION_CAP,
+            LaunchContract.normalizeSelectionCap(selectionCap)
+        )
         putBoolean(
             LaunchContract.KEY_HIDE_CURSOR,
             hideCursor && gestureMode.touchEnabled

@@ -69,6 +69,11 @@ object LaunchContract {
     const val KEY_DOUBLE_TAP_TIMEOUT_MS = "double_tap_timeout_ms"
     const val KEY_LONG_PRESS_TIMEOUT_MS = "long_press_timeout_ms"
     const val KEY_TAP_CLICK_DELAY_MS = "tap_click_delay_ms"
+    /* Unit-selection runtime cap: 12, 24 or 40.  The adaptive corpus carries
+     * the 40-unit structure; this key selects the cap and the panel grid
+     * (6x2, 8x3 or 10x4).  The value 12 keeps the original behavior.  The old
+     * boolean key "selection_24" is migrated by LaunchSettingsStore. */
+    const val KEY_SELECTION_CAP = "selection_cap"
     const val KEY_HIDE_CURSOR = "hide_cursor"
     const val KEY_OVERLAY_OPACITY_PERCENT = "overlay_opacity_percent"
     const val KEY_SHOW_DPAD = "show_dpad"
@@ -148,6 +153,22 @@ object LaunchContract {
      * simplified overlay.  There is no settings control and no per-launch
      * override: this constant is the single source for every launch bundle. */
     const val TAP_CLICK_DELAY_MS = 40
+
+    /* 12 is the original product cap.  The settings dropdown offers 24 and
+     * 40 as additional modes; the adaptive corpus switches at launch only
+     * when the selected cap differs from 12. */
+    const val DEFAULT_SELECTION_CAP = 12
+    const val SELECTION_CAP_12 = 12
+    const val SELECTION_CAP_24 = 24
+    const val SELECTION_CAP_40 = 40
+    const val MIN_SELECTION_CAP = 12
+    const val MAX_SELECTION_CAP = 40
+
+    /** Clamp a persisted or intent-supplied cap to the three supported modes. */
+    fun normalizeSelectionCap(value: Int): Int = when (value) {
+        SELECTION_CAP_24, SELECTION_CAP_40 -> value
+        else -> DEFAULT_SELECTION_CAP
+    }
 
     /* The guest draws its own CCursorFrame sprite.  The product default skips
      * that render; touch input is unchanged. */

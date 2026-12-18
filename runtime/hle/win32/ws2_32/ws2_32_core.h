@@ -537,7 +537,21 @@ static uint32_t fail_wsa(int code)
     return WSA_SOCKET_ERROR;
 }
 
-#if defined(WC3_SELECTION_PROFILE)
+#if defined(WC3_SELECTION_DUAL) && WC3_SELECTION_DUAL
+/* Adaptive debug-only lab build: a socket marks the process as networked so
+ * the lazy commit can only choose ORIG.  A socket that reaches an already
+ * committed SEL profile fails closed with WSAEACCES. */
+#include "selection_profile.h"
+static int selection_net_refuse(CPU *c, const char *call)
+{
+    if (wc3_sel_profile_net_enter(c, call)) {
+        c->eax = fail_wsa(WSAEACCES);
+        return 1;
+    }
+    return 0;
+}
+#define WC3_SEL_NET_REFUSE(c, call) selection_net_refuse((c), (call))
+#elif defined(WC3_SELECTION_PROFILE)
 /* The selection corpus changes gameplay/order state and must never take part
  * in a network session.  The explicit debug-only lab profile is offline-only:
  * refuse every guest socket operation fail-closed. */

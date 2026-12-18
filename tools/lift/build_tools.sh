@@ -150,6 +150,8 @@ build_target parallel_raycast.exe "" "$local/parallel_raycast.c"
 build_target return_address_elide.exe "" "$local/return_address_elide.c $local/sha256.c"
 build_target w3l_compat.exe  "" "$local/w3l_compat.c $local/sha256.c"
 build_target selection.exe "" "$local/selection.c $local/sha256.c"
+build_target selection_profile.exe "" "$local/selection_profile.c $local/sha256.c"
+build_target selection_dual.exe "" "$local/selection_dual.c $local/sha256.c $local/dirwalk.c"
 build_target ccache_wrapper.exe "" "$local/ccache_wrapper.c"
 build_target dxvk_isolate_archive_elf.exe "" "$local/dxvk_isolate_archive_elf.c"
 build_target flag_read_audit.exe "" "$local/flag_read_audit.c"
@@ -174,7 +176,7 @@ for f in "$bin"/*.exe; do
 done
 
 if [ "$smoke" = 1 ]; then
-    for t in guest_base gpr_local ebp_host gpr_host parallel_raycast dxvk_isolate_archive_elf flag_read_audit audit_tls dxvk_android_probe jobpool af_prune; do
+    for t in guest_base gpr_local ebp_host gpr_host parallel_raycast dxvk_isolate_archive_elf flag_read_audit audit_tls dxvk_android_probe jobpool af_prune selection_profile selection_dual; do
         echo "smoke: $t"
         "$bin/$t.exe" --self-test
     done

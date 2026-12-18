@@ -13,6 +13,7 @@
 #                              [--bolt-profile <fdata>] [--no-bolt]
 #                              [--install] [--launch] [--offline]
 #                              [--aar <file>] [--ndk <dir>]
+#                              [--selection on|off] [--cmake-args "<args>"]
 #                              [--serial <adb-serial>]
 #
 # --profile perf packages the PM-14 measurement profile (BV-15/ADR-040); it
@@ -50,6 +51,8 @@ aar_arg=""
 ndk_arg=""
 bolt_profile=""
 no_bolt=0
+selection=off
+cmake_args=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --variant) variant=${2:-}; shift 2 ;;
@@ -76,13 +79,24 @@ while [ $# -gt 0 ]; do
         --aar=*) aar_arg=${1#*=}; shift ;;
         --ndk) ndk_arg=${2:-}; shift 2 ;;
         --ndk=*) ndk_arg=${1#*=}; shift ;;
-        -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+        --selection) selection=${2:-}; shift 2 ;;
+        --selection=*) selection=${1#*=}; shift ;;
+        --cmake-args) read -r -a _extra <<<"${2:-}"; cmake_args+=(${_extra[@]+"${_extra[@]}"}); shift 2 ;;
+        --cmake-args=*) read -r -a _extra <<<"${1#*=}"; cmake_args+=(${_extra[@]+"${_extra[@]}"}); shift ;;
+        -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
         *) echo "build_apk.sh: unknown argument: $1" >&2; exit 1 ;;
     esac
 done
 case "$variant" in release|debug|perf) ;;
     *) echo "build_apk.sh: bad variant: $variant" >&2; exit 1 ;;
 esac
+case "$selection" in on|off) ;;
+    *) echo "build_apk.sh: bad selection mode: $selection (on|off)" >&2; exit 1 ;;
+esac
+if [ "$variant" != debug ] && [ "$selection" = on ]; then
+    echo "build_apk.sh: selection profile is a debug-only lab opt-in; use --selection off" >&2
+    exit 1
+fi
 is_debug=0; [ "$variant" = debug ] && is_debug=1
 is_perf=0; [ "$variant" = perf ] && is_perf=1
 case "$pgo" in
@@ -242,11 +256,12 @@ jni_dir=$jni_root/arm64-v8a
 mkdir -p "$jni_dir"
 so_src=$out/cmake/libwc3gameactivity.so
 
-app_args=(--variant "$variant" --pgo "$pgo")
+app_args=(--variant "$variant" --pgo "$pgo" --selection "$selection")
 [ -n "$bolt_profile" ] && app_args+=(--bolt-profile "$bolt_profile")
 [ "$no_bolt" = 1 ] && app_args+=(--no-bolt)
 [ -n "$ndk_arg" ] && app_args+=(--ndk "$ndk_arg")
 [ -n "$aar_arg" ] && app_args+=(--aar "$aar_arg")
+[ "${#cmake_args[@]}" -gt 0 ] && app_args+=(--cmake-args "${cmake_args[*]}")
 "$root/tools/android/build_app.sh" "${app_args[@]}" || exit 1
 [ -f "$so_src" ] || { echo "[apk] native library missing: $so_src" >&2; exit 1; }
 cp "$so_src" "$jni_dir/libwc3gameactivity.so"

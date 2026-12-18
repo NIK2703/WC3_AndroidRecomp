@@ -54,8 +54,12 @@
 #include "wc3_debug.h"
 #include "wc3_log_tee.h"
 #include "wc3_trace.h"
-#if defined(WC3_SELECTION_PROFILE)
+#if defined(WC3_SELECTION_PROFILE) ||                                      \
+    (defined(WC3_SELECTION_DUAL) && WC3_SELECTION_DUAL)
 #include "selection.h"
+#endif
+#if defined(WC3_SELECTION_DUAL) && WC3_SELECTION_DUAL
+#include "selection_profile.h"
 #endif
 
 #if WC3_WITH_ASBUILT_HLE
@@ -1840,7 +1844,13 @@ JNIEXPORT void android_main(struct android_app *app)
      * still be armed for the driver logs below. */
     wc3_log_tee_enable();
     LOGI("android_main pid=%d", (int)getpid());
-#if defined(WC3_SELECTION_PROFILE)
+#if defined(WC3_SELECTION_DUAL) && WC3_SELECTION_DUAL
+    /* Adaptive debug-only lab build: WC3_SELECTION_CAP=24|40 selects the
+     * adaptive profile, while absent/12/anything else keeps every wrapper on
+     * the exact OFF body (ORIG) without aborting.  Runtime network use or a
+     * non-qualifying world also keeps the OFF body. */
+    wc3_sel_profile_boot_check();
+#elif defined(WC3_SELECTION_PROFILE)
     /* Explicit debug-only lab profile: refuse cap=12/missing before the
      * guest starts; standard play uses the WC3_SELECTION=OFF build. */
     wc3_selection_boot_check();

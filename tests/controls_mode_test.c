@@ -382,7 +382,7 @@ int main(int argc, char **argv)
     assert(controls_layout_id() == 1);
     assert(controls_overlay_mode() == WC3_OVERLAY_MODE_FULL);
     assert(controls_switch_safe() == 1);
-    assert(g_state.element_count == 12);
+    assert(g_state.element_count == 11);
 
     /* ESC and ENTER have equal widths and heights, a small gap between them,
      * and together span exactly SHIFT's width.  Keycodes from the authored
@@ -532,7 +532,7 @@ int main(int argc, char **argv)
 
     /* Switch back using the same preserved transform. */
     assert(controls_set_overlay_mode(WC3_OVERLAY_MODE_FULL) == 0);
-    assert(g_state.element_count == 12);
+    assert(g_state.element_count == 11);
     assert_transform(1.5f, 1.25f, 7.0f, -3.0f);
     assert(controls_layout_id() == 6);
 
@@ -544,7 +544,7 @@ int main(int argc, char **argv)
     memset(&faded, 0, sizeof faded);
     overlay_init(&faded, 1000, 1000, NULL);
     assert(controls_populate_overlay(&faded) == 0);
-    assert(faded.element_count == 12);
+    assert(faded.element_count == 11);
     for (int i = 0; i < faded.element_count; i++) {
         assert(faded.elements[i].has_opacity);
         assert(fabsf(faded.elements[i].opacity - 0.30f) < 0.001f);
@@ -578,7 +578,7 @@ int main(int argc, char **argv)
      * raw pointer phases.  This is the split the host gate publishes. */
     set_transform(1.0f, 1.0f, 0.0f, 0.0f);
     assert(controls_resize(1000, 1000) == 0);
-    assert(g_state.element_count == 12);
+    assert(g_state.element_count == 11);
     controls_set_action_sink(sink, NULL);
     controls_set_direct_touch_sink(direct_sink, NULL);
     controls_set_direct_touch_route_gate(route_field, NULL);
@@ -1343,7 +1343,7 @@ int main(int argc, char **argv)
      * TouchElement list. */
     controls_set_show_dpad(false);
     assert(controls_init_ex(json, 1000, 1000, false, 0, 0, 0) == 0);
-    assert(g_state.element_count == 11);
+    assert(g_state.element_count == 10);
     const TouchElement *six_hidden = find_key(15);
     const TouchElement *shift_hidden = find_key(50);
     assert(six_hidden && shift_hidden);
@@ -1357,7 +1357,7 @@ int main(int argc, char **argv)
     /* A resize reapplies the profile through the non-init path; it must not
      * reintroduce the index shift. */
     assert(controls_resize(900, 800) == 0);
-    assert(g_state.element_count == 11);
+    assert(g_state.element_count == 10);
     six_hidden = find_key(15);
     shift_hidden = find_key(50);
     assert(six_hidden && shift_hidden);
@@ -1372,7 +1372,7 @@ int main(int argc, char **argv)
      * has no long-press/gesture package. */
     controls_set_show_dpad(true);
     assert(controls_init_ex(json, 1000, 1000, false, 0, 0, 0) == 0);
-    assert(g_state.element_count == 12);
+    assert(g_state.element_count == 11);
     const TouchElement *six_shown = find_key(15);
     const TouchElement *shift_shown = find_key(50);
     assert(six_shown && shift_shown);

@@ -81,7 +81,7 @@ public class Wc3GameActivity extends GameActivity {
     /* JNI matches by name only; host_shell.c must keep the same parameter
      * order (driver id before driver root, DXVK version and config path, then
      * the two gesture flags, the hardware-only flag and timers, the SIMPLE tap
-     * delay, the hideCursor toggle, the derived
+     * delay, the selection cap (12/24/40), the hideCursor toggle, the derived
      * parallelExecution flag, the overlay opacity percent, the grid toggle,
      * darken percent and cycle seconds, the presentation scale string, the
      * screen present mode string and buffering count, the comma-separated
@@ -96,7 +96,7 @@ public class Wc3GameActivity extends GameActivity {
             boolean keyboardMouseEnabled,
             int doubleTapTimeoutMs,
             int longPressTimeoutMs, int tapClickDelayMs,
-            boolean hideCursor, boolean parallelExecution,
+            int selectionCap, boolean hideCursor, boolean parallelExecution,
             int overlayOpacityPercent, boolean gridEnabled,
             int gridDarkenPercent, int gridCycleSeconds, String presentScale,
             String presentMode, int presentBuffers, String workerCpus,
@@ -504,6 +504,9 @@ public class Wc3GameActivity extends GameActivity {
                 settings.getInt(
                         LaunchContract.KEY_TAP_CLICK_DELAY_MS,
                         LaunchContract.TAP_CLICK_DELAY_MS),
+                settings.getInt(
+                        LaunchContract.KEY_SELECTION_CAP,
+                        LaunchContract.DEFAULT_SELECTION_CAP),
                 settings.getBoolean(
                         LaunchContract.KEY_HIDE_CURSOR,
                         LaunchContract.DEFAULT_HIDE_CURSOR),

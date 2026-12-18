@@ -130,6 +130,16 @@ find_program(WC3_SELECTION_EXE
     HINTS "${WC3_ROOT}/build/lift-tools"
     NO_DEFAULT_PATH)
 
+find_program(WC3_SELECTION_PROFILE_EXE
+    NAMES selection_profile selection_profile.exe
+    HINTS "${WC3_ROOT}/build/lift-tools"
+    NO_DEFAULT_PATH)
+
+find_program(WC3_SELECTION_DUAL_EXE
+    NAMES selection_dual selection_dual.exe
+    HINTS "${WC3_ROOT}/build/lift-tools"
+    NO_DEFAULT_PATH)
+
 find_program(WC3_LEAF_CALL_EXE
     NAMES leaf_call leaf_call.exe
     HINTS "${WC3_ROOT}/build/lift-tools"
@@ -907,6 +917,17 @@ if(WC3_PATCH_PIPELINE)
     if(WC3_SELECTION)
         wc3_require_fresh_pass("${WC3_SELECTION_EXE}"
             "${WC3_ROOT}/tools/lift/csrc_local/selection.c")
+        if(WC3_SELECTION_DUAL)
+            wc3_require_fresh_pass("${WC3_SELECTION_PROFILE_EXE}"
+                "${WC3_ROOT}/tools/lift/csrc_local/selection_profile.c")
+            if(NOT WC3_SELECTION_DUAL_EXE)
+                message(FATAL_ERROR
+                    "selection_dual.exe missing; run "
+                    "tools/lift/build_tools.ps1 before configuring")
+            endif()
+            wc3_require_fresh_pass("${WC3_SELECTION_DUAL_EXE}"
+                "${WC3_ROOT}/tools/lift/csrc_local/selection_dual.c")
+        endif()
     endif()
     if(WC3_PARALLEL_RAYCAST)
         wc3_require_fresh_pass("${WC3_PARALLEL_RAYCAST_EXE}"
@@ -926,7 +947,10 @@ if(WC3_PATCH_PIPELINE)
     if(WC3_W3L_COMPAT)
         list(APPEND _patch_stage_args --patch w3l_compat)
     endif()
-    if(WC3_SELECTION)
+    if(WC3_SELECTION_DUAL)
+        list(APPEND _patch_stage_args --patch selection_profile)
+    endif()
+    if(WC3_SELECTION AND NOT WC3_SELECTION_DUAL)
         list(APPEND _patch_stage_args --patch selection)
     endif()
     list(APPEND _patch_stage_args --patch leaf_call)
@@ -965,6 +989,12 @@ if(WC3_PATCH_PIPELINE)
     if(WC3_AF_PRUNE)
         list(APPEND _patch_stage_args --patch af_prune)
     endif()
+    if(WC3_SELECTION_DUAL)
+        # ON branch: identical stage sequence plus selection after
+        # selection_profile and before leaf_call (manifest order/after).
+        set(_patch_stage_args_off ${_patch_stage_args})
+        set(_patch_stage_args_on ${_patch_stage_args} --patch selection)
+    endif()
     set(_patch_param_args)
     file(SHA256 "${WC3_ROOT}/tools/lift/patch_pipeline.py" _patch_pipeline_sha)
     list(APPEND _patch_param_args --param "pipeline_sha=${_patch_pipeline_sha}")
@@ -982,7 +1012,6 @@ if(WC3_PATCH_PIPELINE)
          --param "clean_helper=1"
          --param "clean_helper_scope=global"
          --param "clean_helper_generic=1"
-         --param "clean_helper_out=${_wc3_clean_helper_file}"
          --param "clean_hot=${_wc3_clean_hot_file}")
     if(WC3_W3L_COMPAT)
         list(APPEND _patch_param_args
@@ -992,6 +1021,22 @@ if(WC3_PATCH_PIPELINE)
     if(WC3_DEVIRTUALIZE_P0_1)
         file(RELATIVE_PATH _patch_boot_list "${WC3_ROOT}" "${WC3_BOOT_LIST}")
         list(APPEND _patch_param_args --param "boot_list=${_patch_boot_list}")
+    endif()
+    if(WC3_SELECTION_DUAL)
+        # Both branches receive identical parameters except clean_helper_out
+        # and the ON branch's selection stage.  selection_dual merges the two
+        # final overlays into _patch_out; its report is the file-list source.
+        set(_patch_out_off "${CMAKE_CURRENT_BINARY_DIR}/patch-overlay-off")
+        set(_patch_out_on "${CMAKE_CURRENT_BINARY_DIR}/patch-overlay-on")
+        set(_patch_dual_report
+            "${CMAKE_CURRENT_BINARY_DIR}/selection_dual.json")
+        set(_patch_param_args_off ${_patch_param_args}
+            --param "clean_helper_out=${_patch_out_off}/wc3_clean_helpers.c")
+        set(_patch_param_args_on ${_patch_param_args}
+            --param "clean_helper_out=${_patch_out_on}/wc3_clean_helpers.c")
+    else()
+        set(_patch_param_args ${_patch_param_args}
+            --param "clean_helper_out=${_wc3_clean_helper_file}")
     endif()
     execute_process(
         COMMAND "${WC3_PYTHON3}" "${WC3_ROOT}/tools/lift/patch_pipeline.py"
@@ -1011,40 +1056,110 @@ if(WC3_PATCH_PIPELINE)
     # The global helper file is an extra leaf_call output, not one of the
     # overlay chunks.  The pipeline's reuse cache cannot see it, so drop the
     # cache marker when it is missing and let --force rebuild the overlay.
-    if(NOT EXISTS "${_wc3_clean_helper_file}" AND
-       EXISTS "${_patch_out}/overlay.json")
-        file(REMOVE "${_patch_out}/overlay.json")
+    if(WC3_SELECTION_DUAL)
+        if(NOT EXISTS "${_patch_out_off}/wc3_clean_helpers.c" AND
+           EXISTS "${_patch_out_off}/overlay.json")
+            file(REMOVE "${_patch_out_off}/overlay.json")
+        endif()
+        if(NOT EXISTS "${_patch_out_on}/wc3_clean_helpers.c" AND
+           EXISTS "${_patch_out_on}/overlay.json")
+            file(REMOVE "${_patch_out_on}/overlay.json")
+        endif()
+        execute_process(
+            COMMAND "${WC3_PYTHON3}" "${WC3_ROOT}/tools/lift/patch_pipeline.py"
+                    apply --base "${_patch_base}" --index "${_patch_index}"
+                    --out "${_patch_out_off}" --engine-dir "${_patch_engine_dir}"
+                    ${_patch_stage_args_off} ${_patch_param_args_off}
+                    --reuse --force --quiet
+            RESULT_VARIABLE _patch_off_rc
+            OUTPUT_VARIABLE _patch_off_log
+            ERROR_VARIABLE _patch_off_err)
+        if(NOT _patch_off_rc EQUAL 0)
+            message(FATAL_ERROR
+                "patch pipeline OFF apply failed (rc=${_patch_off_rc}):\n"
+                "${_patch_off_log}\n${_patch_off_err}")
+        endif()
+        execute_process(
+            COMMAND "${WC3_PYTHON3}" "${WC3_ROOT}/tools/lift/patch_pipeline.py"
+                    apply --base "${_patch_base}" --index "${_patch_index}"
+                    --out "${_patch_out_on}" --engine-dir "${_patch_engine_dir}"
+                    ${_patch_stage_args_on} ${_patch_param_args_on}
+                    --reuse --force --quiet
+            RESULT_VARIABLE _patch_on_rc
+            OUTPUT_VARIABLE _patch_on_log
+            ERROR_VARIABLE _patch_on_err)
+        if(NOT _patch_on_rc EQUAL 0)
+            message(FATAL_ERROR
+                "patch pipeline ON apply failed (rc=${_patch_on_rc}):\n"
+                "${_patch_on_log}\n${_patch_on_err}")
+        endif()
+        execute_process(
+            COMMAND "${WC3_SELECTION_DUAL_EXE}"
+                    --orig "${_patch_out_off}" --sel "${_patch_out_on}"
+                    --out "${_patch_out}" --json "${_patch_dual_report}"
+                    --quiet
+            RESULT_VARIABLE _patch_dual_rc
+            OUTPUT_VARIABLE _patch_dual_log
+            ERROR_VARIABLE _patch_dual_err)
+        if(NOT _patch_dual_rc EQUAL 0)
+            message(FATAL_ERROR
+                "selection_dual merge failed (rc=${_patch_dual_rc}):\n"
+                "${_patch_dual_log}\n${_patch_dual_err}")
+        endif()
+        file(READ "${_patch_dual_report}" _patch_manifest)
+        string(JSON _patch_dual_verdict GET "${_patch_manifest}" verdict)
+        if(NOT _patch_dual_verdict STREQUAL "pass")
+            message(FATAL_ERROR
+                "selection_dual report verdict is ${_patch_dual_verdict}, "
+                "not pass")
+        endif()
+        string(JSON _patch_nchunks LENGTH "${_patch_manifest}" files)
+        if(_patch_nchunks LESS 1)
+            message(FATAL_ERROR "selection_dual produced no chunks")
+        endif()
+        set(WC3_RELIFTED_SOURCES)
+        math(EXPR _patch_last "${_patch_nchunks} - 1")
+        foreach(_patch_i RANGE 0 ${_patch_last})
+            string(JSON _patch_chunk GET
+                   "${_patch_manifest}" files ${_patch_i})
+            list(APPEND WC3_RELIFTED_SOURCES "${_patch_out}/${_patch_chunk}")
+        endforeach()
+    else()
+        if(NOT EXISTS "${_wc3_clean_helper_file}" AND
+           EXISTS "${_patch_out}/overlay.json")
+            file(REMOVE "${_patch_out}/overlay.json")
+        endif()
+        execute_process(
+            COMMAND "${WC3_PYTHON3}" "${WC3_ROOT}/tools/lift/patch_pipeline.py"
+                    apply --base "${_patch_base}" --index "${_patch_index}"
+                    --out "${_patch_out}" --engine-dir "${_patch_engine_dir}"
+                    ${_patch_stage_args} ${_patch_param_args}
+                    --reuse --force --quiet
+            RESULT_VARIABLE _patch_rc
+            OUTPUT_VARIABLE _patch_out_log
+            ERROR_VARIABLE _patch_err_log)
+        if(NOT _patch_rc EQUAL 0)
+            message(FATAL_ERROR
+                "patch pipeline apply failed (rc=${_patch_rc}):\n"
+                "${_patch_out_log}\n${_patch_err_log}")
+        endif()
+        string(STRIP "${_patch_out_log}" _patch_out_log)
+        if(_patch_out_log)
+            message(STATUS "${_patch_out_log}")
+        endif()
+        file(READ "${_patch_out}/overlay.json" _patch_manifest)
+        string(JSON _patch_nchunks LENGTH "${_patch_manifest}" chunks)
+        if(_patch_nchunks LESS 1)
+            message(FATAL_ERROR "patch pipeline produced no chunks")
+        endif()
+        set(WC3_RELIFTED_SOURCES)
+        math(EXPR _patch_last "${_patch_nchunks} - 1")
+        foreach(_patch_i RANGE 0 ${_patch_last})
+            string(JSON _patch_chunk GET
+                   "${_patch_manifest}" chunks ${_patch_i} chunk)
+            list(APPEND WC3_RELIFTED_SOURCES "${_patch_out}/${_patch_chunk}")
+        endforeach()
     endif()
-    execute_process(
-        COMMAND "${WC3_PYTHON3}" "${WC3_ROOT}/tools/lift/patch_pipeline.py"
-                apply --base "${_patch_base}" --index "${_patch_index}"
-                --out "${_patch_out}" --engine-dir "${_patch_engine_dir}"
-                ${_patch_stage_args} ${_patch_param_args}
-                --reuse --force --quiet
-        RESULT_VARIABLE _patch_rc
-        OUTPUT_VARIABLE _patch_out_log
-        ERROR_VARIABLE _patch_err_log)
-    if(NOT _patch_rc EQUAL 0)
-        message(FATAL_ERROR
-            "patch pipeline apply failed (rc=${_patch_rc}):\n"
-            "${_patch_out_log}\n${_patch_err_log}")
-    endif()
-    string(STRIP "${_patch_out_log}" _patch_out_log)
-    if(_patch_out_log)
-        message(STATUS "${_patch_out_log}")
-    endif()
-    file(READ "${_patch_out}/overlay.json" _patch_manifest)
-    string(JSON _patch_nchunks LENGTH "${_patch_manifest}" chunks)
-    if(_patch_nchunks LESS 1)
-        message(FATAL_ERROR "patch pipeline produced no chunks")
-    endif()
-    set(WC3_RELIFTED_SOURCES)
-    math(EXPR _patch_last "${_patch_nchunks} - 1")
-    foreach(_patch_i RANGE 0 ${_patch_last})
-        string(JSON _patch_chunk GET
-               "${_patch_manifest}" chunks ${_patch_i} chunk)
-        list(APPEND WC3_RELIFTED_SOURCES "${_patch_out}/${_patch_chunk}")
-    endforeach()
     if(NOT EXISTS "${_wc3_clean_helper_file}")
         message(FATAL_ERROR
             "leaf_call did not write the global clean helper: "
@@ -1128,6 +1243,9 @@ if(WC3_W3L_COMPAT)
 endif()
 if(WC3_SELECTION)
     string(APPEND _wc3_leaf_tag "-layout40")
+    if(WC3_SELECTION_DUAL)
+        string(APPEND _wc3_leaf_tag "-dual")
+    endif()
 endif()
 # Always on: keep the helper variant in the incremental tag so a tree built
 # before the integration cannot be reused as if it had the helper.
@@ -1448,6 +1566,12 @@ if(WC3_SELECTION)
         "${WC3_ROOT}/runtime/features")
     target_compile_options(wc3_corpus_relifted PRIVATE
         "SHELL:-include ${WC3_ROOT}/runtime/features/selection.h")
+    if(WC3_SELECTION_DUAL)
+        target_compile_definitions(wc3_corpus_relifted PRIVATE
+            WC3_SELECTION_DUAL=1)
+        target_compile_options(wc3_corpus_relifted PRIVATE
+            "SHELL:-include ${WC3_ROOT}/runtime/features/selection_profile.h")
+    endif()
 endif()
 
 if(_wc3_check_commands)

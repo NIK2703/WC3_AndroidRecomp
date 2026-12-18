@@ -70,6 +70,12 @@ param(
     # Product builds use the relifted corpus by default.  Pass -CorpusRoot ''
     # together with -W3LCompat off for the legacy exact-baseline build.
     [string]$CorpusRoot = 'build/corpus-full',
+    # Explicit debug-only selection lab profile.  auto/off keep the unpatched
+    # 12-unit corpus; on is rejected outside debug by build_app.ps1.  Extra
+    # CMake arguments (for example -DWC3_SELECTION_DUAL=ON) pass through
+    # -CMakeArgs below.
+    [ValidateSet('auto', 'on', 'off')]
+    [string]$Selection = 'auto',
     # Extra CMake configure arguments forwarded to build_app.ps1, e.g.
     # -DWC3_PARALLEL_RAYCAST=ON for a performance-test APK.  Kept as a string
     # so callers can pass several -D options without changing this script.
@@ -297,6 +303,7 @@ New-Item -ItemType Directory -Force $outDir | Out-Null
 $nativeScript = Join-Path $PSScriptRoot 'build_app.ps1'
 $nativeParams = @{ Variant = $variant }
 if ($CMakeArgs) { $nativeParams['CMakeArgs'] = $CMakeArgs }
+if ($Selection -ne 'auto') { $nativeParams['Selection'] = $Selection }
 if ($NativeBuildArgs) { $nativeParams['NativeBuildArgs'] = $NativeBuildArgs }
 if ($GamesActivityAar) { $nativeParams['GamesActivityAar'] = $GamesActivityAar }
 if ($AdrenotoolsDir) { $nativeParams['AdrenotoolsDir'] = $AdrenotoolsDir }

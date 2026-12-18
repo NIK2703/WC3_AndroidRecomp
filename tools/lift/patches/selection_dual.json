@@ -1,0 +1,39 @@
+{
+  "schema": 2,
+  "id": "selection_dual",
+  "rev": 1,
+  "description": "Deterministic merge of the OFF and ON selection overlays into one dual-body overlay (debug-only WC3_SELECTION_DUAL). Link-level stage: CMake invokes it directly after both patch_pipeline apply runs; the engine validates identical chunk/function sets and bodies, emits wc3_sd_orig_/wc3_sd_sel_ wrappers plus the L_6F16AB20 save-marker guard, and writes the wrapper report.",
+  "engine": "selection_dual",
+  "kind": "link",
+  "mode": "once",
+  "scope": "once",
+  "order": 60,
+  "after": [
+    "selection",
+    "selection_profile",
+    "leaf_call",
+    "x87_fpsr",
+    "parallel_raycast",
+    "esp_local",
+    "gpr_local",
+    "af_prune"
+  ],
+  "command": {
+    "args": [
+      "--orig",
+      "{orig}",
+      "--sel",
+      "{sel}",
+      "--out",
+      "{out}",
+      "--json",
+      "{report}",
+      "--quiet"
+    ]
+  },
+  "assertions": [
+    {
+      "kind": "report_pass"
+    }
+  ]
+}

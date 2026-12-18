@@ -1939,6 +1939,7 @@ TESTS = {
     "bolt_release_contract": test_bolt_release_contract,
     "winmm_guard_timer": test_winmm_guard_timer,
     "ws2_32_hle": test_ws2_32_hle,
+    "selection_profile": test_selection_profile,
     "release_hygiene": test_release_hygiene,
     "null_gfx": test_null_gfx,
     "difftest": test_difftest,

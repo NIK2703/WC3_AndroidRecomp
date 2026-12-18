@@ -88,6 +88,12 @@ class LaunchSettingsActivity : AppCompatActivity() {
     private lateinit var dxvkConfigRows: LinearLayout
     private lateinit var dxvkConfigAddButton: Button
     private lateinit var dxvkConfigImportButton: Button
+    private lateinit var selectionCapSpinner: Spinner
+    private val selectionCapValues = listOf(
+        LaunchContract.SELECTION_CAP_12,
+        LaunchContract.SELECTION_CAP_24,
+        LaunchContract.SELECTION_CAP_40
+    )
     private lateinit var hideCursorSwitch: SwitchCompat
     private lateinit var parallelCpuGrid: GridLayout
     private var availableCpuCores: List<CpuCore> = emptyList()
@@ -324,6 +330,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
         folderInput = gamePage.findViewById(R.id.folder_input)
         folderStatus = gamePage.findViewById(R.id.folder_status)
         soundSwitch = gamePage.findViewById(R.id.sound_switch)
+        selectionCapSpinner = gamePage.findViewById(R.id.selection_cap_spinner)
         parallelCpuGrid = gamePage.findViewById(R.id.parallel_cpu_grid)
 
         resolutionSpinner = videoPage.findViewById(R.id.resolution_spinner)
@@ -430,6 +437,18 @@ class LaunchSettingsActivity : AppCompatActivity() {
         ).apply {
             setDropDownViewResource(R.layout.item_resolution_dropdown)
         }
+
+        selectionCapSpinner.adapter = ArrayAdapter(
+            this,
+            R.layout.item_resolution,
+            listOf(
+                getString(R.string.launch_selection_12),
+                getString(R.string.launch_selection_24),
+                getString(R.string.launch_selection_40)
+            )
+        ).apply {
+            setDropDownViewResource(R.layout.item_resolution_dropdown)
+        }
     }
 
     private fun updateTabs(position: Int) {
@@ -472,6 +491,10 @@ class LaunchSettingsActivity : AppCompatActivity() {
         )
 
         soundSwitch.isChecked = settings.sound
+        selectionCapSpinner.setSelection(
+            selectionCapValues.indexOf(settings.selectionCap).coerceAtLeast(0),
+            false
+        )
         storedHideCursor = settings.hideCursor
         hideCursorSwitch.isChecked = settings.hideCursor
         bindCpuCores(settings.workerCpus)
@@ -683,6 +706,23 @@ class LaunchSettingsActivity : AppCompatActivity() {
                 saveIfValid()
             }
         }
+
+        selectionCapSpinner.onItemSelectedListener =
+            object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: AdapterView<*>?,
+                    view: View?,
+                    position: Int,
+                    id: Long
+                ) {
+                    if (!binding) {
+                        refreshValidation()
+                        saveIfValid()
+                    }
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            }
 
         hideCursorSwitch.setOnCheckedChangeListener { _, checked ->
             if (!binding) {
@@ -1609,6 +1649,12 @@ class LaunchSettingsActivity : AppCompatActivity() {
                 ?: GestureMode.DIRECT_TOUCH,
             doubleTapTimeoutMs = progressToDelay(doubleTapDelaySlider.progress),
             longPressTimeoutMs = progressToDelay(longPressDelaySlider.progress),
+            selectionCap = selectionCapValues[
+                selectionCapSpinner.selectedItemPosition.coerceIn(
+                    0,
+                    selectionCapValues.lastIndex
+                )
+            ],
             hideCursor = storedHideCursor,
             overlayOpacityPercent = overlayOpacityFromProgress(
                 overlayOpacitySlider.progress
