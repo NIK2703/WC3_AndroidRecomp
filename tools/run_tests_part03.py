@@ -1495,11 +1495,13 @@ def test_direct_touch_wiring() -> int:
         "static Wc3DirectTouchRoute dt_route_snapshot(")
     context_wrapper = function_body("static int dt_context_impl(")
     pump = function_body("static void dt_pump_routes(")
+    pump_probe = function_body("static void dt_pump_routes_from_probe(")
     if (not route or not context or not route_wrapper or not context_wrapper
-            or not pump):
+            or not pump or not pump_probe):
         errors.append("route/context/pump definition missing")
     else:
-        if "dt_ui_probe_from_ui(&probe" not in route_wrapper:
+        if ("dt_ui_probe_from_known_window(&probe, ui, ui_global_ok,"
+                not in route_wrapper):
             errors.append("physical route wrapper does not use the resolved UI probe")
         if "dt_ui_probe(&probe)" in route_wrapper:
             errors.append("physical route wrapper re-probes DT_UI_GLOBAL")
@@ -1515,9 +1517,11 @@ def test_direct_touch_wiring() -> int:
             errors.append("semantic context lost the manager+0x60 gate")
         if "dt_ui_probe(&probe)" not in pump:
             errors.append("pump route does not use one shared UI probe")
-        if "dt_ready_route_from_probe(" not in pump:
+        if "dt_pump_routes_from_probe(c, ctx, &probe, pause_menu," not in pump:
+            errors.append("pump route bypasses the shared probe helper")
+        if "dt_ready_route_from_probe(" not in pump_probe:
             errors.append("pump route bypasses the shared readiness probe")
-        if "dt_route_snapshot_from_probe(" not in pump:
+        if "dt_route_snapshot_from_probe(" not in pump_probe:
             errors.append("pump route bypasses the shared physical probe")
 
     idle_context = function_body("static void dt_sync_idle_context(")
@@ -1535,12 +1539,31 @@ def test_direct_touch_wiring() -> int:
              "dt_snapshot_all(ui",
              "dt_route_snapshot(ui, ui_global_ok, ui_window_ok)"),
             "idle context route reuse")
-    if "dt_pause_menu_from_ui(ui)" not in route_wrapper:
+    if "dt_pause_menu_from_ui(ui, ui_window_ok)" not in route_wrapper:
         errors.append("physical route wrapper ignores the resolved pause check")
     if "dt_pause_menu_active(" in route_wrapper:
         errors.append("physical route wrapper re-reads DT_UI_GLOBAL for pause")
-    if "dt_ui_probe_from_ui(" not in route_wrapper:
+    if "dt_ui_probe_from_known_window(" not in route_wrapper:
         errors.append("physical route wrapper bypasses the resolved probe")
+
+    service = function_body("void wc3_hle_direct_touch_service(")
+    if not service:
+        errors.append("direct-touch service entry missing")
+    else:
+        if "dt_world_from_ui(cur_ui)" in service:
+            errors.append("active service re-probes the UI window through the helper")
+        require_order(
+            service,
+            ("dt_guest_readable(DT_UI_GLOBAL, 4)",
+             "dt_guest_readable(cur_ui, DT_UI_WORLD_FRAME + 4u)",
+             "wc3_rd32g(cur_ui + DT_UI_WORLD_FRAME)",
+             "dt_world_global_fallback()",
+             "dt_snapshot_all(cur_ui",
+             "dt_ui_probe_from_known_window(&pump_probe, cur_ui,",
+             "dt_pump_routes_from_probe(c, &ctx, &pump_probe, 0, &route,"),
+            "active service route reuse")
+        if "dt_pump_routes(c, &ctx, pause_menu, &route, &physical)" not in service:
+            errors.append("active service context-change reset lost fresh probe")
 
     target_live = function_body("static int dt_target_mode_live(")
     if not target_live:
@@ -1559,10 +1582,12 @@ def test_direct_touch_wiring() -> int:
     # every probe; the probe reads the field directly and keeps the same
     # DT_WORLD_GLOBAL fallback when the field is zero.
     ui_probe = function_body(
+        "static void dt_ui_probe_from_known_window(DtUiProbe *probe, uint32_t ui,")
+    ui_probe_from_ui = function_body(
         "static void dt_ui_probe_from_ui(DtUiProbe *probe, uint32_t ui,")
     world_ui = function_body("static uint32_t dt_world_from_ui(")
     world_fallback = function_body("static uint32_t dt_world_global_fallback(")
-    if not ui_probe or not world_ui or not world_fallback:
+    if not ui_probe or not ui_probe_from_ui or not world_ui or not world_fallback:
         errors.append("UI/world probe helpers missing")
     else:
         probe_body = ui_probe.split("{", 1)[1]
@@ -1571,10 +1596,18 @@ def test_direct_touch_wiring() -> int:
             errors.append("UI probe re-enters the world readability helper")
         require_order(
             ui_probe,
-            ("dt_guest_readable(ui, DT_UI_WORLD_FRAME + 4u)",
+            ("if (!ui_global_ok) return;",
+             "probe->ui_global_ok = 1;",
+             "if (!ui_window_ok &&",
+             "dt_guest_readable(ui, DT_UI_WORLD_FRAME + 4u)",
+             "probe->ui_ok = 1;",
              "wc3_rd32g(ui + DT_UI_WORLD_FRAME)",
              "if (!probe->world) probe->world = dt_world_global_fallback()"),
             "UI probe world read")
+        if "dt_ui_probe_from_known_window(probe, ui, 1, ui_window_ok)" not in ui_probe_from_ui:
+            errors.append("UI probe wrapper bypasses the shared known-window probe")
+        if "ui && dt_guest_readable(ui, DT_UI_WORLD_FRAME + 4u)" not in ui_probe_from_ui:
+            errors.append("UI probe wrapper lost the unvalidated window check")
         if "dt_guest_readable(DT_WORLD_GLOBAL, 4u)" not in world_fallback:
             errors.append("world global fallback lost its readability gate")
         require_order(

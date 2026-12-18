@@ -238,6 +238,22 @@ static Wc3DirectTouchRoute dt_ready_route(CPU *c, DtContext *ctx)
     return dt_ready_route_from_probe(c, ctx, &probe, pause_menu);
 }
 
+/* Evaluate both routes from one already built UI probe.  A pause menu
+ * short-circuits before the probe is consulted, matching the old path. */
+static void dt_pump_routes_from_probe(CPU *c, DtContext *ctx,
+                                      const DtUiProbe *probe, int pause_menu,
+                                      Wc3DirectTouchRoute *route_out,
+                                      Wc3DirectTouchRoute *physical_out)
+{
+    if (pause_menu) {
+        *route_out = WC3_DIRECT_TOUCH_ROUTE_NATIVE;
+        *physical_out = WC3_DIRECT_TOUCH_ROUTE_MENU;
+        return;
+    }
+    *route_out = dt_ready_route_from_probe(c, ctx, probe, pause_menu);
+    *physical_out = dt_route_snapshot_from_probe(probe, pause_menu);
+}
+
 /* One UI probe per pump boundary feeds both the semantic readiness check and
  * the physical route snapshot.  A pause menu short-circuits before the probe,
  * matching the old no-probe path. */
@@ -252,8 +268,8 @@ static void dt_pump_routes(CPU *c, DtContext *ctx, int pause_menu,
     }
     DtUiProbe probe;
     dt_ui_probe(&probe);
-    *route_out = dt_ready_route_from_probe(c, ctx, &probe, pause_menu);
-    *physical_out = dt_route_snapshot_from_probe(&probe, pause_menu);
+    dt_pump_routes_from_probe(c, ctx, &probe, pause_menu, route_out,
+                              physical_out);
 }
 
 static void dt_publish_service_route(Wc3DirectTouchRoute route,

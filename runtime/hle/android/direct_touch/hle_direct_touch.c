@@ -1427,9 +1427,16 @@ void wc3_hle_direct_touch_service(CPU *c, uint32_t width, uint32_t height)
      * UI/world pointers; only a real replacement is a map transition. */
     uint32_t cur_ui = 0;
     uint32_t cur_world = 0;
+    int ui_global_ok = 0;
+    int ui_window_ok = 0;
     if (dt_guest_readable(DT_UI_GLOBAL, 4)) {
+        ui_global_ok = 1;
         cur_ui = wc3_rd32g(DT_UI_GLOBAL);
-        cur_world = dt_world_from_ui(cur_ui);
+        if (cur_ui && dt_guest_readable(cur_ui, DT_UI_WORLD_FRAME + 4u)) {
+            ui_window_ok = 1;
+            cur_world = wc3_rd32g(cur_ui + DT_UI_WORLD_FRAME);
+        }
+        if (!cur_world) cur_world = dt_world_global_fallback();
     }
 #if WC3_DEBUG && WC3_DEBUG_INPUT
     const int new_world = cur_world && cur_world != g_last_world;
@@ -1479,7 +1486,18 @@ void wc3_hle_direct_touch_service(CPU *c, uint32_t width, uint32_t height)
      * nor an atomic route store. */
     Wc3DirectTouchRoute route;
     Wc3DirectTouchRoute physical;
-    dt_pump_routes(c, &ctx, pause_menu, &route, &physical);
+    if (!pause_menu && !context_changed) {
+        /* The snapshot above only reads guest memory, so the UI facts
+         * resolved for it are still current.  A context reset may call guest
+         * code, so that rare path re-probes fresh through dt_pump_routes(). */
+        DtUiProbe pump_probe;
+        dt_ui_probe_from_known_window(&pump_probe, cur_ui, ui_global_ok,
+                                      ui_window_ok);
+        dt_pump_routes_from_probe(c, &ctx, &pump_probe, 0, &route,
+                                  &physical);
+    } else {
+        dt_pump_routes(c, &ctx, pause_menu, &route, &physical);
+    }
     g_service_field_ready = route == WC3_DIRECT_TOUCH_ROUTE_FIELD;
     dt_publish_service_route(route, physical);
     /* The native press of an owned field drag can make the route read NATIVE
