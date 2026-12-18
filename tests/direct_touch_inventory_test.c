@@ -185,6 +185,13 @@ int dt_grid_targeting(uint32_t ui)
     return g_grid_targeting;
 }
 
+uint32_t dt_grid_target_mode_window(uint32_t ui, int ui_window_ok)
+{
+    (void)ui;
+    (void)ui_window_ok;
+    return g_grid_targeting ? 1u : 0u;
+}
+
 int dt_grid_gesture_active(void)
 {
     return g_grid_active;

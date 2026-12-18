@@ -355,6 +355,7 @@ void dt_camera_pan_apply(CPU *c, const DtContext *ctx,
  * drag released over the portrait. */
 int dt_live_ui_ready(uint32_t *ui_out);
 uint32_t dt_grid_target_mode(uint32_t ui);
+uint32_t dt_grid_target_mode_window(uint32_t ui, int ui_window_ok);
 int dt_grid_targeting(uint32_t ui);
 uint32_t dt_unit_holder(CPU *c, uint32_t unit);
 uint32_t dt_selection(CPU *c, const DtContext *ctx);

@@ -1200,12 +1200,20 @@ int dt_live_ui_ready(uint32_t *ui_out)
     return 1;
 }
 
-uint32_t dt_grid_target_mode(uint32_t ui)
+/* A caller that already proved [ui, end) committed can skip this nested
+ * target-mode range check; otherwise keep the original guard. */
+uint32_t dt_grid_target_mode_window(uint32_t ui, int ui_window_ok)
 {
-    if (!ui || !dt_guest_readable(ui, DT_UI_TARGET_MODE + 4u)) return 0;
+    if (!ui || (!ui_window_ok &&
+                !dt_guest_readable(ui, DT_UI_TARGET_MODE + 4u))) return 0;
     const uint32_t target = wc3_rd32g(ui + DT_UI_TARGET_MODE);
     if (!target) return 0;
     return wc3_rd32g(ui + DT_UI_ACTIVE_MODE) == target ? target : 0;
+}
+
+uint32_t dt_grid_target_mode(uint32_t ui)
+{
+    return dt_grid_target_mode_window(ui, 0);
 }
 
 int dt_grid_targeting(uint32_t ui)

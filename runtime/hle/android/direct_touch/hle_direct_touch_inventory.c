@@ -55,12 +55,14 @@ void dt_inventory_reset(void)
     g_inv.down_y = 0.0f;
 }
 
-/* Resolve CInfoBar+0x148 -> CInventoryBar from the live UI singleton. */
-static uint32_t dt_inventory_live_bar(void)
+/* Resolve CInfoBar+0x148 -> CInventoryBar from an already chosen UI.  When
+ * ui_window_ok is set, [ui, DT_UI_INFO_BAR + 4) is already known committed
+ * (dt_live_ui_ready() just proved it) and the repeated host range query is
+ * skipped; an unproven window still checks it exactly as before. */
+static uint32_t dt_inventory_bar_from_ui(uint32_t ui, int ui_window_ok)
 {
-    if (!dt_guest_readable(DT_UI_GLOBAL, 4u)) return 0;
-    const uint32_t ui = wc3_rd32g(DT_UI_GLOBAL);
-    if (!ui || !dt_guest_readable(ui, DT_UI_INFO_BAR + 4u)) return 0;
+    if (!ui || (!ui_window_ok &&
+                !dt_guest_readable(ui, DT_UI_INFO_BAR + 4u))) return 0;
     const uint32_t infobar = wc3_rd32g(ui + DT_UI_INFO_BAR);
     if (!infobar || !dt_guest_readable(infobar, DT_INFO_INVENTORY + 4u)) {
         return 0;
@@ -78,9 +80,9 @@ static int dt_inventory_context(uint32_t *bar_out)
 
     uint32_t ui = 0;
     if (!dt_live_ui_ready(&ui)) return 0;
-    if (dt_grid_targeting(ui)) return 0;
+    if (dt_grid_target_mode_window(ui, 1)) return 0;
 
-    const uint32_t bar = dt_inventory_live_bar();
+    const uint32_t bar = dt_inventory_bar_from_ui(ui, 1);
     if (!bar || !dt_guest_readable(bar, DT_INV_ARRAY + 4u)) return 0;
     const uint32_t cap = wc3_rd32g(bar + DT_INV_CAP);
     if (!cap || cap > DT_INV_MAX_SLOTS) return 0;
@@ -97,7 +99,7 @@ static int dt_inventory_bar_alive(uint32_t bar)
 {
     uint32_t ui = 0;
     if (!bar || !dt_live_ui_ready(&ui) || !ui) return 0;
-    return dt_inventory_live_bar() == bar;
+    return dt_inventory_bar_from_ui(ui, 1) == bar;
 }
 
 static int dt_inventory_has_item(uint32_t entry, uint32_t button)
@@ -272,7 +274,7 @@ static void dt_inventory_finish(const Wc3DirectTouchEvent *ev,
     uint32_t ui = 0;
     const int ui_ready = action != WC3_DT_INV_CANCEL && dt_live_ui_ready(&ui);
     const int context_ok =
-        ui_ready && (picked != 0 || dt_inventory_live_bar() == bar);
+        ui_ready && (picked != 0 || dt_inventory_bar_from_ui(ui, 1) == bar);
     dt_inventory_reset();
     if (!context_ok) {
         dt_trace("inv-context", (uint32_t)src_slot, 0);

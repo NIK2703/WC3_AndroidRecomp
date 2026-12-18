@@ -192,12 +192,13 @@ int dt_command_target_pending(void)
     return g_cmd_target.pending != 0;
 }
 
-/* Resolve CGameUI+0x3C8 -> CCommandBar from the live UI singleton. */
-static uint32_t dt_command_live_bar(void)
+/* Resolve CGameUI+0x3C8 -> CCommandBar from an already chosen UI.  When
+ * ui_window_ok is set, [ui, DT_UI_COMMAND_BAR + 4) is already known
+ * committed; otherwise the repeated guard is kept exactly as before. */
+static uint32_t dt_command_bar_from_ui(uint32_t ui, int ui_window_ok)
 {
-    if (!dt_guest_readable(DT_UI_GLOBAL, 4u)) return 0;
-    const uint32_t ui = wc3_rd32g(DT_UI_GLOBAL);
-    if (!ui || !dt_guest_readable(ui, DT_UI_COMMAND_BAR + 4u)) return 0;
+    if (!ui || (!ui_window_ok &&
+                !dt_guest_readable(ui, DT_UI_COMMAND_BAR + 4u))) return 0;
     return wc3_rd32g(ui + DT_UI_COMMAND_BAR);
 }
 
@@ -228,7 +229,7 @@ static int dt_command_context(uint32_t *bar_out, int allow_targeting,
     const uint32_t world = wc3_rd32g(ui + DT_UI_WORLD_FRAME);
     const uint32_t gate = wc3_rd32g(ui + DT_UI_CLICK_GATE);
     const uint32_t select_mode = wc3_rd32g(ui + DT_UI_SELECT_MODE);
-    const int targeting = dt_grid_targeting(ui);
+    const int targeting = dt_grid_target_mode_window(ui, 1) != 0;
     if (!world || (require_gate && !gate) || !select_mode ||
         (!allow_targeting && targeting)) {
         dt_log("cmd-ctx-fail world=%08X gate=%08X sel=%08X tgt=%d allow=%d "
@@ -237,7 +238,7 @@ static int dt_command_context(uint32_t *bar_out, int allow_targeting,
         return 0;
     }
 
-    const uint32_t bar = dt_command_live_bar();
+    const uint32_t bar = dt_command_bar_from_ui(ui, 1);
     if (!bar || !dt_guest_readable(bar, DT_CMD_ROW_ARRAY + 4u)) {
         dt_log("cmd-ctx-no-bar bar=%08X", bar);
         return 0;

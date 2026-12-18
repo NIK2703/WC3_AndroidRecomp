@@ -138,7 +138,10 @@ int dt_hero_pointer(CPU *c, const Wc3DirectTouchEvent *ev,
             dt_hero_unit_at(ev->x, ev->y, width, height, &ui);
         if (!unit) return 0;
 
-        const uint32_t target = dt_grid_target_mode(ui);
+        /* dt_hero_unit_at() resolved ui through dt_live_ui_ready(), whose
+         * committed window [ui, DT_UI_INFO_BAR + 4) covers the target-mode
+         * words, and it makes no guest call between them. */
+        const uint32_t target = dt_grid_target_mode_window(ui, 1);
         if (!target) return 0;
 
         /* The hero bar stores a CUnit, not a handle holder.  Heroes keep the

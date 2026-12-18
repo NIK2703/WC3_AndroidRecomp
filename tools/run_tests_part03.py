@@ -1710,6 +1710,94 @@ def test_direct_touch_wiring() -> int:
     if "g_native_down" in field_file or "g_native_release.left" in field_file:
         errors.append("field unit reads native button state directly")
 
+    # The per-unit UI lookups run inside already validated windows.  The
+    # window-aware target-mode helper must keep the original range guard on
+    # its unproven path; inventory and command reuse the resolved UI pointer
+    # instead of re-reading DT_UI_GLOBAL and rechecking the same window.
+    mode_window = function_body("uint32_t dt_grid_target_mode_window(")
+    mode_wrapper = function_body("uint32_t dt_grid_target_mode(")
+    targeting_wrapper = function_body("int dt_grid_targeting(")
+    if not mode_window or not mode_wrapper or not targeting_wrapper:
+        errors.append("window-aware target-mode helper missing")
+    else:
+        require_order(
+            mode_window,
+            ("if (!ui || (!ui_window_ok &&",
+             "!dt_guest_readable(ui, DT_UI_TARGET_MODE + 4u)",
+             "wc3_rd32g(ui + DT_UI_TARGET_MODE)",
+             "wc3_rd32g(ui + DT_UI_ACTIVE_MODE) == target"),
+            "target-mode window guard")
+        if "dt_grid_target_mode_window(ui, 0)" not in mode_wrapper:
+            errors.append("target-mode wrapper bypasses the guarded helper")
+        if "dt_grid_target_mode(ui) != 0" not in targeting_wrapper:
+            errors.append("target-mode predicate bypasses the guarded helper")
+
+    inv_bar = function_body("static uint32_t dt_inventory_bar_from_ui(")
+    inv_ctx = function_body("static int dt_inventory_context(")
+    inv_alive = function_body("static int dt_inventory_bar_alive(")
+    inv_finish = function_body("static void dt_inventory_finish(")
+    if not inv_bar or not inv_ctx or not inv_alive or not inv_finish:
+        errors.append("inventory UI-bar helper or caller missing")
+    else:
+        require_order(
+            inv_bar,
+            ("if (!ui || (!ui_window_ok &&",
+             "!dt_guest_readable(ui, DT_UI_INFO_BAR + 4u)",
+             "wc3_rd32g(ui + DT_UI_INFO_BAR)",
+             "dt_guest_readable(infobar, DT_INFO_INVENTORY + 4u)",
+             "wc3_rd32g(infobar + DT_INFO_INVENTORY)"),
+            "inventory bar window guard")
+        require_order(
+            inv_ctx,
+            ("dt_live_ui_ready(&ui)",
+             "dt_grid_target_mode_window(ui, 1)",
+             "dt_inventory_bar_from_ui(ui, 1)"),
+            "inventory context reuse")
+        if "dt_grid_targeting(" in inv_ctx:
+            errors.append("inventory context rechecks target-mode range")
+        require_order(
+            inv_alive,
+            ("dt_live_ui_ready(&ui)",
+             "dt_inventory_bar_from_ui(ui, 1) == bar"),
+            "inventory alive reuse")
+        if "dt_inventory_bar_from_ui(ui, 1) == bar" not in inv_finish:
+            errors.append("inventory finish re-probes the live UI bar")
+    if "dt_inventory_live_bar(" in dt:
+        errors.append("inventory re-reads DT_UI_GLOBAL for the bar")
+
+    cmd_bar = function_body("static uint32_t dt_command_bar_from_ui(")
+    cmd_ctx = function_body("static int dt_command_context(")
+    if not cmd_bar or not cmd_ctx:
+        errors.append("command UI-bar helper or context missing")
+    else:
+        require_order(
+            cmd_bar,
+            ("if (!ui || (!ui_window_ok &&",
+             "!dt_guest_readable(ui, DT_UI_COMMAND_BAR + 4u)",
+             "wc3_rd32g(ui + DT_UI_COMMAND_BAR)"),
+            "command bar window guard")
+        require_order(
+            cmd_ctx,
+            ("dt_guest_readable(DT_UI_GLOBAL, 4u)",
+             "wc3_rd32g(DT_UI_GLOBAL)",
+             "dt_guest_readable(ui, DT_UI_COMMAND_BAR + 4u)",
+             "wc3_rd32g(ui + DT_UI_WORLD_FRAME)",
+             "wc3_rd32g(ui + DT_UI_SELECT_MODE)",
+             "dt_grid_target_mode_window(ui, 1)",
+             "dt_command_bar_from_ui(ui, 1)"),
+            "command context window reuse")
+        if "dt_grid_targeting(" in cmd_ctx:
+            errors.append("command context rechecks target-mode range")
+        if "dt_command_live_bar(" in dt:
+            errors.append("command re-reads DT_UI_GLOBAL for the bar")
+
+    hero_ptr = function_body("int dt_hero_pointer(")
+    if hero_ptr:
+        if "dt_grid_target_mode_window(ui, 1)" not in hero_ptr:
+            errors.append("hero pointer does not reuse the validated UI window")
+        if "dt_grid_target_mode(ui)" in hero_ptr:
+            errors.append("hero pointer rechecks the target-mode range")
+
     if errors:
         for line in errors:
             print(f"direct-touch-wiring: {line}", file=sys.stderr)
@@ -1867,8 +1955,10 @@ def test_hero_target() -> int:
         block = pointer[1].split("\n}\n", 1)[0]
         if "WC3_DIRECT_TOUCH_ROUTE_NATIVE" not in block:
             errors.append("hero pointer does not require the NATIVE route")
-        if "dt_grid_target_mode(" not in block:
+        if "dt_grid_target_mode_window(ui, 1)" not in block:
             errors.append("hero pointer does not gate on a live target mode")
+        if "dt_grid_target_mode(ui)" in block:
+            errors.append("hero pointer rechecks the target-mode range")
         if "dt_grid_target(" not in block:
             errors.append("hero pointer bypasses the 0x50065 target path")
 

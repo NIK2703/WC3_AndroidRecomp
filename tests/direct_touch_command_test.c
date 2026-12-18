@@ -226,6 +226,12 @@ uint32_t dt_grid_target_mode(uint32_t ui)
     return g_active_mode == DT_TEST_TARGET_MODE ? DT_TEST_TARGET_MODE : 0u;
 }
 
+uint32_t dt_grid_target_mode_window(uint32_t ui, int ui_window_ok)
+{
+    (void)ui_window_ok;
+    return dt_grid_target_mode(ui);
+}
+
 int dt_grid_targeting(uint32_t ui)
 {
     return dt_grid_target_mode(ui) != 0;
