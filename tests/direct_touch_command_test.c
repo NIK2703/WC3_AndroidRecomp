@@ -427,6 +427,7 @@ static Wc3DirectTouchEvent *ev_cancel(uint32_t p)
 static void enter_target_mode(void)
 {
     g_active_mode = DT_TEST_TARGET_MODE;
+    wc3_wr32g(DT_VA_UI + DT_UI_ACTIVE_MODE, g_active_mode);
 }
 
 /* ---- scenarios --------------------------------------------------------- */
@@ -958,9 +959,11 @@ static void test_foreign_context_is_native(void)
 
     /* A live command target mode owns the contact. */
     g_active_mode = DT_TEST_TARGET_MODE;
+    wc3_wr32g(DT_VA_UI + DT_UI_ACTIVE_MODE, g_active_mode);
     CHECK(!dt_command_pointer(NULL, ev_down(1, BTN_CX(0), BTN_CY), 1000, 1000));
 
     g_active_mode = DT_TEST_SELECT_MODE;
+    wc3_wr32g(DT_VA_UI + DT_UI_ACTIVE_MODE, g_active_mode);
     CHECK(!dt_command_pointer(NULL, ev_down(1, 0.40f, 0.20f), 1000, 1000));
     CHECK(g_log_n == 0);
 }

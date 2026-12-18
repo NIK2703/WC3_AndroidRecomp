@@ -248,6 +248,30 @@ static int dt_command_context(uint32_t *bar_out, int allow_targeting,
     return 1;
 }
 
+/* Read the three live mode words with one committed-range check.  The span
+ * covers [ui+ACTIVE_MODE, ui+CAMERA_MODE+4), so every field used by the
+ * original dt_ui_mode_read() calls is committed; a partially committed object
+ * keeps the per-field guards through dt_ui_mode_read() unchanged. */
+static int dt_command_modes_read(uint32_t ui, uint32_t *active_out,
+                                 uint32_t *select_out,
+                                 uint32_t *camera_out)
+{
+    *active_out = 0;
+    *select_out = 0;
+    *camera_out = 0;
+    if (dt_guest_readable(ui + DT_UI_ACTIVE_MODE,
+                          DT_UI_CAMERA_MODE + 4u - DT_UI_ACTIVE_MODE)) {
+        *active_out = wc3_rd32g(ui + DT_UI_ACTIVE_MODE);
+        *select_out = wc3_rd32g(ui + DT_UI_SELECT_MODE);
+        *camera_out = wc3_rd32g(ui + DT_UI_CAMERA_MODE);
+        return 1;
+    }
+    *active_out = dt_ui_mode_read(ui, DT_UI_ACTIVE_MODE);
+    *select_out = dt_ui_mode_read(ui, DT_UI_SELECT_MODE);
+    *camera_out = dt_ui_mode_read(ui, DT_UI_CAMERA_MODE);
+    return 0;
+}
+
 /* The game's own command target-mode state.  The word at command data +0x8 is
  * not a reliable type across the observed commands: T2 saw small pairs and
  * ASCII-like values from adjacent data, while commands that clearly entered
@@ -262,9 +286,10 @@ static int dt_command_targeting(void)
     if (!dt_guest_readable(DT_UI_GLOBAL, 4u)) return 0;
     const uint32_t ui = wc3_rd32g(DT_UI_GLOBAL);
     if (!ui) return 0;
-    const uint32_t active = dt_ui_mode_read(ui, DT_UI_ACTIVE_MODE);
-    const uint32_t select = dt_ui_mode_read(ui, DT_UI_SELECT_MODE);
-    const uint32_t camera = dt_ui_mode_read(ui, DT_UI_CAMERA_MODE);
+    uint32_t active = 0;
+    uint32_t select = 0;
+    uint32_t camera = 0;
+    (void)dt_command_modes_read(ui, &active, &select, &camera);
     /* The target mode keeps the click gate open in 1.27b, so the gate is not
      * evidence either way.  The live mode decides, and the first non-select
      * mode seen after the card click is remembered. */

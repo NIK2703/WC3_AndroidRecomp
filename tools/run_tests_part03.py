@@ -1791,6 +1791,31 @@ def test_direct_touch_wiring() -> int:
         if "dt_command_live_bar(" in dt:
             errors.append("command re-reads DT_UI_GLOBAL for the bar")
 
+    cmd_modes = function_body("static int dt_command_modes_read(")
+    cmd_target = function_body("static int dt_command_targeting(")
+    if not cmd_modes or not cmd_target:
+        errors.append("command mode-window helper or targeting check missing")
+    else:
+        require_order(
+            cmd_modes,
+            ("dt_guest_readable(ui + DT_UI_ACTIVE_MODE,",
+             "DT_UI_CAMERA_MODE + 4u - DT_UI_ACTIVE_MODE",
+             "wc3_rd32g(ui + DT_UI_ACTIVE_MODE)",
+             "wc3_rd32g(ui + DT_UI_SELECT_MODE)",
+             "wc3_rd32g(ui + DT_UI_CAMERA_MODE)",
+             "dt_ui_mode_read(ui, DT_UI_ACTIVE_MODE)",
+             "dt_ui_mode_read(ui, DT_UI_SELECT_MODE)",
+             "dt_ui_mode_read(ui, DT_UI_CAMERA_MODE)"),
+            "command mode window guard")
+        require_order(
+            cmd_target,
+            ("dt_guest_readable(DT_UI_GLOBAL, 4u)",
+             "wc3_rd32g(DT_UI_GLOBAL)",
+             "dt_command_modes_read(ui, &active, &select, &camera)"),
+            "command targeting mode read")
+        if "dt_ui_mode_read(" in cmd_target:
+            errors.append("command targeting rechecks each mode field")
+
     hero_ptr = function_body("int dt_hero_pointer(")
     if hero_ptr:
         if "dt_grid_target_mode_window(ui, 1)" not in hero_ptr:
