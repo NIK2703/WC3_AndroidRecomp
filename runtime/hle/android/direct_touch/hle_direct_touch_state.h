@@ -835,6 +835,7 @@ static void dt_publish_route(Wc3DirectTouchRoute route)
 /* Defined after the routing snapshot; the pause menu is an exact native UI
  * identity, not a paused-game or geometric guess. */
 static int dt_pause_menu_active(void);
+static int dt_pause_menu_from_ui(uint32_t ui);
 
 /*
  * Pointer-only routing snapshot.  Once the UI singleton is readable the
@@ -867,25 +868,29 @@ typedef struct {
     int click_gate;
 } DtUiProbe;
 
-static void dt_ui_probe(DtUiProbe *probe)
+/* Fill a probe from a UI pointer the caller already resolved.  ui_window_ok
+ * means [ui, DT_UI_WORLD_FRAME + 4) is already committed (the idle pump's
+ * world lookup just proved it); otherwise validate it here.  The range check
+ * is monotone, so skipping a repeated query cannot hide a partial object. */
+static void dt_ui_probe_from_ui(DtUiProbe *probe, uint32_t ui,
+                                int ui_window_ok)
 {
     if (!probe) return;
     memset(probe, 0, sizeof *probe);
-
-    if (!dt_guest_readable(DT_UI_GLOBAL, 4u)) return;
     probe->ui_global_ok = 1;
-    probe->ui = wc3_rd32g(DT_UI_GLOBAL);
-    if (!probe->ui ||
-        !dt_guest_readable(probe->ui, DT_UI_WORLD_FRAME + 4u)) {
+    probe->ui = ui;
+    if (!ui) return;
+    if (!ui_window_ok &&
+        !dt_guest_readable(ui, DT_UI_WORLD_FRAME + 4u)) {
         return;
     }
 
     probe->ui_ok = 1;
-    probe->select_mode = wc3_rd32g(probe->ui + DT_UI_SELECT_MODE);
-    probe->click_gate = wc3_rd32g(probe->ui + DT_UI_CLICK_GATE) != 0;
+    probe->select_mode = wc3_rd32g(ui + DT_UI_SELECT_MODE);
+    probe->click_gate = wc3_rd32g(ui + DT_UI_CLICK_GATE) != 0;
     /* The range check above already covers CGameUI+0x3BC; revalidating it
      * through dt_world_from_ui() here repeated the same host query. */
-    probe->world = wc3_rd32g(probe->ui + DT_UI_WORLD_FRAME);
+    probe->world = wc3_rd32g(ui + DT_UI_WORLD_FRAME);
     if (!probe->world) probe->world = dt_world_global_fallback();
     if (probe->world &&
         dt_guest_readable(probe->world, DT_WORLD_ALT_GATE + 4u)) {
@@ -898,6 +903,14 @@ static void dt_ui_probe(DtUiProbe *probe)
     if (probe->manager && dt_guest_readable(probe->manager, 0x60u)) {
         probe->manager_ok = 1;
     }
+}
+
+static void dt_ui_probe(DtUiProbe *probe)
+{
+    if (!probe) return;
+    memset(probe, 0, sizeof *probe);
+    if (!dt_guest_readable(DT_UI_GLOBAL, 4u)) return;
+    dt_ui_probe_from_ui(probe, wc3_rd32g(DT_UI_GLOBAL), 0);
 }
 
 static Wc3DirectTouchRoute dt_route_snapshot_from_probe(
@@ -995,13 +1008,22 @@ done:
     return route;
 }
 
-static Wc3DirectTouchRoute dt_route_snapshot(void)
+/* Physical route snapshot reusing the caller's DT_UI_GLOBAL read.  The idle
+ * pump already resolved ui, whether the global was readable, and whether
+ * [ui, DT_UI_WORLD_FRAME + 4) is committed for its world lookup; passing them
+ * avoids repeating the same g_va_lock queries in the pause check and probe. */
+static Wc3DirectTouchRoute dt_route_snapshot(uint32_t ui, int ui_global_ok,
+                                             int ui_window_ok)
 {
-    const int pause_menu = dt_pause_menu_active();
-    if (pause_menu) return WC3_DIRECT_TOUCH_ROUTE_MENU;
+    if (ui_global_ok && dt_pause_menu_from_ui(ui))
+        return WC3_DIRECT_TOUCH_ROUTE_MENU;
     DtUiProbe probe;
-    dt_ui_probe(&probe);
-    return dt_route_snapshot_from_probe(&probe, pause_menu);
+    if (ui_global_ok) {
+        dt_ui_probe_from_ui(&probe, ui, ui_window_ok);
+    } else {
+        memset(&probe, 0, sizeof probe);
+    }
+    return dt_route_snapshot_from_probe(&probe, 0);
 }
 
 /* hle_guest_alloc() is 8-byte aligned and the guest mapping may live in a
@@ -1411,16 +1433,20 @@ int dt_paused(CPU *c)
  * substitute for this: the menu can own native clicks independently of a
  * stale target-mode word, and its hot-control state must not leak into a
  * target replay. */
-static int dt_pause_menu_active(void)
+static int dt_pause_menu_from_ui(uint32_t ui)
 {
-    if (!dt_guest_readable(DT_UI_GLOBAL, 4u)) return 0;
-    const uint32_t ui = wc3_rd32g(DT_UI_GLOBAL);
     if (!ui || !dt_guest_readable(ui, DT_UI_ESC_MENU + 4u)) return 0;
     const uint32_t esc = wc3_rd32g(ui + DT_UI_ESC_MENU);
     if (!esc || !dt_guest_readable(esc, DT_ESC_MENU_PANEL + 4u)) return 0;
     const uint32_t panel = wc3_rd32g(esc + DT_ESC_MENU_PANEL);
     if (!panel || !dt_guest_readable(panel, DT_ESC_MENU_PAUSED + 4u)) return 0;
     return wc3_rd32g(panel + DT_ESC_MENU_PAUSED) != 0;
+}
+
+static int dt_pause_menu_active(void)
+{
+    if (!dt_guest_readable(DT_UI_GLOBAL, 4u)) return 0;
+    return dt_pause_menu_from_ui(wc3_rd32g(DT_UI_GLOBAL));
 }
 
 /* Reset helpers defined after the route snapshot; entering the pause menu

@@ -1492,15 +1492,17 @@ def test_direct_touch_wiring() -> int:
         "static Wc3DirectTouchRoute dt_route_snapshot_from_probe(")
     context = function_body("static int dt_context_from_probe(")
     route_wrapper = function_body(
-        "static Wc3DirectTouchRoute dt_route_snapshot(void)")
+        "static Wc3DirectTouchRoute dt_route_snapshot(")
     context_wrapper = function_body("static int dt_context_impl(")
     pump = function_body("static void dt_pump_routes(")
     if (not route or not context or not route_wrapper or not context_wrapper
             or not pump):
         errors.append("route/context/pump definition missing")
     else:
-        if "dt_ui_probe(&probe)" not in route_wrapper:
-            errors.append("physical route wrapper does not use dt_ui_probe")
+        if "dt_ui_probe_from_ui(&probe" not in route_wrapper:
+            errors.append("physical route wrapper does not use the resolved UI probe")
+        if "dt_ui_probe(&probe)" in route_wrapper:
+            errors.append("physical route wrapper re-probes DT_UI_GLOBAL")
         if "dt_ui_probe(&probe)" not in context_wrapper:
             errors.append("semantic context wrapper does not use dt_ui_probe")
         if "dt_ui_probe(" in route:
@@ -1518,11 +1520,34 @@ def test_direct_touch_wiring() -> int:
         if "dt_route_snapshot_from_probe(" not in pump:
             errors.append("pump route bypasses the shared physical probe")
 
+    idle_context = function_body("static void dt_sync_idle_context(")
+    if not idle_context:
+        errors.append("idle context definition missing")
+    else:
+        if "dt_world_from_ui(" in idle_context:
+            errors.append("idle path re-probes the UI window through the helper")
+        require_order(
+            idle_context,
+            ("dt_guest_readable(DT_UI_GLOBAL, 4)",
+             "dt_guest_readable(ui, DT_UI_WORLD_FRAME + 4u)",
+             "wc3_rd32g(ui + DT_UI_WORLD_FRAME)",
+             "dt_world_global_fallback()",
+             "dt_snapshot_all(ui",
+             "dt_route_snapshot(ui, ui_global_ok, ui_window_ok)"),
+            "idle context route reuse")
+    if "dt_pause_menu_from_ui(ui)" not in route_wrapper:
+        errors.append("physical route wrapper ignores the resolved pause check")
+    if "dt_pause_menu_active(" in route_wrapper:
+        errors.append("physical route wrapper re-reads DT_UI_GLOBAL for pause")
+    if "dt_ui_probe_from_ui(" not in route_wrapper:
+        errors.append("physical route wrapper bypasses the resolved probe")
+
     # dt_ui_probe already validated [ui, ui + DT_UI_WORLD_FRAME + 4).  Reading
     # the world through dt_world_from_ui() repeated that host range query on
     # every probe; the probe reads the field directly and keeps the same
     # DT_WORLD_GLOBAL fallback when the field is zero.
-    ui_probe = function_body("static void dt_ui_probe(")
+    ui_probe = function_body(
+        "static void dt_ui_probe_from_ui(DtUiProbe *probe, uint32_t ui,")
     world_ui = function_body("static uint32_t dt_world_from_ui(")
     world_fallback = function_body("static uint32_t dt_world_global_fallback(")
     if not ui_probe or not world_ui or not world_fallback:
@@ -1534,8 +1559,8 @@ def test_direct_touch_wiring() -> int:
             errors.append("UI probe re-enters the world readability helper")
         require_order(
             ui_probe,
-            ("dt_guest_readable(probe->ui, DT_UI_WORLD_FRAME + 4u)",
-             "wc3_rd32g(probe->ui + DT_UI_WORLD_FRAME)",
+            ("dt_guest_readable(ui, DT_UI_WORLD_FRAME + 4u)",
+             "wc3_rd32g(ui + DT_UI_WORLD_FRAME)",
              "if (!probe->world) probe->world = dt_world_global_fallback()"),
             "UI probe world read")
         if "dt_guest_readable(DT_WORLD_GLOBAL, 4u)" not in world_fallback:
