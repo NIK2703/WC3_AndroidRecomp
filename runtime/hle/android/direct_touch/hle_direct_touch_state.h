@@ -1539,9 +1539,13 @@ static int dt_target_context(DtContext *ctx)
  * be closed.  The gate is not evidence either way: target mode may close it
  * while the active mode still owns the next world click.  Exclude the camera
  * mode; it is also non-select but never confirms a target. */
-static int dt_target_mode_live(uint32_t ui)
+static int dt_target_mode_live(uint32_t ui, int ui_window_ok)
 {
-    if (!ui || !dt_guest_readable(ui, DT_UI_CAMERA_MODE + 4u)) return 0;
+    if (!ui ||
+        (!ui_window_ok &&
+         !dt_guest_readable(ui, DT_UI_CAMERA_MODE + 4u))) {
+        return 0;
+    }
     const uint32_t select = wc3_rd32g(ui + DT_UI_SELECT_MODE);
     const uint32_t target = wc3_rd32g(ui + DT_UI_TARGET_MODE);
     const uint32_t active = wc3_rd32g(ui + DT_UI_ACTIVE_MODE);

@@ -1871,7 +1871,10 @@ static int dt_field_target_tap_ready(CPU *c, float x, float y,
      * button, so only the strict semantic context applies there. */
     if (!(c ? dt_target_context(&ctx) : dt_context(&ctx))) return 0;
     if (!dt_field_contains(x, y)) return 0;
-    if (!dt_target_mode_live(ctx.ui)) return 0;
+    /* dt_target_context() just returned a probe with ui_ok, which proves
+     * [ui, DT_UI_WORLD_FRAME + 4) is committed and covers the camera-mode
+     * word without another host range query. */
+    if (!dt_target_mode_live(ctx.ui, 1)) return 0;
     /* An open pause menu leaves a stale target mode.  That click belongs to
      * the menu and must take the gateway.  A paused game is not a reason to
      * drop a native target confirmation: dt_tap() already drops semantic

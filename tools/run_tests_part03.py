@@ -1542,6 +1542,18 @@ def test_direct_touch_wiring() -> int:
     if "dt_ui_probe_from_ui(" not in route_wrapper:
         errors.append("physical route wrapper bypasses the resolved probe")
 
+    target_live = function_body("static int dt_target_mode_live(")
+    if not target_live:
+        errors.append("target-mode live predicate missing")
+    else:
+        if "ui_window_ok" not in target_live or \
+                "DT_UI_CAMERA_MODE + 4u" not in target_live:
+            errors.append("target-mode live predicate lost its range guard")
+    if "dt_target_mode_live(target_ctx.ui, probe->ui_ok)" not in dt:
+        errors.append("target route does not reuse the validated UI probe")
+    if "dt_target_mode_live(ctx.ui, 1)" not in dt:
+        errors.append("field target tap repeats the validated UI range guard")
+
     # dt_ui_probe already validated [ui, ui + DT_UI_WORLD_FRAME + 4).  Reading
     # the world through dt_world_from_ui() repeated that host range query on
     # every probe; the probe reads the field directly and keeps the same

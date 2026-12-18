@@ -155,7 +155,7 @@ static Wc3DirectTouchRoute dt_ready_route_from_probe(
         DtContext target_ctx;
         memset(&target_ctx, 0, sizeof target_ctx);
         if (dt_context_from_probe(&target_ctx, 0, probe) &&
-            dt_target_mode_live(target_ctx.ui) &&
+            dt_target_mode_live(target_ctx.ui, probe->ui_ok) &&
             !pause_menu &&
             dt_call_ui_bool(c, target_ctx.ui, DT_FN_IN_GAME)) {
             *ctx = target_ctx;
