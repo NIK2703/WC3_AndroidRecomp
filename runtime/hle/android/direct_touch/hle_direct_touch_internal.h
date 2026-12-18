@@ -366,6 +366,11 @@ void dt_camera_pan_apply(CPU *c, const DtContext *ctx,
  * command unit uses the same context and portrait resolution for a targeted
  * drag released over the portrait. */
 int dt_live_ui_ready(uint32_t *ui_out);
+/* Resolve the live UI and require one additional UI field at field_offset to
+ * be readable.  A single wider committed-range check covers both windows when
+ * possible; a partially committed UI falls back to dt_live_ui_ready() plus
+ * the original field guard. */
+int dt_live_ui_ready_field(uint32_t *ui_out, uint32_t field_offset);
 uint32_t dt_grid_target_mode(uint32_t ui);
 uint32_t dt_grid_target_mode_window(uint32_t ui, int ui_window_ok);
 int dt_grid_targeting(uint32_t ui);

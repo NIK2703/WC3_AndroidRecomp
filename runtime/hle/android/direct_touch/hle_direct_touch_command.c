@@ -463,8 +463,10 @@ static uint32_t dt_command_button_at(uint32_t bar, float nx, float ny,
             float top = 0.0f;
             float right = 0.0f;
             float bottom = 0.0f;
-            if (!dt_console_rect_read(button, width, height, &left, &top,
-                                      &right, &bottom)) {
+            /* The button guard above (DT_CMD_BUTTON_DATA + 4) covers the
+             * frame rect window, so the read skips a duplicate range query. */
+            if (!dt_console_rect_read_known(button, width, height, &left,
+                                            &top, &right, &bottom)) {
                 continue;
             }
             float hit_right = right;
@@ -590,8 +592,9 @@ static int dt_command_commit(uint32_t width, uint32_t height)
     float top = 0.0f;
     float right = 0.0f;
     float bottom = 0.0f;
-    if (!dt_console_rect_read(button, width, height, &left, &top,
-                              &right, &bottom)) {
+    /* dt_command_button_at() validated the returned button's window. */
+    if (!dt_console_rect_read_known(button, width, height, &left, &top,
+                                    &right, &bottom)) {
         return 0;
     }
     dt_native_left_click((left + right) * 0.5f, (top + bottom) * 0.5f);
@@ -654,8 +657,9 @@ static int dt_command_try_autocast(uint32_t width, uint32_t height)
     float top = 0.0f;
     float right = 0.0f;
     float bottom = 0.0f;
-    if (!dt_console_rect_read(button, width, height, &left, &top,
-                              &right, &bottom)) {
+    /* dt_command_button_at() validated the returned button's window. */
+    if (!dt_console_rect_read_known(button, width, height, &left, &top,
+                                    &right, &bottom)) {
         return 0;
     }
 
@@ -785,8 +789,9 @@ static int dt_command_tap_click(uint32_t bar, uint32_t button, float down_x,
     float top = 0.0f;
     float right = 0.0f;
     float bottom = 0.0f;
-    if (!dt_console_rect_read(button, width, height, &left, &top, &right,
-                              &bottom)) {
+    /* dt_command_button_at() validated the matched live button's window. */
+    if (!dt_console_rect_read_known(button, width, height, &left, &top,
+                                    &right, &bottom)) {
         return 0;
     }
 #if WC3_DEBUG && WC3_DEBUG_INPUT
@@ -917,7 +922,10 @@ static void dt_command_finish(CPU *c, const Wc3DirectTouchEvent *ev,
             const int portrait_hit =
                 wc3_dt_rect_contains_inclusive(ev->x, ev->y, pl, pt, pr,
                                                pb);
-            const uint32_t target = dt_grid_target_mode(portrait_ctx.ui);
+            /* dt_context() validated [ui, DT_UI_WORLD_FRAME + 4), which
+             * covers the target-mode fields. */
+            const uint32_t target =
+                dt_grid_target_mode_window(portrait_ctx.ui, 1);
             if (wc3_dt_command_portrait_target(target != 0, portrait_hit,
                                                moved)) {
                 uint32_t portrait_holder = 0;

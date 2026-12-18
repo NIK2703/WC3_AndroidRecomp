@@ -1184,6 +1184,14 @@ Wc3DtDecision dt_decide_target(
  * underneath.  Hit-testing a cell only needs this half of the context, so it
  * must not wait on player/selection resolution.
  */
+static int dt_live_ui_fields_live(uint32_t ui)
+{
+    if (!wc3_rd32g(ui + DT_UI_WORLD_FRAME)) return 0;
+    if (!wc3_rd32g(ui + DT_UI_CLICK_GATE)) return 0;
+    if (!wc3_rd32g(ui + DT_UI_SELECT_MODE)) return 0;
+    return 1;
+}
+
 int dt_live_ui_ready(uint32_t *ui_out)
 {
     if (!ui_out) return 0;
@@ -1192,11 +1200,37 @@ int dt_live_ui_ready(uint32_t *ui_out)
     if (!dt_guest_readable(DT_UI_GLOBAL, 4u)) return 0;
     const uint32_t ui = wc3_rd32g(DT_UI_GLOBAL);
     if (!ui || !dt_guest_readable(ui, DT_UI_INFO_BAR + 4u)) return 0;
-    if (!wc3_rd32g(ui + DT_UI_WORLD_FRAME)) return 0;
-    if (!wc3_rd32g(ui + DT_UI_CLICK_GATE)) return 0;
-    if (!wc3_rd32g(ui + DT_UI_SELECT_MODE)) return 0;
+    if (!dt_live_ui_fields_live(ui)) return 0;
 
     *ui_out = ui;
+    return 1;
+}
+
+/* Same live-UI predicate plus one additional UI field at field_offset.  The
+ * wide range check replaces the separate field query when the whole span is
+ * committed; the partial-object path keeps the original two-step guards. */
+int dt_live_ui_ready_field(uint32_t *ui_out, uint32_t field_offset)
+{
+    if (!ui_out) return 0;
+    *ui_out = 0;
+
+    if (!dt_guest_readable(DT_UI_GLOBAL, 4u)) return 0;
+    const uint32_t ui = wc3_rd32g(DT_UI_GLOBAL);
+    if (!ui) return 0;
+
+    const uint32_t live_end = DT_UI_INFO_BAR + 4u;
+    const uint32_t field_end = field_offset + 4u;
+    const uint32_t wide_end = field_end > live_end ? field_end : live_end;
+    if (dt_guest_readable(ui, wide_end)) {
+        if (!dt_live_ui_fields_live(ui)) return 0;
+        *ui_out = ui;
+        return 1;
+    }
+
+    uint32_t ready_ui = 0;
+    if (!dt_live_ui_ready(&ready_ui)) return 0;
+    if (!dt_guest_readable(ready_ui + field_offset, 4u)) return 0;
+    *ui_out = ready_ui;
     return 1;
 }
 

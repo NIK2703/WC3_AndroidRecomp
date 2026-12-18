@@ -1787,6 +1787,53 @@ def test_direct_touch_wiring() -> int:
         if "dt_guest_readable(" in console_in_range:
             errors.append("console in-range helper repeats the range guard")
 
+    live_ready = function_body("int dt_live_ui_ready(")
+    live_fields = function_body("static int dt_live_ui_fields_live(")
+    live_field = function_body("int dt_live_ui_ready_field(")
+    if not (live_ready and live_fields and live_field):
+        errors.append("live UI window helpers missing")
+    else:
+        require_order(
+            live_field,
+            ("dt_guest_readable(DT_UI_GLOBAL, 4u)",
+             "dt_guest_readable(ui, wide_end)",
+             "dt_live_ui_fields_live(ui)",
+             "dt_live_ui_ready(&ready_ui)",
+             "dt_guest_readable(ready_ui + field_offset, 4u)",
+             "*ui_out = ready_ui"),
+            "live UI extended window guard")
+        if ("!ui || !dt_guest_readable(ui, DT_UI_INFO_BAR + 4u)" not in
+                live_ready or "dt_live_ui_fields_live(ui)" not in live_ready):
+            errors.append("live UI readiness lost its primary guard")
+        for token in ("DT_UI_WORLD_FRAME", "DT_UI_CLICK_GATE",
+                      "DT_UI_SELECT_MODE"):
+            if token not in live_fields:
+                errors.append(f"live UI fields helper drops {token}")
+
+    cmd_btn = function_body("static uint32_t dt_command_button_at(")
+    if not cmd_btn:
+        errors.append("command button hit-test missing")
+    else:
+        require_order(
+            cmd_btn,
+            ("dt_guest_readable(button, DT_CMD_BUTTON_DATA + 4u)",
+             "dt_console_rect_read_known(button"),
+            "command button known-window rect read")
+        if "dt_console_rect_read(button" in cmd_btn:
+            errors.append("command button repeats the button range guard")
+
+    cmd_finish = function_body("static void dt_command_finish(")
+    if not cmd_finish:
+        errors.append("command finish missing")
+    else:
+        require_order(
+            cmd_finish,
+            ("dt_context(&portrait_ctx)",
+             "dt_grid_target_mode_window(portrait_ctx.ui, 1)"),
+            "command portrait target-mode window reuse")
+        if "dt_grid_target_mode(portrait_ctx.ui)" in cmd_finish:
+            errors.append("command finish rechecks the portrait target range")
+
     inv_slot = function_body("static int dt_inventory_slot_at(")
     inv_finish_known = function_body("static void dt_inventory_finish(")
     if not inv_slot or not inv_finish_known:
@@ -2042,8 +2089,14 @@ def test_hero_target() -> int:
         errors.append("hero hit-test missing")
     else:
         block = hero_at[1].split("\n}\n", 1)[0]
-        if "dt_console_rect_read(" not in block:
+        if "dt_live_ui_ready_field(&ui, DT_UI_HERO_BAR)" not in block:
+            errors.append("hero hit-test does not share the UI window check")
+        if "dt_guest_readable(ui + DT_UI_HERO_BAR" in block:
+            errors.append("hero hit-test repeats the UI hero-bar guard")
+        if "dt_console_rect_read_known(slot" not in block:
             errors.append("hero hit-test does not apply the DDC scale")
+        if "dt_console_rect_read(slot" in block:
+            errors.append("hero hit-test repeats the slot range guard")
         if "dt_frame_rect_read(" in block:
             errors.append("hero hit-test bypasses the DDC scale")
         if "DT_HERO_SLOT_VISIBLE" not in block:
