@@ -1816,11 +1816,49 @@ def test_direct_touch_wiring() -> int:
     else:
         require_order(
             cmd_btn,
-            ("dt_guest_readable(button, DT_CMD_BUTTON_DATA + 4u)",
+            ("if (!bar ||",
+             "(!bar_window_ok &&",
+             "!dt_guest_readable(bar, DT_CMD_ROW_ARRAY + 4u)",
+             "wc3_rd32g(bar + DT_CMD_ROWS)",
+             "wc3_rd32g(bar + DT_CMD_ROW_ARRAY)",
+             "dt_guest_readable(button, DT_CMD_BUTTON_DATA + 4u)",
              "dt_console_rect_read_known(button"),
-            "command button known-window rect read")
+            "command button bar/data window guard")
+        if cmd_btn.count("dt_guest_readable(bar, DT_CMD_ROW_ARRAY + 4u)") != 1:
+            errors.append("command button repeats the bar range guard")
         if "dt_console_rect_read(button" in cmd_btn:
             errors.append("command button repeats the button range guard")
+
+    cmd_entry = function_body("static int dt_command_entry(")
+    if not cmd_entry:
+        errors.append("command entry helper missing")
+    else:
+        require_order(
+            cmd_entry,
+            ("int data_window_ok",
+             "if (!data ||",
+             "(!data_window_ok &&",
+             "!dt_guest_readable(data, DT_CMD_DATA_FLAGS + 8u)",
+             "wc3_rd32g(data + DT_CMD_DATA_FLAGS + i * 4u)"),
+            "command entry data window guard")
+        if cmd_entry.count(
+                "dt_guest_readable(data, DT_CMD_DATA_FLAGS + 8u)") != 1:
+            errors.append("command entry repeats the data range guard")
+
+    for label, marker in (
+            ("commit", "static int dt_command_commit("),
+            ("autocast", "static int dt_command_try_autocast("),
+            ("tap", "static int dt_command_tap_click("),
+            ("pointer", "int dt_command_pointer(")):
+        block = function_body(marker)
+        if not block or "dt_command_button_at(" not in block or \
+                "height, 1," not in block:
+            errors.append(
+                f"command {label} does not reuse the validated bar window")
+    if dt.count("dt_command_entry(data, DT_CMD_ENTRY_RIGHT, 1)") != 2:
+        errors.append("command right-entry read does not reuse the data window")
+    if "dt_command_entry(data, DT_CMD_ENTRY_LEFT, 0)" not in dt:
+        errors.append("command diagnostic entry read lost its data guard")
 
     cmd_finish = function_body("static void dt_command_finish(")
     if not cmd_finish:

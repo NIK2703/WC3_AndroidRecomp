@@ -385,10 +385,15 @@ static void dt_command_cancel_target(void)
  * when the command data has no usable entry for that button.  A left entry
  * requires flags != 0, bit 0x40 clear and bit 0x2000 clear; a right entry
  * requires the same first two conditions and bit 0x2000 set.
+ * data_window_ok says the caller just validated
+ * [data, DT_CMD_DATA_FLAGS + 8); the unproven path keeps the original guard.
  */
-static int dt_command_entry(uint32_t data, uint32_t mask)
+static int dt_command_entry(uint32_t data, uint32_t mask,
+                            int data_window_ok)
 {
-    if (!data || !dt_guest_readable(data, DT_CMD_DATA_FLAGS + 8u)) return -1;
+    if (!data ||
+        (!data_window_ok &&
+         !dt_guest_readable(data, DT_CMD_DATA_FLAGS + 8u))) return -1;
 
     for (uint32_t i = 0; i < 2; i++) {
         const uint32_t flags =
@@ -410,7 +415,7 @@ static int dt_command_entry(uint32_t data, uint32_t mask)
 #if WC3_DEBUG && WC3_DEBUG_INPUT
 static int dt_command_targeted(uint32_t data)
 {
-    const int index = dt_command_entry(data, DT_CMD_ENTRY_LEFT);
+    const int index = dt_command_entry(data, DT_CMD_ENTRY_LEFT, 0);
     if (index < 0) return 0;
     const uint32_t flags =
         wc3_rd32g(data + DT_CMD_DATA_FLAGS + (uint32_t)index * 4u);
@@ -418,13 +423,18 @@ static int dt_command_targeted(uint32_t data)
 }
 #endif
 
-/* Return the command data under the point and store the button, or 0. */
+/* Return the command data under the point and store the button, or 0.
+ * bar_window_ok says the caller just validated
+ * [bar, DT_CMD_ROW_ARRAY + 4); the unproven path keeps the original guard. */
 static uint32_t dt_command_button_at(uint32_t bar, float nx, float ny,
                                      uint32_t width, uint32_t height,
+                                     int bar_window_ok,
                                      uint32_t *button_out)
 {
     if (button_out) *button_out = 0;
-    if (!bar || !dt_guest_readable(bar, DT_CMD_ROW_ARRAY + 4u)) return 0;
+    if (!bar ||
+        (!bar_window_ok &&
+         !dt_guest_readable(bar, DT_CMD_ROW_ARRAY + 4u))) return 0;
 
     const uint32_t rows = wc3_rd32g(bar + DT_CMD_ROWS);
     const uint32_t cols = wc3_rd32g(bar + DT_CMD_COLS);
@@ -582,7 +592,7 @@ static int dt_command_commit(uint32_t width, uint32_t height)
     }
     uint32_t button = 0;
     const uint32_t data = dt_command_button_at(bar, g_cmd.down_x,
-                                               g_cmd.down_y, width, height,
+                                               g_cmd.down_y, width, height, 1,
                                                &button);
     if (!data || button != g_cmd.button) {
         dt_trace("cmd-pick-moved", g_cmd.button, button);
@@ -641,13 +651,15 @@ static int dt_command_try_autocast(uint32_t width, uint32_t height)
 
     uint32_t button = 0;
     const uint32_t data = dt_command_button_at(bar, g_cmd.down_x,
-                                               g_cmd.down_y, width, height,
+                                               g_cmd.down_y, width, height, 1,
                                                &button);
     if (!data || button != g_cmd.button) {
         dt_trace("cmd-long-moved", g_cmd.button, button);
         return 0;
     }
-    g_cmd.has_right = dt_command_entry(data, DT_CMD_ENTRY_RIGHT) >= 0;
+    /* dt_command_button_at() validated the data window. */
+    g_cmd.has_right =
+        dt_command_entry(data, DT_CMD_ENTRY_RIGHT, 1) >= 0;
     if (!g_cmd.has_right) {
         dt_trace("cmd-long-none", g_cmd.button, data);
         return 0;
@@ -781,7 +793,7 @@ static int dt_command_tap_click(uint32_t bar, uint32_t button, float down_x,
 
     uint32_t live_button = 0;
     const uint32_t live_data =
-        dt_command_button_at(live_bar, down_x, down_y, width, height,
+        dt_command_button_at(live_bar, down_x, down_y, width, height, 1,
                              &live_button);
     if (!live_data || live_button != button) return 0;
 
@@ -1051,7 +1063,7 @@ int dt_command_pointer(CPU *c, const Wc3DirectTouchEvent *ev,
         if (!dt_command_context(&bar, 0, 1)) return 0;
         uint32_t button = 0;
         const uint32_t data = dt_command_button_at(bar, ev->x, ev->y,
-                                                   width, height, &button);
+                                                   width, height, 1, &button);
         if (!data) {
 #if WC3_DEBUG && WC3_DEBUG_INPUT
             dt_log("cmd-hit-none bar=%08X n=%.4f,%.4f", bar, ev->x, ev->y);
@@ -1078,7 +1090,9 @@ int dt_command_pointer(CPU *c, const Wc3DirectTouchEvent *ev,
         g_cmd.down_y = ev->y;
         g_cmd.slop_px = dt_command_gesture_px();
         g_cmd.down_ms = dt_command_event_ms(ev);
-        g_cmd.has_right = dt_command_entry(data, DT_CMD_ENTRY_RIGHT) >= 0;
+        /* dt_command_button_at() validated the data window. */
+        g_cmd.has_right =
+            dt_command_entry(data, DT_CMD_ENTRY_RIGHT, 1) >= 0;
 #if WC3_DEBUG && WC3_DEBUG_INPUT
         wc3_hle_direct_touch_probe_begin("cmd-down", button, data);
 #endif
