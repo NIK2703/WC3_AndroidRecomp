@@ -1564,6 +1564,15 @@ def test_direct_touch_wiring() -> int:
             "active service route reuse")
         if "dt_pump_routes(c, &ctx, pause_menu, &route, &physical)" not in service:
             errors.append("active service context-change reset lost fresh probe")
+        if "dt_context(&probe)" in service:
+            errors.append("event loop re-probes through the context wrapper")
+        require_order(
+            service,
+            ("dt_ui_probe(&event_probe)",
+             "dt_context_from_probe(&probe, 1, &event_probe)",
+             "pause_menu = dt_pause_menu_sync()",
+             "dt_pump_routes_from_probe(c, &next_ctx, &event_probe,"),
+            "event probe reuse")
 
     target_live = function_body("static int dt_target_mode_live(")
     if not target_live:

@@ -1733,10 +1733,14 @@ void wc3_hle_direct_touch_service(CPU *c, uint32_t width, uint32_t height)
 
         /* A context probe is pure guest-memory reads: no dispatch, no
          * readiness guest calls.  Run it for every event so a transition
-         * during a long drag still aborts this batch exactly as before. */
+         * during a long drag still aborts this batch exactly as before.  The
+         * same probe feeds the post-event route refresh below; no guest call
+         * occurs between them. */
+        DtUiProbe event_probe;
+        dt_ui_probe(&event_probe);
         DtContext probe;
         memset(&probe, 0, sizeof probe);
-        (void)dt_context(&probe);
+        (void)dt_context_from_probe(&probe, 1, &event_probe);
         /* In pause dt_ready_route() intentionally returns a zero semantic
          * context, while the live UI/world remains readable under the panel.
          * Comparing the two would report a context switch for every pause
@@ -1759,7 +1763,8 @@ void wc3_hle_direct_touch_service(CPU *c, uint32_t width, uint32_t height)
             pause_menu = dt_pause_menu_sync();
             DtContext next_ctx;
             memset(&next_ctx, 0, sizeof next_ctx);
-            dt_pump_routes(c, &next_ctx, pause_menu, &route, &physical);
+            dt_pump_routes_from_probe(c, &next_ctx, &event_probe,
+                                      pause_menu, &route, &physical);
             g_service_field_ready = route == WC3_DIRECT_TOUCH_ROUTE_FIELD;
             dt_publish_service_route(route, physical);
             /* Do not cancel the drag that the event just started/continued. */
