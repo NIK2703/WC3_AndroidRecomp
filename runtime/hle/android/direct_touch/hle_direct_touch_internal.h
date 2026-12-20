@@ -70,7 +70,8 @@ typedef enum {
 typedef struct {
     DtTargetKind kind;
     uint32_t object;
-    uint32_t unit;
+    uint32_t unit;      /* ref-owned CUnit; released by the caller */
+    uint32_t item;      /* ref-owned CItem; released by the caller */
     uint32_t type;
     uint32_t wx;
     uint32_t wy;
@@ -86,7 +87,8 @@ typedef enum {
     DT_ORDER_UNIT,
     DT_ORDER_GROUND,
     DT_ORDER_ATTACK_MOVE,
-    DT_ORDER_FALLBACK
+    DT_ORDER_FALLBACK,
+    DT_ORDER_OBJECT
 } DtOrderResult;
 
 #if WC3_DEBUG && WC3_DEBUG_INPUT

@@ -108,6 +108,23 @@ object LaunchContract {
     fun normalizeMaxFps(value: Int): Int =
         if (value in MIN_MAX_FPS..MAX_MAX_FPS) value else DEFAULT_MAX_FPS
 
+    /* Menus, pause/game-over and other non-gameplay screens (the same states
+     * that use the simplified controls overlay, including cinematics) get a
+     * separate cap.  Same slider range and default as the gameplay cap. */
+    const val KEY_MENU_MAX_FPS = "menu_max_fps"
+    const val DEFAULT_MENU_MAX_FPS = 60
+    const val MIN_MENU_MAX_FPS = 20
+    const val MAX_MENU_MAX_FPS = 240
+
+    /** Clamp a persisted or intent-supplied menu frame cap to its range. */
+    @JvmStatic
+    fun normalizeMenuMaxFps(value: Int): Int =
+        if (value in MIN_MENU_MAX_FPS..MAX_MENU_MAX_FPS) {
+            value
+        } else {
+            DEFAULT_MENU_MAX_FPS
+        }
+
     /* DXVK's frame-rate limiter is forced off: the HLE Present pacer owns the
      * cadence.  These are the two keys that can still enable a DXVK limiter
      * across the vendored versions (`dxvk.maxFrameRate` takes priority over
@@ -154,9 +171,9 @@ object LaunchContract {
      * override: this constant is the single source for every launch bundle. */
     const val TAP_CLICK_DELAY_MS = 40
 
-    /* 12 is the original product cap.  The settings dropdown offers 24 and
-     * 40 as additional modes; the adaptive corpus switches at launch only
-     * when the selected cap differs from 12. */
+    /* 12 is the original product default (exact OFF path, 6x2 grid).  The
+     * settings dropdown offers 24 (8x3) and 40 (10x4) as explicit opt-ins;
+     * the adaptive corpus switches only when the selected cap differs. */
     const val DEFAULT_SELECTION_CAP = 12
     const val SELECTION_CAP_12 = 12
     const val SELECTION_CAP_24 = 24

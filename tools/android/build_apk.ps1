@@ -70,9 +70,9 @@ param(
     # Product builds use the relifted corpus by default.  Pass -CorpusRoot ''
     # together with -W3LCompat off for the legacy exact-baseline build.
     [string]$CorpusRoot = 'build/corpus-full',
-    # Explicit debug-only selection lab profile.  auto/off keep the unpatched
-    # 12-unit corpus; on is rejected outside debug by build_app.ps1.  Extra
-    # CMake arguments (for example -DWC3_SELECTION_DUAL=ON) pass through
+    # Adaptive 12/24/40 selection corpus.  auto/on enable the adaptive
+    # dual-body profile by default in release and debug; off keeps the
+    # unpatched 12-unit baseline.  Extra CMake arguments pass through
     # -CMakeArgs below.
     [ValidateSet('auto', 'on', 'off')]
     [string]$Selection = 'auto',

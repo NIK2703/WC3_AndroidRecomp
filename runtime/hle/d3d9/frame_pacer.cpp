@@ -10,6 +10,8 @@
  */
 #include "frame_pacer.h"
 
+#include "game_state.h"
+#include "overlay_mode.h"
 #include "platform.h"
 
 #include <stdlib.h>
@@ -32,6 +34,18 @@ void wc3_frame_pace_init(Wc3FramePacer *p, uint32_t fps)
         p->whole_ns = FRAME_PACE_NS_PER_SEC / fps;
         p->rem_num = (uint32_t)(FRAME_PACE_NS_PER_SEC % fps);
     }
+}
+
+void wc3_frame_pace_set_fps(Wc3FramePacer *p, uint32_t fps)
+{
+    if (!p) return;
+    if (fps > WC3_FRAME_PACE_MAX_FPS)
+        fps = WC3_FRAME_PACE_DEFAULT_FPS;
+    if (p->fps == fps) return;
+    /* A changed cap starts a fresh cadence: the old deadline belongs to the
+     * old rate, so keeping it would either stall a faster state or let a
+     * slower one present at the old fast slot. */
+    wc3_frame_pace_init(p, fps);
 }
 
 void wc3_frame_pace_reset(Wc3FramePacer *p)
@@ -58,6 +72,14 @@ uint32_t wc3_frame_pace_parse_fps(const char *value)
     if (*value != '\0')
         return WC3_FRAME_PACE_DEFAULT_FPS;
     return (uint32_t)parsed;
+}
+
+uint32_t wc3_frame_pace_fps_for_state(uint32_t gameplay_fps,
+                                      uint32_t menu_fps,
+                                      uint32_t state_bits)
+{
+    Wc3OverlayMode mode = wc3_overlay_mode_for_state(state_bits);
+    return wc3_overlay_mode_is_gameplay(mode) ? gameplay_fps : menu_fps;
 }
 
 uint64_t wc3_frame_pace_interval(Wc3FramePacer *p)
@@ -115,21 +137,33 @@ void wc3_frame_pace_present(void)
 {
     /* Static TLS lives in this translation unit, never in a header. */
     static _Thread_local Wc3FramePacer pacer;
+    static _Thread_local uint32_t gameplay_fps;
+    static _Thread_local uint32_t menu_fps;
     static _Thread_local int ready;
 
     const Wc3Platform *p = wc3_platform();
     if (!p || !p->time.monotonic_ns || !p->thread.sleep_ns)
         return;
     if (!ready) {
-        wc3_frame_pace_init(&pacer,
-                            wc3_frame_pace_parse_fps(getenv("WC3_MAX_FPS")));
+        gameplay_fps = wc3_frame_pace_parse_fps(getenv("WC3_MAX_FPS"));
+        const char *menu_value = getenv("WC3_MENU_MAX_FPS");
+        /* Diagnostics and old launches only set WC3_MAX_FPS.  Preserve their
+         * cap in every state instead of introducing a second default. */
+        menu_fps = menu_value
+                       ? wc3_frame_pace_parse_fps(menu_value)
+                       : gameplay_fps;
         ready = 1;
     }
-    if (pacer.fps == 0)
-        return;
-    Wc3FramePaceOps ops;
-    ops.ctx = (void *)p;
-    ops.now_ns = platform_now_ns;
-    ops.sleep_ns = platform_sleep_ns;
-    wc3_frame_pace_wait(&pacer, &ops);
+    uint32_t fps = wc3_game_state_is_background()
+                       ? WC3_FRAME_PACE_BACKGROUND_FPS
+                       : wc3_frame_pace_fps_for_state(gameplay_fps, menu_fps,
+                                                      wc3_game_state_get());
+    wc3_frame_pace_set_fps(&pacer, fps);
+    if (pacer.fps != 0) {
+        Wc3FramePaceOps ops;
+        ops.ctx = (void *)p;
+        ops.now_ns = platform_now_ns;
+        ops.sleep_ns = platform_sleep_ns;
+        wc3_frame_pace_wait(&pacer, &ops);
+    }
 }

@@ -8,9 +8,9 @@ optional; with neither one the build is a plain local build. `debug` uses both;
 internal PGO training pass is `-Variant release -Pgo generate`, not a third
 variant. `build_dist.ps1` remains the explicit entry point for transport,
 capacity and diagnostic overrides. `ccache` remains the compiler launcher. On a
-cache miss `wc3_dist_cc.py` either hands the command to a remote `distccd`
+cache miss `wc3_dist_cc` either hands the command to a remote `distccd`
 through a persistent TCP-over-SSH tunnel (default), or uses the original SSH
-helper protocol in `compile_one.py` (IDEAPAD only). If the phone's `sshd` is
+helper protocol in `compile_one.exe` (IDEAPAD only). If the phone's `sshd` is
 down, `phone_tunnel.ps1` first tries to start it through wireless adb and the
 phone's root `su`; the phone stays optional either way.
 
@@ -104,7 +104,8 @@ IDEAPAD needs:
 * the same NDK at `E:\Android\Sdk\ndk\29.0.14206865`;
 * the self-built distcc 3.4 binaries in `E:\wc3-dist\bin` (`distccd.exe`,
   `msys-2.0.dll`);
-* the helper script `E:\wc3-dist\compile_one.py` for the `ssh` transport;
+* the helper binary `E:\wc3-dist\compile_one.exe` for the `ssh` transport
+  (built by `tools/lift/build_tools.ps1` from `tools/lift/csrc_local/compile_one.c`);
 * an SSH server reachable through the existing `id_ideapad` key and `nikita`
   account.
 
@@ -132,7 +133,7 @@ The hotspot phone (POCO F5, Termux) needs:
 
 The phone's NDK is the native aarch64 build. The worker creates executable
 shims whose filenames are the exact Windows compiler paths distcc sends, so
-`execvp` finds them through the work directory on `PATH`. `wc3_dist_cc.py`
+`execvp` finds them through the work directory on `PATH`. `wc3_dist_cc`
 sends the compiler in Windows backslash form, so CMake's forward-slash compiler
 path still matches those shims. The worker verifies the NDK revision on every
 start and refuses a mismatch unless `WC3_PHONE_ALLOW_VERSION_MISMATCH=1`.
@@ -316,7 +317,7 @@ For a C-only target, the same environment can be set by hand:
 $env:WC3_DIST = '1'
 $env:WC3_DIST_TRANSPORT = 'distcc'
 $env:WC3_DIST_LOCAL_SLOTS = '4'
-$env:CCACHE_PREFIX = 'C:/msys64/ucrt64/bin/python.exe E:/projects/wc3_android_recomp/tools/dist/wc3_dist_cc.py'
+$env:CCACHE_PREFIX = 'E:/projects/wc3_android_recomp/build/lift-tools/wc3_dist_cc.exe'
 $env:DISTCC_HOSTS = '127.0.0.1:<ideapad-port>/12 127.0.0.1:<phone-port>/8 localhost/4 --localslots=4 --localslots_cpp=4'
 $env:DISTCC_DIR = "$env:LOCALAPPDATA\wc3-dist\distcc-state"
 $env:TMPDIR = $env:TEMP
@@ -344,7 +345,7 @@ build's total concurrency, then every local CPU, instead of a fixed eight.
 
 Of the 373 object commands produced by the configured release graph, 263 have
 no final debug info and are distributable; 110 keep debug info and stay on
-this machine. `wc3_dist_cc.py` checks the final `-g`/`-g0` state, not the first
+this machine. `wc3_dist_cc` checks the final `-g`/`-g0` state, not the first
 occurrence.
 
 A `-g` command cannot use the remote path because distcc preprocesses locally
@@ -486,7 +487,7 @@ through `build_app.sh`. Workers are independent and optional: if one is
 missing, unreachable, has the wrong NDK or has no `distccd`, the build still
 uses the other worker and the local slots.
 
-`pc_resolve.py` normally identifies a worker by its Ethernet MAC in the
+`pc_resolve` normally identifies a worker by its Ethernet MAC in the
 neighbour table. Android hides that table from ordinary apps, so on Termux the
 resolver falls back to the SSH host key pinned in `~/.ssh/known_hosts` under the
 aliases `wc3-ideapad` and `wc3-pc`: it scans the local /24 for an open SSH port
@@ -528,7 +529,7 @@ worker's `Pkg.Revision` unless `WC3_IDEAPAD_ALLOW_VERSION_MISMATCH=1` or
 `WC3_PC_ALLOW_VERSION_MISMATCH=1` is set.
 
 No worker is addressed by a stored IPv4 address. On every start
-`pc_resolve.py` reads the IPv6/IPv4 neighbour table, matches the laptop MAC
+`pc_resolve` reads the IPv6/IPv4 neighbour table, matches the laptop MAC
 (`5c:61:99:28:ea:27`) or the desktop Ethernet MAC (`d0:37:45:3b:03:b4`) and
 probes SSH. It prefers the IPv6 link-local address with the interface zone,
 which is also the form used for the SSH config. A new DHCP lease or link-local
@@ -570,7 +571,7 @@ Ninja job count. Leaving them unset uses all local CPU cores and each worker's
 probed count. There is no fixed 12-job default in the DXVK
 target on either host. Each worker address is `127.0.0.1:<local-port>` through
 its own SSH `-L` forward to a distccd bound to `127.0.0.1` on that worker, so
-the daemons are not exposed to the LAN. `wc3_dist_cc.py` sends `clang`/`clang++`
+the daemons are not exposed to the LAN. `wc3_dist_cc` sends `clang`/`clang++`
 by basename; each daemon finds its own NDK through `PATH`, and small local shims
 answer distcc's local preprocessing and local retry. The original local
 `--sysroot` is kept: it is not used for preprocessed code generation, and a

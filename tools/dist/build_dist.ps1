@@ -49,18 +49,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-# The MSYS2 UCRT interpreter is the one used for the verified distcc prefix;
-# fall back to PATH only when the toolchain is installed elsewhere.
-$msysPython = 'C:\msys64\ucrt64\bin\python.exe'
-if (Test-Path -LiteralPath $msysPython) {
-    $python = $msysPython
-} else {
-    $pythonCommand = Get-Command python -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    if (-not $pythonCommand) { throw 'python.exe not found in PATH' }
-    $python = $pythonCommand.Source
-}
-$wrapper = Join-Path $root 'tools\dist\wc3_dist_cc.py'
+$wrapper = Join-Path $root 'build\lift-tools\wc3_dist_cc.exe'
 if (-not (Test-Path -LiteralPath $wrapper)) {
     throw "distributed compiler wrapper not found: $wrapper"
 }
@@ -163,8 +152,7 @@ try {
             $env:WC3_DIST_TRANSPORT = 'distcc'
             $env:WC3_DIST_LOCAL_SLOTS = "$LocalSlots"
             $env:WC3_DISTCC_EXE = 'C:/msys64/usr/bin/distcc.exe'
-            $env:CCACHE_PREFIX = ('{0} {1}' -f ($python -replace '\\', '/'),
-                                  ($wrapper -replace '\\', '/'))
+            $env:CCACHE_PREFIX = ($wrapper -replace '\\', '/')
             $hosts = @()
             if ($RemoteSlots -gt 0) {
                 $hosts += '127.0.0.1:{0}/{1}' -f $tunnel.Port, $RemoteSlots
@@ -209,8 +197,7 @@ try {
             }
             $env:WC3_DIST = '1'
             $env:WC3_DIST_TRANSPORT = 'ssh'
-            $env:CCACHE_PREFIX = ('{0} {1}' -f ($python -replace '\\', '/'),
-                                  ($wrapper -replace '\\', '/'))
+            $env:CCACHE_PREFIX = ($wrapper -replace '\\', '/')
             $env:WC3_DIST_SLOTS = "$RemoteSlots"
             Remove-Item Env:\DISTCC_HOSTS -ErrorAction SilentlyContinue
         }

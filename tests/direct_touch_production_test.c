@@ -66,6 +66,7 @@ int wc3_dt_test_attack_selection_allowed(CPU *c, uint32_t manager);
 int wc3_dt_test_execute_plan(
     CPU *c, uint32_t ui, uint32_t world, uint32_t manager, uint32_t mode,
     int action, int target_kind, uint32_t target_wx, uint32_t target_wy,
+    uint32_t target_wz, uint32_t target_item,
     float x, float y, uint32_t width, uint32_t height);
 
 typedef Wc3DtPriority Wc3DtSmartPriority;
@@ -1456,7 +1457,8 @@ static void scenario_tap_tree_right_pick_fallback(void)
     dt_lifted_cpu_init(&c);
     const int result = wc3_dt_test_execute_plan(
         &c, ui, world, 0u, mode, WC3_DT_ACTION_SMART_ORDER,
-        WC3_DT_CACHED_TERRAIN, plan_wx, plan_wy, 0.5f, 0.5f, 1024u, 768u);
+        WC3_DT_CACHED_TERRAIN, plan_wx, plan_wy, 0u, 0u, 0.5f, 0.5f,
+        1024u, 768u);
 
     CHECK(result == DT_TEST_ORDER_FALLBACK,
           "tree_right_pick result=%d, want fallback", result);
@@ -1506,7 +1508,8 @@ static void scenario_tap_terrain_right_pick_terrain(void)
     dt_lifted_cpu_init(&c);
     const int result = wc3_dt_test_execute_plan(
         &c, ui, world, 0u, mode, WC3_DT_ACTION_SMART_ORDER,
-        WC3_DT_CACHED_TERRAIN, plan_wx, plan_wy, 0.5f, 0.5f, 1024u, 768u);
+        WC3_DT_CACHED_TERRAIN, plan_wx, plan_wy, 0u, 0u, 0.5f, 0.5f,
+        1024u, 768u);
 
     CHECK(result == DT_TEST_ORDER_GROUND,
           "terrain_right_pick result=%d, want ground", result);
@@ -1548,7 +1551,8 @@ static void scenario_tap_terrain_right_pick_no_hit(void)
     dt_lifted_cpu_init(&c);
     const int result = wc3_dt_test_execute_plan(
         &c, ui, world, 0u, mode, WC3_DT_ACTION_SMART_ORDER,
-        WC3_DT_CACHED_TERRAIN, plan_wx, plan_wy, 0.5f, 0.5f, 1024u, 768u);
+        WC3_DT_CACHED_TERRAIN, plan_wx, plan_wy, 0u, 0u, 0.5f, 0.5f,
+        1024u, 768u);
 
     CHECK(result == DT_TEST_ORDER_GROUND,
           "terrain_no_hit result=%d, want ground", result);
@@ -1602,7 +1606,7 @@ static void scenario_attack_marker_after_point_order(void)
     dt_lifted_cpu_init(&c);
     const int result = wc3_dt_test_execute_plan(
         &c, ui, world, manager, mode, WC3_DT_ACTION_ATTACK_MOVE,
-        WC3_DT_CACHED_TERRAIN, wx, wy, 0.5f, 0.5f, 1024u, 768u);
+        WC3_DT_CACHED_TERRAIN, wx, wy, 0u, 0u, 0.5f, 0.5f, 1024u, 768u);
 
     CHECK(result == DT_TEST_ORDER_ATTACK_MOVE,
           "attack_marker result=%d, want attack-move", result);
@@ -1664,7 +1668,8 @@ static void scenario_attack_marker_not_called_for_smart_ground(void)
     dt_lifted_cpu_init(&c);
     const int result = wc3_dt_test_execute_plan(
         &c, ui, world, 0u, mode, WC3_DT_ACTION_SMART_ORDER,
-        WC3_DT_CACHED_TERRAIN, plan_wx, plan_wy, 0.5f, 0.5f, 1024u, 768u);
+        WC3_DT_CACHED_TERRAIN, plan_wx, plan_wy, 0u, 0u, 0.5f, 0.5f,
+        1024u, 768u);
 
     CHECK(result == DT_TEST_ORDER_GROUND,
           "smart_ground_marker result=%d, want ground", result);

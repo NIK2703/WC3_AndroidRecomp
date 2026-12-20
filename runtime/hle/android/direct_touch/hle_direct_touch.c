@@ -1912,6 +1912,7 @@ int wc3_dt_test_attack_selection_allowed(CPU *c, uint32_t manager)
 int wc3_dt_test_execute_plan(
     CPU *c, uint32_t ui, uint32_t world, uint32_t manager, uint32_t mode,
     int action, int target_kind, uint32_t target_wx, uint32_t target_wy,
+    uint32_t target_wz, uint32_t target_item,
     float x, float y, uint32_t width, uint32_t height)
 {
     dt_scratch_invalidate();
@@ -1928,6 +1929,8 @@ int wc3_dt_test_execute_plan(
     plan.target.kind = (Wc3DtCachedTargetKind)target_kind;
     plan.target.wx = target_wx;
     plan.target.wy = target_wy;
+    plan.target.wz = target_wz;
+    plan.target.item = target_item;
     plan.x = x;
     plan.y = y;
 

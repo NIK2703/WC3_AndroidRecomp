@@ -53,10 +53,6 @@ $warningState = Initialize-Wc3BuildWarningLog -Root $root -Kind 'lift-tools' -Va
 
 # The C lifter includes this generated table; the JSON is the single source.
 $stateHooksHeader = Join-Path $bin 'state_hooks_gen.h'
-$python = Get-Command python -ErrorAction SilentlyContinue
-if (-not $python) { throw 'python not found (needed for state hook table)' }
-& $python.Source (Join-Path $toolRoot 'gen_state_hooks.py') --out $stateHooksHeader
-if ($LASTEXITCODE -ne 0) { throw 'state hook table generation failed' }
 
 $ccache = Get-Wc3Ccache -Explicit $Ccache
 if (-not $ccache) {
@@ -77,6 +73,7 @@ $closure2Src = @((Join-Path $csrcLocal 'closure2.c'), (Join-Path $csrc 'lift32.c
 # out.  The csrc_local tools are owned by this tree, not by the upstream pin in
 # config/build_upstream.json.
 $targets = @(
+    @{ out = 'gen_state_hooks.exe'; src = @('gen_state_hooks.c', 'jval.c', 'sha256.c', 'tool_path.c'); dir = $csrcLocal },
     @{ out = 'triage.exe';   src = @('triage.c') },
     @{ out = 'probe.exe';    src = @('probe.c') },
     @{ out = 'expand.exe';   src = @('expand.c') },
@@ -141,7 +138,19 @@ $targets = @(
     @{ out = 'corpusinput.exe'; src = @('corpusinput.c', 'sha256.c', 'dirwalk.c'); dir = $csrcLocal },
     @{ out = 'corpusclosure.exe'; src = @('corpusclosure.c', 'sha256.c', 'dirwalk.c'); dir = $csrcLocal },
     @{ out = 'splitcorpus.exe'; src = @('splitcorpus.c', 'dirwalk.c'); dir = $csrcLocal },
-    @{ out = 'jobpool.exe'; src = @('jobpool.c'); dir = $csrcLocal }
+    @{ out = 'jobpool.exe'; src = @('jobpool.c'); dir = $csrcLocal },
+    @{ out = 'zip_tool.exe'; src = @('zip_tool.c', 'sha256.c'); dir = $csrcLocal },
+    @{ out = 'check_lazy_pf_corpus.exe'; src = @('check_lazy_pf_corpus.c', 'dirwalk.c', 'tool_path.c'); dir = $csrcLocal },
+    @{ out = 'bolt_cache.exe'; src = @('bolt_cache.c', 'jval.c', 'sha256.c', 'tool_path.c'); dir = $csrcLocal },
+    @{ out = 'corpus_ensure.exe'; src = @('corpus_ensure.c', 'dirwalk.c', 'jval.c', 'sha256.c', 'subproc.c', 'tool_path.c'); dir = $csrcLocal },
+    @{ out = 'gen_aa_shaders.exe'; src = @('gen_aa_shaders.c', 'subproc.c', 'tool_path.c'); dir = $csrcLocal },
+    @{ out = 'elf_veneer_check.exe'; src = @('elf_veneer_check.c'); dir = $csrcLocal },
+    @{ out = 'build_reports.exe'; src = @('build_reports.c', 'jval.c', 'sha256.c', 'tool_path.c'); dir = $csrcLocal },
+    @{ out = 'patch_pipeline.exe'; src = @('patch_pipeline.c', 'jval.c', 'sha256.c', 'tool_path.c', 'subproc.c', 'dirwalk.c'); dir = $csrcLocal },
+    @{ out = 'wc3_dist_cc.exe'; src = @('wc3_dist_cc.c', 'dist_common.c', 'jval.c', 'proc.c', 'tool_path.c', 'zmini.c', 'sha256.c'); dir = $csrcLocal },
+    @{ out = 'pc_resolve.exe'; src = @('pc_resolve.c', 'dist_common.c', 'net_util.c', 'proc.c', 'tool_path.c', 'jval.c', 'sha256.c'); dir = $csrcLocal; libs = @('-lws2_32') },
+    @{ out = 'compile_one.exe'; src = @('compile_one.c', 'dist_common.c', 'jval.c', 'proc.c', 'tool_path.c', 'zmini.c', 'sha256.c'); dir = $csrcLocal },
+    @{ out = 'pc_tunnel_tool.exe'; src = @('pc_tunnel_tool.c', 'dist_common.c', 'net_util.c', 'jval.c', 'sha256.c'); dir = $csrcLocal; libs = @('-lws2_32') }
 )
 
 $scriptTime = [IO.File]::GetLastWriteTimeUtc($PSCommandPath)
@@ -160,6 +169,10 @@ foreach ($t in $targets) {
     $outTime = if (Test-Path $out) { [IO.File]::GetLastWriteTimeUtc($out) } else { [datetime]::MinValue }
     if ((-not $Force) -and ($outTime -ge $newest) -and (Test-Path (Join-Path $bin 'capstone.dll'))) {
         Write-Host ("up to date: {0}" -f $t.out)
+        if ($t.out -eq 'gen_state_hooks.exe') {
+            & $out --out $stateHooksHeader
+            if ($LASTEXITCODE -ne 0) { throw 'state hook table generation failed' }
+        }
         continue
     }
     $flags = @($common)
@@ -198,6 +211,7 @@ foreach ($t in $targets) {
     }
     $linkArgs = @($compilerPrefix) + @($flags) + @($includeArgs) +
         @($objects) + @('-o', $out)
+    if ($t.libs) { $linkArgs += @($t.libs) }
     $buildOut = & $compilerExe @linkArgs 2>&1
     $rc = $LASTEXITCODE
     $ErrorActionPreference = $prev
@@ -206,6 +220,10 @@ foreach ($t in $targets) {
         $buildOut | ForEach-Object { Write-Host $_ }
         Complete-Wc3BuildWarningLog -Status failed -ExitCode $rc
         throw ("build failed: " + $t.out)
+    }
+    if ($t.out -eq 'gen_state_hooks.exe') {
+        & $out --out $stateHooksHeader
+        if ($LASTEXITCODE -ne 0) { throw 'state hook table generation failed' }
     }
 }
 
@@ -259,6 +277,21 @@ if ($Smoke) {
         throw 'gpr_host rewrite self-test failed'
     }
     Write-Host 'smoke: gpr_host rewrite self-test OK'
+
+    foreach ($t in @('elf_ab', 'tree_hash', 'zip_tool', 'check_lazy_pf_corpus', 'gen_state_hooks')) {
+        $r = & (Join-Path $bin "$t.exe") --self-test 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            $r | ForEach-Object { Write-Host $_ }
+            throw "$t self-test failed"
+        }
+        Write-Host "smoke: $t self-test OK"
+    }
+    $pp = & (Join-Path $bin 'patch_pipeline.exe') self-test 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        $pp | ForEach-Object { Write-Host $_ }
+        throw 'patch_pipeline self-test failed'
+    }
+    Write-Host 'smoke: patch_pipeline self-test OK'
 
     $outList = Join-Path $bin 'smoke_known.h'
     $merge = & (Join-Path $bin 'lift.exe') known $outList $fixtures 2>&1
@@ -572,20 +605,12 @@ if ($PosixCheck) {
 
 # Machine-readable build identity.  BP-6.2 wants size/hash evidence; this is
 # the toolchain half of it, not a corpus manifest.
-$manifest = @{
-    schema    = 1
-    generated = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-    compiler  = (& $Gcc --version | Select-Object -First 1)
-    tools     = @()
-}
-foreach ($t in $targets) {
-    $p = Join-Path $bin $t.out
-    $hash = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant()
-    $manifest.tools += @{ name = $t.out; bytes = (Get-Item -LiteralPath $p).Length; sha256 = $hash }
-}
-# PowerShell 5.1 -Encoding UTF8 emits a BOM, which json.load() rejects.
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-[IO.File]::WriteAllText((Join-Path $reportDir 'lift_tools.json'),
-    ($manifest | ConvertTo-Json -Depth 6), $utf8NoBom)
+$compilerVersion = (& $Gcc --version | Select-Object -First 1)
+$toolNames = @($targets | ForEach-Object { $_.out })
+$reportTool = Join-Path $bin 'build_reports.exe'
+$reportArgs = @('lift-tools', (Join-Path $reportDir 'lift_tools.json'),
+    $bin, $compilerVersion) + $toolNames
+& $reportTool @reportArgs
+if ($LASTEXITCODE -ne 0) { throw 'lift-tools report generation failed' }
 Complete-Wc3BuildWarningLog -Status ok -ExitCode 0
 Write-Host ("built {0} tools into {1}" -f $targets.Count, $bin)

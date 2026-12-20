@@ -4,7 +4,7 @@
 # Dot-source this file, then call wc3_dist_enable <variant>.  It starts every
 # enabled worker independently: the ideapad laptop (usually 12 cores) and the
 # ideacentre desktop (usually 4).  Each worker is resolved by MAC through
-# pc_resolve.py, reached through its own SSH forward from pc_tunnel.sh, and
+# pc_resolve, reached through its own SSH forward from pc_tunnel.sh, and
 # contributes one loopback term to DISTCC_HOSTS plus its slot count to the
 # total Ninja job count.  Each worker reports its own CPU count unless a
 # WC3_*_SLOTS override is set.  The caller owns cleanup and must call
@@ -38,7 +38,7 @@ wc3_dist_clear_env() {
     # parent build exported.  Keep user knobs such as WC3_DIST_JOBS and a
     # custom CCACHE_PREFIX; only remove the settings this project owns.
     case "${CCACHE_PREFIX:-}" in
-        *wc3_dist_cc.py*) unset CCACHE_PREFIX ;;
+        *wc3_dist_cc*) unset CCACHE_PREFIX ;;
     esac
     unset DISTCC_HOSTS DISTCC_DIR WC3_DIST WC3_DIST_ACTIVE \
         WC3_DIST_TRANSPORT WC3_DIST_JOBS_EFFECTIVE WC3_DISTCC_EXE \
@@ -156,18 +156,19 @@ wc3_dist_enable() {
         return 0
     fi
 
-    local root distcc ccache python tunnel local_ndk local_slots local_slots_cap
+    local root distcc ccache tool tunnel local_ndk local_slots local_slots_cap
     root=$WC3_DIST_ROOT
     distcc=$(command -v distcc 2>/dev/null || true)
     ccache=$(command -v ccache 2>/dev/null || true)
-    python=$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)
+    tool=$root/build/lift-tools/wc3_dist_cc
+    [ -x "$tool" ] || tool=$root/build/lift-tools/wc3_dist_cc.exe
     tunnel=$root/tools/dist/pc_tunnel.sh
-    if [ -z "$distcc" ] || [ -z "$ccache" ] || [ -z "$python" ] || [ ! -x "$tunnel" ]; then
-        wc3_dist_warn 'distcc, ccache, python or pc_tunnel.sh missing; building locally'
+    if [ -z "$distcc" ] || [ -z "$ccache" ] || [ ! -x "$tool" ] || [ ! -x "$tunnel" ]; then
+        wc3_dist_warn 'distcc, ccache, wc3_dist_cc or pc_tunnel.sh missing; building locally'
         return 1
     fi
     case "${CCACHE_PREFIX:-}" in
-        *wc3_dist_cc.py*) ;;
+        *wc3_dist_cc*) ;;
         '') ;;
         *)
             wc3_dist_warn 'CCACHE_PREFIX is already set; building locally (set WC3_DIST=1 to own the transport)'
@@ -259,7 +260,7 @@ wc3_dist_enable() {
     export WC3_DIST_REMOTE_NDK=${WC3_DIST_REMOTE_NDK//\\//}
     export WC3_DIST_STATE_DIR=$state_dir
     export WC3_DIST_SHIM_DIR=$state_dir/shims
-    export CCACHE_PREFIX="$python $root/tools/dist/wc3_dist_cc.py"
+    export CCACHE_PREFIX="$tool"
     export DISTCC_HOSTS="$hosts localhost/$local_slots --localslots=$local_slots --localslots_cpp=$local_slots"
     export DISTCC_DIR="$state_dir/distcc-state-$$-$(date +%s)"
     export TMPDIR="$state_dir/tmp"

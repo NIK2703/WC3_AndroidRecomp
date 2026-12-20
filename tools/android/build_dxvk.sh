@@ -541,8 +541,7 @@ file_sha() {
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$1" | cut -d' ' -f1
     else
-        python3 -c 'import hashlib,sys
-print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"
+        "$root/build/lift-tools/build_reports$WC3_EXE" sha256 "$1"
     fi
 }
 probe_sha=$(file_sha "$root/tools/lift/csrc_local/dxvk_android_probe.c")
@@ -558,8 +557,7 @@ dirs_sha() {
     ( cd "$1" && find . -type f -name '*.h' -print0 2>/dev/null |
       LC_ALL=C sort -z | xargs -0 cat ) |
     if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1
-    else python3 -c 'import hashlib,sys
-print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+    else "$root/build/lift-tools/build_reports$WC3_EXE" sha256-stdin
     fi
 }
 shim_sha=$(dirs_sha "$shim")

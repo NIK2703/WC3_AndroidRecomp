@@ -41,8 +41,8 @@ android {
         applicationId = "wc3.recomp"
         minSdk = 26
         targetSdk = 34
-        versionCode = 26
-        versionName = "0.3"
+        versionCode = 7
+        versionName = "0.3.1"
     }
 
     buildFeatures {

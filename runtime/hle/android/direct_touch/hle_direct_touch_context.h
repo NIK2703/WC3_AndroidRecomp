@@ -568,6 +568,24 @@ static uint32_t dt_validate_unit(CPU *c, uint32_t object, uint32_t out)
     return wc3_rd32g(out);
 }
 
+/*
+ * 0x6F1F1AE0 is the CItem validator.  It shares the CUnit validator's
+ * ref-owned out-slot contract: ecx points to the guest dword that receives
+ * the referenced CItem, or zero when the object is not an item.  The caller
+ * releases the returned item with dt_release_object().
+ */
+static uint32_t dt_validate_item(CPU *c, uint32_t object, uint32_t out)
+{
+    if (!object) return 0;
+    wc3_wr32g(out, 0);
+    (void)dt_call_thiscall(c, out, DT_FN_VALIDATE_ITEM, 1, &object);
+#if WC3_DEBUG && WC3_DEBUG_INPUT
+    dt_log("validate item object=%08X valid=%08X out=%08X", object,
+           wc3_rd32g(out), out);
+#endif
+    return wc3_rd32g(out);
+}
+
 void dt_release_object(CPU *c, uint32_t object)
 {
     if (!object || !dt_guest_readable(object, 8)) return;

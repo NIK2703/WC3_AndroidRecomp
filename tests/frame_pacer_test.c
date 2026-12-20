@@ -4,11 +4,16 @@
  * The pure core is driven by a fake clock/sleep.  The test pins the slot
  * math (exact fractional remainder), the first-frame no-wait rule, late and
  * stalled frames (no catch-up burst), early wake re-sleeping, fail-open on a
- * failed sleep, the WC3_MAX_FPS parser and reset.
+ * failed sleep, the shared WC3_MAX_FPS/WC3_MENU_MAX_FPS parser, cap changes
+ * re-anchoring the schedule, the gameplay/menu state policy, and the
+ * 1 FPS background cap applied through the same ordinary Present pacer.
  */
 #include "frame_pacer.h"
+#include "game_state.h"
+#include "platform.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define CHECK(cond, msg) do { \
@@ -48,6 +53,16 @@ static Wc3FramePaceOps fake_ops(FakeClock *c)
     o.now_ns = fake_now;
     o.sleep_ns = fake_sleep;
     return o;
+}
+
+static uint64_t platform_fake_now(void *ctx)
+{
+    return fake_now(ctx);
+}
+
+static int platform_fake_sleep(void *ctx, uint64_t ns)
+{
+    return fake_sleep(ctx, ns);
 }
 
 static int test_disabled(void)
@@ -179,6 +194,177 @@ static int test_sleep_error_fails_open(void)
     return 0;
 }
 
+static int test_set_fps_reanchors(void)
+{
+    Wc3FramePacer p;
+    FakeClock c;
+    memset(&c, 0, sizeof c);
+    Wc3FramePaceOps o = fake_ops(&c);
+    wc3_frame_pace_init(&p, 30);
+    c.now_ns = 1000000;
+    wc3_frame_pace_wait(&p, &o);
+    CHECK(c.sleeps == 0, "first Present must not sleep");
+    uint64_t next30 = p.next_ns;
+    wc3_frame_pace_set_fps(&p, 30);
+    CHECK(p.next_ns == next30, "unchanged cap must keep the schedule");
+
+    /* Menu 30 -> gameplay 120 before the old menu deadline: the old slow
+     * slot must not stall the faster state. */
+    c.now_ns = 5000000;
+    wc3_frame_pace_set_fps(&p, 120);
+    CHECK(p.fps == 120, "cap change must update fps");
+    CHECK(p.next_ns == 0, "cap change must clear the old deadline");
+    wc3_frame_pace_wait(&p, &o);
+    CHECK(c.sleeps == 0, "changed cap must not wait for the old deadline");
+    CHECK(p.next_ns == c.now_ns + 8333333ull,
+          "new cadence starts one interval from the transition");
+    uint64_t slot = p.next_ns;
+    c.now_ns = 6000000;
+    wc3_frame_pace_wait(&p, &o);
+    CHECK(c.sleeps == 1 && c.now_ns == slot,
+          "next frame waits for the new slot");
+    CHECK(p.next_ns == slot + 8333333ull,
+          "new cadence continues without drift");
+
+    /* 0 disables pacing; re-enabling starts a fresh cadence, not an old slot. */
+    wc3_frame_pace_set_fps(&p, 0);
+    c.now_ns = slot + 1000000;
+    unsigned sleeps = c.sleeps;
+    wc3_frame_pace_wait(&p, &o);
+    CHECK(c.sleeps == sleeps && p.next_ns == 0,
+          "disabled cap must stop pacing");
+    wc3_frame_pace_set_fps(&p, 60);
+    wc3_frame_pace_wait(&p, &o);
+    CHECK(c.sleeps == sleeps, "re-enabled cap must not sleep on first frame");
+    CHECK(p.next_ns == c.now_ns + 16666666ull,
+          "re-enabled cap starts from the transition time");
+    return 0;
+}
+
+static int test_state_policy(void)
+{
+    const uint32_t gameplay = 120u;
+    const uint32_t menu = 30u;
+    CHECK(wc3_frame_pace_fps_for_state(gameplay, menu, 0u) == menu,
+          "no CGameUI is a menu");
+    CHECK(wc3_frame_pace_fps_for_state(gameplay, menu,
+                                       WC3_GAME_STATE_PAUSE) == menu,
+          "pause without CGameUI is a menu");
+    CHECK(wc3_frame_pace_fps_for_state(gameplay, menu,
+                                       WC3_GAME_STATE_CGAMEUI) == gameplay,
+          "CGameUI gameplay uses the gameplay cap");
+    CHECK(wc3_frame_pace_fps_for_state(
+              gameplay, menu,
+              WC3_GAME_STATE_CGAMEUI | WC3_GAME_STATE_PAUSE) == menu,
+          "pause menu uses the menu cap");
+    CHECK(wc3_frame_pace_fps_for_state(
+              gameplay, menu,
+              WC3_GAME_STATE_CGAMEUI | WC3_GAME_STATE_GAMEOVER) == menu,
+          "game-over menu uses the menu cap");
+    CHECK(wc3_frame_pace_fps_for_state(
+              gameplay, menu,
+              WC3_GAME_STATE_CGAMEUI | WC3_GAME_STATE_CINEMATIC) == menu,
+          "cinematic uses the simplified menu cap");
+    CHECK(wc3_frame_pace_fps_for_state(
+              gameplay, menu,
+              WC3_GAME_STATE_CGAMEUI | WC3_GAME_STATE_REPLAY) == gameplay,
+          "replay stays gameplay");
+    CHECK(wc3_frame_pace_fps_for_state(
+              gameplay, menu,
+              WC3_GAME_STATE_CGAMEUI | WC3_GAME_STATE_OBSERVER |
+                  WC3_GAME_STATE_CINEMATIC) == gameplay,
+          "observer stays gameplay even in a cinematic");
+    return 0;
+}
+
+static int test_background_1fps(void)
+{
+    FakeClock c;
+    Wc3Platform platform;
+    const uint64_t t0 = 1000000000ull;
+    const uint64_t bg_slot = 1000000000ull / WC3_FRAME_PACE_BACKGROUND_FPS;
+    memset(&c, 0, sizeof c);
+    memset(&platform, 0, sizeof platform);
+    platform.time.ctx = &c;
+    platform.time.monotonic_ns = platform_fake_now;
+    platform.thread.ctx = &c;
+    platform.thread.sleep_ns = platform_fake_sleep;
+    CHECK(wc3_platform_install(&platform) == 0, "install fake platform");
+    if (setenv("WC3_MAX_FPS", "30", 1) != 0 ||
+        setenv("WC3_MENU_MAX_FPS", "30", 1) != 0) {
+        fprintf(stderr, "frame_pacer: FAIL: setenv caps\n");
+        return 1;
+    }
+    CHECK(WC3_FRAME_PACE_BACKGROUND_FPS == 1u,
+          "background cap constant must be 1 FPS");
+    wc3_game_state_init();
+    wc3_game_state_set_background(1);
+    c.now_ns = t0;
+    wc3_frame_pace_present();
+    CHECK(c.sleeps == 0, "first background Present does not sleep");
+    CHECK(c.now_ns == t0, "first background Present returns immediately");
+
+    /* Background uses the ordinary Present pacer at 1 FPS: every following
+     * background frame waits for its one-second slot. */
+    c.now_ns = t0 + 1000000ull;
+    wc3_frame_pace_present();
+    CHECK(c.sleeps == 1, "second background Present sleeps");
+    CHECK(c.now_ns == t0 + bg_slot,
+          "background Present sleeps to the 1 FPS slot");
+    c.now_ns = t0 + bg_slot + 1000000ull;
+    wc3_frame_pace_present();
+    CHECK(c.sleeps == 2, "next background Present sleeps again");
+    CHECK(c.now_ns == t0 + 2 * bg_slot,
+          "background cadence stays exactly 1 FPS");
+
+    /* A stall longer than one slot restarts the background cadence from now
+     * instead of producing a catch-up burst. */
+    c.now_ns = t0 + 5 * bg_slot + 123ull;
+    wc3_frame_pace_present();
+    CHECK(c.sleeps == 2, "stalled background frame does not sleep");
+    uint64_t resume = c.now_ns;
+    c.now_ns = resume + 1000ull;
+    wc3_frame_pace_present();
+    CHECK(c.sleeps == 3, "background resumes pacing after a stall");
+    CHECK(c.now_ns == resume + bg_slot,
+          "background cadence restarts one 1 FPS slot after the stall");
+
+    /* Returning to foreground changes the ordinary pacer cap from 1 to 30:
+     * the first visible Present proceeds immediately and the next one waits
+     * for the fresh 30 FPS slot. */
+    wc3_game_state_set_background(0);
+    unsigned sleeps_before_fg = c.sleeps;
+    c.now_ns = t0 + 11000000000ull;
+    wc3_frame_pace_present();
+    CHECK(c.sleeps == sleeps_before_fg,
+          "first foreground Present after background does not sleep");
+    uint64_t fg_t0 = c.now_ns;
+    c.now_ns += 1000000ull;
+    wc3_frame_pace_present();
+    CHECK(c.sleeps == sleeps_before_fg + 1,
+          "foreground 30 FPS cadence restarts from the transition");
+    CHECK(c.now_ns == fg_t0 + 33333333ull,
+          "foreground sleep reaches the fresh 30 FPS slot");
+
+    /* Entering background again changes 30 -> 1 through the same pacer: the
+     * first background Present does not sleep, the next waits one second. */
+    wc3_game_state_set_background(1);
+    unsigned sleeps_before_bg = c.sleeps;
+    c.now_ns = t0 + 12000000000ull;
+    wc3_frame_pace_present();
+    CHECK(c.sleeps == sleeps_before_bg,
+          "re-entering background does not sleep on the first frame");
+    uint64_t bg_t0 = c.now_ns;
+    c.now_ns += 1000000ull;
+    wc3_frame_pace_present();
+    CHECK(c.sleeps == sleeps_before_bg + 1,
+          "re-entered background paces at 1 FPS");
+    CHECK(c.now_ns == bg_t0 + bg_slot,
+          "re-entered background waits one 1 FPS slot");
+    wc3_game_state_set_background(0);
+    return 0;
+}
+
 static int test_parser(void)
 {
     struct Case { const char *in; uint32_t want; };
@@ -228,6 +414,9 @@ int main(void)
     if (test_stall_no_burst()) return 1;
     if (test_short_sleep_resumes()) return 1;
     if (test_sleep_error_fails_open()) return 1;
+    if (test_set_fps_reanchors()) return 1;
+    if (test_state_policy()) return 1;
+    if (test_background_1fps()) return 1;
     if (test_parser()) return 1;
     if (test_reset()) return 1;
     printf("frame_pacer: OK\n");

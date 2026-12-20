@@ -90,9 +90,13 @@ data class LaunchSettings(
      * launch. */
     val directUpload: Boolean = LaunchContract.DEFAULT_DIRECT_UPLOAD,
     /* Guest frame-rate cap owned by the HLE Present pacer: 60 by default, 0
-     * disables it.  Applied on the next game launch; DXVK's limiter is always
-     * off. */
+     * disables it in gameplay.  Applied on the next game launch; DXVK's
+     * limiter is always off. */
     val maxFps: Int = LaunchContract.DEFAULT_MAX_FPS,
+    /* Frame-rate cap for menus and other non-gameplay screens, selected by the
+     * same published game state as the simplified controls overlay.  Applied
+     * on the next game launch. */
+    val menuMaxFps: Int = LaunchContract.DEFAULT_MENU_MAX_FPS,
     /* Presentation scaling is not a setting.  The grid needs the exact-2x
      * half-surface path; every other case stays on the compositor. */
 ) {
@@ -218,6 +222,10 @@ data class LaunchSettings(
         putInt(
             LaunchContract.KEY_MAX_FPS,
             LaunchContract.normalizeMaxFps(maxFps)
+        )
+        putInt(
+            LaunchContract.KEY_MENU_MAX_FPS,
+            LaunchContract.normalizeMenuMaxFps(menuMaxFps)
         )
         putString(
             LaunchContract.KEY_PRESENT_SCALE,

@@ -312,4 +312,36 @@ extern uint32_t dt_lifted_sell_this;
 extern uint32_t dt_lifted_sell_args[5];
 extern uint32_t dt_lifted_sell_result;
 
+/* Native CItem validator 0x6F1F1AE0.  It is a thiscall with ecx = out slot
+ * and one stack argument (object).  The stub writes dt_lifted_validate_item_
+ * result to the out slot and, when that result is non-zero, seeds its +4
+ * refcount so dt_release_object() can run the real decrement path. */
+extern int dt_lifted_validate_item_calls;
+extern uint32_t dt_lifted_validate_item_object;
+extern uint32_t dt_lifted_validate_item_out;
+extern uint32_t dt_lifted_validate_item_result;
+extern uint32_t dt_lifted_validate_item_refcount;
+
+/* Native object-order handler 0x6F394840.  thiscall ecx = CSelectMode*,
+ * stack arguments (item, event).  The event point is read from
+ * +0x1C/+0x20/+0x24, the only fields production fills. */
+extern int dt_lifted_object_order_calls;
+extern uint32_t dt_lifted_object_order_this;
+extern uint32_t dt_lifted_object_order_item;
+extern uint32_t dt_lifted_object_order_event;
+extern uint32_t dt_lifted_object_order_ret;
+extern uint32_t dt_lifted_object_order_wx;
+extern uint32_t dt_lifted_object_order_wy;
+extern uint32_t dt_lifted_object_order_wz;
+
+/* Guard answers for the item-order executor.  All default to zero so the
+ * ordinary field point is accepted and no target mode is active. */
+extern uint32_t dt_lifted_paused_answer;
+extern uint32_t dt_lifted_in_game_answer;
+extern uint32_t dt_lifted_mode_active_answer;
+
+/* DT_STUB_VT_DTOR records the object whose refcount reached zero. */
+extern int dt_lifted_vtable_dtor_calls;
+extern uint32_t dt_lifted_vtable_dtor_this;
+
 #endif

@@ -346,34 +346,28 @@ wc3_find_gameactivity_pom() {
 }
 
 wc3_find_capstone() {
-    local c py
+    local c
     for c in "${WC3_CAPSTONE_LIB:-}" "${PREFIX:-}/lib/libcapstone.so" \
              "${PREFIX:-}/lib/libcapstone.dylib" \
              "$HOME/.local/lib/libcapstone.so" "$HOME/.local/lib/libcapstone.dylib" \
              "/usr/local/lib/libcapstone.so" "/usr/local/lib/libcapstone.dylib" \
              "/usr/local/lib64/libcapstone.so" \
              "/opt/homebrew/lib/libcapstone.dylib" \
-             "/usr/lib/libcapstone.so" "/usr/lib64/libcapstone.so"; do
+             "/usr/lib/libcapstone.so" "/usr/lib64/libcapstone.so" \
+             "$HOME"/.local/lib/python*/site-packages/capstone/lib/libcapstone.so \
+             "$HOME"/.local/lib/python*/site-packages/capstone/lib/libcapstone.dylib \
+             "${PREFIX:-}"/lib/python*/site-packages/capstone/lib/libcapstone.so \
+             "${PREFIX:-}"/lib/python*/site-packages/capstone/lib/libcapstone.dylib \
+             /usr/lib/python*/site-packages/capstone/lib/libcapstone.so \
+             /usr/lib/python*/site-packages/capstone/lib/libcapstone.dylib \
+             /usr/lib/python*/dist-packages/capstone/lib/libcapstone.so \
+             /usr/local/lib/python*/site-packages/capstone/lib/libcapstone.so \
+             /usr/local/lib/python*/site-packages/capstone/lib/libcapstone.dylib \
+             /opt/homebrew/lib/python*/site-packages/capstone/lib/libcapstone.dylib; do
         [ -n "$c" ] || continue
         [ -f "$c" ] && { printf '%s\n' "$c"; return 0; }
     done
-    py=$(wc3_find_python 2>/dev/null || true)
-    [ -n "$py" ] || return 1
-    "$py" - <<'PY' 2>/dev/null
-import os, sys
-try:
-    import capstone
-except Exception:
-    raise SystemExit(1)
-base = os.path.join(os.path.dirname(capstone.__file__), "lib")
-for name in ("libcapstone.so", "libcapstone.dylib"):
-    p = os.path.join(base, name)
-    if os.path.isfile(p):
-        print(p)
-        break
-else:
-    sys.exit(1)
-PY
+    return 1
 }
 
 wc3_find_ccache() {
@@ -408,32 +402,16 @@ wc3_find_compiler() {
     return 1
 }
 
-wc3_find_python() {
-    local c
-    for c in "${WC3_PYTHON:-}" python3 python; do
-        [ -n "$c" ] || continue
-        if [ -f "$c" ]; then printf '%s\n' "$c"; return 0; fi
-        if command -v "$c" >/dev/null 2>&1; then
-            command -v "$c"
-            return 0
-        fi
-    done
-    return 1
-}
-
 wc3_sha256() {
-    local py
+    local tool=$WC3_ROOT/build/lift-tools/build_reports$WC3_EXE
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$1" | cut -d' ' -f1
     elif command -v shasum >/dev/null 2>&1; then
         shasum -a 256 "$1" | cut -d' ' -f1
     elif command -v openssl >/dev/null 2>&1; then
         openssl dgst -sha256 "$1" | sed 's/.* //'
-    elif py=$(wc3_find_python 2>/dev/null); then
-        "$py" - "$1" <<'PY'
-import hashlib, sys
-print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())
-PY
+    elif [ -f "$tool" ]; then
+        "$tool" sha256 "$1"
     else
         return 1
     fi
@@ -467,7 +445,7 @@ wc3_lift_tools_stale() {
     probe=$(readlink -f "$probe" 2>/dev/null || printf '%s' "$probe")
     [ -n "$(find "$WC3_ROOT/tools/lift/csrc" "$WC3_ROOT/tools/lift/csrc_local" \
         "$WC3_ROOT/tools/lift/posix_shim" "$WC3_ROOT/tools/lift/build_tools.sh" \
-        "$WC3_ROOT/tools/lift/gen_state_hooks.py" "$WC3_ROOT/tools/lib/wc3_env.sh" \
+        "$WC3_ROOT/config/state_hooks.1.27b.json" "$WC3_ROOT/tools/lib/wc3_env.sh" \
         -type f -newer "$probe" -print 2>/dev/null | head -n 1)" ]
 }
 

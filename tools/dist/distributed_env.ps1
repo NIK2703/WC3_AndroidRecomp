@@ -35,16 +35,6 @@
 #   WC3_DIST_PHONE_SLOTS=N      cap the phone slot count
 #   WC3_DIST=1           caller already owns the transport (build_dist.ps1)
 
-function Get-Wc3DistPython {
-    param([string]$Root)
-    $msys = 'C:\msys64\ucrt64\bin\python.exe'
-    if (Test-Path -LiteralPath $msys) { return $msys }
-    $command = Get-Command python -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    if ($command) { return $command.Source }
-    return $null
-}
-
 function Get-Wc3BuildJobCount {
     # Every target that does not pass an explicit job count uses the full
     # machine: the auto-distribution trampoline puts the local-plus-worker
@@ -93,7 +83,7 @@ function Clear-Wc3DistEnv {
     # parent build.  Keep WC3_DIST_JOBS and a custom CCACHE_PREFIX; remove only
     # the process settings owned by this project.
     $prefix = [Environment]::GetEnvironmentVariable('CCACHE_PREFIX', 'Process')
-    if ($prefix -and $prefix -like '*wc3_dist_cc.py*') {
+    if ($prefix -and $prefix -like '*wc3_dist_cc*') {
         [Environment]::SetEnvironmentVariable('CCACHE_PREFIX', $null, 'Process')
     }
     foreach ($name in @('DISTCC_HOSTS', 'DISTCC_DIR', 'WC3_DIST',
@@ -167,7 +157,7 @@ function Enable-Wc3DistributedBuild {
         $usePhone = $false
     }
     if ($env:CCACHE_PREFIX -and
-        $env:CCACHE_PREFIX -notmatch 'wc3_dist_cc\.py') {
+        $env:CCACHE_PREFIX -notmatch 'wc3_dist_cc') {
         Write-Warning '[dist] CCACHE_PREFIX is already set; building locally (set WC3_DIST=1 to own the transport)'
         return $null
     }
@@ -186,16 +176,11 @@ function Enable-Wc3DistributedBuild {
         Write-Warning "[dist] $distcc not found; building locally"
         return $null
     }
-    $python = Get-Wc3DistPython -Root $Root
-    if (-not $python) {
-        Write-Warning '[dist] python not found; building locally'
-        return $null
-    }
-    $wrapper = Join-Path $Root 'tools\dist\wc3_dist_cc.py'
+    $wrapper = Join-Path $Root 'build\lift-tools\wc3_dist_cc.exe'
     $tunnelScript = Join-Path $Root 'tools\dist\distcc_tunnel.ps1'
     if (-not (Test-Path -LiteralPath $wrapper) -or
         -not (Test-Path -LiteralPath $tunnelScript)) {
-        Write-Warning '[dist] distributed build scripts are missing; building locally'
+        Write-Warning '[dist] distributed build tools are missing; building locally'
         return $null
     }
 
@@ -248,7 +233,7 @@ function Enable-Wc3DistributedBuild {
             (Get-Date).ToString('HHmmss'))
         New-Item -ItemType Directory -Force -Path $distccState | Out-Null
 
-        # A cancelled build leaves wc3_dist_cc.py slot files behind.  With the
+        # A cancelled build leaves wc3_dist_cc slot files behind.  With the
         # slot wait in place that makes the next build look idle for minutes:
         # every compiler blocks on a "live" slot whose owner is gone.  Remove
         # only slots whose owner process is gone; a concurrent build keeps its
@@ -290,7 +275,7 @@ function Enable-Wc3DistributedBuild {
         Set-Wc3DistEnv -Previous $previous -Name 'WC3_DIST_LOCAL_SLOTS' -Value "$LocalSlots"
         Set-Wc3DistEnv -Previous $previous -Name 'WC3_DISTCC_EXE' -Value 'C:/msys64/usr/bin/distcc.exe'
         Set-Wc3DistEnv -Previous $previous -Name 'CCACHE_PREFIX' -Value (
-            '{0} {1}' -f ($python -replace '\\', '/'), ($wrapper -replace '\\', '/'))
+            $wrapper -replace '\\', '/')
         $hosts = @()
         if ($remote -gt 0) {
             $hosts += '127.0.0.1:{0}/{1}' -f $tunnel.Port, $remote

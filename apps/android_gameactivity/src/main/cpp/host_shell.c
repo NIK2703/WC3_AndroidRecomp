@@ -1845,9 +1845,10 @@ JNIEXPORT void android_main(struct android_app *app)
     wc3_log_tee_enable();
     LOGI("android_main pid=%d", (int)getpid());
 #if defined(WC3_SELECTION_DUAL) && WC3_SELECTION_DUAL
-    /* Adaptive debug-only lab build: WC3_SELECTION_CAP=24|40 selects the
-     * adaptive profile, while absent/12/anything else keeps every wrapper on
-     * the exact OFF body (ORIG) without aborting.  Runtime network use or a
+    /* Adaptive selection profile (built into release and debug; runtime
+     * default 12): only explicit WC3_SELECTION_CAP=24/40 select the patched
+     * profile, while absent/12/anything else keeps every wrapper on the exact
+     * OFF body (ORIG) without aborting.  Runtime network use or a
      * non-qualifying world also keeps the OFF body. */
     wc3_sel_profile_boot_check();
 #elif defined(WC3_SELECTION_PROFILE)

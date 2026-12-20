@@ -22,15 +22,14 @@
 #                              [--corpus build/corpus-full]
 #                              [--relift | --no-relift] [--aar <file>]
 #                              [--ndk <dir>] [--cmake-args "<args>"] [--no-deps]
-#                              [--selection on|off]
+#                              [--selection on|off (default on)]
 #                              [--dxvk-opt-stage 0..3]
 #                              [--dxvk-opt-level O2|O3]
 #
-# --selection selects the explicit debug-only lab profile for the 24/40-unit
-# selection corpus.  The default is off and release/perf reject on: the
-# standard 12-unit game and every network session must use the unpatched
-# corpus.  The on profile additionally requires WC3_SELECTION_CAP=24|40 at
-# runtime and blocks guest sockets.
+# --selection selects the adaptive 24/40-unit selection corpus.  It is on by
+# default for release and debug product builds; the runtime cap defaults to 12
+# and keeps the exact OFF body, while explicit cap 24/40 and solo worlds adapt.
+# --selection off still builds the unpatched baseline corpus.
 #
 # --dxvk-opt-stage/-opt-level select the vendored DXVK codegen policy stage
 # (BP-13.8); the default is stage 0, the historical baseline.  See
@@ -103,7 +102,7 @@ aar=""
 ndk_arg=""
 no_deps=0
 cmake_args=()
-selection=off
+selection=on
 # DXVK codegen policy (BP-13.8).  Empty keeps the build_dxvk.sh default: -O2
 # for every renderer tree; levels below -O2 are rejected.  See
 # third_party/dxvk/README.md, "Codegen policy".  PGO is a separate axis:
@@ -187,18 +186,17 @@ esac
 is_debug=0; [ "$variant" = debug ] && is_debug=1
 is_perf=0; [ "$variant" = perf ] && is_perf=1
 # The 12/24/40 selection corpus is structural, so it cannot be neutralized by
-# a runtime flag.  It is an explicit debug-only lab opt-in; release, perf and
-# default debug builds use the exact unpatched 12-unit corpus.
+# a runtime flag.  Release and debug product builds enable the adaptive
+# dual-body profile by default; explicit --selection off keeps the exact
+# unpatched baseline corpus for reference/A-B builds.
 case "$selection" in
     on|off) ;;
     *) echo "build_app.sh: bad selection mode: $selection (on|off)" >&2; exit 1 ;;
 esac
-if [ "$selection" = on ] && [ "$is_debug" = 0 ]; then
-    echo "build_app.sh: selection profile is an explicit debug-only lab opt-in; release/perf builds must use --selection off" >&2
-    exit 1
-fi
 selection_cmake=OFF
 [ "$selection" = on ] && selection_cmake=ON
+selection_dual_cmake=OFF
+[ "$selection" = on ] && selection_dual_cmake=ON
 # Release-equivalent code generation (release and perf) consumes the DXVK
 # PGO profiles and ThinLTO by default; debug keeps the conservative O2-only
 # renderer.  Explicit WC3_DXVK_PGO/WC3_DXVK_LTO values remain authoritative.
@@ -375,7 +373,12 @@ cmake=$(wc3_find_cmake) || { echo '[app] unavailable: cmake not found' >&2; exit
 ninja=$(wc3_find_ninja "$sdk") || { echo '[app] unavailable: ninja not found' >&2; exit 2; }
 ccache=$(wc3_find_ccache) || {
     echo '[app] unavailable: ccache not found (BP-12)' >&2; exit 2; }
-python=$(wc3_find_python) || { echo '[app] unavailable: python3 not found' >&2; exit 2; }
+lift_tools=$root/build/lift-tools
+zip_tool=$lift_tools/zip_tool$WC3_EXE
+corpus_ensure_tool=$lift_tools/corpus_ensure$WC3_EXE
+boltcache_tool=$lift_tools/bolt_cache$WC3_EXE
+veneer_tool=$lift_tools/elf_veneer_check$WC3_EXE
+reports_tool=$lift_tools/build_reports$WC3_EXE
 bin=$(wc3_ndk_bin "$ndk")
 toolchain=$ndk/build/cmake/android.toolchain.cmake
 [ -f "$toolchain" ] || { echo "[app] unavailable: $toolchain" >&2; exit 2; }
@@ -422,11 +425,6 @@ if [ -n "$pom" ]; then
         cp "$pom" "$out/games-activity-4.4.2.pom"
     fi
 fi
-if [ ! -d "$ga/prefab" ] || [ "$aar" -nt "$ga/prefab" ]; then
-    rm -rf "$ga"; mkdir -p "$ga"
-    "$python" -m zipfile -e "$aar" "$ga"
-fi
-
 # Start the distcc workers before the dependency builds so DXVK, adrenotools
 # and the corpus all share them.  Every worker is optional: an unreachable
 # worker leaves the exact same build running locally.
@@ -454,6 +452,11 @@ fi
 if [ "$no_deps" = 0 ]; then
     if [ ! -f "$(wc3_lift_tool jobpool)" ] ||
        [ ! -f "$(wc3_lift_tool dxvk_android_probe)" ] ||
+       [ ! -f "$zip_tool" ] ||
+       [ ! -f "$corpus_ensure_tool" ] ||
+       [ ! -f "$boltcache_tool" ] ||
+       [ ! -f "$veneer_tool" ] ||
+       [ ! -f "$reports_tool" ] ||
        wc3_lift_tools_stale; then
         "$root/tools/lift/build_tools.sh"
     fi
@@ -462,6 +465,17 @@ if [ "$no_deps" = 0 ]; then
          [ ! -f "$adrenotools_dir/liblinkernsbypass.a" ]; }; then
         "$root/tools/android/build_adrenotools.sh"
     fi
+fi
+for tool in "$zip_tool" "$corpus_ensure_tool" "$boltcache_tool" \
+            "$veneer_tool" "$reports_tool"; do
+    [ -f "$tool" ] || {
+        echo "[app] unavailable: $tool missing; run tools/lift/build_tools.sh" >&2
+        exit 2; }
+done
+if [ ! -d "$ga/prefab" ] || [ "$aar" -nt "$ga/prefab" ]; then
+    rm -rf "$ga"; mkdir -p "$ga"
+    "$zip_tool" extract-all "$aar" "$ga" || {
+        echo "[app] unavailable: cannot extract $aar" >&2; exit 1; }
 fi
 
 # Reuse the relifted corpus while its sealed identity and the local lifter
@@ -479,7 +493,7 @@ case "$corpus_mode" in
             corpus_ensure_mode=--no-relift
         fi ;;
 esac
-"$python" "$root/tools/lift/corpus_ensure.py" --root "$root" \
+"$corpus_ensure_tool" --root "$root" \
     --corpus "$corpus_abs" "$corpus_ensure_mode" || exit 1
 # --ensure can create the default corpus.  Resolve the path again so the
 # configure step never receives a relative path from before the relift.
@@ -666,6 +680,7 @@ configure=(
     "-DWC3_RELIFTED_CORPUS_ROOT=$corpus_abs"
     -DWC3_W3L_COMPAT=ON -DWC3_W3L_PROFILE=rubattle -DWC3_W3L_LATENCY=100
     "-DWC3_SELECTION=$selection_cmake"
+    "-DWC3_SELECTION_DUAL=$selection_dual_cmake"
     -DWC3_PATCH_PIPELINE=ON
     # Codegen optimizations adopted on 2026-11-21 by explicit user request.
     # -CMakeArgs, appended below, can still override any of them for A/B.
@@ -901,15 +916,10 @@ if [ -n "$bolt_profile" ]; then
     bolt_profile_sha=$(wc3_sha256 "$bolt_arg_pa")
     bolt_tool_id=$(wc3_sha256 "$bolt")
     bolt_relocs_id=$(wc3_sha256 "$bolt_relocs_src")
-    bolt_args_id=$("$python" - "${bolt_args[@]}" \
+    bolt_args_id=$("$boltcache_tool" args-id "${bolt_args[@]}" \
         ${bolt_mode_args[@]+"${bolt_mode_args[@]}"} \
-        "${bolt_common_args[@]}" <<'PY'
-import hashlib, sys
-args = [a for a in sys.argv[1:] if not a.startswith("-data=")]
-print(hashlib.sha256("\0".join(args).encode("utf-8")).hexdigest())
-PY
-)
-    bolt_key=$("$python" "$root/tools/android/bolt_cache.py" key \
+        "${bolt_common_args[@]}")
+    bolt_key=$("$boltcache_tool" key \
         --input-sha "$bolt_input_sha" --profile-sha "$bolt_profile_sha" \
         --tool-id "$bolt_tool_id" --relocs-id "$bolt_relocs_id" \
         --args-id "$bolt_args_id" \
@@ -918,7 +928,7 @@ PY
         echo "[app] bolt cache off  key=${bolt_key:0:12}"
     elif [ "$bolt_cache_mode" = verify ]; then
         echo "[app] bolt cache verify key=${bolt_key:0:12} (BOLT runs, result compared)"
-    elif "$python" "$root/tools/android/bolt_cache.py" lookup \
+    elif "$boltcache_tool" lookup \
             --dir "$bolt_cache_dir" --key "$bolt_key" \
             --input-sha "$bolt_input_sha" >/dev/null; then
         mv -f "$so" "$so.prebolt"
@@ -997,7 +1007,7 @@ PY
             awk '$2 == ".bolt.org.text" { v=$6 } END { print v }')
         if [ -n "$bolt_left" ] && [ $((0x$bolt_left)) -gt 8388608 ]; then
             echo "[app] cached BOLT image kept $((0x$bolt_left)) bytes of the old .text" >&2
-            "$python" "$root/tools/android/bolt_cache.py" drop \
+            "$boltcache_tool" drop \
                 --dir "$bolt_cache_dir" --key "$bolt_cache_used" || true
             echo '[app] bolt cache entry dropped; rerun the build' >&2
             exit 1
@@ -1017,68 +1027,13 @@ PY
     # branch must remain a direct B.  BOLT's default code model expands some of
     # these inter-function branches to a 20-byte `b .+4; adrp x16; add x16;
     # br x16`, clobbering a live x16 in the continuation.
-    if ! "$python" - "$so" <<'PY'
-import struct, sys
-path = sys.argv[1]
-with open(path, "rb") as f:
-    data = f.read()
-if data[:5] != b"\x7fELF\x02":
-    sys.exit("not ELF64")
-e_shoff, = struct.unpack_from("<Q", data, 0x28)
-e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 0x3a)
-if e_shentsize != 64 or e_shnum == 0 or e_shstrndx >= e_shnum:
-    sys.exit("bad ELF section headers")
-shdrs = [struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * 64)
-         for i in range(e_shnum)]
-shstr = data[shdrs[e_shstrndx][4]:shdrs[e_shstrndx][4] + shdrs[e_shstrndx][5]]
-def cname(table, off):
-    if off >= len(table):
-        return ""
-    end = table.find(b"\0", off)
-    return table[off:end].decode("utf-8", "replace")
-total = 0
-bad = []
-for sh in shdrs:
-    if sh[1] != 2:  # SHT_SYMTAB
-        continue
-    sym_off, sym_size, link, entsize = sh[4], sh[5], sh[6], sh[9]
-    if entsize != 24 or link >= e_shnum:
-        sys.exit("bad symtab")
-    str_sh = shdrs[link]
-    strtab = data[str_sh[4]:str_sh[4] + str_sh[5]]
-    for off in range(sym_off, sym_off + sym_size, 24):
-        st_name, _, _, st_shndx, st_value, st_size = \
-            struct.unpack_from("<IBBHQQ", data, off)
-        name = cname(strtab, st_name)
-        if not name.startswith("__CortexA53843419_"):
-            continue
-        total += 1
-        if st_size != 8 or st_shndx >= e_shnum:
-            bad.append(f"{name}: size {st_size} at {st_value:#x}")
-            continue
-        sec = shdrs[st_shndx]
-        foff = sec[4] + (st_value - sec[3])
-        if foff + 8 > len(data):
-            bad.append(f"{name}: outside file")
-            continue
-        w0, w1 = struct.unpack_from("<II", data, foff)
-        if ((w1 & 0xfc000000) != 0x14000000 or
-                (w0 & 0x9f000000) == 0x90000000 or
-                (w0 & 0xfffffc1f) == 0xd61f0000):
-            bad.append(f"{name}: {w0:08x} {w1:08x}")
-if bad:
-    print("unsafe linker veneers after BOLT: " + ", ".join(bad[:4]),
-          file=sys.stderr)
-    sys.exit(1)
-print(f"[app] bolt     {total} cortex-a53 veneers verified 8-byte ldr+b")
-PY
-    then
+    if ! "$veneer_tool" "$so"; then
         echo '[app] BOLT clobbered a Cortex-A53 linker veneer' >&2
         exit 1
     fi
     bolt_output_sha=$(wc3_sha256 "$so")
     if [ "$bolt_cache_mode" = verify ]; then
-        bolt_cached=$("$python" "$root/tools/android/bolt_cache.py" lookup \
+        bolt_cached=$("$boltcache_tool" lookup \
             --dir "$bolt_cache_dir" --key "$bolt_key" \
             --input-sha "$bolt_input_sha" || true)
         if [ -n "$bolt_cached" ] && [ "$bolt_cached" != "$bolt_output_sha" ]; then
@@ -1089,7 +1044,7 @@ PY
         echo "[app] bolt cache verify: ${bolt_output_sha:0:12} reproduced"
     fi
     if [ -z "$bolt_cache_used" ] && [ "$bolt_cache_mode" != 0 ]; then
-        "$python" "$root/tools/android/bolt_cache.py" store \
+        "$boltcache_tool" store \
             --dir "$bolt_cache_dir" --key "$bolt_key" \
             --input-sha "$bolt_input_sha" --output-sha "$bolt_output_sha" \
             --profile-sha "$bolt_profile_sha" --tool-id "$bolt_tool_id" \
@@ -1136,16 +1091,7 @@ fi
 
 fix_report=$root/reports/generated/required_fixes.json
 [ -f "$fix_report" ] || { echo "[app] required-fix report missing: $fix_report" >&2; exit 1; }
-"$python" - "$fix_report" <<'PY' || exit 1
-import json, sys
-d = json.load(open(sys.argv[1]))
-f = d.get("fixes", {})
-s = f.get("save_list_display")
-if not s or int(s.get("sites", 0)) < 1:
-    raise SystemExit("[app] required-fix report lacks the save-list fix")
-if f.get("overlapped_save_io") is None:
-    raise SystemExit("[app] required-fix report lacks the overlapped save-I/O fix")
-PY
+"$reports_tool" required-fixes "$fix_report" || exit 1
 
 so_strings=$("$strings" "$so" |
     grep -E 'WC3_SAVE_LIST_STRIP_W3Z|WC3_HIDE_CURSOR|WC3_SELECTION|WC3_SELECTION_CAP|WC3 DXVK: createDevice begin|WC3 DXVK: vkCreateDevice result=|WC3 D3D9: InitialReset|WC3 D3D9: missing adapter core features|WC3 D3D9: BC formats usable=' || true)

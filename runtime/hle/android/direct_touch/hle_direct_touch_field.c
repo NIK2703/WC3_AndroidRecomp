@@ -59,6 +59,10 @@ static void dt_cached_target_release(CPU *c, Wc3DtCachedTarget *target)
         if (c) dt_release_object(c, target->ghost);
         target->ghost = 0;
     }
+    if (target->item) {
+        if (c) dt_release_object(c, target->item);
+        target->item = 0;
+    }
 }
 
 static void dt_field_deferred_clear(CPU *c)
@@ -89,6 +93,9 @@ static int dt_cached_target_alive(CPU *c, const Wc3DtCachedTarget *target)
         return target->unit && dt_guest_readable(target->unit, 0x60u);
     if (target->kind == WC3_DT_CACHED_GHOST)
         return target->ghost && dt_guest_readable(target->ghost, 0x08u);
+    if (target->kind == WC3_DT_CACHED_NONUNIT_POINT && target->item)
+        return dt_guest_readable(target->item, 8u) &&
+               wc3_rd32g(target->item + 4u) != 0u;
     return 1;
 }
 
@@ -197,11 +204,15 @@ static DtLongDecision dt_long_tap_select_ready(
                                        ev->x, ev->y);
     }
 
-    /* A unit reference is retained only by an ORDER context.  SELECT and a
-     * failed/ignored context release it exactly once here. */
+    /* A unit/item reference is retained only by an ORDER context.  SELECT
+     * and a failed/ignored context release it exactly once here. */
     if (target.unit &&
         !(context_out && context_out->plan.target.unit)) {
         dt_release_object(c, target.unit);
+    }
+    if (target.item &&
+        !(context_out && context_out->plan.target.item)) {
+        dt_release_object(c, target.item);
     }
 
     dt_log("long-tap-ready target=%s unit=%08X type=%08X "

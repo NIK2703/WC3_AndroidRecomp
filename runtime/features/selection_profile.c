@@ -5,7 +5,8 @@
  * One hidden atomic word carries the per-session decision and two markers:
  *
  *   bits 0..1  PROVISIONAL (0), ORIG (1), SEL (2)
- *   bit  4     READY_BIT, set only after L_6F2A01D0 returned success
+ *   bit  4     READY_BIT, set only after the world's slots are ready
+ *              (L_6F2A01D0 success or save restore L_6F29DFB0 success)
  *   bit  5     NET_BIT, sticky network veto for the process lifetime
  *
  * A separate atomic word records the layout of the persistent structures
@@ -20,7 +21,7 @@
  * There is no fail-closed abort: a rejected world simply stays on ORIG, and a
  * socket racing a commit either forces ORIG or is refused after SEL.
  *
- * This unit is compiled only in the debug-only WC3_SELECTION_DUAL build.
+ * This unit is compiled in the adaptive WC3_SELECTION_DUAL product build.
  * It takes no locks, keeps no TLS and emits no diagnostics unless both
  * WC3_DEBUG and WC3_DEBUG_SELECTION are enabled.
  */
@@ -155,8 +156,9 @@ void wc3_sel_profile_boot_check(void)
     value = getenv("WC3_SELECTION_CAP");
     cap = sd_parse_cap_env(value);
     if (cap != 24u && cap != 40u) {
-        /* Absent, 12 or invalid: commit ORIG without consulting
-         * wc3_sel_cap(), whose contract refuses anything but 24/40. */
+        /* Absent (default 12), explicit 12 or invalid: commit ORIG without
+         * consulting wc3_sel_cap(), whose contract refuses anything but
+         * 24/40. */
         g_profile_cap = 12u;
         atomic_store_explicit(&wc3_sel_state, WC3_SD_ORIG,
                               memory_order_release);
@@ -396,14 +398,17 @@ static int sd_rebuild_layout(CPU *c, uint32_t layout)
 
 void wc3_sel_profile_session_reset(CPU *c)
 {
-    uint32_t old;
+    uint32_t old = atomic_load_explicit(&wc3_sel_state,
+                                        memory_order_relaxed);
 
-    old = atomic_fetch_and_explicit(&wc3_sel_state,
-                                    ~(WC3_SD_PROFILE_MASK |
-                                      WC3_SD_READY_BIT),
-                                    memory_order_acq_rel);
-    (void)old;
-    atomic_store_explicit(&g_replay_seen, 0u, memory_order_release);
+    if ((old & (WC3_SD_PROFILE_MASK | WC3_SD_READY_BIT)) != 0u)
+        old = atomic_fetch_and_explicit(&wc3_sel_state,
+                                        ~(WC3_SD_PROFILE_MASK |
+                                          WC3_SD_READY_BIT),
+                                        memory_order_acq_rel);
+    /* A fresh provisional state has nothing to clear; avoid both RMWs. */
+    if (atomic_load_explicit(&g_replay_seen, memory_order_relaxed) != 0u)
+        atomic_store_explicit(&g_replay_seen, 0u, memory_order_release);
     /* The old world is torn down under its own layout before this hook is
      * reached.  Rebuild the persistent structures under OFF for the new
      * provisional world; the next commit may switch them back to SEL.  If
@@ -424,27 +429,51 @@ void wc3_sel_profile_session_reset(CPU *c)
 
 void wc3_sel_profile_slots_success(void)
 {
-    atomic_fetch_or_explicit(&wc3_sel_state, WC3_SD_READY_BIT,
-                             memory_order_release);
-    SD_DEBUG("slots-success: READY set, state=%08X\n",
-             (unsigned)atomic_load_explicit(&wc3_sel_state,
-                                            memory_order_acquire));
+    uint32_t state = atomic_load_explicit(&wc3_sel_state,
+                                          memory_order_relaxed);
+
+    /* READY_BIT is set once per world; repeated success notices only test
+     * the bit and avoid an RMW while the first still publishes it with a
+     * release RMW. */
+    if ((state & WC3_SD_READY_BIT) == 0u)
+        state = atomic_fetch_or_explicit(&wc3_sel_state, WC3_SD_READY_BIT,
+                                         memory_order_release) |
+                WC3_SD_READY_BIT;
+    SD_DEBUG("slots-success: READY set, state=%08X\n", (unsigned)state);
+}
+
+void wc3_sel_profile_save_ready(void)
+{
+    uint32_t state = atomic_load_explicit(&wc3_sel_state,
+                                          memory_order_relaxed);
+
+    /* Save/load restores the slots through L_6F29DFB0 instead of
+     * L_6F2A01D0.  Publish READY_BIT with the same one-time release RMW. */
+    if ((state & WC3_SD_READY_BIT) == 0u)
+        state = atomic_fetch_or_explicit(&wc3_sel_state, WC3_SD_READY_BIT,
+                                         memory_order_release) |
+                WC3_SD_READY_BIT;
+    SD_DEBUG("save-ready: READY set, state=%08X\n", (unsigned)state);
 }
 
 void wc3_sel_profile_provider_request(CPU *c)
 {
     uint32_t tag = c->ecx;
+    uint32_t state;
 
     if (tag == SD_TAG_LOOP || tag == SD_TAG_NONE) {
         SD_DEBUG("provider request: %08X (local)\n", (unsigned)tag);
         return;
     }
-    atomic_fetch_or_explicit(&wc3_sel_state, WC3_SD_NET_BIT,
-                             memory_order_seq_cst);
+    /* NET_BIT is monotonic; only the first remote request needs an RMW.
+     * The repeat check only reads the already-published bit. */
+    state = atomic_load_explicit(&wc3_sel_state, memory_order_relaxed);
+    if ((state & WC3_SD_NET_BIT) == 0u)
+        state = atomic_fetch_or_explicit(&wc3_sel_state, WC3_SD_NET_BIT,
+                                         memory_order_acq_rel) |
+                WC3_SD_NET_BIT;
     SD_DEBUG("provider request: %08X -> NET_BIT, state=%08X\n",
-             (unsigned)tag,
-             (unsigned)atomic_load_explicit(&wc3_sel_state,
-                                            memory_order_acquire));
+             (unsigned)tag, (unsigned)state);
 }
 
 void wc3_sel_profile_provider_set(CPU *c)
@@ -461,32 +490,44 @@ void wc3_sel_profile_provider_set(CPU *c)
         else if (vt == SD_VT_TCPN)
             kind = WC3_SD_PROVIDER_TCPN;
     }
-    atomic_store_explicit(&g_provider_kind, kind, memory_order_release);
+    if (atomic_load_explicit(&g_provider_kind, memory_order_relaxed) != kind)
+        atomic_store_explicit(&g_provider_kind, kind, memory_order_release);
     SD_DEBUG("provider set: esi=%08X vt=%08X kind=%u\n", (unsigned)c->esi,
              (unsigned)vt, (unsigned)kind);
 }
 
 void wc3_sel_profile_provider_clear(void)
 {
-    atomic_store_explicit(&g_provider_kind, WC3_SD_PROVIDER_NONE,
-                          memory_order_release);
+    if (atomic_load_explicit(&g_provider_kind, memory_order_relaxed) !=
+        WC3_SD_PROVIDER_NONE)
+        atomic_store_explicit(&g_provider_kind, WC3_SD_PROVIDER_NONE,
+                              memory_order_release);
     SD_DEBUG("provider clear\n");
 }
 
 void wc3_sel_profile_mark_replay(void)
 {
-    atomic_store_explicit(&g_replay_seen, 1u, memory_order_release);
+    /* Sticky within a world: repeated replay markers skip the release store. */
+    if (atomic_load_explicit(&g_replay_seen, memory_order_relaxed) == 0u)
+        atomic_store_explicit(&g_replay_seen, 1u, memory_order_release);
     SD_DEBUG("replay marker\n");
 }
 
+/* The slot controller is a dword in the 1.27.1 world: 0 is human, 1..5 are
+ * computer/neutral/empty and are written as dwords by L_6F2A0313, L_6F2AD2C0,
+ * L_6F29E090 and L_6F2D8690.  Reading only the low byte would classify a
+ * controller such as 0x100 as human, so both the count and the local-slot
+ * check must use the full dword. */
 static int sd_slot_human(uint32_t slot)
 {
-    return rd8(slot + SD_SLOT_FIELD_STATE) == 0u;
+    return rd32(slot + SD_SLOT_FIELD_STATE) == 0u;
 }
 
-/* Evaluate every condition of the lazy commit.  Returns 1 only when the
- * adaptive profile may run the 24/40 corpus; every ambiguity is ORIG. */
-static int sd_commit_allows_sel(uint32_t state, const char **reason)
+/* Evaluate every single-player condition shared with the lazy commit.  The
+ * WC3_SELECTION_CAP check stays in sd_commit_allows_sel: the background-pause
+ * trigger needs the same solo/network classification at the default 12-unit
+ * cap where the profile remains ORIG. */
+static int sd_session_is_single_player(uint32_t state, const char **reason)
 {
     uint32_t game;
     uint32_t local;
@@ -495,10 +536,6 @@ static int sd_commit_allows_sel(uint32_t state, const char **reason)
     uint32_t local_slot = 0u;
 
     *reason = "ok";
-    if (g_profile_cap != 24u && g_profile_cap != 40u) {
-        *reason = "cap";
-        return 0;
-    }
     if ((state & WC3_SD_NET_BIT) != 0u) {
         *reason = "net";
         return 0;
@@ -568,6 +605,27 @@ static int sd_commit_allows_sel(uint32_t state, const char **reason)
     return 1;
 }
 
+/* Evaluate every condition of the lazy commit.  Returns 1 only when the
+ * adaptive profile may run the 24/40 corpus; every ambiguity is ORIG. */
+static int sd_commit_allows_sel(uint32_t state, const char **reason)
+{
+    *reason = "ok";
+    if (g_profile_cap != 24u && g_profile_cap != 40u) {
+        *reason = "cap";
+        return 0;
+    }
+    return sd_session_is_single_player(state, reason);
+}
+
+int wc3_sel_profile_is_single_player(void)
+{
+    const uint32_t state = atomic_load_explicit(&wc3_sel_state,
+                                                memory_order_acquire);
+    const char *reason = "ok";
+
+    return sd_session_is_single_player(state, &reason);
+}
+
 uint32_t wc3_sel_profile_commit(CPU *c)
 {
     uint32_t state;
@@ -622,12 +680,26 @@ uint32_t wc3_sel_profile_layout(void)
 
 int wc3_sel_profile_net_enter(CPU *c, const char *call)
 {
+    uint32_t state;
     uint32_t old;
 
     (void)c;
     (void)call;
+    /* NET_BIT is sticky and never cleared by session_reset, so repeated
+     * sockets after the first one can decide from a plain acquire load. */
+    state = atomic_load_explicit(&wc3_sel_state, memory_order_acquire);
+    if ((state & WC3_SD_NET_BIT) != 0u) {
+        if ((state & WC3_SD_PROFILE_MASK) == WC3_SD_SEL) {
+            SD_DEBUG("network blocked: %s refused (profile SEL)\n",
+                     call ? call : "?");
+            return 1;
+        }
+        return 0;
+    }
+    /* All writers of this word are RMW operations after the boot store, so
+     * acq_rel suffices to order this bit against the commit CAS. */
     old = atomic_fetch_or_explicit(&wc3_sel_state, WC3_SD_NET_BIT,
-                                   memory_order_seq_cst);
+                                   memory_order_acq_rel);
     if ((old & WC3_SD_PROFILE_MASK) == WC3_SD_SEL) {
         SD_DEBUG("network blocked: %s refused (profile SEL)\n",
                  call ? call : "?");
@@ -699,11 +771,12 @@ uint32_t wc3_sel_profile_check_save_marker(uint32_t stream)
                                           memory_order_acquire);
     uint32_t profile = state & WC3_SD_PROFILE_MASK;
     uint32_t marker = wc3_sel_profile_peek_save_marker(stream);
+#if WC3_DEBUG && WC3_DEBUG_SELECTION
     const char *name = marker == WC3_SD_MARKER_PRESENT ? "present"
                       : marker == WC3_SD_MARKER_ABSENT  ? "absent"
                                                         : "unknown";
+#endif
 
-    (void)name;
     if (profile == WC3_SD_SEL) {
         /* The 40-entry layout expects the 24/40 marker. */
         if (marker == WC3_SD_MARKER_PRESENT) {

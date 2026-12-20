@@ -1,8 +1,8 @@
 {
   "schema": 2,
   "id": "selection_profile",
-  "rev": 1,
-  "description": "Fail-closed adaptive-profile hooks (session reset, slot success, provider tag/vtable, replay marker); runs in both WC3_SELECTION_DUAL overlay branches before selection/leaf_call. The engine's --verify-coverage union check is the single site-count authority.",
+  "rev": 2,
+  "description": "Fail-closed adaptive-profile hooks (session reset, slot success, save restore ready, provider tag/vtable, replay marker); runs in both WC3_SELECTION_DUAL overlay branches before selection/leaf_call. The engine's --verify-coverage union check is the single site-count authority.",
   "engine": "selection_profile",
   "kind": "transform",
   "mode": "per_chunk",

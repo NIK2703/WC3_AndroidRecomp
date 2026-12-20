@@ -139,6 +139,7 @@ typedef struct {
     Wc3DtCachedTargetKind kind;
     uint32_t unit;      /* ref-owned by the gesture context */
     uint32_t ghost;     /* ref-owned by the gesture context */
+    uint32_t item;      /* ref-owned CItem, or 0 for a point-only non-unit */
     uint32_t candidate; /* stable hint only; never ref-owned */
     uint32_t wx, wy, wz;
 } Wc3DtCachedTarget;
@@ -146,9 +147,9 @@ typedef struct {
 /*
  * One executable action.  Tap and long tap both resolve their target once,
  * then hand this plan to the same executor.  The plan owns no reference by
- * itself: a UNIT/GHOST handle remains owned by the resolver/gesture context
- * and is released after execution.  `x`/`y` are the decision point (tap
- * release or long-tap hold point), not a later pick location.
+ * itself: a UNIT/GHOST/ITEM handle remains owned by the resolver/gesture
+ * context and is released after execution.  `x`/`y` are the decision point
+ * (tap release or long-tap hold point), not a later pick location.
  */
 typedef struct {
     Wc3DtGestureAction action;
@@ -182,7 +183,9 @@ static inline int wc3_dt_gesture_context_valid(
     if (!wc3_dt_selection_equal(&context->selection, live_selection))
         return 0;
     if (context->plan.target.kind == WC3_DT_CACHED_UNIT ||
-        context->plan.target.kind == WC3_DT_CACHED_GHOST) {
+        context->plan.target.kind == WC3_DT_CACHED_GHOST ||
+        (context->plan.target.kind == WC3_DT_CACHED_NONUNIT_POINT &&
+         context->plan.target.item)) {
         if (!target_alive) return 0;
     }
     return 1;

@@ -479,6 +479,21 @@ Java_wc3_recomp_Wc3GameActivity_nativeSetGridActive(
 }
 
 /*
+ * App visibility bridge for the Present frame-rate policy.  onStart/onStop
+ * are the only callers; the grid worker must not retain buffers while the
+ * window is not consumed.  While stopped, the Present pacer runs at 1 FPS;
+ * onStart restores the foreground caps.
+ */
+JNIEXPORT void JNICALL
+Java_wc3_recomp_Wc3GameActivity_nativeSetAppVisible(
+    JNIEnv *env, jobject thiz, jboolean visible)
+{
+    (void)env;
+    (void)thiz;
+    wc3_game_state_set_background(visible ? 0 : 1);
+}
+
+/*
  * Present-path probe (K-7).  The mask normally lives on its own SurfaceView
  * layer; when the present pass already fills the screen at exactly twice the
  * guest size it draws the mask itself.  The activity asks these two questions
@@ -621,7 +636,8 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
     jint grid_darken_percent, jint grid_cycle_seconds, jstring present_scale,
     jstring present_mode, jint present_buffers, jstring worker_cpus,
     jint main_cpu, jboolean direct_upload, jboolean show_dpad,
-    jint pan_speed_percent, jint max_fps, jint aa_mode)
+    jint pan_speed_percent, jint max_fps, jint menu_max_fps,
+    jint aa_mode)
 {
     /* JNI has no type checking between two jstring parameters.  Keep this
      * order identical to Wc3GameActivity.nativeApplyLaunchSettings: id before
@@ -632,9 +648,9 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
      * and cycle seconds, the presentation scale string, the screen present
      * mode string plus buffering count, the comma-separated worker CPU list,
      * the main-thread CPU, the direct-upload toggle, the D-pad visibility
-     * toggle, the direct-touch pan speed percent, the guest frame-rate cap
-     * (0..1000, 0 = off), and the AA mode last, or values are copied into the
-     * wrong slot. */
+     * toggle, the direct-touch pan speed percent, the gameplay frame-rate cap
+     * (0..1000, 0 = off), the menu frame-rate cap (same contract), and the
+     * AA mode last, or values are copied into the wrong slot. */
     (void)clazz;
     /* Enable the logcat tee before the first GPU/present log of this process.
      * Those lines arrive before android_main opens the boot log, so the tee
@@ -655,9 +671,10 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
     /* The selection cap is a runtime choice over the adaptive corpus:
      * 12 keeps the exact original 6x2 path, 24 selects the 8x3 panel and 40
      * the 10x4 panel.  Anything else falls back to the product default 12.
-     * The boot check treats 12 as ORIG and only changes the profile when the
-     * selected cap differs from 12.  Release builds keep the exact unpatched
-     * corpus and must not carry the selection marker string. */
+     * The boot check treats 12 as ORIG (the exact OFF path) and only changes
+     * the profile when the selected cap is 24 or 40.  Product and debug
+     * builds both carry the adaptive corpus; explicit --selection off remains
+     * the exact baseline. */
 #if defined(WC3_SELECTION_PROFILE) ||                                      \
     (defined(WC3_SELECTION_DUAL) && WC3_SELECTION_DUAL)
     {
@@ -692,16 +709,25 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
         snprintf(pan_speed_value, sizeof pan_speed_value, "%d", speed);
         setenv("WC3_PAN_SPEED_PERCENT", pan_speed_value, 1);
     }
-    /* Guest frame-rate cap enforced at the HLE Present boundary.  Same
-     * 20..240 slider contract as the settings screen; anything out of range
-     * falls back to the 60 FPS product default.  Always written so a saved
-     * value overrides an inherited shell value. */
+    /* Guest frame-rate caps enforced at the HLE Present boundary.  Gameplay
+     * uses the main slider; menus and other non-gameplay states use the menu
+     * slider (same 20..240 contract; anything out of range falls back to the
+     * 60 FPS product default).  Always written so a saved value overrides an
+     * inherited shell value. */
     {
         int fps = (int)max_fps;
         if (fps < 20 || fps > 240) fps = 60;
         char max_fps_value[8];
         snprintf(max_fps_value, sizeof max_fps_value, "%d", fps);
         setenv("WC3_MAX_FPS", max_fps_value, 1);
+    }
+    {
+        int menu_fps = (int)menu_max_fps;
+        if (menu_fps < 20 || menu_fps > 240) menu_fps = 60;
+        char menu_max_fps_value[8];
+        snprintf(menu_max_fps_value, sizeof menu_max_fps_value, "%d",
+                 menu_fps);
+        setenv("WC3_MENU_MAX_FPS", menu_max_fps_value, 1);
     }
     /* CCursorFrame::Render checks this before drawing the guest cursor sprite.
      * The hardware-only scheme needs the cursor on screen, so the stored touch

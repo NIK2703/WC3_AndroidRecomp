@@ -26,6 +26,13 @@ static inline bool wc3_overlay_mode_is_simple(Wc3OverlayMode mode)
            mode == WC3_OVERLAY_MODE_SIMPLE_ESC;
 }
 
+/* Gameplay is the full-controls mode; SIMPLE (menus/loading/non-gameplay)
+ * and SIMPLE_ESC (cinematic) both use the simplified overlay policy. */
+static inline bool wc3_overlay_mode_is_gameplay(Wc3OverlayMode mode)
+{
+    return mode == WC3_OVERLAY_MODE_FULL;
+}
+
 /*
  * Product policy.  Replay/observer are gameplay even when a cinematic scene is
  * active, so they outrank CINEMATIC.  Pause and game-over menus keep the

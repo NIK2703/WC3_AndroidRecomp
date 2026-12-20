@@ -9,8 +9,8 @@
 #   tools/lift/build_tools.sh [-Force] [-Smoke]
 #
 # Environment:
-#   WC3_CCACHE / WC3_CLANG / WC3_PYTHON   explicit tool overrides
-#   WC3_REQUIRE_CCACHE=0                   allow a local no-ccache run
+#   WC3_CCACHE / WC3_CLANG   explicit tool overrides
+#   WC3_REQUIRE_CCACHE=0     allow a local no-ccache run
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -41,7 +41,6 @@ shim=$root/tools/lift/posix_shim
 bin=$root/build/lift-tools
 obj=$bin/obj
 report=$root/reports/generated/lift_tools.json
-python=$(wc3_find_python) || { echo "build_tools.sh: python not found" >&2; exit 2; }
 clang_bin=$(wc3_find_compiler) || {
     echo "build_tools.sh: clang/gcc not found" >&2; exit 2; }
 ccache_bin=$(wc3_find_ccache || true)
@@ -61,7 +60,6 @@ if [ ! -f "$shim/windows.h" ]; then
     exit 1
 fi
 mkdir -p "$bin" "$obj" "$(dirname "$report")"
-"$python" "$root/tools/lift/gen_state_hooks.py" --out "$bin/state_hooks_gen.h"
 capstone=$(wc3_find_capstone || true)
 if [ -n "$capstone" ]; then
     ln -sfn "$capstone" "$bin/libcapstone.so"
@@ -101,6 +99,14 @@ build_target() {
     run_compiler "${flags[@]}" "${inc[@]}" "${objects[@]}" -o "$bin/$out"
     built_targets+=("$out")
     echo "built: $out"
+}
+
+# The C lifter includes state_hooks_gen.h, so build its generator first and
+# run it before compiling any translation unit that consumes the table.
+build_target gen_state_hooks.exe "" "$local/gen_state_hooks.c $local/jval.c $local/sha256.c $local/tool_path.c"
+"$bin/gen_state_hooks.exe" --out "$bin/state_hooks_gen.h" || {
+    echo "build_tools.sh: state hook table generation failed" >&2
+    exit 1
 }
 
 core="$csrc/liftcore.c $csrc/liftutil.c $csrc/liftemit.c $csrc/liftflags.c $csrc/csglue.c"
@@ -159,11 +165,25 @@ build_target audit_tls.exe   "" "$local/audit_tls.c $local/sha256.c"
 build_target dxvk_android_probe.exe "" "$local/dxvk_android_probe.c"
 build_target closure_pipeline.exe "" "$local/closure_pipeline.c $local/sha256.c $local/dirwalk.c"
 build_target recomp_ratio.exe "" "$local/recomp_ratio.c $local/sha256.c $local/dirwalk.c $csrc/csglue.c"
+build_target elf_ab.exe      "" "$local/elf_ab.c $local/dirwalk.c"
+build_target tree_hash.exe   "" "$local/tree_hash.c $local/sha256.c $local/dirwalk.c"
 build_target thunkseeds.exe  "" "$local/thunkseeds.c $csrc/csglue.c"
 build_target corpusinput.exe "" "$local/corpusinput.c $local/sha256.c $local/dirwalk.c"
 build_target corpusclosure.exe "" "$local/corpusclosure.c $local/sha256.c $local/dirwalk.c"
 build_target splitcorpus.exe "" "$local/splitcorpus.c $local/dirwalk.c"
 build_target jobpool.exe     "" "$local/jobpool.c"
+build_target zip_tool.exe    "" "$local/zip_tool.c $local/sha256.c"
+build_target check_lazy_pf_corpus.exe "" "$local/check_lazy_pf_corpus.c $local/dirwalk.c $local/tool_path.c"
+build_target bolt_cache.exe  "" "$local/bolt_cache.c $local/jval.c $local/sha256.c $local/tool_path.c"
+build_target corpus_ensure.exe "" "$local/corpus_ensure.c $local/dirwalk.c $local/jval.c $local/sha256.c $local/subproc.c $local/tool_path.c"
+build_target gen_aa_shaders.exe "" "$local/gen_aa_shaders.c $local/subproc.c $local/tool_path.c"
+build_target elf_veneer_check.exe "" "$local/elf_veneer_check.c"
+build_target build_reports.exe "" "$local/build_reports.c $local/jval.c $local/sha256.c $local/tool_path.c"
+build_target patch_pipeline.exe "" "$local/patch_pipeline.c $local/jval.c $local/sha256.c $local/tool_path.c $local/subproc.c $local/dirwalk.c"
+build_target wc3_dist_cc.exe "" "$local/wc3_dist_cc.c $local/dist_common.c $local/jval.c $local/proc.c $local/tool_path.c $local/zmini.c $local/sha256.c"
+build_target pc_resolve.exe "" "$local/pc_resolve.c $local/dist_common.c $local/net_util.c $local/proc.c $local/tool_path.c $local/jval.c $local/sha256.c"
+build_target compile_one.exe "" "$local/compile_one.c $local/dist_common.c $local/jval.c $local/proc.c $local/tool_path.c $local/zmini.c $local/sha256.c"
+build_target pc_tunnel_tool.exe "" "$local/pc_tunnel_tool.c $local/dist_common.c $local/net_util.c $local/jval.c $local/sha256.c"
 
 # corpusclosure and closure_pipeline invoke their helpers with the .exe suffix
 # the Windows pipeline uses.  Keep both spellings available on POSIX.
@@ -176,27 +196,18 @@ for f in "$bin"/*.exe; do
 done
 
 if [ "$smoke" = 1 ]; then
-    for t in guest_base gpr_local ebp_host gpr_host parallel_raycast dxvk_isolate_archive_elf flag_read_audit audit_tls dxvk_android_probe jobpool af_prune selection_profile selection_dual; do
+    for t in guest_base gpr_local ebp_host gpr_host parallel_raycast dxvk_isolate_archive_elf flag_read_audit audit_tls dxvk_android_probe jobpool af_prune selection_profile selection_dual elf_ab tree_hash zip_tool check_lazy_pf_corpus gen_state_hooks; do
         echo "smoke: $t"
         "$bin/$t.exe" --self-test
     done
+    echo "smoke: patch_pipeline"
+    "$bin/patch_pipeline.exe" self-test
     echo "smoke: lift32 flag-plan"
     "$bin/lift32.exe" --self-test-flags
 fi
 
 compiler_version=$("$clang_bin" --version | head -n 1)
-"$python" - "$report" "$bin" "$compiler_version" "${built_targets[@]}" <<'PY'
-import hashlib, json, os, sys
-report, bindir, compiler, names = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
-tools = []
-for name in names:
-    path = os.path.join(bindir, name)
-    data = open(path, "rb").read()
-    tools.append({"name": name, "bytes": len(data),
-                  "sha256": hashlib.sha256(data).hexdigest()})
-with open(report, "w", encoding="utf-8") as f:
-    json.dump({"schema": 1, "compiler": compiler, "tools": tools}, f, indent=2)
-    f.write("\n")
-PY
+"$bin/build_reports.exe" lift-tools "$report" "$bin" "$compiler_version" \
+    "${built_targets[@]}"
 
 echo "lift tools built in $bin"

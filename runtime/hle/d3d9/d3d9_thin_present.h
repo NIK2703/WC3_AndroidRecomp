@@ -231,7 +231,7 @@ static uint32_t thin_device_wrapper(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* synthetic input hook (WC3_CLICK_AT / WC3_KEY_AT)                   */
+/* frame-end debug hook (WC3_CLICK_AT/K)                              */
 /* ------------------------------------------------------------------ */
 
 static void thin_after_present(void)

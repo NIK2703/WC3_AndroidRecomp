@@ -102,11 +102,11 @@ function Get-State {
 
 function Resolve-Ideapad {
     if ($HostName) { return $HostName.Trim() }
-    $pythonCommand = Get-Command python -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    if (-not $pythonCommand) { throw 'python.exe not found in PATH' }
-    $wrapper = Join-Path $root 'tools\dist\wc3_dist_cc.py'
-    $resolved = & $pythonCommand.Source $wrapper --print-host
+    $wrapper = Join-Path $root 'build\lift-tools\wc3_dist_cc.exe'
+    if (-not (Test-Path -LiteralPath $wrapper)) {
+        throw "distributed compiler wrapper not found: $wrapper"
+    }
+    $resolved = & $wrapper --print-host
     if ($LASTEXITCODE -ne 0 -or -not $resolved) {
         throw 'could not resolve the IDEAPAD IPv6 link-local address'
     }

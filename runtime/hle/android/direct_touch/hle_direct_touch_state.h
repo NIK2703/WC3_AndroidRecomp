@@ -98,6 +98,14 @@
  * (class 0x2B773375), takes its own reference and writes it to the guest
  * dword at ecx.  The native unit-at-point helper uses it on pick+0x0C. */
 #define DT_FN_VALIDATE_UNIT    0x6F1D73B0u
+/* 0x6F1F1AE0 is the CItem validator (class 0x6974656D): same ref-owned
+ * out-slot contract as the CUnit validator.  It takes its own reference and
+ * writes the raw CItem to the guest dword at ecx, or zero on refusal. */
+#define DT_FN_VALIDATE_ITEM    0x6F1F1AE0u
+/* 0x6F394840 is the native object-order handler.  It takes ecx = CSelectMode*,
+ * stack arguments (object, event), returns eax (0/1) and uses ret 8.  The
+ * event is only read for its world point at +0x1C/+0x20/+0x24. */
+#define DT_FN_OBJECT_ORDER     0x6F394840u
 /* Debug-only counterparts of the validation chain inside 0x6F21B730:
  * 0x6F6DA7D0 returns the expected CGhostImage class id, the vtable slot at
  * +0x1C returns the object's class id, and 0x6F04CDD0 compares the two
@@ -367,9 +375,10 @@ static const uint32_t kDtConcreteLowOrders[DT_LOW_ORDER_COUNT] = {
 
 #define DT_SCRATCH_SIZE 0x100u
 #define DT_UNIT_OFFSET  0x40u
-/* Second 4-byte validator slot for debug probes; 0x44..0x4F is otherwise
- * unused before the selection event at 0x50. */
+/* Validator out-slots: CUnit at 0x40, debug probe at 0x44, CItem at 0x48.
+ * 0x4C..0x4F stays unused before the selection event at 0x50. */
 #define DT_PROBE_OFFSET 0x44u
+#define DT_ITEM_OFFSET  0x48u
 #define DT_EVENT_OFFSET 0x50u
 #define DT_EVENT_SIZE   0x40u
 

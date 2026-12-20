@@ -11,11 +11,12 @@
  * static TLS or untagged logging.
  *
  * The exact baseline (selection OFF) does not contain this module and keeps
- * the original 12-unit cap and the 6x2 grid.  It is the only product/network
- * build.  The module ON form is an explicit debug-only lab profile: the
- * corpus always carries the fixed 40-entry layout, so the runtime cap only
- * accepts WC3_SELECTION_CAP=24|40, refuses 12/missing, and blocks guest
- * socket use.  Standard 12-unit play must never run this module.
+ * the original 12-unit cap and the 6x2 grid.  Release and debug product
+ * builds default to the adaptive dual-body profile with the 12-unit runtime
+ * default: explicit 24/40 select the fixed 40-entry layout, while 12 (the
+ * default), network and unsupported worlds keep the exact OFF body.  The
+ * strict non-dual ON form still accepts only WC3_SELECTION_CAP=24|40 and
+ * blocks guest sockets.
  */
 #ifndef WC3_FEATURES_SELECTION_H
 #define WC3_FEATURES_SELECTION_H
@@ -29,11 +30,10 @@ extern "C" {
 #endif
 
 /*
- * Runtime unit cap used by every limit site the LiftPass rewrites.  This
- * module exists only in the explicit debug-only selection build.  It accepts
- * WC3_SELECTION_CAP=24|40 and aborts for 12, any other value, or a missing
- * variable: cap=12 cannot undo the structural corpus changes, so standard
- * 12-unit play must use the unpatched WC3_SELECTION=OFF build instead.
+ * Runtime unit cap used by every limit site the LiftPass rewrites.  The
+ * default runtime selection is 12 (exact OFF body in the adaptive dual
+ * profile); explicit 24/40 select the fixed 40-entry layout.  In the strict
+ * non-dual ON form absent, 12 or any other value aborts.
  */
 uint32_t wc3_sel_cap(void);
 

@@ -473,10 +473,12 @@ add_library(wc3_hle_d3d9 OBJECT
 target_include_directories(wc3_hle_d3d9 PRIVATE
     "${WC3_ROOT}/runtime/hle/d3d9"
     "${WC3_ROOT}/runtime/hle/android"
+    "${WC3_ROOT}/runtime/ipc"
     "${WC3_ROOT}/runtime/diag"
     "${WC3_ROOT}/runtime/cpu"
     "${WC3_ROOT}/runtime/guest"
     "${WC3_ROOT}/runtime/platform"
+    "${WC3_ROOT}/runtime/platform/android/controls"
     "${WC3_ROOT}/third_party/dxvk/shim"
     "${WC3_ROOT}/third_party/dxvk/3.1.1/include/native/directx")
 target_compile_features(wc3_hle_d3d9 PRIVATE cxx_std_17)
@@ -510,17 +512,21 @@ set_target_properties(wc3_hle_d3d9 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # Target-owned shim.  The system Vulkan loader is the default; a user-installed
 # ADPkg driver is opened by vulkan_driver_android.c through libadrenotools and
 # only its vkGetInstanceProcAddr is handed to the two DXVK copies.
-find_program(WC3_PYTHON3 NAMES python3 python py)
-if(NOT WC3_PYTHON3)
-    message(FATAL_ERROR "python3 is required to generate the AA lookup tables")
+find_program(WC3_GEN_AA_SHADERS_EXE
+    NAMES gen_aa_shaders gen_aa_shaders.exe
+    HINTS "${WC3_ROOT}/build/lift-tools"
+    NO_DEFAULT_PATH)
+if(NOT WC3_GEN_AA_SHADERS_EXE)
+    message(FATAL_ERROR
+        "gen_aa_shaders missing; run tools/lift/build_tools.sh before configuring")
 endif()
 set(_wc3_aa_luts_c "${CMAKE_CURRENT_BINARY_DIR}/generated/aa_shaders_luts.c")
 add_custom_command(
     OUTPUT "${_wc3_aa_luts_c}"
-    COMMAND "${WC3_PYTHON3}" "${WC3_ROOT}/tools/gen_aa_shaders.py"
+    COMMAND "${WC3_GEN_AA_SHADERS_EXE}"
             --luts-c "${_wc3_aa_luts_c}"
     DEPENDS
-        "${WC3_ROOT}/tools/gen_aa_shaders.py"
+        "${WC3_ROOT}/tools/lift/csrc_local/gen_aa_shaders.c"
         "${WC3_ROOT}/runtime/gfx/android/shaders/smaa_area_rgba.bin"
         "${WC3_ROOT}/runtime/gfx/android/shaders/smaa_search_rgba.bin"
     COMMENT "Generating AA SMAA lookup-table source"

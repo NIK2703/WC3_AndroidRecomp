@@ -407,8 +407,8 @@ def self_test():
     case("mode computed from a literal", 2,
          "LaunchContract.AA_MODES.indexOf(", "1 + (")
     case("JNI parameters swapped", 3,
-         "jint pan_speed_percent, jint aa_mode",
-         "jint aa_mode, jint pan_speed_percent")
+         "jint max_fps, jint menu_max_fps,\n    jint aa_mode",
+         "jint menu_max_fps, jint max_fps,\n    jint aa_mode")
 
     print("self-test: %s (%d/%d)" %
           ("FAILED" if bad else "passed", total - bad, total))

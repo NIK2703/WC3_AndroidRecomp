@@ -3,6 +3,7 @@
 #include <stdatomic.h>
 
 static _Atomic uint32_t g_state_bits;
+static _Atomic int g_background;
 static _Atomic(Wc3GameStateWake) g_wake;
 static _Atomic(void *) g_wake_user;
 
@@ -25,6 +26,17 @@ void wc3_game_state_init(void)
 uint32_t wc3_game_state_get(void)
 {
     return atomic_load_explicit(&g_state_bits, memory_order_acquire);
+}
+
+void wc3_game_state_set_background(int background)
+{
+    atomic_store_explicit(&g_background, background != 0 ? 1 : 0,
+                          memory_order_release);
+}
+
+int wc3_game_state_is_background(void)
+{
+    return atomic_load_explicit(&g_background, memory_order_acquire);
 }
 
 void wc3_game_state_set(uint32_t set_mask, uint32_t clear_mask)

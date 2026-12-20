@@ -48,7 +48,13 @@ done
 if [ "$no_dist" = 1 ]; then
     export WC3_DIST_AUTO=0
 fi
-python=$(wc3_find_python) || { echo 'unavailable: python3' >&2; exit 2; }
+lift_tools=$root/build/lift-tools
+zip_tool=$lift_tools/zip_tool$WC3_EXE
+reports_tool=$lift_tools/build_reports$WC3_EXE
+[ -f "$zip_tool" ] && [ -f "$reports_tool" ] || {
+    echo 'unavailable: lift tools missing (run tools/lift/build_tools.sh)' >&2
+    exit 2
+}
 
 [ -f "$pin" ] || { echo "missing vendor pin: $pin" >&2; exit 1; }
 read -r _tool _url _commit < <(grep '^libadrenotools ' "$pin" | tr -d '\r')
@@ -148,14 +154,7 @@ chmod 644 "$out/libadrenotools.a" "$out/liblinkernsbypass.a"
 # directory or an APK, then verify the exact bytes.
 if [ -n "$apk" ]; then
     [ -f "$apk" ] || { echo "APK not found: $apk" >&2; exit 1; }
-    "$python" - "$apk" "$out" <<'PY'
-import sys, zipfile
-apk, out = sys.argv[1], sys.argv[2]
-with zipfile.ZipFile(apk) as z:
-    for name in ("libmain_hook.so", "libhook_impl.so"):
-        data = z.read("lib/arm64-v8a/" + name)
-        open(out + "/" + name, "wb").write(data)
-PY
+    "$zip_tool" extract-hooks "$apk" "$out" || exit 1
 elif [ -n "$hooks" ]; then
     cp "$hooks/libmain_hook.so" "$hooks/libhook_impl.so" "$out/"
 fi
@@ -176,26 +175,8 @@ done
 main_hash=$(wc3_sha256 "$out/libadrenotools.a")
 linker_hash=$(wc3_sha256 "$out/liblinkernsbypass.a")
 ndk_version=$(sed -n 's/^Pkg.Revision *= *//p' "$ndk/source.properties" 2>/dev/null | tr -d '\r' || true)
-"$python" - "$out/source-build.json" "$_commit" "$_lcommit" "$ndk_version" \
-    "$WC3_HOST_TAG" "$main_hash" "$linker_hash" <<'PY'
-import json, sys
-path, commit, lcommit, ndk, host, main, linker = sys.argv[1:8]
-data = {
-    "schema": 1,
-    "source": "tools/android/build_adrenotools.sh",
-    "libadrenotools_commit": commit,
-    "liblinkernsbypass_commit": lcommit,
-    "ndk_revision": ndk,
-    "host_tag": host,
-    "archives": {
-        "libadrenotools.a": main,
-        "liblinkernsbypass.a": linker,
-    },
-}
-with open(path, "w", encoding="utf-8") as f:
-    json.dump(data, f, indent=2)
-    f.write("\n")
-PY
+"$reports_tool" adrenotools "$out/source-build.json" "$_commit" "$_lcommit" \
+    "$ndk_version" "$WC3_HOST_TAG" "$main_hash" "$linker_hash" || exit 1
 
 echo "libadrenotools.a $main_hash"
 echo "liblinkernsbypass.a $linker_hash"

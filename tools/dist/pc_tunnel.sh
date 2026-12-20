@@ -163,12 +163,16 @@ esac
 [ "$remote_port" -ge 1 ] && [ "$remote_port" -le 65535 ] ||
     die 'WC3_PC_DISTCCD_PORT is outside 1..65535'
 
-python=$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)
+tool=$root/build/lift-tools/pc_tunnel_tool
+[ -x "$tool" ] || tool=$root/build/lift-tools/pc_tunnel_tool.exe
+resolver=$root/build/lift-tools/pc_resolve
+[ -x "$resolver" ] || resolver=$root/build/lift-tools/pc_resolve.exe
 ssh_bin=${WC3_PC_SSH:-$(command -v ssh 2>/dev/null || true)}
 scp_bin=${WC3_PC_SCP:-$(command -v scp 2>/dev/null || true)}
 ssh_copy_id=$(command -v ssh-copy-id 2>/dev/null || true)
 
-[ -n "$python" ] || die 'python3 not found'
+[ -x "$tool" ] || die 'pc_tunnel_tool not found in build/lift-tools; run tools/lift/build_tools.sh'
+[ -x "$resolver" ] || die 'pc_resolve not found in build/lift-tools; run tools/lift/build_tools.sh'
 [ -n "$ssh_bin" ] || die 'ssh not found'
 [ -n "$scp_bin" ] || die 'scp not found'
 
@@ -185,24 +189,11 @@ cpu_count() {
 }
 
 free_port() {
-    "$python" - <<'PY'
-import socket
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-sock.bind(("127.0.0.1", 0))
-print(sock.getsockname()[1])
-sock.close()
-PY
+    "$tool" free-port
 }
 
 port_open() {
-    "$python" - "$1" <<'PY'
-import socket, sys
-try:
-    with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=0.5):
-        pass
-except OSError:
-    raise SystemExit(1)
-PY
+    "$tool" port-open "$1"
 }
 
 remember_target() {
@@ -230,7 +221,7 @@ resolve_target() {
     local json address
     local -a iface_args=()
     [ -n "$iface_override" ] && iface_args=(--iface "$iface_override")
-    if ! json=$("$python" "$root/tools/dist/pc_resolve.py" \
+    if ! json=$("$resolver" \
             --mac "$mac" --name "$name" --port "$ssh_port" \
             --host-key-alias "$host_key_alias" \
             ${iface_args[@]+"${iface_args[@]}"} \
@@ -238,7 +229,7 @@ resolve_target() {
         warn "could not resolve $worker ($name) by MAC '$mac': $(tail -n 2 "$resolve_err" 2>/dev/null | tr '\n' ' ')"
         return 3
     fi
-    address=$("$python" -c 'import json,sys; print(json.load(sys.stdin)["address"])' <<<"$json")
+    address=$("$tool" json-address <<<"$json")
     [ -n "$address" ] || return 3
     remember_target "$address"
     printf '%s\n' "$address"
@@ -295,51 +286,7 @@ ensure_key() {
 
 install_key_powershell() {
     local target=$1 encoded
-    encoded=$("$python" - "$(cat "$key.pub")" <<'PY'
-import base64
-import sys
-
-key = sys.argv[1].replace("'", "''")
-script = """$ErrorActionPreference='Stop'
-$key = '%s'
-function Add-Key([string]$File, [bool]$Admin) {
-    $dir = Split-Path -Parent $File
-    New-Item -ItemType Directory -Force -Path $dir | Out-Null
-    if (-not (Test-Path -LiteralPath $File)) {
-        New-Item -ItemType File -Path $File | Out-Null
-    }
-    $lines = @(Get-Content -LiteralPath $File -ErrorAction SilentlyContinue)
-    if ($lines -notcontains $key) {
-        Add-Content -LiteralPath $File -Value $key -Encoding ascii
-    }
-    if ($Admin) {
-        icacls $File /inheritance:r /grant:r "*S-1-5-32-544:(F)" "*S-1-5-18:(F)" | Out-Null
-    } else {
-        icacls $File /inheritance:r /grant:r "$($env:USERNAME):(R)" "*S-1-5-18:(R)" | Out-Null
-    }
-    if ($LASTEXITCODE -ne 0) { throw "icacls failed for $File" }
-}
-$installed = $false
-$adminDir = ''
-if ($env:ProgramData) { $adminDir = Join-Path $env:ProgramData 'ssh' }
-if ($adminDir -and (Test-Path -LiteralPath $adminDir)) {
-    try {
-        Add-Key (Join-Path $adminDir 'administrators_authorized_keys') $true
-        $installed = $true
-    } catch {}
-}
-if ($env:USERPROFILE) {
-    try {
-        Add-Key (Join-Path $env:USERPROFILE '.ssh\\authorized_keys') $false
-        $installed = $true
-    } catch {}
-}
-if (-not $installed) { exit 1 }
-exit 0
-""" % key
-print(base64.b64encode(script.encode("utf-16le")).decode("ascii"))
-PY
-)
+    encoded=$("$tool" key-script "$(cat "$key.pub")")
     [ -n "$encoded" ] || return 1
     info 'ssh-copy-id did not work; trying a PowerShell key install (enter the PC password again)'
     "$ssh_bin" -p "$ssh_port" -o BatchMode=no \
@@ -494,14 +441,7 @@ set "TMP=%TEMP%"
 "$distccd" --no-detach --listen 127.0.0.1 --port $remote_port --allow 127.0.0.1 --enable-tcp-insecure --jobs $slots --log-file="$log_path" --log-level=info
 EOF
     # cmd.exe expects CRLF batch files; scp preserves these bytes.
-    "$python" - "$daemon_file" <<'PY'
-from pathlib import Path
-import sys
-
-path = Path(sys.argv[1])
-data = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
-path.write_bytes(data)
-PY
+    "$tool" crlf "$daemon_file"
 }
 
 stop_tunnel() {
@@ -533,12 +473,7 @@ action_resolve() {
     local json=${1:-0} out
     out=$(resolve_target) || exit 3
     if [ "$json" = 1 ]; then
-        "$python" - "$out" <<'PY'
-import json, sys
-address = sys.argv[1]
-print(json.dumps({"address": address,
-                  "family": "ipv6" if ":" in address else "ipv4"}))
-PY
+        "$tool" resolve-json "$out"
     else
         printf '%s\n' "$out"
     fi
@@ -749,17 +684,7 @@ print_state() {
             sed "s/^WC3_PC_STATUS=.*/WC3_PC_STATUS=$WC3_PC_STATUS/")
     fi
     if [ "${json:-0}" = 1 ]; then
-        printf '%s\n' "$text" | "$python" -c '
-import json, shlex, sys
-out = {}
-for line in sys.stdin:
-    if "=" not in line:
-        continue
-    key, value = line.rstrip("\n").split("=", 1)
-    parts = shlex.split(value)
-    out[key] = parts[0] if parts else ""
-print(json.dumps(out, sort_keys=True))
-'
+        printf '%s\n' "$text" | "$tool" state-json
     else
         printf '%s\n' "$text"
     fi

@@ -99,15 +99,12 @@ param(
     [string]$W3LCompat = 'rubattle',
     [ValidateRange(30, 255)]
     [int]$W3LLatency = 100,
-    # 12/24/40 selection / adaptive panel (gameplay/UI, not HLE).  The
-    # profile is structural (fixed 40-entry layout, replaced helpers, changed
-    # save stream), so a runtime cap of 12 cannot restore the original game.
-    # It is an explicit debug-only lab opt-in: auto and off both keep the
-    # exact unpatched 12-unit corpus, release rejects on, and the on profile
-    # also refuses turn start unless WC3_SELECTION_CAP is 24/40 and blocks
-    # every guest network socket (LAN and internet).  The headless DUT never
-    # receives this profile.
-    # The alias keeps older -Selection24 invocations working.
+    # 12/24/40 selection / adaptive panel (gameplay/UI, not HLE).  Release
+    # and debug product builds enable the adaptive dual-body corpus by
+    # default (auto/on); explicit off keeps the exact unpatched 12-unit
+    # corpus.  The adaptive profile keeps the exact OFF body for cap 12,
+    # network and unsupported worlds.  The headless DUT never receives this
+    # profile.  The alias keeps older -Selection24 invocations working.
     [Alias('Selection24')]
     [ValidateSet('auto', 'on', 'off')]
     [string]$Selection = 'auto',
@@ -420,16 +417,13 @@ if ($CorpusRoot) {
     if (Test-Path -LiteralPath $corpusPath) {
         $CorpusRoot = (Resolve-Path -LiteralPath $corpusPath).Path
     } else {
-        # corpus_ensure.py creates the default corpus when it is stale or
-        # missing; a custom path still has to be supplied by the caller.
+        # The C corpus_ensure tool creates the default corpus when it is stale
+        # or missing; a custom path still has to be supplied by the caller.
         $CorpusRoot = [IO.Path]::GetFullPath($corpusPath)
     }
-    $python = Get-Command python -ErrorAction SilentlyContinue
-    if (-not $python) {
-        $python = Get-Command python3 -ErrorAction SilentlyContinue
-    }
-    if (-not $python) {
-        throw 'python not found (needed for the corpus lifecycle check)'
+    $ensureTool = Join-Path $root 'build\lift-tools\corpus_ensure.exe'
+    if (-not (Test-Path -LiteralPath $ensureTool)) {
+        throw "corpus_ensure.exe missing; run tools/lift/build_tools.ps1"
     }
     $ensureMode = if ($Relift) {
         '--relift'
@@ -443,8 +437,7 @@ if ($CorpusRoot) {
             '--no-relift'
         }
     }
-    & $python.Source (Join-Path $root 'tools/lift/corpus_ensure.py') `
-        --root $root --corpus $CorpusRoot $ensureMode
+    & $ensureTool --root $root --corpus $CorpusRoot $ensureMode
     if ($LASTEXITCODE -ne 0) {
         throw 'corpus ensure failed'
     }
@@ -467,27 +460,19 @@ if ($w3lCompatValue -eq 'ON' -and -not $CorpusRoot) {
     exit 1
 }
 
-# The selection profile edits generated C too, so an explicit on without a
-# corpus is a caller error.  auto is always OFF: the selection corpus cannot
-# serve the standard 12-unit game or any network session, so only an explicit
-# debug-only lab opt-in turns it on.
+# The selection profile edits generated C too.  Release and debug product
+# builds enable the adaptive dual-body profile by default (auto/on); explicit
+# off keeps the exact unpatched baseline corpus.
 $selectionValue = switch ($Selection) {
-    'on' {
-        if ($Variant -ne 'debug') {
-            Write-Host '[app] selection profile is an explicit debug-only lab opt-in; release/perf builds must use -Selection off'
-            exit 1
-        }
-        'ON'
-    }
     'off' { 'OFF' }
-    default { 'OFF' }
+    default { 'ON' }
 }
 if ($selectionValue -eq 'ON' -and -not $CorpusRoot) {
     Write-Host '[app] -Selection on requires -CorpusRoot'
     exit 1
 }
 if ($selectionValue -eq 'ON') {
-    Write-Host '[app] selection profile: offline debug lab only; guest sockets are blocked and WC3_SELECTION_CAP must be 24 or 40'
+    Write-Host '[app] selection profile: adaptive 24/40 corpus (default 12 stays exact OFF)'
 }
 
 function Get-AndroidSdk {
@@ -832,6 +817,7 @@ $configure += "-DWC3_W3L_COMPAT=$w3lCompatValue"
 $configure += "-DWC3_W3L_PROFILE=$w3lProfile"
 $configure += "-DWC3_W3L_LATENCY=$W3LLatency"
 $configure += "-DWC3_SELECTION=$selectionValue"
+$configure += "-DWC3_SELECTION_DUAL=$selectionValue"
 # The product build always uses the registry pipeline.  Callers keep the
 # existing build command; the explicit -CMakeArgs override below can still
 # select the old fallback for an A/B check.

@@ -251,7 +251,8 @@ static void setup_world(void)
     for (i = 0u; i < 12u; ++i) {
         uint32_t slot = SLOT_VA_BASE + i * SLOT_VA_STRIDE;
         wr32(GAME_VA + 0x58u + i * 4u, slot);
-        wr8(slot + 0x268u, i == 0u ? 0u : 1u); /* exactly one human */
+        /* +0x268 is a dword controller (0 human, 1..5 non-human). */
+        wr32(slot + 0x268u, i == 0u ? 0u : 1u); /* exactly one human */
         wr32(slot + 0x270u, i == 0u ? 1u : (i & 1u) ? 2u : 0u);
     }
 }
@@ -359,6 +360,7 @@ static void test_boot_and_reset(void)
           "session_reset setup has SEL layout");
     set_state(WC3_SD_SEL | WC3_SD_READY_BIT | WC3_SD_NET_BIT);
     wc3_sel_profile_mark_replay();
+    wc3_sel_profile_mark_replay(); /* repeated marker skips the store */
     wc3_sel_profile_session_reset(&c);
     CHECK((get_state() & WC3_SD_PROFILE_MASK) == WC3_SD_PROVISIONAL,
           "session_reset clears profile bits");
@@ -373,6 +375,17 @@ static void test_boot_and_reset(void)
     wc3_sel_profile_provider_clear();
     CHECK(wc3_sel_profile_commit(&c) == WC3_SD_SEL,
           "session_reset clears replay_seen");
+
+    /* Nothing to clear: the fast path keeps the state and sticky NET_BIT. */
+    reset_case();
+    set_state(WC3_SD_PROVISIONAL | WC3_SD_NET_BIT);
+    {
+        uint32_t before = get_state();
+
+        wc3_sel_profile_session_reset(&c);
+        CHECK(get_state() == before,
+              "session_reset with nothing to clear leaves state unchanged");
+    }
 }
 
 static void test_ready_and_simple_dispatch(void)
@@ -399,6 +412,13 @@ static void test_ready_and_simple_dispatch(void)
     reset_case();
     wc3_sel_profile_slots_success();
     CHECK((get_state() & WC3_SD_READY_BIT) != 0u, "slots_success sets READY");
+    {
+        uint32_t state = get_state();
+
+        wc3_sel_profile_slots_success();
+        CHECK(get_state() == state,
+              "repeated slots_success leaves state unchanged");
+    }
     L_TEST(&c);
     CHECK(g_sel_calls == 1 && g_orig_calls == 0,
           "READY + valid solo world dispatches SEL");
@@ -425,6 +445,36 @@ static void test_ready_and_simple_dispatch(void)
     L_TEST(&c);
     CHECK(g_sel_calls == 3 && g_orig_calls == 1,
           "explicit SEL dispatches SEL");
+}
+
+static void test_save_ready(void)
+{
+    CPU c;
+
+    cpu_init(&c);
+    reset_case();
+    wc3_sel_profile_save_ready();
+    CHECK((get_state() & WC3_SD_READY_BIT) != 0u, "save_ready sets READY");
+    CHECK((get_state() & WC3_SD_PROFILE_MASK) == WC3_SD_PROVISIONAL,
+          "save_ready leaves profile provisional");
+    {
+        uint32_t state = get_state();
+
+        wc3_sel_profile_save_ready();
+        CHECK(get_state() == state,
+              "repeated save_ready leaves state unchanged");
+    }
+    /* Save restore publishes READY through L_6F29DFB0 instead of
+     * slots_success; the first affected call can still commit SEL. */
+    CHECK(wc3_sel_profile_commit(&c) == WC3_SD_SEL,
+          "save_ready + valid solo world commits SEL");
+    CHECK(wc3_sel_profile_layout() == WC3_SD_LAYOUT_SEL,
+          "save_ready commit rebuilds structures under 40 layout");
+    wc3_sel_profile_session_reset(&c);
+    CHECK((get_state() & WC3_SD_READY_BIT) == 0u,
+          "session_reset clears READY set by save_ready");
+    CHECK(wc3_sel_profile_layout() == WC3_SD_LAYOUT_OFF,
+          "save_ready session reset restores OFF layout");
 }
 
 static void test_no_sel_before_ready_and_no_abort(void)
@@ -493,6 +543,19 @@ static void test_commit_veto_matrix(void)
     set_state(WC3_SD_PROVISIONAL | WC3_SD_READY_BIT);
     check_orig_veto("provider UNKNOWN");
     reset_case();
+    set_provider_vtable(VT_BNET);
+    set_provider_vtable(VT_BNET); /* same kind skips the release store */
+    set_state(WC3_SD_PROVISIONAL | WC3_SD_READY_BIT);
+    check_orig_veto("repeated provider BNET");
+    reset_case();
+    set_provider_vtable(VT_BNET);
+    wc3_sel_profile_provider_clear();
+    wc3_sel_profile_provider_clear(); /* already NONE skips the store */
+    set_state(WC3_SD_PROVISIONAL | WC3_SD_READY_BIT);
+    CHECK(wc3_sel_profile_commit(&g_cpu) == WC3_SD_SEL,
+          "repeated provider_clear leaves NONE");
+
+    reset_case();
     wc3_sel_profile_provider_clear();
     set_state(WC3_SD_PROVISIONAL | WC3_SD_READY_BIT);
     CHECK(wc3_sel_profile_commit(&g_cpu) == WC3_SD_SEL,
@@ -514,6 +577,15 @@ static void test_commit_veto_matrix(void)
         wc3_sel_profile_provider_request(&c);
         CHECK((get_state() & WC3_SD_NET_BIT) != 0u,
               "BNET provider_request sets NET_BIT");
+        {
+            uint32_t before = get_state();
+
+            c.ecx = 0x5443504Eu; /* TCPN */
+            wc3_sel_profile_provider_request(&c);
+            CHECK(get_state() == before,
+                  "repeated provider_request after NET_BIT leaves state "
+                  "unchanged");
+        }
     }
 
     reset_case();
@@ -560,17 +632,30 @@ static void test_commit_veto_matrix(void)
     set_state(WC3_SD_PROVISIONAL | WC3_SD_READY_BIT);
     check_orig_veto("local index 12");
     reset_case();
-    wr8(SLOT_VA_BASE + 0x268u, 1u);
+    wr32(SLOT_VA_BASE + 0x268u, 1u);
     set_state(WC3_SD_PROVISIONAL | WC3_SD_READY_BIT);
     check_orig_veto("local slot state != 0");
     reset_case();
-    wr8(SLOT_VA_BASE + 1u * SLOT_VA_STRIDE + 0x268u, 0u);
+    wr32(SLOT_VA_BASE + 1u * SLOT_VA_STRIDE + 0x268u, 0u);
     set_state(WC3_SD_PROVISIONAL | WC3_SD_READY_BIT);
     check_orig_veto("two humans");
     reset_case();
-    wr8(SLOT_VA_BASE + 0x268u, 1u);
+    wr32(SLOT_VA_BASE + 0x268u, 1u);
     set_state(WC3_SD_PROVISIONAL | WC3_SD_READY_BIT);
     check_orig_veto("zero humans");
+
+    /* Controller is a dword: a zero low byte alone must not make a slot
+     * human.  This covers save-restored and externally set controllers such
+     * as 0x100, which rd8() used to misclassify. */
+    reset_case();
+    wr32(SLOT_VA_BASE + 1u * SLOT_VA_STRIDE + 0x268u, 0x100u);
+    set_state(WC3_SD_PROVISIONAL | WC3_SD_READY_BIT);
+    CHECK(wc3_sel_profile_commit(&g_cpu) == WC3_SD_SEL,
+          "non-human dword with zero low byte does not add a human");
+    reset_case();
+    wr32(SLOT_VA_BASE + 0x268u, 0x100u);
+    set_state(WC3_SD_PROVISIONAL | WC3_SD_READY_BIT);
+    check_orig_veto("local dword controller 0x100 is not human");
 
     reset_case();
     for (i = 0u; i < 12u; ++i) {
@@ -584,9 +669,9 @@ static void test_commit_veto_matrix(void)
 
     reset_case();
     wr16(GAME_VA + 0x28u, 7u);
-    wr8(SLOT_VA_BASE + 7u * SLOT_VA_STRIDE + 0x268u, 0u);
+    wr32(SLOT_VA_BASE + 7u * SLOT_VA_STRIDE + 0x268u, 0u);
     wr32(SLOT_VA_BASE + 7u * SLOT_VA_STRIDE + 0x270u, 1u);
-    wr8(SLOT_VA_BASE + 0x268u, 1u);
+    wr32(SLOT_VA_BASE + 0x268u, 1u);
     set_state(WC3_SD_PROVISIONAL | WC3_SD_READY_BIT);
     CHECK(wc3_sel_profile_commit(&g_cpu) == WC3_SD_SEL,
           "non-zero valid local slot allows SEL");
@@ -595,6 +680,7 @@ static void test_commit_veto_matrix(void)
 static void test_net_protocol(void)
 {
     CPU c;
+    uint32_t state;
 
     cpu_init(&c);
     reset_case();
@@ -602,8 +688,13 @@ static void test_net_protocol(void)
     CHECK(wc3_sel_profile_net_enter(&c, "socket") == 0,
           "socket with unknown profile is not refused");
     CHECK((get_state() & WC3_SD_NET_BIT) != 0u, "socket sets NET_BIT");
+    state = get_state();
     CHECK(wc3_sel_profile_net_enter(&c, "send") == 0,
           "socket with PROVISIONAL+NET_BIT is not refused");
+    CHECK(wc3_sel_profile_net_enter(&c, "recv") == 0,
+          "repeated socket with PROVISIONAL+NET_BIT is not refused");
+    CHECK(get_state() == state,
+          "repeated socket after NET_BIT leaves state unchanged");
     wc3_sel_profile_slots_success();
     CHECK(wc3_sel_profile_commit(&c) == WC3_SD_ORIG,
           "NET_BIT forces ORIG commit");
@@ -614,6 +705,19 @@ static void test_net_protocol(void)
           "socket on committed SEL is refused");
     CHECK((get_state() & WC3_SD_NET_BIT) != 0u,
           "refused socket still records NET_BIT");
+    state = get_state();
+    CHECK(wc3_sel_profile_net_enter(&c, "recv") == 1,
+          "repeated socket on committed SEL is refused");
+    CHECK(get_state() == state,
+          "repeated refused socket leaves state unchanged");
+
+    reset_case();
+    set_state(WC3_SD_ORIG | WC3_SD_NET_BIT);
+    state = get_state();
+    CHECK(wc3_sel_profile_net_enter(&c, "send") == 0,
+          "committed ORIG with NET_BIT is not refused");
+    CHECK(get_state() == state,
+          "ORIG+NET_BIT socket leaves state unchanged");
     reset_case();
     wc3_sel_profile_provider_clear();
 }
@@ -1062,6 +1166,7 @@ static void test_hooks_leave_cpu_untouched(void)
     wc3_sel_profile_provider_clear();
     wc3_sel_profile_mark_replay();
     wc3_sel_profile_slots_success();
+    wc3_sel_profile_save_ready();
     wc3_sel_profile_session_reset(&c);
     (void)wc3_sel_profile_net_enter(&c, "send");
     (void)wc3_sel_profile_commit(&c);
@@ -1131,8 +1236,14 @@ static int run_orig_cap_child(void)
         return 4;
     if ((get_state() & WC3_SD_PROFILE_MASK) != WC3_SD_ORIG)
         return 5;
+    /* Default/absent/12/invalid is a complete opt-out: the guest selection
+     * structures keep their OFF layout and the profile never rebuilds them. */
+    if (wc3_sel_profile_layout() != WC3_SD_LAYOUT_OFF ||
+        rd32(MANAGER_VA + MANAGER_STRIDE_AT) != MANAGER_STRIDE_OFF)
+        return 6;
     return 0;
 }
+
 #endif
 
 int main(int argc, char **argv)
@@ -1158,6 +1269,7 @@ int main(int argc, char **argv)
 
     test_boot_and_reset();
     test_ready_and_simple_dispatch();
+    test_save_ready();
     test_no_sel_before_ready_and_no_abort();
     test_commit_veto_matrix();
     test_net_protocol();
@@ -1168,6 +1280,7 @@ int main(int argc, char **argv)
 
 #ifndef _WIN32
     orig_cap_child(argv[0], "unset");
+    orig_cap_child(argv[0], "");
     orig_cap_child(argv[0], "12");
     orig_cap_child(argv[0], "invalid");
 #endif

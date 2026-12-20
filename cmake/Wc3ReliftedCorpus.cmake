@@ -25,15 +25,17 @@ endif()
 # covers the whole corpus (~1-2 s); it runs before the split/compile so an
 # unrelifted corpus cannot reach the compiler in this mode.
 if(WC3_LAZY_PF)
-    find_program(WC3_LAZY_PF_PYTHON NAMES python3 python)
-    if(NOT WC3_LAZY_PF_PYTHON)
+    find_program(WC3_CHECK_LAZY_PF_EXE
+        NAMES check_lazy_pf_corpus check_lazy_pf_corpus.exe
+        HINTS "${WC3_ROOT}/build/lift-tools"
+        NO_DEFAULT_PATH)
+    if(NOT WC3_CHECK_LAZY_PF_EXE)
         message(FATAL_ERROR
-            "WC3_LAZY_PF=ON needs python3 (or python) on PATH to verify the "
-            "corpus")
+            "WC3_LAZY_PF=ON needs build/lift-tools/check_lazy_pf_corpus; "
+            "run tools/lift/build_tools.sh")
     endif()
     execute_process(
-        COMMAND "${WC3_LAZY_PF_PYTHON}"
-                "${WC3_ROOT}/tools/analysis/check_lazy_pf_corpus.py"
+        COMMAND "${WC3_CHECK_LAZY_PF_EXE}"
                 --corpus "${WC3_RELIFTED_ROOT_ABS}"
         RESULT_VARIABLE _wc3_lazy_pf_rc)
     if(NOT _wc3_lazy_pf_rc EQUAL 0)
@@ -55,19 +57,14 @@ if(NOT WC3_SPLITCORPUS_EXE)
 endif()
 
 if(WC3_PATCH_PIPELINE)
-    find_program(WC3_PYTHON3 NAMES python3 python)
-    if(NOT WC3_PYTHON3)
+    find_program(WC3_PATCH_PIPELINE_EXE
+        NAMES patch_pipeline patch_pipeline.exe
+        HINTS "${WC3_ROOT}/build/lift-tools"
+        NO_DEFAULT_PATH)
+    if(NOT WC3_PATCH_PIPELINE_EXE)
         message(FATAL_ERROR
-            "WC3_PATCH_PIPELINE=ON needs python3 (or python) on PATH")
-    endif()
-    execute_process(
-        COMMAND "${WC3_PYTHON3}" -c
-                "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)"
-        RESULT_VARIABLE _patch_py_rc)
-    if(NOT _patch_py_rc EQUAL 0)
-        message(FATAL_ERROR
-            "WC3_PATCH_PIPELINE=ON needs Python 3.10 or newer, got "
-            "${WC3_PYTHON3}")
+            "WC3_PATCH_PIPELINE=ON needs build/lift-tools/patch_pipeline; "
+            "run tools/lift/build_tools.sh before configuring")
     endif()
 endif()
 
@@ -996,7 +993,7 @@ if(WC3_PATCH_PIPELINE)
         set(_patch_stage_args_on ${_patch_stage_args} --patch selection)
     endif()
     set(_patch_param_args)
-    file(SHA256 "${WC3_ROOT}/tools/lift/patch_pipeline.py" _patch_pipeline_sha)
+    file(SHA256 "${WC3_ROOT}/tools/lift/csrc_local/patch_pipeline.c" _patch_pipeline_sha)
     list(APPEND _patch_param_args --param "pipeline_sha=${_patch_pipeline_sha}")
     list(APPEND _patch_param_args --param
          "x87_invalid_outline_min_sites=${WC3_X87_INVALID_OUTLINE_MIN_SITES}")
@@ -1039,7 +1036,7 @@ if(WC3_PATCH_PIPELINE)
             --param "clean_helper_out=${_wc3_clean_helper_file}")
     endif()
     execute_process(
-        COMMAND "${WC3_PYTHON3}" "${WC3_ROOT}/tools/lift/patch_pipeline.py"
+        COMMAND "${WC3_PATCH_PIPELINE_EXE}"
                 index --base "${_patch_base}" --out "${_patch_index}"
         RESULT_VARIABLE _patch_index_rc
         OUTPUT_VARIABLE _patch_index_out
@@ -1066,7 +1063,7 @@ if(WC3_PATCH_PIPELINE)
             file(REMOVE "${_patch_out_on}/overlay.json")
         endif()
         execute_process(
-            COMMAND "${WC3_PYTHON3}" "${WC3_ROOT}/tools/lift/patch_pipeline.py"
+            COMMAND "${WC3_PATCH_PIPELINE_EXE}"
                     apply --base "${_patch_base}" --index "${_patch_index}"
                     --out "${_patch_out_off}" --engine-dir "${_patch_engine_dir}"
                     ${_patch_stage_args_off} ${_patch_param_args_off}
@@ -1080,7 +1077,7 @@ if(WC3_PATCH_PIPELINE)
                 "${_patch_off_log}\n${_patch_off_err}")
         endif()
         execute_process(
-            COMMAND "${WC3_PYTHON3}" "${WC3_ROOT}/tools/lift/patch_pipeline.py"
+            COMMAND "${WC3_PATCH_PIPELINE_EXE}"
                     apply --base "${_patch_base}" --index "${_patch_index}"
                     --out "${_patch_out_on}" --engine-dir "${_patch_engine_dir}"
                     ${_patch_stage_args_on} ${_patch_param_args_on}
@@ -1130,7 +1127,7 @@ if(WC3_PATCH_PIPELINE)
             file(REMOVE "${_patch_out}/overlay.json")
         endif()
         execute_process(
-            COMMAND "${WC3_PYTHON3}" "${WC3_ROOT}/tools/lift/patch_pipeline.py"
+            COMMAND "${WC3_PATCH_PIPELINE_EXE}"
                     apply --base "${_patch_base}" --index "${_patch_index}"
                     --out "${_patch_out}" --engine-dir "${_patch_engine_dir}"
                     ${_patch_stage_args} ${_patch_param_args}

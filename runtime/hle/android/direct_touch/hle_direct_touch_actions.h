@@ -1019,9 +1019,11 @@ static Wc3DtDecision dt_smart_decide(
 }
 
 /* One left-pick target resolution for tap and both long-tap paths.  The
- * resolver owns the pick scratch and returns a reference-counted CUnit in
- * `unit`; the caller releases it after the action.  Terrain, non-unit
- * objects and no-hit are distinct only for the pure gesture policy. */
+ * resolver owns the pick scratch and returns a reference-counted CItem in
+ * `item` when the object passes the item validator, otherwise a
+ * reference-counted CUnit in `unit`; the caller releases the retained
+ * reference after the action.  Terrain, non-item objects and no-hit are
+ * distinct only for the pure gesture policy. */
 DtPickAtStatus dt_resolve_target_at(
     CPU *c, const DtContext *ctx, const Wc3DirectTouchEvent *ev,
     uint32_t width, uint32_t height, const char *label,
@@ -1075,16 +1077,20 @@ DtPickAtStatus dt_resolve_target_at(
             out->unit = unit;
             out->type = dt_unit_type_id(unit);
         } else {
-            /* A decoration/item/destructible is not a selectable CUnit. */
+            /* A decoration/tree/destructible is not a selectable CUnit.  Only
+             * a validated CItem keeps a reference; every other non-unit
+             * remains a point-only target. */
             out->kind = DT_TARGET_NON_UNIT;
+            out->item = dt_validate_item(c, out->object,
+                                         at.scratch + DT_ITEM_OFFSET);
         }
     } else if (r == WC3_DT_PICK_TERRAIN) {
         out->kind = DT_TARGET_TERRAIN;
     }
 
-    dt_log("%s target kind=%s object=%08X unit=%08X type=%08X r=%d",
+    dt_log("%s target kind=%s object=%08X unit=%08X item=%08X type=%08X r=%d",
            tag, dt_target_kind_name(out->kind), out->object, out->unit,
-           out->type, r);
+           out->item, out->type, r);
     dt_pick_at_free(&at);
     return DT_PICK_AT_OK;
 }
@@ -1125,7 +1131,7 @@ static Wc3DtCachedTargetKind dt_cached_target_from_kind(DtTargetKind kind)
 }
 
 /* The resolver target is the only target source for both gestures.  The
- * plan/context owns the CUnit reference supplied here; the cached target
+ * plan/context owns the CUnit/CItem reference supplied here; the cached target
  * never takes a second reference. */
 static void dt_cached_target_from_resolution(
     Wc3DtCachedTarget *out, const DtTargetResolution *target)
@@ -1141,10 +1147,11 @@ static void dt_cached_target_from_resolution(
     out->wy = target->wy;
     out->wz = target->wz;
     if (target->kind == DT_TARGET_UNIT) out->unit = target->unit;
+    if (target->kind == DT_TARGET_NON_UNIT) out->item = target->item;
 }
 
-/* Build the one executable plan.  The caller keeps ownership of a UNIT
- * reference and releases it after dt_execute_plan(). */
+/* Build the one executable plan.  The caller keeps ownership of a UNIT or
+ * ITEM reference and releases it after dt_execute_plan(). */
 void dt_action_plan_from_resolution(
     Wc3DtActionPlan *plan, Wc3DtGestureAction action,
     const DtTargetResolution *target, float x, float y)
@@ -1478,6 +1485,27 @@ static uint32_t dt_order_unit(CPU *c, const DtContext *ctx, uint32_t scratch,
 }
 
 /*
+ * Direct native item order.  0x6F394840 takes ecx = CSelectMode*, stack
+ * arguments (item, event) and only reads the world point at
+ * event+0x1C/+0x20/+0x24.  The scratch event is otherwise zero: no
+ * CSpriteClickEvent is constructed, no button is synthesized and no mouse
+ * state, queue or hot-control is touched.  Returns the handler's result.
+ */
+static uint32_t dt_order_item(CPU *c, const DtContext *ctx, uint32_t scratch,
+                              uint32_t item, uint32_t wx_bits,
+                              uint32_t wy_bits, uint32_t wz_bits)
+{
+    if (!c || !ctx || !scratch || !item) return 0;
+    const uint32_t event = scratch + DT_EVENT_OFFSET;
+    memset(guest_host_ptr(event), 0, DT_EVENT_SIZE);
+    wc3_wr32g(event + 0x1Cu, wx_bits);
+    wc3_wr32g(event + 0x20u, wy_bits);
+    wc3_wr32g(event + 0x24u, wz_bits);
+    const uint32_t args[2] = { item, event };
+    return dt_call_thiscall(c, ctx->mode, DT_FN_OBJECT_ORDER, 2, args);
+}
+
+/*
  * A native right-click fallback is safe only while the contact still belongs
  * to the battlefield.  A pick or an order can cross a mode change, so the
  * fallback re-checks the live context instead of leaking a click into a menu,
@@ -1604,9 +1632,50 @@ static DtOrderResult dt_cached_unit_order(
 }
 
 /*
+ * Direct item-order leg for a validated CItem cached in a non-unit plan.
+ * The plan guard and the item's liveness are checked before any native call.
+ * Both the handler's zero and any guard failure drop the order: this path
+ * never replays a native right-click.
+ */
+static DtOrderResult dt_cached_item_order(
+    CPU *c, const DtContext *ctx, const Wc3DtActionPlan *plan,
+    const Wc3DtCachedTarget *target)
+{
+    if (!target || !target->item) return DT_ORDER_NONE;
+    if (!ctx->mode || !dt_guest_readable(ctx->mode, 4u) ||
+        !dt_plan_allowed(c, ctx, plan)) {
+        dt_trace("order-guard-drop", dt_bits(plan->x), dt_bits(plan->y));
+        return DT_ORDER_NONE;
+    }
+    if (!dt_guest_readable(target->item, 8u) ||
+        !wc3_rd32g(target->item + 4u)) {
+        dt_trace("order-item-gone", target->item, 0);
+        return DT_ORDER_NONE;
+    }
+
+    const uint32_t scratch = dt_scratch_alloc();
+    if (!scratch) {
+        dt_trace("order-item-no-scratch", target->item, 0);
+        return DT_ORDER_NONE;
+    }
+    const uint32_t accepted = dt_order_item(
+        c, ctx, scratch, target->item,
+        target->wx, target->wy, target->wz);
+    dt_scratch_free(scratch);
+    dt_log("object-order item=%08X ret=%u world=%08X,%08X,%08X",
+           target->item, accepted, target->wx, target->wy, target->wz);
+    if (!accepted) {
+        dt_trace("order-item-dropped", target->item, 0);
+        return DT_ORDER_NONE;
+    }
+    dt_trace("order-item", target->item, target->wx);
+    return DT_ORDER_OBJECT;
+}
+
+/*
  * Execute one resolved plan.  Both tap and long tap reach this function;
- * neither path picks or re-decides here.  The plan's UNIT/GHOST handle is
- * borrowed and remains owned by the caller.
+ * neither path picks or re-decides here.  The plan's UNIT/GHOST/ITEM handle
+ * is borrowed and remains owned by the caller.
  */
 DtOrderResult dt_execute_plan(
     CPU *c, const DtContext *ctx, const Wc3DtActionPlan *plan,
@@ -1638,6 +1707,11 @@ DtOrderResult dt_execute_plan(
             return dt_execute_terrain_smart(c, ctx, plan, release,
                                             width, height);
         case WC3_DT_CACHED_NONUNIT_POINT:
+            if (target->item)
+                return dt_cached_item_order(c, ctx, plan, target);
+            /* A point-only non-unit (tree/decoration) keeps its hold point
+             * and the previous native-right route. */
+            /* fall through */
         case WC3_DT_CACHED_NO_HIT:
             return dt_native_right_fallback(c, ctx, &at) ? DT_ORDER_FALLBACK
                                                          : DT_ORDER_NONE;
@@ -1783,6 +1857,10 @@ static void dt_tap(CPU *c, const DtContext *ctx, const Wc3DirectTouchEvent *ev,
                      target.wx, target.wy);
         } else if (order == DT_ORDER_UNIT) {
             dt_trace("tap-order-unit", target.unit, object);
+        } else if (target.item) {
+            dt_trace(order == DT_ORDER_OBJECT ? "tap-order-object"
+                                              : "tap-order-object-dropped",
+                     target.item, object);
         } else if (order == DT_ORDER_NONE) {
             /* The native unit handler ran but left eax at zero.  There is
              * no right-click replay; the order is dropped. */
@@ -1807,6 +1885,7 @@ static void dt_tap(CPU *c, const DtContext *ctx, const Wc3DirectTouchEvent *ev,
     }
 
     if (target.unit) dt_release_object(c, target.unit);
+    if (target.item) dt_release_object(c, target.item);
     dt_log("tap done");
 }
 

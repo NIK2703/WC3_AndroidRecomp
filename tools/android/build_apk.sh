@@ -13,7 +13,7 @@
 #                              [--bolt-profile <fdata>] [--no-bolt]
 #                              [--install] [--launch] [--offline]
 #                              [--aar <file>] [--ndk <dir>]
-#                              [--selection on|off] [--cmake-args "<args>"]
+#                              [--selection on|off (default on)] [--cmake-args "<args>"]
 #                              [--serial <adb-serial>]
 #
 # --profile perf packages the PM-14 measurement profile (BV-15/ADR-040); it
@@ -51,7 +51,7 @@ aar_arg=""
 ndk_arg=""
 bolt_profile=""
 no_bolt=0
-selection=off
+selection=on
 cmake_args=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -93,10 +93,6 @@ esac
 case "$selection" in on|off) ;;
     *) echo "build_apk.sh: bad selection mode: $selection (on|off)" >&2; exit 1 ;;
 esac
-if [ "$variant" != debug ] && [ "$selection" = on ]; then
-    echo "build_apk.sh: selection profile is a debug-only lab opt-in; use --selection off" >&2
-    exit 1
-fi
 is_debug=0; [ "$variant" = debug ] && is_debug=1
 is_perf=0; [ "$variant" = perf ] && is_perf=1
 case "$pgo" in
@@ -245,7 +241,6 @@ adb=$sdk/platform-tools/adb$WC3_EXE
 readelf=$(wc3_ndk_tool "$ndk" llvm-readelf)
 strip=$(wc3_ndk_tool "$ndk" llvm-strip)
 libcxx=$ndk/toolchains/llvm/prebuilt/$WC3_HOST_TAG/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so
-python=$(wc3_find_python) || { echo '[apk] unavailable: python3 not found' >&2; exit 2; }
 [ -f "$aapt2" ] || { echo "[apk] unavailable: $aapt2" >&2; exit 2; }
 [ -f "$zipalign" ] || { echo "[apk] unavailable: $zipalign" >&2; exit 2; }
 [ -f "$libcxx" ] || { echo "[apk] unavailable: $libcxx" >&2; exit 2; }
@@ -266,6 +261,12 @@ app_args=(--variant "$variant" --pgo "$pgo" --selection "$selection")
 [ -f "$so_src" ] || { echo "[apk] native library missing: $so_src" >&2; exit 1; }
 cp "$so_src" "$jni_dir/libwc3gameactivity.so"
 jni_so=$jni_dir/libwc3gameactivity.so
+
+lift_tools=$root/build/lift-tools
+zip_tool=$lift_tools/zip_tool$WC3_EXE
+[ -f "$zip_tool" ] || {
+    echo '[apk] unavailable: build/lift-tools/zip_tool missing; run tools/lift/build_tools.sh' >&2
+    exit 2; }
 
 # Packaging must not ship a stale DXVK.  The native build checks the same
 # markers; this also covers an APK assembled from a prebuilt .so.
@@ -343,14 +344,7 @@ if [ "$hooks_ok" = 0 ] && [ -f "$old_apk" ]; then
     # Seed only the two hook DSOs; rebuilding the archives is unnecessary for
     # packaging and would require the git source tree on an offline host.
     mkdir -p "$adrenotools"
-    "$python" - "$old_apk" "$adrenotools" <<'PY'
-import sys, zipfile
-apk, out = sys.argv[1], sys.argv[2]
-with zipfile.ZipFile(apk) as z:
-    for name in ("libmain_hook.so", "libhook_impl.so"):
-        with open(out + "/" + name, "wb") as f:
-            f.write(z.read("lib/arm64-v8a/" + name))
-PY
+    "$zip_tool" extract-hooks "$old_apk" "$adrenotools" || exit 1
 fi
 for pair in "libmain_hook.so=$hook_main" "libhook_impl.so=$hook_impl"; do
     f=${pair%%=*}; want=${pair#*=}
@@ -451,34 +445,7 @@ cp "$apk" "$final"
 "$zipalign" -c -P 16 4 "$final" || { echo '[apk] APK is not 16 KiB page aligned' >&2; exit 1; }
 
 so_hash=$(wc3_sha256 "$jni_so")
-"$python" - "$final" "$so_hash" <<'PY' || exit 1
-import hashlib, os, sys, zipfile
-path, so_hash = sys.argv[1], sys.argv[2]
-required = [
-    "lib/arm64-v8a/libwc3gameactivity.so",
-    "lib/arm64-v8a/libc++_shared.so",
-    "lib/arm64-v8a/libmain_hook.so",
-    "lib/arm64-v8a/libhook_impl.so",
-]
-with zipfile.ZipFile(path) as z:
-    for name in required:
-        try:
-            info = z.getinfo(name)
-        except KeyError:
-            raise SystemExit(f"[apk] APK lacks {name}")
-        if info.compress_type != zipfile.ZIP_STORED:
-            raise SystemExit(f"[apk] {name} is compressed; extractNativeLibs=false needs stored")
-        print(f"[apk] lib     {name} ({info.file_size} bytes, stored)")
-        if name == required[0]:
-            h = hashlib.sha256(z.read(name)).hexdigest()
-            if h != so_hash:
-                raise SystemExit("[apk] packaged .so does not match the native build")
-    live = sum(i.compress_size for i in z.infolist())
-container = os.path.getsize(path)
-print(f"[apk] zip     live={live} container={container} overhead={container - live}")
-if container - live > 8 * 1024 * 1024:
-    raise SystemExit("[apk] APK contains unreferenced padding; stale package rejected")
-PY
+"$zip_tool" verify-apk "$final" "$so_hash" || exit 1
 
 echo "[apk] apk     $final ($(wc3_file_size "$final") bytes)"
 

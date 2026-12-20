@@ -968,15 +968,14 @@ def test_lazy_pf_corpus() -> int:
     reads the field directly would compare a byte against a bit.  The scan is
     the same one cmake/Wc3ReliftedCorpus.cmake runs at configure time.
     """
-    script = ROOT / "tools" / "analysis" / "check_lazy_pf_corpus.py"
-    rc = run([sys.executable, str(script), "--self-test"])
+    rc = run_host_tool("check_lazy_pf_corpus", ["--self-test"])
     if rc != 0:
         return rc
     corpus = ROOT / "build" / "corpus-full"
     if not corpus.is_dir():
         print("lazy PF corpus: source self-test only (no build/corpus-full)")
         return 0
-    return run([sys.executable, str(script), "--corpus", str(corpus)])
+    return run_host_tool("check_lazy_pf_corpus", ["--corpus", str(corpus)])
 
 
 def test_profile_compare() -> int:
@@ -1129,16 +1128,19 @@ def test_posix_shim() -> int:
         return 2
     files = sorted(csrc.glob("*.c")) + sorted(local.glob("*.c"))
     # liftcore.c includes the generated state_hooks_gen.h.  It is produced by
-    # gen_state_hooks.py (build_tools.sh writes it next to the tools); when the
-    # host tools have not been built yet, generate it here instead of failing
-    # the gate for a missing generated header.
+    # the C gen_state_hooks tool (build_tools.sh writes it next to the tools);
+    # when the host tools have not been built yet, generate it here instead of
+    # failing the gate for a missing generated header.
     gen_inc = LIFT_TOOLS
     if not (gen_inc / "state_hooks_gen.h").is_file():
         gen_inc = BUILD / "posix_shim_include"
         gen_inc.mkdir(parents=True, exist_ok=True)
-        rc = _execute([sys.executable,
-                       str(ROOT / "tools" / "lift" / "gen_state_hooks.py"),
-                       "--out", str(gen_inc / "state_hooks_gen.h")])
+        gen_tool = host_tool("gen_state_hooks")
+        if not gen_tool.is_file():
+            print("posix shim: unavailable (gen_state_hooks tool missing)")
+            return 2
+        rc = _execute([str(gen_tool), "--out",
+                       str(gen_inc / "state_hooks_gen.h")])
         if rc != 0 or not (gen_inc / "state_hooks_gen.h").is_file():
             print("posix shim: unavailable (state_hooks_gen.h missing)")
             return 2

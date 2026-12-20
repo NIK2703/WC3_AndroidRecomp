@@ -46,7 +46,7 @@ static const char *const hook_vas[] = {
     "6F32BD80", /* provider request */
     "6F969A21", /* provider set */
     "6F969510", /* provider clear */
-    "6F2A0D70", /* replay marker (call site) */
+    "6F2A24C0", /* save restore ready (call site) */
     "6F2A0FD0"  /* replay marker (entry) */
 };
 #define HOOK_COUNT ((unsigned)(sizeof hook_vas / sizeof hook_vas[0]))
@@ -2001,7 +2001,7 @@ static void st_fixture(Buf *b, int on, const char *hook1_body)
     const char *same = "    c->eax = 0u;\n";
     static const char *const hooks[] = {
         "6F1E7C20", "6F29E77C", "6F32BD80", "6F969A21",
-        "6F969510", "6F2A0D70", "6F2A0FD0"
+        "6F969510", "6F2A24C0", "6F2A0FD0"
     };
     unsigned i;
 

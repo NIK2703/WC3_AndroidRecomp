@@ -63,11 +63,7 @@ def test_x87_invalid_outline_pass() -> int:
 
 def test_patch_pipeline() -> int:
     """Build-time patch registry: modes, DAG, assertions and provenance."""
-    return subprocess.call(
-        [sys.executable, str(ROOT / "tools" / "lift" /
-                              "patch_pipeline.py"), "self-test"],
-        cwd=ROOT,
-    )
+    return run_host_tool("patch_pipeline", ["self-test"])
 
 
 def test_lift_cond_fold() -> int:
@@ -1666,12 +1662,15 @@ def test_frame_pacer() -> int:
     includes = [
         "-I" + str(ROOT / "runtime" / "hle" / "d3d9"),
         "-I" + str(ROOT / "runtime" / "platform"),
+        "-I" + str(ROOT / "runtime" / "ipc"),
+        "-I" + str(ROOT / "runtime" / "platform" / "android" / "controls"),
     ]
     for name, debug in (("frame_pacer_test_debug.exe", 1),
                         ("frame_pacer_test_release.exe", 0)):
         exe = BUILD / name
         pacer_obj = BUILD / (name + ".pacer.o")
         platform_obj = BUILD / (name + ".platform.o")
+        state_obj = BUILD / (name + ".state.o")
         test_obj = BUILD / (name + ".test.o")
         common = ["-O2", "-Wall", "-Wextra", "-Werror",
                   *includes, f"-DWC3_DEBUG={debug}"]
@@ -1686,12 +1685,17 @@ def test_frame_pacer() -> int:
         if rc != 0:
             return rc
         rc = run([cc, "-std=c11", *common, "-c",
+                  str(ROOT / "runtime" / "ipc" / "game_state.c"),
+                  "-o", str(state_obj)])
+        if rc != 0:
+            return rc
+        rc = run([cc, "-std=c11", *common, "-c",
                   str(ROOT / "tests" / "frame_pacer_test.c"),
                   "-o", str(test_obj)])
         if rc != 0:
             return rc
-        rc = run([cx, str(pacer_obj), str(platform_obj), str(test_obj),
-                  "-o", str(exe)])
+        rc = run([cx, str(pacer_obj), str(platform_obj), str(state_obj),
+                  str(test_obj), "-o", str(exe)])
         if rc != 0:
             return rc
         rc = run([str(exe)])
@@ -1762,8 +1766,97 @@ def test_selection_profile() -> int:
     profile_src = (ROOT / "runtime" / "features" /
                    "selection_profile.c").read_text(
                        encoding="utf-8", errors="replace")
+    selection_src = (ROOT / "runtime" / "features" /
+                     "selection.c").read_text(
+                         encoding="utf-8", errors="replace")
     if "WC3_SELECTION_CAP" not in profile_src:
         problems.append("selection_profile.c boot check lost the env name")
+    if "if (__builtin_expect(cap != 0u, 1))" not in selection_src:
+        problems.append("selection.c cap accessor lost the latched fast path")
+    if "if (cap >= 40u) {" not in selection_src or \
+            "if (cap >= 40u && grid40" not in selection_src:
+        problems.append("selection.c grid/panel cap caching regressed to "
+                        "repeated wc3_sel_cap() calls")
+    if "if (active == grid12)" not in selection_src or \
+            "grid24 = cap >= 24u ? rd32(group + SEL_GROUP_GRID24) : 0u;" \
+            not in selection_src or \
+            "grid40 = cap >= 40u ? rd32(group + SEL_GROUP_GRID40) : 0u;" \
+            not in selection_src:
+        problems.append("selection.c panel grid reads regressed to eager "
+                        "grid24/grid40 loads")
+    if "if (total > SEL_GRID12_ROWS * SEL_GRID12_COLS || old != grid12) {" \
+            not in selection_src:
+        problems.append("selection.c panel_select regressed to eager "
+                        "grid24/grid40 reads")
+    if "col = index - row * cols;" not in selection_src:
+        problems.append("selection.c panel_fill regressed to a second "
+                        "division for the column")
+    if selection_src.count("sel_group_ensure(c, group);") < 4 or \
+            "static void sel_group_ensure(CPU *c, uint32_t group)" \
+            not in selection_src:
+        problems.append("selection.c lost lazy group init for groups "
+                        "constructed before the SEL commit")
+    if "memset(guest_host_ptr(pair_base), 0, SEL_STRUCT_CAP * 8u);" \
+            not in selection_src:
+        problems.append("selection.c workspace_init regressed to per-dword "
+                        "zero stores")
+    if "_Atomic uint32_t g_sel_cap;" not in selection_src:
+        problems.append("selection.c cap latch lost its atomic type")
+    if "if ((state & WC3_SD_READY_BIT) == 0u)" not in profile_src:
+        problems.append("selection_profile.c slots_success regressed to an "
+                        "unconditional fetch_or")
+    if "if (atomic_load_explicit(&g_replay_seen, memory_order_relaxed) == 0u)" \
+            not in profile_src:
+        problems.append("selection_profile.c mark_replay regressed to an "
+                        "unconditional release store")
+    profile_lift = (ROOT / "tools" / "lift" / "csrc_local" /
+                    "selection_profile.c").read_text(
+                        encoding="utf-8", errors="replace")
+    if "0x00000100u" not in profile_lift or \
+            "0x00000300u" in profile_lift:
+        problems.append(
+            "selection_profile lift pass must mark replay only on the "
+            "0x100 flag, not the 0x200 save/load flag")
+    if not re.search(r'K_MARK_REPLAY,\s*"6F2A0FD0"', profile_lift) or \
+            re.search(r'K_MARK_REPLAY,\s*"6F2A0D70"', profile_lift):
+        problems.append(
+            "selection_profile lift pass must hook mark_replay only in "
+            "L_6F2A0FD0, not the L_6F2A0D70 save/load branch")
+    if not re.search(
+            r'K_SAVE_READY,\s*"6F2A24C0",\s*"6F2A267B",\s*"6f29f370",\s*'
+            r'"6F2A2676",\s*"6f29dfb0"', profile_lift):
+        problems.append(
+            "selection_profile lift pass must hook save_ready in "
+            "L_6F2A24C0 after L_6F29DFB0 returns and before L_6F29F370")
+    if "void wc3_sel_profile_save_ready(void)" not in profile_src:
+        problems.append("selection_profile.c lost the save_ready hook")
+    dual_src = (ROOT / "tools" / "lift" / "csrc_local" /
+                "selection_dual.c").read_text(
+                    encoding="utf-8", errors="replace")
+    if '"6F2A24C0"' not in dual_src or '"6F2A0D70"' in dual_src:
+        problems.append(
+            "selection_dual.c must treat L_6F2A24C0 as the save-ready hook "
+            "and must not reference L_6F2A0D70")
+    if "if ((old & (WC3_SD_PROFILE_MASK | WC3_SD_READY_BIT)) != 0u)" \
+            not in profile_src:
+        problems.append("selection_profile.c session_reset regressed to an "
+                        "unconditional fetch_and")
+    if "if (atomic_load_explicit(&g_replay_seen, memory_order_relaxed) != 0u)" \
+            not in profile_src:
+        problems.append("selection_profile.c session_reset regressed to an "
+                        "unconditional replay clear")
+    if "if (atomic_load_explicit(&g_provider_kind, memory_order_relaxed) != kind)" \
+            not in profile_src:
+        problems.append("selection_profile.c provider_set regressed to an "
+                        "unconditional release store")
+    if "WC3_SD_PROVIDER_NONE)" not in profile_src or \
+            "memory_order_relaxed) !=\n        WC3_SD_PROVIDER_NONE" \
+            not in profile_src:
+        problems.append("selection_profile.c provider_clear regressed to an "
+                        "unconditional release store")
+    if profile_src.count("memory_order_relaxed)") < 6:
+        problems.append("selection_profile.c repeat/publish checks lost "
+                        "their relaxed loads")
     if "0x6F06A270u" not in profile_src:
         problems.append("selection_profile.c no longer reinitialises the "
                         "embedded pool with L_6F06A270")
@@ -1779,6 +1872,12 @@ def test_selection_profile() -> int:
                             f"manager teardown/recreate path {banned}")
     if "sd_manager_pool_empty" not in profile_src:
         problems.append("selection_profile.c lost the empty-pool guard")
+    if "if ((state & WC3_SD_NET_BIT) == 0u)" not in profile_src:
+        problems.append("selection_profile.c repeated provider_request "
+                        "regressed to an unconditional fetch_or")
+    if "memory_order_seq_cst" in profile_src:
+        problems.append("selection_profile.c regressed the hot NET_BIT path "
+                        "to seq_cst")
     if "FS_WR32(" in profile_src:
         problems.append("selection_profile.c must not synthesize an SEH "
                         "frame for the pool initializer")

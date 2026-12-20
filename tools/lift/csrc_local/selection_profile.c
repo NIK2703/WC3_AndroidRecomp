@@ -26,7 +26,7 @@
 #include "sha256.h"
 
 #define PASS "selection_profile"
-#define PASS_REV 1
+#define PASS_REV 2
 
 /* ------------------------------------------------------------------ */
 /* Kinds and fixed hook table                                          */
@@ -35,6 +35,7 @@
 typedef enum {
     K_SESSION_RESET = 0,
     K_SLOTS_SUCCESS,
+    K_SAVE_READY,
     K_PROVIDER_REQUEST,
     K_PROVIDER_SET,
     K_PROVIDER_CLEAR,
@@ -45,6 +46,7 @@ typedef enum {
 static const char *const kind_name[K_COUNT] = {
     "session_reset",
     "slots_success",
+    "save_ready",
     "provider_request",
     "provider_set",
     "provider_clear",
@@ -54,10 +56,11 @@ static const char *const kind_name[K_COUNT] = {
 static const unsigned expected_total[K_COUNT] = {
     1, /* session_reset */
     1, /* slots_success */
+    1, /* save_ready: L_6F2A24C0 after L_6F29DFB0 returns */
     1, /* provider_request */
     1, /* provider_set */
     1, /* provider_clear */
-    2  /* mark_replay: L_6F2A0D70 and L_6F2A0FD0 */
+    1  /* mark_replay: L_6F2A0FD0 replay flag 0x100 only */
 };
 
 typedef struct {
@@ -374,6 +377,15 @@ static const SiteDef site_defs[] = {
         0
     },
     {
+        K_SAVE_READY,
+        "6F2A24C0", "6F2A267B", "6f29f370",
+        "6F2A2676", "6f29dfb0", NULL,
+        NULL, NULL,
+        "wc3_sel_profile_save_ready();",
+        "    wc3_sel_profile_save_ready(); /* selection_profile: save_ready */\n",
+        0
+    },
+    {
         K_PROVIDER_REQUEST,
         "6F32BD80", "6F32BDB4", "mov ebx, ecx",
         "6F32BDAE", "mov dword ptr [ebp - 0x2b0], edx", NULL,
@@ -402,20 +414,11 @@ static const SiteDef site_defs[] = {
     },
     {
         K_MARK_REPLAY,
-        "6F2A0D70", "6F2A0D77", "6f29feb0",
-        "6F2A0D72", "6f1e7c20", NULL,
-        NULL, NULL,
-        "wc3_sel_profile_mark_replay();",
-        "    wc3_sel_profile_mark_replay(); /* selection_profile: mark_replay */\n",
-        0
-    },
-    {
-        K_MARK_REPLAY,
         "6F2A0FD0", "6F2A0FD3", "sub esp, 0xd8",
         "6F2A0FD1", "mov ebp, esp", NULL,
         NULL, NULL,
         "wc3_sel_profile_mark_replay();",
-        "    if ((rd32(c->ebp + 0x00000014u) & 0x00000300u) != 0u) "
+        "    if ((rd32(c->ebp + 0x00000014u) & 0x00000100u) != 0u) "
         "wc3_sel_profile_mark_replay(); /* selection_profile: mark_replay */\n",
         0
     }
@@ -1276,6 +1279,12 @@ static const char SELF_FIXTURE[] =
 "    push32(c, 0x6F2A0D77u); WC3_DIRECT_CALL(L_6F1E7C20, c);            /* 6F2A0D72: call 0x6f1e7c20 */\n"
 "    c->esp -= 4; WC3_DIRECT_CALL(L_6F29FEB0, c);            /* 6F2A0D77: call 0x6f29feb0 */\n"
 "}\n"
+"void L_6F2A24C0(CPU *restrict c)\n"
+"{\n"
+"    c->ecx = c->edi;                                             /* 6F2A2674: mov ecx, edi */\n"
+"    push32(c, 0x6F2A267Bu); WC3_DIRECT_CALL(L_6F29DFB0, c);            /* 6F2A2676: call 0x6f29dfb0 */\n"
+"    push32(c, 0x6F2A2680u); WC3_DIRECT_CALL(L_6F29F370, c);            /* 6F2A267B: call 0x6f29f370 */\n"
+"}\n"
 "void L_6F2A0FD0(CPU *restrict c)\n"
 "{\n"
 "    push32(c, c->ebp);                                           /* 6F2A0FD0: push ebp */\n"
@@ -1313,13 +1322,15 @@ static int self_test(char *err, size_t errsz)
         count_occurrences(out.p, out.n,
                           "wc3_sel_profile_slots_success();") != 1 ||
         count_occurrences(out.p, out.n,
+                          "wc3_sel_profile_save_ready();") != 1 ||
+        count_occurrences(out.p, out.n,
                           "wc3_sel_profile_provider_request(c);") != 1 ||
         count_occurrences(out.p, out.n,
                           "wc3_sel_profile_provider_set(c);") != 1 ||
         count_occurrences(out.p, out.n,
                           "wc3_sel_profile_provider_clear();") != 1 ||
         count_occurrences(out.p, out.n,
-                          "wc3_sel_profile_mark_replay();") != 2) {
+                          "wc3_sel_profile_mark_replay();") != 1) {
         snprintf(err, errsz, "self-test fixture hook counts mismatch");
         ok = 0;
         goto done;
@@ -1355,6 +1366,14 @@ static int self_test(char *err, size_t errsz)
             }
         }
         (void)a;
+        h = strstr(p, "wc3_sel_profile_save_ready();");
+        a = strstr(p, "/* 6F2A2676: call 0x6f29dfb0 */");
+        b = strstr(p, "/* 6F2A267B: call 0x6f29f370 */");
+        if (!h || !a || !b || h < a || h > b) {
+            snprintf(err, errsz, "self-test save_ready position mismatch");
+            ok = 0;
+            goto done;
+        }
         h = strstr(p, "wc3_sel_profile_provider_request(c);");
         a = strstr(p, "/* 6F32BDAE: mov dword ptr [ebp - 0x2b0], edx */");
         b = strstr(p, "/* 6F32BDB4: mov ebx, ecx */");
@@ -1381,22 +1400,22 @@ static int self_test(char *err, size_t errsz)
             ok = 0;
             goto done;
         }
-        h = strstr(p, "wc3_sel_profile_mark_replay();");
-        a = strstr(p, "/* 6F2A0D72: call 0x6f1e7c20 */");
-        b = strstr(p, "/* 6F2A0D77: call 0x6f29feb0 */");
-        if (!h || !a || !b || h < a || h > b) {
-            snprintf(err, errsz,
-                     "self-test mark_replay D70 position mismatch");
-            ok = 0;
-            goto done;
-        }
-        h = strstr(p, "if ((rd32(c->ebp + 0x00000014u) & 0x00000300u) != 0u) "
+        h = strstr(p, "if ((rd32(c->ebp + 0x00000014u) & 0x00000100u) != 0u) "
                       "wc3_sel_profile_mark_replay();");
         a = strstr(p, "/* 6F2A0FD1: mov ebp, esp */");
         b = strstr(p, "/* 6F2A0FD3: sub esp, 0xd8 */");
         if (!h || !a || !b || h < a || h > b) {
             snprintf(err, errsz,
                      "self-test mark_replay FD0 position mismatch");
+            ok = 0;
+            goto done;
+        }
+        /* D70 is the save/load branch and must stay unmarked. */
+        a = strstr(p, "wc3_sel_profile_mark_replay();");
+        b = strstr(p, "/* 6F2A0D77: call 0x6f29feb0 */");
+        if (!a || !b || a < b) {
+            snprintf(err, errsz,
+                     "self-test mark_replay D70 save/load branch mismatch");
             ok = 0;
             goto done;
         }
@@ -1529,9 +1548,10 @@ static int self_test(char *err, size_t errsz)
             "{\n"
             "  \"pass\": \"" PASS "\",\n"
             "  \"counts\": {\n"
-            "    \"session_reset\": 1, \"slots_success\": 1,\n"
+            "    \"session_reset\": 1, \"slots_success\": 1, "
+            "\"save_ready\": 1,\n"
             "    \"provider_request\": 1, \"provider_set\": 1,\n"
-            "    \"provider_clear\": 1, \"mark_replay\": 2\n"
+            "    \"provider_clear\": 1, \"mark_replay\": 1\n"
             "  }\n"
             "}\n";
         static const char bad_rep[] =

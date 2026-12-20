@@ -168,6 +168,25 @@ uint32_t dt_lifted_sell_this;
 uint32_t dt_lifted_sell_args[5];
 uint32_t dt_lifted_sell_result;
 
+int dt_lifted_validate_item_calls;
+uint32_t dt_lifted_validate_item_object;
+uint32_t dt_lifted_validate_item_out;
+uint32_t dt_lifted_validate_item_result;
+uint32_t dt_lifted_validate_item_refcount;
+int dt_lifted_object_order_calls;
+uint32_t dt_lifted_object_order_this;
+uint32_t dt_lifted_object_order_item;
+uint32_t dt_lifted_object_order_event;
+uint32_t dt_lifted_object_order_ret;
+uint32_t dt_lifted_object_order_wx;
+uint32_t dt_lifted_object_order_wy;
+uint32_t dt_lifted_object_order_wz;
+uint32_t dt_lifted_paused_answer;
+uint32_t dt_lifted_in_game_answer;
+uint32_t dt_lifted_mode_active_answer;
+int dt_lifted_vtable_dtor_calls;
+uint32_t dt_lifted_vtable_dtor_this;
+
 /* Unique lifted bodies reached by the current test process.  The hit log
  * is intentionally larger than any current fixture; overflow is a test bug. */
 #define DT_LIFTED_MAX_HITS 256
@@ -336,6 +355,7 @@ static const DtStubSpec kStubs[] = {
     { 0x6F380FD0u, 2, "native order marker" },
     { 0x6F690D70u, 0, "native order feedback" },
     { 0x6F394680u, 2, "native ground order" },
+    { 0x6F394840u, 2, "native object order" },
     { 0x6F3840E0u, 5, "native world pick" },
     { 0x6F8B38A0u, 2, "native input coordinates" },
     { 0x6F32C110u, 0, "native paused predicate" },
@@ -360,6 +380,7 @@ static const DtStubSpec kStubs[] = {
     { 0x6F055CC0u, 0, "owner resolver" },
     { 0x6F05B580u, 0, "result predicate" },
     { 0x6F1D73B0u, 1, "source prep" },
+    { 0x6F1F1AE0u, 1, "native item validator" },
     { 0x6F1F1040u, 1, "source holder" },
     { 0x6F1EA970u, 1, "owner/result helper" },
     { 0x6F05B440u, 0, "capacity owner gate" },
@@ -481,6 +502,21 @@ static void stub_call(CPU *c, uint32_t target)
         dt_lifted_ground_order_args[1] = rd32(c->esp + 8u);
         c->eax = 1u;
         break;
+    case 0x6F394840u:
+        dt_lifted_object_order_calls++;
+        dt_lifted_object_order_this = c->ecx;
+        dt_lifted_object_order_item = rd32(c->esp + 4u);
+        dt_lifted_object_order_event = rd32(c->esp + 8u);
+        if (dt_lifted_object_order_event) {
+            dt_lifted_object_order_wx =
+                rd32(dt_lifted_object_order_event + 0x1Cu);
+            dt_lifted_object_order_wy =
+                rd32(dt_lifted_object_order_event + 0x20u);
+            dt_lifted_object_order_wz =
+                rd32(dt_lifted_object_order_event + 0x24u);
+        }
+        c->eax = dt_lifted_object_order_ret;
+        break;
     case 0x6F3840E0u: {
         const uint32_t pick = rd32(c->esp + 4u + 2u * 4u);
         dt_lifted_pick_calls++;
@@ -500,13 +536,13 @@ static void stub_call(CPU *c, uint32_t target)
         c->eax = 0u;
         break;
     case 0x6F32C110u:
-        c->eax = 0u;
+        c->eax = dt_lifted_paused_answer;
         break;
     case 0x6F36E1F0u:
-        c->eax = 0u;
+        c->eax = dt_lifted_in_game_answer;
         break;
     case 0x6F36E330u:
-        c->eax = 0u;
+        c->eax = dt_lifted_mode_active_answer;
         break;
     case 0x6F072190u:
         c->eax = 0u;
@@ -640,6 +676,20 @@ static void stub_call(CPU *c, uint32_t target)
         break;
     case 0x6F1D73B0u:
         break;
+    case 0x6F1F1AE0u:
+        dt_lifted_validate_item_calls++;
+        dt_lifted_validate_item_object = rd32(c->esp + 4u);
+        dt_lifted_validate_item_out = c->ecx;
+        if (dt_lifted_validate_item_out) {
+            wr32(dt_lifted_validate_item_out,
+                 dt_lifted_validate_item_result);
+        }
+        if (dt_lifted_validate_item_result) {
+            wr32(dt_lifted_validate_item_result + 4u,
+                 dt_lifted_validate_item_refcount);
+        }
+        c->eax = 0u;
+        break;
     case 0x6F1F1040u:
         if (dt_lifted_holder_object && c->ecx)
             wr32(c->ecx, dt_lifted_holder_object);
@@ -719,6 +769,8 @@ static void stub_call(CPU *c, uint32_t target)
         break;
     }
     case DT_STUB_VT_DTOR:
+        dt_lifted_vtable_dtor_calls++;
+        dt_lifted_vtable_dtor_this = c->ecx;
         break;
     case DT_STUB_VT_1C:
         c->eax = 0u;
@@ -1163,6 +1215,24 @@ void dt_lifted_guest_reset(void)
     dt_lifted_sell_this = 0;
     memset(dt_lifted_sell_args, 0, sizeof(dt_lifted_sell_args));
     dt_lifted_sell_result = 0;
+    dt_lifted_validate_item_calls = 0;
+    dt_lifted_validate_item_object = 0;
+    dt_lifted_validate_item_out = 0;
+    dt_lifted_validate_item_result = 0;
+    dt_lifted_validate_item_refcount = 0;
+    dt_lifted_object_order_calls = 0;
+    dt_lifted_object_order_this = 0;
+    dt_lifted_object_order_item = 0;
+    dt_lifted_object_order_event = 0;
+    dt_lifted_object_order_ret = 0;
+    dt_lifted_object_order_wx = 0;
+    dt_lifted_object_order_wy = 0;
+    dt_lifted_object_order_wz = 0;
+    dt_lifted_paused_answer = 0;
+    dt_lifted_in_game_answer = 0;
+    dt_lifted_mode_active_answer = 0;
+    dt_lifted_vtable_dtor_calls = 0;
+    dt_lifted_vtable_dtor_this = 0;
 
     wr32(DT_SEH_COOKIE_GLOBAL, 0u);
     wr32(DT_SMART_FLAG_GLOBAL, 0u);

@@ -110,6 +110,22 @@ int main(void)
     wc3_game_state_set(0u, WC3_GAME_STATE_ALL);
     assert(g_wake_count == before);
 
+    /* Host visibility is a separate lock-free flag, independent of the guest
+     * bits and of the wake callback.  Native startup does not clear it, so an
+     * onStop racing android_main's init is preserved. */
+    assert(wc3_game_state_is_background() == 0);
+    before = g_wake_count;
+    uint32_t bits_before = wc3_game_state_get();
+    wc3_game_state_set_background(1);
+    assert(wc3_game_state_is_background() == 1);
+    assert(g_wake_count == before);
+    assert(wc3_game_state_get() == bits_before);
+    wc3_game_state_init();
+    assert(wc3_game_state_is_background() == 1);
+    assert(wc3_game_state_get() == 0u);
+    wc3_game_state_set_background(0);
+    assert(wc3_game_state_is_background() == 0);
+
     printf("game_state: okay\n");
     return 0;
 }

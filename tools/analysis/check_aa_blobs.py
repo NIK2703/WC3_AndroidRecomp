@@ -4,7 +4,7 @@
 The SPIR-V modules live in one generated header per shader, included by the
 ``aa_shaders.h`` aggregator.  The canonical SMAA AreaTex/SearchTex stay in
 ``shaders/smaa_*.bin`` and are compiled into the build by
-``gen_aa_shaders.py --luts-c``.  Two silent failure modes live here:
+``gen_aa_shaders --luts-c``.  Two silent failure modes live here:
 
   * a stale blob - the .frag was edited (or a header regenerated in a
     half-finished tree) and the bytes no longer belong to the shader whose
@@ -36,11 +36,13 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 HEADER = ROOT / "runtime/gfx/android/aa_shaders.h"
-GEN = ROOT / "tools/gen_aa_shaders.py"
+GEN = pathlib.Path(os.environ.get("WC3_LIFT_TOOLS",
+                                  ROOT / "build" / "lift-tools")) / (
+    "gen_aa_shaders.exe" if os.name == "nt" else "gen_aa_shaders")
 SHADER_DIR = ROOT / "runtime/gfx/android/shaders"
 HAVE_GLSLANG = shutil.which("glslangValidator") is not None
 
-# (array name, size macro, source shader) - mirrors tools/gen_aa_shaders.py.
+# (array name, size macro, source shader) - mirrors gen_aa_shaders.c.
 SPIRV = [
     ("aa_fullscreen_vert_spv", "AA_FULLSCREEN_VERT_SPV_SIZE", "aa_fullscreen.vert"),
     ("aa_fxaa_depth_frag_spv", "AA_FXAA_DEPTH_FRAG_SPV_SIZE", "aa_fxaa_depth.frag"),
@@ -137,13 +139,16 @@ def check(header_text, spv_of, bin_of, compile_of=None, spirv=SPIRV, lut=LUT,
 
 def check_lut_source(out=print):
     """Compile the build-time LUT source in a temp dir and compare its bytes."""
+    if not GEN.is_file():
+        out("FAIL  gen_aa_shaders tool missing (%s)" % GEN)
+        return 1
     with tempfile.TemporaryDirectory(prefix="aa_luts_") as tmp:
         path = pathlib.Path(tmp) / "aa_shaders_luts.c"
         proc = subprocess.run(
-            [sys.executable, str(GEN), "--luts-c", str(path)],
+            [str(GEN), "--root", str(ROOT), "--luts-c", str(path)],
             capture_output=True, text=True)
         if proc.returncode != 0:
-            out("FAIL  gen_aa_shaders.py --luts-c failed")
+            out("FAIL  gen_aa_shaders --luts-c failed")
             if proc.stderr:
                 out(proc.stderr.rstrip())
             return 1

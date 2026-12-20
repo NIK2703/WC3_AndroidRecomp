@@ -31,6 +31,9 @@ int main(void)
     assert(wc3_overlay_mode_is_simple(WC3_OVERLAY_MODE_SIMPLE));
     assert(wc3_overlay_mode_is_simple(WC3_OVERLAY_MODE_SIMPLE_ESC));
     assert(!wc3_overlay_mode_is_simple(WC3_OVERLAY_MODE_FULL));
+    assert(!wc3_overlay_mode_is_gameplay(WC3_OVERLAY_MODE_SIMPLE));
+    assert(!wc3_overlay_mode_is_gameplay(WC3_OVERLAY_MODE_SIMPLE_ESC));
+    assert(wc3_overlay_mode_is_gameplay(WC3_OVERLAY_MODE_FULL));
 
     /* A pause or game-over menu keeps the buttonless variant even if the
      * cinematic bit is still latched. */

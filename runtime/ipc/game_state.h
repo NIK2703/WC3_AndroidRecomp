@@ -75,6 +75,13 @@ void wc3_game_state_init(void);
 
 uint32_t wc3_game_state_get(void);
 
+/* Host-published Activity visibility, separate from the guest state bits:
+ * the Android activity calls this from onStart/onStop and the Present pacer
+ * reads it without a lock.  It is not cleared by wc3_game_state_init(), so an
+ * onStop racing native startup is not lost. */
+void wc3_game_state_set_background(int background);
+int wc3_game_state_is_background(void);
+
 /* Atomic set/clear.  Re-entrant from any guest thread. */
 void wc3_game_state_set(uint32_t set_mask, uint32_t clear_mask);
 

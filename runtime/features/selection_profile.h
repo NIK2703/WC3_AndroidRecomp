@@ -1,13 +1,14 @@
 /*
- * selection_profile.h - lazy per-world selection profile for the debug-only
- * WC3_SELECTION_DUAL corpus.
+ * selection_profile.h - lazy per-world selection profile for the adaptive
+ * WC3_SELECTION_DUAL corpus (default in release and debug product builds).
  *
  * The generated dual-body wrappers run the exact OFF body until the world's
  * player slots are ready and the first affected call commits the profile.
  * There is no boot-time layout flag and no fail-closed abort: a network or
  * otherwise unsupported world stays on the exact OFF/12 body, while a solo
- * WC3_SELECTION_CAP=24|40 world commits SEL and rebuilds the persistent
- * selection structures into the 40-entry layout before the first ON body.
+ * world with explicit WC3_SELECTION_CAP=24/40 commits SEL and rebuilds the
+ * persistent selection structures into the 40-entry layout before the first
+ * ON body.  The default cap 12 (and absent/empty) never leaves OFF.
  *
  * No locks, no static TLS and no debug output outside
  * WC3_DEBUG && WC3_DEBUG_SELECTION.
@@ -47,19 +48,23 @@ extern "C" {
 
 extern _Atomic uint32_t wc3_sel_state;
 
-/* Parses WC3_SELECTION_CAP at boot.  Only 24/40 leave the profile
- * PROVISIONAL; absent/12/invalid commits ORIG immediately.  No structural
- * layout is chosen here: both cases run the exact OFF bodies until a world
- * commits. */
+/* Parses WC3_SELECTION_CAP at boot.  Only explicit 24/40 leave the profile
+ * PROVISIONAL; absent/empty (default 12), explicit 12 and invalid commit ORIG
+ * immediately.  No structural layout is chosen here: both cases run the exact
+ * OFF bodies until a world commits. */
 void wc3_sel_profile_boot_check(void);
 
 /* Session hooks.  session_reset clears the per-world decision on entry to
- * L_6F1E7C20; slots_success marks the successful return of L_6F2A01D0. */
+ * L_6F1E7C20; slots_success marks the successful return of L_6F2A01D0;
+ * save_ready marks the successful return of L_6F29DFB0 in L_6F2A24C0. */
 void wc3_sel_profile_session_reset(CPU *c);
 void wc3_sel_profile_slots_success(void);
+void wc3_sel_profile_save_ready(void);
 void wc3_sel_profile_provider_request(CPU *c);
 void wc3_sel_profile_provider_set(CPU *c);
 void wc3_sel_profile_provider_clear(void);
+/* Replay veto: hooked only for the 0x100 replay flag in L_6F2A0FD0; the
+ * 0x200 save/load launches are not replays and must stay eligible for SEL. */
 void wc3_sel_profile_mark_replay(void);
 
 /* Called by dual wrappers.  Returns ORIG or SEL; the first call after
@@ -69,6 +74,13 @@ uint32_t wc3_sel_profile_commit(CPU *c);
 
 /* Layout currently built in guest memory (WC3_SD_LAYOUT_OFF/SEL). */
 uint32_t wc3_sel_profile_layout(void);
+
+/* Single-player classification shared with the adaptive selection commit:
+ * no sticky NET_BIT, local provider (LOOP/NONE), not a replay, and a live
+ * 12-slot world with exactly one human local active slot.  Independent of
+ * WC3_SELECTION_CAP and the per-session profile latch, so a product build
+ * with the default 12-unit cap can still tell solo from network. */
+int wc3_sel_profile_is_single_player(void);
 
 /* Network HLE hook: sets sticky NET_BIT; returns 1 when the socket call must
  * fail with WSAEACCES (old profile already SEL). */

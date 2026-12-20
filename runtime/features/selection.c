@@ -111,10 +111,11 @@ const char wc3_selection_build_marker[] = "WC3_SELECTION";
  * value for the process lifetime.  The selection corpus is structurally
  * different from the original 12-unit game (fixed 40-entry layout, replaced
  * helpers, order/stream changes), so a runtime cap of 12 cannot restore the
- * original behavior.  The profile therefore refuses to start unless
- * WC3_SELECTION_CAP is explicitly 24 or 40.  Standard 12-unit play and every
- * network session use the unpatched WC3_SELECTION=OFF build. */
-static uint32_t g_sel_cap;
+ * original behavior.  The default runtime selection is 12: the adaptive dual
+ * profile treats absent/12/invalid WC3_SELECTION_CAP as ORIG (the exact OFF
+ * body), and only an explicit 24/40 opts into the 40-entry layout.  In the
+ * strict non-dual profile wc3_sel_cap() refuses anything but 24/40. */
+static _Atomic uint32_t g_sel_cap;
 
 static uint32_t sel_parse_cap(const char *value)
 {
@@ -128,17 +129,11 @@ static uint32_t sel_parse_cap(const char *value)
 static void sel_refuse_cap(const char *value)
 {
 #if WC3_DEBUG && WC3_DEBUG_SELECTION
-    if (value && *value)
-        fprintf(stderr,
-                "[select24] refusing to start: WC3_SELECTION_CAP='%s' is not "
-                "supported by the selection corpus; use 24 or 40, and use the "
-                "unpatched WC3_SELECTION=OFF build for standard 12-unit play\n",
-                value);
-    else
-        fprintf(stderr,
-                "[select24] refusing to start: WC3_SELECTION_CAP is not set; "
-                "the selection profile requires an explicit 24 or 40 (standard "
-                "12-unit play uses the unpatched WC3_SELECTION=OFF build)\n");
+    fprintf(stderr,
+            "[select24] refusing to start: WC3_SELECTION_CAP='%s' is not "
+            "supported by the selection corpus; use 24 or 40, and use the "
+            "unpatched WC3_SELECTION=OFF build for standard 12-unit play\n",
+            value ? value : "");
     fflush(stderr);
 #else
     (void)value;
@@ -148,9 +143,14 @@ static void sel_refuse_cap(const char *value)
 
 uint32_t wc3_sel_cap(void)
 {
-    uint32_t cap = g_sel_cap;
+    uint32_t cap = atomic_load_explicit(&g_sel_cap, memory_order_relaxed);
 
-    if (cap == 0u) {
+    /* The boot check latches the cap before guest threads run.  Keep the
+     * lazy parser out of the limit/helper hot path without duplicating the
+     * accessor on every call site. */
+    if (__builtin_expect(cap != 0u, 1))
+        return cap;
+    {
         const char *value = getenv("WC3_SELECTION_CAP");
 
         cap = sel_parse_cap(value);
@@ -158,7 +158,7 @@ uint32_t wc3_sel_cap(void)
             sel_refuse_cap(value);
         if (cap > SEL_STRUCT_CAP)
             sel_refuse_cap(value);
-        g_sel_cap = cap;
+        atomic_store_explicit(&g_sel_cap, cap, memory_order_relaxed);
     }
     return cap;
 }
@@ -598,9 +598,14 @@ static uint32_t sel_valid_grid(uint32_t group)
         return rd32(group + SEL_GROUP_GRID12);
     }
     grid12 = rd32(group + SEL_GROUP_GRID12);
-    grid24 = rd32(group + SEL_GROUP_GRID24);
     active = rd32(group + SEL_GROUP_ACTIVE);
-    if (active == grid12 || (grid24 && active == grid24)) {
+    /* The 6x2 grid is the common case; defer the wider-grid reads until the
+     * active pointer is not grid12. */
+    if (active == grid12) {
+        return active;
+    }
+    grid24 = rd32(group + SEL_GROUP_GRID24);
+    if (grid24 && active == grid24) {
         return active;
     }
     grid40 = rd32(group + SEL_GROUP_GRID40);
@@ -755,6 +760,7 @@ static uint32_t sel_create_grid(CPU *c, uint32_t group, uint32_t rows,
 
 void wc3_sel_grid_init(CPU *c, uint32_t group)
 {
+    uint32_t cap;
     uint32_t grid12;
     uint32_t grid24 = 0u;
     uint32_t grid40 = 0u;
@@ -772,7 +778,8 @@ void wc3_sel_grid_init(CPU *c, uint32_t group)
     wr32(group + SEL_GROUP_GRID40, 0u);
     wr32(group + SEL_GROUP_ACTIVE, grid12);
     wr32(group + SEL_GROUP_TOTAL, 0u);
-    if (wc3_sel_cap() < 24u) {
+    cap = wc3_sel_cap();
+    if (cap < 24u) {
         /* Runtime switch is off: keep the original 6x2 path and do not
          * allocate the extra grid.  The marker is already set, so note/select/
          * fill resolve to grid12 without touching the missing +0x134 slot. */
@@ -785,7 +792,7 @@ void wc3_sel_grid_init(CPU *c, uint32_t group)
 #if WC3_DEBUG && WC3_DEBUG_SELECTION
     fprintf(SEL_OUT,
             "[select24] init group=%08X grid12=%08X marker=%08X cap=%u\n",
-            group, grid12, (unsigned)SEL_INIT_MAGIC, wc3_sel_cap());
+            group, grid12, (unsigned)SEL_INIT_MAGIC, cap);
 #endif
     if (!grid12) {
         return;
@@ -801,7 +808,7 @@ void wc3_sel_grid_init(CPU *c, uint32_t group)
 #endif
     wr32(group + SEL_GROUP_GRID24, grid24);
 
-    if (wc3_sel_cap() >= 40u) {
+    if (cap >= 40u) {
         grid40 = sel_create_grid(c, group, SEL_GRID40_ROWS,
                                    SEL_GRID40_COLS, SEL_GRID40_SCALE,
                                    SEL_GRID40_WIDTH, SEL_GRID40_HEIGHT,
@@ -819,6 +826,25 @@ void wc3_sel_grid_init(CPU *c, uint32_t group)
 }
 
 /*
+ * A CInfoPanelGroup created while the dual profile was still provisional -
+ * the chapter HUD exists before a loaded campaign save restores the slots -
+ * ran the OFF constructor and therefore missed the SEL-only
+ * wc3_sel_grid_init call.  The widened fields (+0x134..+0x144) are then still
+ * zero when the profile commits SEL, and the active-grid fill body
+ * L_6F3DA470 reads [group+0x138] as a grid pointer.  Initialise the group
+ * lazily on first SEL use.  wc3_sel_grid_init writes the marker and the
+ * grid12 active fallback before it allocates anything, so even a failed
+ * allocation leaves +0x138 = grid12 instead of null.
+ */
+static void sel_group_ensure(CPU *c, uint32_t group)
+{
+    if (!group || rd32(group + SEL_GROUP_INIT) == SEL_INIT_MAGIC) {
+        return;
+    }
+    wc3_sel_grid_init(c, group);
+}
+
+/*
  * Called from the update prologue with the CSelectionWar3 object.  The full
  * update function and the split entry fragments share the same stack frame,
  * but only the prologue has the selection pointer.  Keep the total count in
@@ -828,10 +854,10 @@ void wc3_sel_panel_note(CPU *c, uint32_t group, uint32_t selection)
 {
     uint32_t total = 0u;
 
-    (void)c;
     if (!group) {
         return;
     }
+    sel_group_ensure(c, group);
 #if WC3_DEBUG && WC3_DEBUG_SELECTION
     fprintf(SEL_OUT,
             "[select24] note group=%08X marker=%08X grid12=%08X "
@@ -905,6 +931,7 @@ void wc3_sel_panel_note(CPU *c, uint32_t group, uint32_t selection)
 
 void wc3_sel_panel_select(CPU *c, uint32_t group, uint32_t subgroup_units)
 {
+    uint32_t cap;
     uint32_t grid12;
     uint32_t grid24;
     uint32_t grid40 = 0u;
@@ -915,6 +942,7 @@ void wc3_sel_panel_select(CPU *c, uint32_t group, uint32_t subgroup_units)
     if (!group) {
         return;
     }
+    sel_group_ensure(c, group);
 #if WC3_DEBUG && WC3_DEBUG_SELECTION
     fprintf(SEL_OUT,
             "[select24] select group=%08X marker=%08X subgroup=%u\n",
@@ -924,12 +952,10 @@ void wc3_sel_panel_select(CPU *c, uint32_t group, uint32_t subgroup_units)
         return;
     }
     grid12 = rd32(group + SEL_GROUP_GRID12);
-    grid24 = rd32(group + SEL_GROUP_GRID24);
-    grid40 = rd32(group + SEL_GROUP_GRID40);
     if (!grid12) {
         return;
     }
-
+    cap = wc3_sel_cap();
     total = rd32(group + SEL_GROUP_TOTAL);
     if (total == 0u || total > SEL_STRUCT_CAP) {
         /* The split-entry fragment may run without the update prologue.  The
@@ -937,19 +963,33 @@ void wc3_sel_panel_select(CPU *c, uint32_t group, uint32_t subgroup_units)
          * for more cells than this fragment can fill. */
         total = subgroup_units;
     }
+    old = rd32(group + SEL_GROUP_ACTIVE);
+    /* A <=12-unit selection always selects grid12.  When grid12 is already
+     * active, neither wider pointer can change the decision, so avoid reading
+     * them.  The 40-entry layout initialises the wider slots to zero, so a
+     * narrower cap can also skip reading grids it cannot select. */
+    if (total > SEL_GRID12_ROWS * SEL_GRID12_COLS || old != grid12) {
+        grid24 = cap >= 24u ? rd32(group + SEL_GROUP_GRID24) : 0u;
+        grid40 = cap >= 40u ? rd32(group + SEL_GROUP_GRID40) : 0u;
+    }
+#if WC3_DEBUG && WC3_DEBUG_SELECTION
+    if (total <= SEL_GRID12_ROWS * SEL_GRID12_COLS && old == grid12) {
+        grid24 = cap >= 24u ? rd32(group + SEL_GROUP_GRID24) : 0u;
+        grid40 = cap >= 40u ? rd32(group + SEL_GROUP_GRID40) : 0u;
+    }
+#endif
 
-    if (wc3_sel_cap() >= 40u && grid40 &&
+    if (cap >= 40u && grid40 &&
         total > SEL_GRID12_ROWS * SEL_GRID12_COLS &&
         (total > SEL_GRID24_ROWS * SEL_GRID24_COLS || !grid24)) {
         desired = grid40;
-    } else if (wc3_sel_cap() >= 24u &&
+    } else if (cap >= 24u &&
                total > SEL_GRID12_ROWS * SEL_GRID12_COLS && grid24) {
         desired = grid24;
     } else {
         desired = grid12;
     }
 
-    old = rd32(group + SEL_GROUP_ACTIVE);
     if (old != grid12 && (grid24 == 0u || old != grid24) &&
         (grid40 == 0u || old != grid40)) {
         old = grid12;
@@ -979,7 +1019,13 @@ void wc3_sel_panel_select(CPU *c, uint32_t group, uint32_t subgroup_units)
 
 void wc3_sel_panel_hide(CPU *c, uint32_t group)
 {
-    uint32_t grid = sel_valid_grid(group);
+    uint32_t grid;
+
+    if (!group) {
+        return;
+    }
+    sel_group_ensure(c, group);
+    grid = sel_valid_grid(group);
 
 #if WC3_DEBUG && WC3_DEBUG_SELECTION
     fprintf(SEL_OUT, "[select24] hide group=%08X grid=%08X\n",
@@ -1006,6 +1052,7 @@ void wc3_sel_panel_fill(CPU *c, uint32_t group, uint32_t index,
     if (!group) {
         return;
     }
+    sel_group_ensure(c, group);
     grid = sel_valid_grid(group);
 #if WC3_DEBUG && WC3_DEBUG_SELECTION
     fprintf(SEL_OUT, "[select24] fill group=%08X index=%u grid=%08X\n",
@@ -1024,7 +1071,7 @@ void wc3_sel_panel_fill(CPU *c, uint32_t group, uint32_t index,
     }
 
     row = index / cols;
-    col = index % cols;
+    col = index - row * cols; /* one division for the cell coordinates */
     row_array = rd32(grid + SEL_GRID_ROWS_AT);
     if (!row_array) {
         return;
@@ -1062,12 +1109,9 @@ void wc3_sel_panel_fill(CPU *c, uint32_t group, uint32_t index,
  */
 void wc3_sel_workspace_init(uint32_t pair_base)
 {
-    uint32_t i;
-
-    for (i = 0u; i < SEL_STRUCT_CAP; ++i) {
-        wr32(pair_base + i * 8u, 0u);
-        wr32(pair_base + i * 8u + 4u, 0u);
-    }
+    /* The 40 pairs are one contiguous 320-byte block; one zeroing call is
+     * cheaper than 80 individual guest stores on every group initialise. */
+    memset(guest_host_ptr(pair_base), 0, SEL_STRUCT_CAP * 8u);
 }
 
 /*

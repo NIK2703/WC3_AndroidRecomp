@@ -766,13 +766,18 @@ if(WC3_W3L_COMPAT)
         "w3l compat: profile ${WC3_W3L_PROFILE}, latency ${WC3_W3L_LATENCY} ms")
 endif()
 
-# 12/24/40 selection profile (gameplay/UI, not HLE).  This experimental
-# profile is an explicit debug-only lab opt-in; release/perf product builds,
-# the headless DUT and standard 12-unit play keep the original corpus, the
-# 12-unit cap and the 6x2 grid.  The pass edits generated C through the
-# compiled selection LiftPass; no source file under build/corpus-full is
-# modified in place.  See docs/research/SELECTION_24_ANALYSIS.md.
+# 12/24/40 selection profile (gameplay/UI, not HLE).  Product release and
+# debug builds default to the adaptive dual-body profile with the 12-unit
+# runtime default (exact OFF body): explicit 24/40 select extended selection,
+# while 12/absent and network/unsupported worlds stay ORIG.  The headless DUT
+# and explicit --selection off keep the original corpus, 12-unit cap and 6x2
+# grid.  The pass edits generated C through the compiled selection LiftPass; no
+# source file under build/corpus-full is modified in place.  See
+# docs/research/SELECTION_24_ADAPTIVE.md.
 set(WC3_SELECTION_DEFAULT OFF)
+if(WC3_RELIFTED_CORPUS_ROOT AND WC3_BUILD_APP AND WC3_WITH_ASBUILT_HLE)
+    set(WC3_SELECTION_DEFAULT ON)
+endif()
 # Registry-driven cutover: the relifted corpus uses the pipeline by default.
 # The old per-stage blocks remain as an explicit OFF fallback until a configure
 # and product build are compared.
@@ -793,13 +798,6 @@ option(WC3_SELECTION
        "Apply the 12/24/40-unit selection / 6x2, 8x3, 10x4 panel profile to the relifted corpus"
        ${WC3_SELECTION_DEFAULT})
 if(WC3_SELECTION)
-    if(NOT WC3_DEBUG)
-        message(FATAL_ERROR
-            "WC3_SELECTION=ON is an explicit debug-only lab profile; "
-            "release/perf builds must use the exact unpatched corpus with "
-            "WC3_SELECTION=OFF so standard 12-unit play and network sessions "
-            "never carry the selection changes.")
-    endif()
     if(NOT WC3_RELIFTED_CORPUS_ROOT)
         message(FATAL_ERROR
             "WC3_SELECTION=ON requires WC3_RELIFTED_CORPUS_ROOT; the legacy "
@@ -817,29 +815,29 @@ if(WC3_SELECTION)
             "is linked into wc3gameactivity, which does not exist otherwise.")
     endif()
     message(STATUS
-        "selection: debug-only lab profile, runtime cap 24/40 only, "
-        "fixed 40-entry layout, guest network blocked")
+        "selection: fixed 40-entry layout, runtime cap 24/40, "
+        "guest network blocked unless dual adaptive")
 endif()
 
+set(WC3_SELECTION_DUAL_DEFAULT OFF)
+if(WC3_SELECTION)
+    set(WC3_SELECTION_DUAL_DEFAULT ON)
+endif()
 option(WC3_SELECTION_DUAL
-       "Merge OFF/ON selection bodies into one debug-only adaptive corpus"
-       OFF)
+       "Merge OFF/ON selection bodies into one adaptive corpus"
+       ${WC3_SELECTION_DUAL_DEFAULT})
 if(WC3_SELECTION_DUAL)
     if(NOT WC3_SELECTION)
         message(FATAL_ERROR
             "WC3_SELECTION_DUAL=ON requires WC3_SELECTION=ON")
-    endif()
-    if(NOT WC3_DEBUG)
-        message(FATAL_ERROR
-            "WC3_SELECTION_DUAL=ON requires WC3_DEBUG=ON")
     endif()
     if(NOT WC3_PATCH_PIPELINE)
         message(FATAL_ERROR
             "WC3_SELECTION_DUAL=ON requires WC3_PATCH_PIPELINE=ON")
     endif()
     message(STATUS
-        "selection: dual-body adaptive debug profile, "
-        "runtime ORIG/SEL selection")
+        "selection: dual-body adaptive profile, "
+        "runtime ORIG/SEL selection (default 12 stays ORIG, 24/40 adapt)")
 endif()
 
 # MSVC /GS guard specialization: three guard functions, 24 651 call sites.

@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,84 +15,73 @@ sys.path.insert(0, str(ROOT / "tools" / "lift"))
 
 from capstone import CS_ARCH_X86, CS_MODE_32, Cs  # noqa: E402
 import check_upstream  # noqa: E402
-import state_hooks  # noqa: E402
-import gen_state_hooks  # noqa: E402
+
+EXPECTED_NAMES = [
+    "cgameui_created", "cgameui_seen", "cgameui_destroyed",
+    "pause", "gameover", "gameover_cleared",
+    "cinematic_enter_timed", "cinematic_enter_instant",
+    "cinematic_leave_timed", "cinematic_leave_instant",
+    "interface_timed_complete",
+]
 
 
-
-class Pe32:
-    """Minimal PE32 VA reader: the hook table pins VAs, not file offsets."""
-
-    def __init__(self, path: Path) -> None:
-        self.data = path.read_bytes()
-        d = self.data
-        pe = int.from_bytes(d[0x3C:0x40], "little")
-        if d[pe:pe + 4] != b"PE\0\0":
-            raise ValueError(f"{path}: not a PE image")
-        nsect = int.from_bytes(d[pe + 6:pe + 8], "little")
-        optsz = int.from_bytes(d[pe + 20:pe + 22], "little")
-        opt = pe + 24
-        if int.from_bytes(d[opt:opt + 2], "little") != 0x10B:
-            raise ValueError(f"{path}: not PE32")
-        self.base = int.from_bytes(d[opt + 28:opt + 32], "little")
-        self.size_of_headers = int.from_bytes(d[opt + 60:opt + 64], "little")
-        self.sections = []
-        sec = opt + optsz
-        for i in range(nsect):
-            raw = d[sec + i * 40: sec + (i + 1) * 40]
-            self.sections.append((
-                int.from_bytes(raw[12:16], "little"),
-                max(int.from_bytes(raw[8:12], "little"),
-                    int.from_bytes(raw[16:20], "little")),
-                int.from_bytes(raw[20:24], "little"),
-            ))
-
-    def read_va(self, va: int, size: int) -> bytes:
-        rva = va - self.base
-        if rva < 0:
-            raise ValueError(f"VA {va:#x} below the image base")
-        if rva < self.size_of_headers:
-            off = rva
-        else:
-            for vaddr, vsize, raw in self.sections:
-                if vaddr <= rva < vaddr + vsize:
-                    off = raw + (rva - vaddr)
-                    break
-            else:
-                raise ValueError(f"VA {va:#x} is not in a section")
-        return self.data[off:off + size]
+def host_tool() -> Path:
+    base = Path(os.environ.get("WC3_LIFT_TOOLS",
+                               ROOT / "build" / "lift-tools"))
+    suffix = ".exe" if os.name == "nt" else ""
+    return base / f"gen_state_hooks{suffix}"
 
 
 def main() -> int:
+    tool = host_tool()
+    if not tool.is_file():
+        print("state_hooks: unavailable (gen_state_hooks tool missing)")
+        return 2
     game_dir = os.environ.get("WC3_GAME_DIR", r"E:\Games\Warcraft III")
     game_dll = Path(game_dir) / "game.dll"
     if not game_dll.exists():
         print("state_hooks: unavailable (game.dll fixture missing)")
         return 2
+    table = ROOT / "config" / "state_hooks.1.27b.json"
 
-    hooks = state_hooks.load_hooks()
-    if [h.name for h in hooks] != [
-            "cgameui_created", "cgameui_seen", "cgameui_destroyed",
-            "pause", "gameover", "gameover_cleared",
-            "cinematic_enter_timed", "cinematic_enter_instant",
-            "cinematic_leave_timed", "cinematic_leave_instant",
-            "interface_timed_complete"]:
+    dump = subprocess.run(
+        [str(tool), "--table", str(table), "--dump-json"],
+        capture_output=True, text=True,
+    )
+    if dump.returncode != 0:
+        print((dump.stderr or dump.stdout).strip())
+        return 1
+    hooks = json.loads(dump.stdout)
+    if [h["name"] for h in hooks] != EXPECTED_NAMES:
         print("state_hooks: unexpected hook names")
         return 1
 
-    pe = Pe32(game_dll)
-    try:
-        state_hooks.verify_image(pe, hooks)
-    except state_hooks.StateHookError as exc:
-        print(f"state_hooks: {exc}")
+    verify = subprocess.run(
+        [str(tool), "--table", str(table), "--verify-image", str(game_dll)],
+        capture_output=True, text=True,
+    )
+    if verify.returncode != 0:
+        print((verify.stderr or verify.stdout).strip() or
+              "state_hooks: image verification failed")
         return 1
 
     # The generated header must be a pure function of the JSON table.
-    text = gen_state_hooks.render(hooks)
+    with tempfile.TemporaryDirectory(prefix="state_hooks_") as tmp:
+        header = Path(tmp) / "state_hooks_gen.h"
+        gen = subprocess.run(
+            [str(tool), "--table", str(table), "--out", str(header)],
+            capture_output=True, text=True,
+        )
+        if gen.returncode != 0 or not header.is_file():
+            print((gen.stderr or gen.stdout).strip() or
+                  "state_hooks: header generation failed")
+            return 1
+        text = header.read_text(encoding="utf-8")
     for hook in hooks:
-        expected = f'{hook.store_va:#010x}u, {hook.kind}u, "{hook.value}"'
+        expected = (f'0x{hook["store_va"]:08x}u, {hook["kind"]}u, '
+                    f'"{hook["value"]}"')
         if expected not in text:
-            print(f"state_hooks: generated header misses {hook.name}")
+            print(f'state_hooks: generated header misses {hook["name"]}')
             return 1
 
     # Every pinned store must decode to exactly one instruction of the pinned
@@ -98,11 +90,10 @@ def main() -> int:
     md = Cs(CS_ARCH_X86, CS_MODE_32)
     md.detail = True
     for hook in hooks:
-        insn = list(md.disasm(
-            pe.read_va(hook.store_va, len(hook.instruction)),
-            hook.store_va))
-        if len(insn) != 1 or insn[0].size != len(hook.instruction):
-            print(f"state_hooks: cannot decode {hook.name}")
+        raw = bytes.fromhex(hook["bytes"])
+        insn = list(md.disasm(raw, hook["store_va"]))
+        if len(insn) != 1 or insn[0].size != len(raw):
+            print(f'state_hooks: cannot decode {hook["name"]}')
             return 1
 
     csrc_dir = ROOT / "tools" / "lift" / "csrc"

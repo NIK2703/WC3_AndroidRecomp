@@ -107,6 +107,8 @@ class LaunchSettingsActivity : AppCompatActivity() {
     private lateinit var presentModeSpinner: Spinner
     private lateinit var maxFpsSlider: SeekBar
     private lateinit var maxFpsValue: TextView
+    private lateinit var menuMaxFpsSlider: SeekBar
+    private lateinit var menuMaxFpsValue: TextView
     private lateinit var aaModeSpinner: Spinner
     private lateinit var presentBuffersSpinner: Spinner
     private lateinit var directUploadSwitch: SwitchCompat
@@ -343,6 +345,8 @@ class LaunchSettingsActivity : AppCompatActivity() {
         presentModeSpinner = videoPage.findViewById(R.id.present_mode_spinner)
         maxFpsSlider = videoPage.findViewById(R.id.max_fps_slider)
         maxFpsValue = videoPage.findViewById(R.id.max_fps_value)
+        menuMaxFpsSlider = videoPage.findViewById(R.id.menu_max_fps_slider)
+        menuMaxFpsValue = videoPage.findViewById(R.id.menu_max_fps_value)
         aaModeSpinner = videoPage.findViewById(R.id.aa_mode_spinner)
         presentBuffersSpinner = videoPage.findViewById(R.id.present_buffers_spinner)
         directUploadSwitch = videoPage.findViewById(R.id.direct_upload_switch)
@@ -541,6 +545,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
             false
         )
         bindMaxFpsSlider(settings.maxFps)
+        bindMenuMaxFpsSlider(settings.menuMaxFps)
         val aaModeIndex = aaModeOptions.indexOfFirst {
             it.value == settings.aaMode
         }
@@ -771,13 +776,15 @@ class LaunchSettingsActivity : AppCompatActivity() {
             longPressDelaySlider,
             overlayOpacitySlider,
             panSpeedSlider,
-            maxFpsSlider
+            maxFpsSlider,
+            menuMaxFpsSlider
         ).forEach(::guardFromPager)
         wireDelaySlider(doubleTapDelaySlider, doubleTapDelayValue)
         wireDelaySlider(longPressDelaySlider, longPressDelayValue)
         wireOverlayOpacitySlider()
         wirePanSpeedSlider()
         wireMaxFpsSlider()
+        wireMenuMaxFpsSlider()
         wireGridDarkenSlider()
         wireGridCycleSlider()
         wireSettingsSpinner(presentModeSpinner)
@@ -1694,6 +1701,14 @@ class LaunchSettingsActivity : AppCompatActivity() {
                     0,
                     LaunchContract.MAX_MAX_FPS - LaunchContract.MIN_MAX_FPS
                 )
+            ),
+            menuMaxFps = LaunchContract.normalizeMenuMaxFps(
+                LaunchContract.MIN_MENU_MAX_FPS +
+                    menuMaxFpsSlider.progress.coerceIn(
+                        0,
+                        LaunchContract.MAX_MENU_MAX_FPS -
+                            LaunchContract.MIN_MENU_MAX_FPS
+                    )
             )
         )
     }
@@ -1908,6 +1923,47 @@ class LaunchSettingsActivity : AppCompatActivity() {
                     )
                     maxFpsValue.text = getString(
                         R.string.launch_max_fps_value,
+                        value
+                    )
+                    if (fromUser && !binding) {
+                        refreshValidation()
+                        saveIfValid()
+                    }
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            }
+        )
+    }
+
+    private fun bindMenuMaxFpsSlider(fps: Int) {
+        menuMaxFpsSlider.max =
+            LaunchContract.MAX_MENU_MAX_FPS - LaunchContract.MIN_MENU_MAX_FPS
+        val value = LaunchContract.normalizeMenuMaxFps(fps)
+        val progress = value - LaunchContract.MIN_MENU_MAX_FPS
+        menuMaxFpsSlider.progress = progress
+        menuMaxFpsValue.text =
+            getString(R.string.launch_menu_max_fps_value, value)
+    }
+
+    private fun wireMenuMaxFpsSlider() {
+        menuMaxFpsSlider.setOnSeekBarChangeListener(
+            object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(
+                    seekBar: SeekBar?,
+                    progress: Int,
+                    fromUser: Boolean
+                ) {
+                    val value = LaunchContract.MIN_MENU_MAX_FPS +
+                        progress.coerceIn(
+                            0,
+                            LaunchContract.MAX_MENU_MAX_FPS -
+                                LaunchContract.MIN_MENU_MAX_FPS
+                        )
+                    menuMaxFpsValue.text = getString(
+                        R.string.launch_menu_max_fps_value,
                         value
                     )
                     if (fromUser && !binding) {
