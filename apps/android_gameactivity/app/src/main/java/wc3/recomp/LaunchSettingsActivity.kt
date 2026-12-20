@@ -107,6 +107,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
     private lateinit var presentModeSpinner: Spinner
     private lateinit var maxFpsSlider: SeekBar
     private lateinit var maxFpsValue: TextView
+    private lateinit var menuMaxFpsEnabledSwitch: SwitchCompat
     private lateinit var menuMaxFpsSlider: SeekBar
     private lateinit var menuMaxFpsValue: TextView
     private lateinit var backgroundMaxFpsSlider: SeekBar
@@ -347,6 +348,8 @@ class LaunchSettingsActivity : AppCompatActivity() {
         presentModeSpinner = videoPage.findViewById(R.id.present_mode_spinner)
         maxFpsSlider = videoPage.findViewById(R.id.max_fps_slider)
         maxFpsValue = videoPage.findViewById(R.id.max_fps_value)
+        menuMaxFpsEnabledSwitch =
+            videoPage.findViewById(R.id.menu_max_fps_enabled_switch)
         menuMaxFpsSlider = videoPage.findViewById(R.id.menu_max_fps_slider)
         menuMaxFpsValue = videoPage.findViewById(R.id.menu_max_fps_value)
         backgroundMaxFpsSlider =
@@ -551,6 +554,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
             false
         )
         bindMaxFpsSlider(settings.maxFps)
+        bindMenuMaxFpsEnabled(settings.menuMaxFpsEnabled)
         bindMenuMaxFpsSlider(settings.menuMaxFps)
         bindBackgroundMaxFpsSlider(settings.backgroundMaxFps)
         val aaModeIndex = aaModeOptions.indexOfFirst {
@@ -752,6 +756,14 @@ class LaunchSettingsActivity : AppCompatActivity() {
         }
 
         directUploadSwitch.setOnCheckedChangeListener { _, _ ->
+            if (!binding) {
+                refreshValidation()
+                saveIfValid()
+            }
+        }
+
+        menuMaxFpsEnabledSwitch.setOnCheckedChangeListener { _, checked ->
+            setMenuMaxFpsControlsEnabled(checked)
             if (!binding) {
                 refreshValidation()
                 saveIfValid()
@@ -1711,6 +1723,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
                     LaunchContract.MAX_MAX_FPS - LaunchContract.MIN_MAX_FPS
                 )
             ),
+            menuMaxFpsEnabled = menuMaxFpsEnabledSwitch.isChecked,
             menuMaxFps = LaunchContract.normalizeMenuMaxFps(
                 LaunchContract.MIN_MENU_MAX_FPS +
                     menuMaxFpsSlider.progress.coerceIn(
@@ -1953,6 +1966,18 @@ class LaunchSettingsActivity : AppCompatActivity() {
                 override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
             }
         )
+    }
+
+    private fun bindMenuMaxFpsEnabled(enabled: Boolean) {
+        menuMaxFpsEnabledSwitch.isChecked = enabled
+        setMenuMaxFpsControlsEnabled(enabled)
+    }
+
+    private fun setMenuMaxFpsControlsEnabled(enabled: Boolean) {
+        menuMaxFpsSlider.isEnabled = enabled
+        val alpha = if (enabled) 1f else 0.38f
+        menuMaxFpsSlider.alpha = alpha
+        menuMaxFpsValue.alpha = alpha
     }
 
     private fun bindMenuMaxFpsSlider(fps: Int) {

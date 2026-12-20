@@ -93,9 +93,13 @@ data class LaunchSettings(
      * disables it in gameplay.  Applied on the next game launch; DXVK's
      * limiter is always off. */
     val maxFps: Int = LaunchContract.DEFAULT_MAX_FPS,
+    /* Whether menus use their own frame-rate cap.  Off (the default) leaves
+     * `WC3_MENU_MAX_FPS` unset so the Present pacer inherits the gameplay cap;
+     * on publishes the menu slider value.  Applied on the next game launch. */
+    val menuMaxFpsEnabled: Boolean = LaunchContract.DEFAULT_MENU_MAX_FPS_ENABLED,
     /* Frame-rate cap for menus and other non-gameplay screens, selected by the
-     * same published game state as the simplified controls overlay.  Applied
-     * on the next game launch. */
+     * same published game state as the simplified controls overlay when
+     * `menuMaxFpsEnabled` is on.  Applied on the next game launch. */
     val menuMaxFps: Int = LaunchContract.DEFAULT_MENU_MAX_FPS,
     /* Frame-rate cap while the Activity is not visible (backgrounded).  The
      * setting slider exposes 1..30 FPS with 1 as the default; the same HLE
@@ -227,6 +231,10 @@ data class LaunchSettings(
         putInt(
             LaunchContract.KEY_MAX_FPS,
             LaunchContract.normalizeMaxFps(maxFps)
+        )
+        putBoolean(
+            LaunchContract.KEY_MENU_MAX_FPS_ENABLED,
+            menuMaxFpsEnabled
         )
         putInt(
             LaunchContract.KEY_MENU_MAX_FPS,

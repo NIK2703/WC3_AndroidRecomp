@@ -109,8 +109,12 @@ object LaunchContract {
         if (value in MIN_MAX_FPS..MAX_MAX_FPS) value else DEFAULT_MAX_FPS
 
     /* Menus, pause/game-over and other non-gameplay screens (the same states
-     * that use the simplified controls overlay, including cinematics) get a
-     * separate cap.  Same slider range and default as the gameplay cap. */
+     * that use the simplified controls overlay, including cinematics) can use
+     * a separate cap when this toggle is on.  It is off by default, in which
+     * case WC3_MENU_MAX_FPS is not published and menus fall back to the
+     * gameplay cap.  The slider keeps the same range and 60 FPS default. */
+    const val KEY_MENU_MAX_FPS_ENABLED = "menu_max_fps_enabled"
+    const val DEFAULT_MENU_MAX_FPS_ENABLED = false
     const val KEY_MENU_MAX_FPS = "menu_max_fps"
     const val DEFAULT_MENU_MAX_FPS = 60
     const val MIN_MENU_MAX_FPS = 20

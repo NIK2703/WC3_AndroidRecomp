@@ -121,6 +121,15 @@ def main() -> int:
             ("BACKGROUND_MAX_FPS", "background_max_fps")):
         if not re.search(rf'const val KEY_{key}\s*=\s*"{raw}"', contract):
             fails.append(f"LaunchContract.KEY_{key} is not \"{raw}\"")
+    if not re.search(
+            r'const val KEY_MENU_MAX_FPS_ENABLED\s*=\s*'
+            r'"menu_max_fps_enabled"', contract):
+        fails.append("LaunchContract.KEY_MENU_MAX_FPS_ENABLED is not "
+                     "\"menu_max_fps_enabled\"")
+    if not re.search(
+            r'const val DEFAULT_MENU_MAX_FPS_ENABLED\s*=\s*false\b',
+            contract):
+        fails.append("DEFAULT_MENU_MAX_FPS_ENABLED is not false (default off)")
     for needle in ("normalizeMaxFps", "normalizeMenuMaxFps",
                    "normalizeBackgroundMaxFps",
                    "isDxvkFrameRateKey", "stripDxvkFrameRateOptions",
@@ -141,6 +150,11 @@ def main() -> int:
                      settings):
         fails.append("LaunchSettings.maxFps default is not DEFAULT_MAX_FPS")
     if not re.search(
+            r'val menuMaxFpsEnabled\s*:\s*Boolean\s*=\s*'
+            r'LaunchContract\.DEFAULT_MENU_MAX_FPS_ENABLED', settings):
+        fails.append("LaunchSettings.menuMaxFpsEnabled default is not "
+                     "DEFAULT_MENU_MAX_FPS_ENABLED")
+    if not re.search(
             r'val menuMaxFps\s*:\s*Int\s*=\s*'
             r'LaunchContract\.DEFAULT_MENU_MAX_FPS', settings):
         fails.append("LaunchSettings.menuMaxFps default is not "
@@ -154,6 +168,11 @@ def main() -> int:
                      r'LaunchContract\.normalizeMaxFps\(\s*maxFps\s*\)\s*\)',
                      settings):
         fails.append("LaunchSettings.toBundle does not persist normalized maxFps")
+    if not re.search(r'putBoolean\(\s*LaunchContract\.'
+                     r'KEY_MENU_MAX_FPS_ENABLED,\s*menuMaxFpsEnabled\s*\)',
+                     settings):
+        fails.append("LaunchSettings.toBundle does not persist "
+                     "menuMaxFpsEnabled")
     if not re.search(r'putInt\(\s*LaunchContract\.KEY_MENU_MAX_FPS,\s*'
                      r'LaunchContract\.normalizeMenuMaxFps\(\s*menuMaxFps\s*\)'
                      r'\s*\)', settings):
@@ -166,6 +185,10 @@ def main() -> int:
                      "backgroundMaxFps")
     if "KEY_MAX_FPS" not in store or "KEY_MENU_MAX_FPS" not in store:
         fails.append("LaunchSettingsStore does not use both FPS keys")
+    if "KEY_MENU_MAX_FPS_ENABLED" not in store or \
+            "DEFAULT_MENU_MAX_FPS_ENABLED" not in store:
+        fails.append("LaunchSettingsStore does not load/default "
+                     "menuMaxFpsEnabled")
     if "KEY_MENU_MAX_FPS" not in store or "DEFAULT_MENU_MAX_FPS" not in store:
         fails.append("LaunchSettingsStore.load does not default menuMaxFps")
     if "KEY_BACKGROUND_MAX_FPS" not in store or \
@@ -180,6 +203,10 @@ def main() -> int:
                      r'LaunchContract\.normalizeMaxFps\(\s*settings\.maxFps\s*\)',
                      store):
         fails.append("LaunchSettingsStore.save does not persist normalized maxFps")
+    if not re.search(r'\.putBoolean\(\s*KEY_MENU_MAX_FPS_ENABLED,\s*'
+                     r'settings\.menuMaxFpsEnabled\s*\)', store):
+        fails.append("LaunchSettingsStore.save does not persist "
+                     "menuMaxFpsEnabled")
     if not re.search(r'\.putInt\(\s*KEY_MENU_MAX_FPS,\s*'
                      r'LaunchContract\.normalizeMenuMaxFps\(\s*'
                      r'settings\.menuMaxFps\s*\)', store):
@@ -200,6 +227,14 @@ def main() -> int:
         fails.append("page_launch_video.xml has no menu_max_fps_slider")
     if "@+id/menu_max_fps_value" not in layout:
         fails.append("page_launch_video.xml has no menu_max_fps_value")
+    if "@+id/menu_max_fps_enabled_switch" not in layout:
+        fails.append("page_launch_video.xml has no menu_max_fps_enabled_switch")
+    elif layout.find("@+id/menu_max_fps_enabled_switch") > \
+            layout.find("@+id/menu_max_fps_slider"):
+        fails.append("menu_max_fps_enabled_switch is not above the menu "
+                     "frame-rate slider")
+    if "launch_menu_max_fps_enabled_label" not in layout:
+        fails.append("page_launch_video.xml does not label the menu cap switch")
     if "@+id/background_max_fps_slider" not in layout:
         fails.append("page_launch_video.xml has no background_max_fps_slider")
     if "@+id/background_max_fps_value" not in layout:
@@ -222,6 +257,12 @@ def main() -> int:
         fails.append("LaunchSettingsActivity does not bind menu_max_fps_slider")
     if "wireMenuMaxFpsSlider" not in activity:
         fails.append("LaunchSettingsActivity does not wire menu_max_fps_slider")
+    if "menu_max_fps_enabled_switch" not in activity or \
+            "bindMenuMaxFpsEnabled" not in activity:
+        fails.append("LaunchSettingsActivity does not bind the menu cap switch")
+    if "setMenuMaxFpsControlsEnabled" not in activity:
+        fails.append("LaunchSettingsActivity does not toggle the menu cap "
+                     "slider")
     if "background_max_fps_slider" not in activity or \
             "bindBackgroundMaxFpsSlider" not in activity:
         fails.append("LaunchSettingsActivity does not bind "
@@ -233,6 +274,10 @@ def main() -> int:
         fails.append("LaunchSettingsActivity does not load/save maxFps")
     if "settings.menuMaxFps" not in activity or "menuMaxFps =" not in activity:
         fails.append("LaunchSettingsActivity does not load/save menuMaxFps")
+    if "settings.menuMaxFpsEnabled" not in activity or \
+            "menuMaxFpsEnabled =" not in activity:
+        fails.append("LaunchSettingsActivity does not load/save "
+                     "menuMaxFpsEnabled")
     if "settings.backgroundMaxFps" not in activity or \
             "backgroundMaxFps =" not in activity:
         fails.append("LaunchSettingsActivity does not load/save "
@@ -248,8 +293,20 @@ def main() -> int:
         fails.append("strings.xml has no launch_menu_max_fps_label")
     if "Частота кадров меню" not in strings:
         fails.append("strings.xml menu label is not «Частота кадров меню»")
+    if "launch_menu_max_fps_enabled_label" not in strings:
+        fails.append("strings.xml has no launch_menu_max_fps_enabled_label")
+    if "Отдельная частота кадров меню" not in strings:
+        fails.append("strings.xml menu cap switch label is not "
+                     "«Отдельная частота кадров меню»")
     if "launch_menu_max_fps_value" not in strings:
         fails.append("strings.xml has no launch_menu_max_fps_value")
+    for name, text in (("strings.xml", strings),
+                       ("strings-ru/strings.xml", strings_ru)):
+        if "launch_menu_max_fps_enabled_label" not in text:
+            fails.append(f"{name} has no launch_menu_max_fps_enabled_label")
+        if "Отдельная частота кадров меню" not in text:
+            fails.append(f"{name} menu cap switch label is not "
+                         "«Отдельная частота кадров меню»")
     for name, text in (("strings.xml", strings),
                        ("strings-ru/strings.xml", strings_ru)):
         if "launch_background_max_fps_label" not in text:
@@ -280,12 +337,14 @@ def main() -> int:
                      "not found")
     else:
         params = [p.strip() for p in jni.group(1).split(",") if p.strip()]
-        if len(params) < 4 or "maxFps" not in params[-4] or \
-                "menuMaxFps" not in params[-3] or \
+        if len(params) < 5 or "maxFps" not in params[-5] or \
+                "menuMaxFps" not in params[-4] or \
+                "menuMaxFpsEnabled" not in params[-3] or \
                 "backgroundMaxFps" not in params[-2] or \
                 "aaMode" not in params[-1]:
             fails.append("Java nativeApplyLaunchSettings must end with "
-                         "maxFps, menuMaxFps, backgroundMaxFps, aaMode")
+                         "maxFps, menuMaxFps, menuMaxFpsEnabled, "
+                         "backgroundMaxFps, aaMode")
     if not re.search(r'KEY_MAX_FPS,\s*LaunchContract\.DEFAULT_MAX_FPS', game):
         fails.append("Wc3GameActivity does not read KEY_MAX_FPS with the "
                      "60 FPS default")
@@ -293,6 +352,10 @@ def main() -> int:
                      r'LaunchContract\.DEFAULT_MENU_MAX_FPS', game):
         fails.append("Wc3GameActivity does not read KEY_MENU_MAX_FPS with the "
                      "60 FPS default")
+    if not re.search(r'KEY_MENU_MAX_FPS_ENABLED,\s*'
+                     r'LaunchContract\.DEFAULT_MENU_MAX_FPS_ENABLED', game):
+        fails.append("Wc3GameActivity does not read KEY_MENU_MAX_FPS_ENABLED "
+                     "with the disabled default")
     if not re.search(r'KEY_BACKGROUND_MAX_FPS,\s*'
                      r'LaunchContract\.DEFAULT_BACKGROUND_MAX_FPS', game):
         fails.append("Wc3GameActivity does not read KEY_BACKGROUND_MAX_FPS "
@@ -304,10 +367,10 @@ def main() -> int:
     if "normalizeBackgroundMaxFps" not in game:
         fails.append("Wc3GameActivity does not normalize backgroundMaxFps")
     if not re.search(
-            r'maxFps\s*,\s*menuMaxFps\s*,\s*backgroundMaxFps\s*,\s*aaMode',
-            game):
+            r'maxFps\s*,\s*menuMaxFps\s*,\s*menuMaxFpsEnabled\s*,\s*'
+            r'backgroundMaxFps\s*,\s*aaMode', game):
         fails.append("Wc3GameActivity does not pass maxFps, menuMaxFps, "
-                     "backgroundMaxFps, aaMode to "
+                     "menuMaxFpsEnabled, backgroundMaxFps, aaMode to "
                      "nativeApplyLaunchSettings")
     if "nativeSetAppVisible(true)" not in game or \
             "nativeSetAppVisible(false)" not in game:
@@ -352,16 +415,24 @@ def main() -> int:
         params = [p.strip() for p in cjni.group(1).split(",") if p.strip()]
         # Drop JNIEnv and jclass from the C parameter list.
         cparams = params[2:]
-        if len(cparams) < 4 or "max_fps" not in cparams[-4] or \
-                "menu_max_fps" not in cparams[-3] or \
+        if len(cparams) < 5 or "max_fps" not in cparams[-5] or \
+                "menu_max_fps" not in cparams[-4] or \
+                "menu_max_fps_enabled" not in cparams[-3] or \
                 "background_max_fps" not in cparams[-2] or \
                 "aa_mode" not in cparams[-1]:
             fails.append("host JNI signature must end with max_fps, "
-                         "menu_max_fps, background_max_fps, aa_mode")
+                         "menu_max_fps, menu_max_fps_enabled, "
+                         "background_max_fps, aa_mode")
     if not re.search(r'setenv\(\s*"WC3_MAX_FPS"', shell):
         fails.append('host does not setenv("WC3_MAX_FPS")')
     if not re.search(r'setenv\(\s*"WC3_MENU_MAX_FPS"', shell):
         fails.append('host does not setenv("WC3_MENU_MAX_FPS")')
+    if not re.search(r'if\s*\(\s*menu_max_fps_enabled\s*\)', shell):
+        fails.append("host does not gate WC3_MENU_MAX_FPS on "
+                     "menu_max_fps_enabled")
+    if not re.search(r'unsetenv\(\s*"WC3_MENU_MAX_FPS"\s*\)', shell):
+        fails.append('host does not unsetenv("WC3_MENU_MAX_FPS") when the '
+                     "menu cap is disabled")
     if not re.search(r'setenv\(\s*"WC3_BACKGROUND_MAX_FPS"', shell):
         fails.append('host does not setenv("WC3_BACKGROUND_MAX_FPS")')
     if not re.search(r'unsetenv\(\s*"DXVK_FRAME_RATE"\s*\)', shell):
@@ -474,6 +545,12 @@ def main() -> int:
             pacer_cpp):
         fails.append("runtime pacer does not select the configured background "
                      "cap through the ordinary Present pacing path")
+    if not re.search(
+            r'menu_fps\s*=\s*menu_value\s*\?\s*'
+            r'wc3_frame_pace_parse_fps\(\s*menu_value\s*\)\s*:\s*'
+            r'gameplay_fps', pacer_cpp):
+        fails.append("runtime pacer does not make an unset WC3_MENU_MAX_FPS "
+                     "inherit WC3_MAX_FPS")
     for name in ("WC3_FRAME_PACE_BACKGROUND_DEFAULT_FPS 1u",
                  "WC3_FRAME_PACE_BACKGROUND_MIN_FPS 1u",
                  "WC3_FRAME_PACE_BACKGROUND_MAX_FPS 30u"):

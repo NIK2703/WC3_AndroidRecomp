@@ -86,6 +86,10 @@ class LaunchSettingsStore(context: Context) {
             LaunchContract.legacyDxvkMaxFps(savedDxvkConfig)
                 ?: LaunchContract.DEFAULT_MAX_FPS
         }
+        val menuMaxFpsEnabled = prefs.getBoolean(
+            KEY_MENU_MAX_FPS_ENABLED,
+            LaunchContract.DEFAULT_MENU_MAX_FPS_ENABLED
+        )
         val menuMaxFps = LaunchContract.normalizeMenuMaxFps(
             prefs.getInt(
                 KEY_MENU_MAX_FPS,
@@ -210,7 +214,9 @@ class LaunchSettingsStore(context: Context) {
             /* An absent preference is the 60 FPS default; the legacy DXVK row
              * was already migrated above when present. */
             maxFps = maxFps,
-            /* Menus use their own cap, defaulting to 60 FPS like gameplay. */
+            /* Menus inherit the gameplay cap by default; the separate cap is
+             * opt-in. */
+            menuMaxFpsEnabled = menuMaxFpsEnabled,
             menuMaxFps = menuMaxFps,
             /* Background pacing defaults to 1 FPS and accepts 1..30 FPS. */
             backgroundMaxFps = backgroundMaxFps
@@ -253,6 +259,10 @@ class LaunchSettingsStore(context: Context) {
             .putInt(
                 KEY_MAX_FPS,
                 LaunchContract.normalizeMaxFps(settings.maxFps)
+            )
+            .putBoolean(
+                KEY_MENU_MAX_FPS_ENABLED,
+                settings.menuMaxFpsEnabled
             )
             .putInt(
                 KEY_MENU_MAX_FPS,
@@ -339,6 +349,7 @@ class LaunchSettingsStore(context: Context) {
         const val KEY_DXVK_VERSION = "dxvk_version"
         const val KEY_DXVK_CONFIG = "dxvk_config"
         const val KEY_MAX_FPS = "max_fps"
+        const val KEY_MENU_MAX_FPS_ENABLED = "menu_max_fps_enabled"
         const val KEY_MENU_MAX_FPS = "menu_max_fps"
         const val KEY_BACKGROUND_MAX_FPS = "background_max_fps"
         private const val KEY_AA_MODE = "aa_mode"

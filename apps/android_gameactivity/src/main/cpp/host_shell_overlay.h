@@ -638,7 +638,8 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
     jstring present_mode, jint present_buffers, jstring worker_cpus,
     jint main_cpu, jboolean direct_upload, jboolean show_dpad,
     jint pan_speed_percent, jint max_fps, jint menu_max_fps,
-    jint background_max_fps, jint aa_mode)
+    jboolean menu_max_fps_enabled, jint background_max_fps,
+    jint aa_mode)
 {
     /* JNI has no type checking between two jstring parameters.  Keep this
      * order identical to Wc3GameActivity.nativeApplyLaunchSettings: id before
@@ -650,9 +651,10 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
      * mode string plus buffering count, the comma-separated worker CPU list,
      * the main-thread CPU, the direct-upload toggle, the D-pad visibility
      * toggle, the direct-touch pan speed percent, the gameplay frame-rate cap
-     * (0..1000, 0 = off), the menu frame-rate cap (same contract), the
-     * background frame-rate cap (1..30, default 1), and the AA mode last, or
-     * values are copied into the wrong slot. */
+     * (0..1000, 0 = off), the menu frame-rate cap (same contract), whether
+     * that separate menu cap is enabled, the background frame-rate cap
+     * (1..30, default 1), and the AA mode last, or values are copied into the
+     * wrong slot. */
     (void)clazz;
     /* Enable the logcat tee before the first GPU/present log of this process.
      * Those lines arrive before android_main opens the boot log, so the tee
@@ -712,10 +714,11 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
         setenv("WC3_PAN_SPEED_PERCENT", pan_speed_value, 1);
     }
     /* Guest frame-rate caps enforced at the HLE Present boundary.  Gameplay
-     * uses the main slider; menus and other non-gameplay states use the menu
-     * slider (same 20..240 contract; anything out of range falls back to the
-     * 60 FPS product default).  Always written so a saved value overrides an
-     * inherited shell value. */
+     * uses the main slider.  Menus inherit WC3_MAX_FPS unless the separate
+     * menu cap is enabled; when enabled it uses the 20..240 menu slider
+     * (out-of-range falls back to the 60 FPS default), and when disabled an
+     * inherited value is removed so frame_pacer.cpp falls back to
+     * WC3_MAX_FPS. */
     {
         int fps = (int)max_fps;
         if (fps < 20 || fps > 240) fps = 60;
@@ -723,13 +726,15 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
         snprintf(max_fps_value, sizeof max_fps_value, "%d", fps);
         setenv("WC3_MAX_FPS", max_fps_value, 1);
     }
-    {
+    if (menu_max_fps_enabled) {
         int menu_fps = (int)menu_max_fps;
         if (menu_fps < 20 || menu_fps > 240) menu_fps = 60;
         char menu_max_fps_value[8];
         snprintf(menu_max_fps_value, sizeof menu_max_fps_value, "%d",
                  menu_fps);
         setenv("WC3_MENU_MAX_FPS", menu_max_fps_value, 1);
+    } else {
+        unsetenv("WC3_MENU_MAX_FPS");
     }
     /* Background Present cap: 1..30 FPS, default 1.  Out-of-range values fall
      * back to the 1 FPS product default. */

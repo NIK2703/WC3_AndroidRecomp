@@ -50,6 +50,7 @@
     <string name="launch_grid_cycle_off">Выкл.</string>
     <string name="launch_max_fps_label">Ограничение частоты кадров</string>
     <string name="launch_max_fps_value">%1$d к/с</string>
+    <string name="launch_menu_max_fps_enabled_label">Отдельная частота кадров меню</string>
     <string name="launch_menu_max_fps_label">Частота кадров меню</string>
     <string name="launch_menu_max_fps_value">%1$d к/с</string>
     <string name="launch_background_max_fps_label">Ограничение частоты кадров в фоне</string>
