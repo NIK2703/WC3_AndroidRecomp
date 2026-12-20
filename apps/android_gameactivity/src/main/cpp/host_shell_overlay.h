@@ -481,8 +481,9 @@ Java_wc3_recomp_Wc3GameActivity_nativeSetGridActive(
 /*
  * App visibility bridge for the Present frame-rate policy.  onStart/onStop
  * are the only callers; the grid worker must not retain buffers while the
- * window is not consumed.  While stopped, the Present pacer runs at 1 FPS;
- * onStart restores the foreground caps.
+ * window is not consumed.  While stopped, the Present pacer uses the
+ * configured background cap (default 1 FPS); onStart restores the foreground
+ * caps.
  */
 JNIEXPORT void JNICALL
 Java_wc3_recomp_Wc3GameActivity_nativeSetAppVisible(
@@ -637,7 +638,7 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
     jstring present_mode, jint present_buffers, jstring worker_cpus,
     jint main_cpu, jboolean direct_upload, jboolean show_dpad,
     jint pan_speed_percent, jint max_fps, jint menu_max_fps,
-    jint aa_mode)
+    jint background_max_fps, jint aa_mode)
 {
     /* JNI has no type checking between two jstring parameters.  Keep this
      * order identical to Wc3GameActivity.nativeApplyLaunchSettings: id before
@@ -649,8 +650,9 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
      * mode string plus buffering count, the comma-separated worker CPU list,
      * the main-thread CPU, the direct-upload toggle, the D-pad visibility
      * toggle, the direct-touch pan speed percent, the gameplay frame-rate cap
-     * (0..1000, 0 = off), the menu frame-rate cap (same contract), and the
-     * AA mode last, or values are copied into the wrong slot. */
+     * (0..1000, 0 = off), the menu frame-rate cap (same contract), the
+     * background frame-rate cap (1..30, default 1), and the AA mode last, or
+     * values are copied into the wrong slot. */
     (void)clazz;
     /* Enable the logcat tee before the first GPU/present log of this process.
      * Those lines arrive before android_main opens the boot log, so the tee
@@ -728,6 +730,16 @@ Java_wc3_recomp_Wc3GameActivity_nativeApplyLaunchSettings(
         snprintf(menu_max_fps_value, sizeof menu_max_fps_value, "%d",
                  menu_fps);
         setenv("WC3_MENU_MAX_FPS", menu_max_fps_value, 1);
+    }
+    /* Background Present cap: 1..30 FPS, default 1.  Out-of-range values fall
+     * back to the 1 FPS product default. */
+    {
+        int background_fps = (int)background_max_fps;
+        if (background_fps < 1 || background_fps > 30) background_fps = 1;
+        char background_fps_value[8];
+        snprintf(background_fps_value, sizeof background_fps_value, "%d",
+                 background_fps);
+        setenv("WC3_BACKGROUND_MAX_FPS", background_fps_value, 1);
     }
     /* CCursorFrame::Render checks this before drawing the guest cursor sprite.
      * The hardware-only scheme needs the cursor on screen, so the stored touch

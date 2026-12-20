@@ -92,6 +92,12 @@ class LaunchSettingsStore(context: Context) {
                 LaunchContract.DEFAULT_MENU_MAX_FPS
             )
         )
+        val backgroundMaxFps = LaunchContract.normalizeBackgroundMaxFps(
+            prefs.getInt(
+                KEY_BACKGROUND_MAX_FPS,
+                LaunchContract.DEFAULT_BACKGROUND_MAX_FPS
+            )
+        )
         return LaunchSettings(
             mode = mode,
             gameDir = prefs.getString(KEY_GAME_DIR, "").orEmpty().trim(),
@@ -205,7 +211,9 @@ class LaunchSettingsStore(context: Context) {
              * was already migrated above when present. */
             maxFps = maxFps,
             /* Menus use their own cap, defaulting to 60 FPS like gameplay. */
-            menuMaxFps = menuMaxFps
+            menuMaxFps = menuMaxFps,
+            /* Background pacing defaults to 1 FPS and accepts 1..30 FPS. */
+            backgroundMaxFps = backgroundMaxFps
         )
     }
 
@@ -249,6 +257,12 @@ class LaunchSettingsStore(context: Context) {
             .putInt(
                 KEY_MENU_MAX_FPS,
                 LaunchContract.normalizeMenuMaxFps(settings.menuMaxFps)
+            )
+            .putInt(
+                KEY_BACKGROUND_MAX_FPS,
+                LaunchContract.normalizeBackgroundMaxFps(
+                    settings.backgroundMaxFps
+                )
             )
             .putString(KEY_AA_MODE, settings.aaMode)
             .putString(KEY_GESTURE_MODE, settings.gestureMode.id)
@@ -326,6 +340,7 @@ class LaunchSettingsStore(context: Context) {
         const val KEY_DXVK_CONFIG = "dxvk_config"
         const val KEY_MAX_FPS = "max_fps"
         const val KEY_MENU_MAX_FPS = "menu_max_fps"
+        const val KEY_BACKGROUND_MAX_FPS = "background_max_fps"
         private const val KEY_AA_MODE = "aa_mode"
         const val KEY_DOUBLE_TAP_GESTURES = "double_tap_gestures"
         const val KEY_DIRECT_TOUCH_ENABLED = "direct_touch_enabled"

@@ -88,7 +88,8 @@ public class Wc3GameActivity extends GameActivity {
      * worker CPU list, the main-thread CPU id, the direct-upload toggle, the
      * D-pad visibility toggle, the direct-touch pan speed percent, the gameplay
      * frame-rate cap (0..1000, 0 = off), the menu frame-rate cap (same
-     * contract), and finally the AA mode. */
+     * contract), the background frame-rate cap (1..30), and finally the AA
+     * mode. */
     private static native void nativeApplyLaunchSettings(
             String gameDir, int width, int height, boolean sound,
             String extraArgs, String driverId, String driverRoot,
@@ -103,7 +104,7 @@ public class Wc3GameActivity extends GameActivity {
             String presentMode, int presentBuffers, String workerCpus,
             int mainCpu, boolean directUpload, boolean showDpad,
             int panSpeedPercent, int maxFps, int menuMaxFps,
-            int aaMode);
+            int backgroundMaxFps, int aaMode);
 
     private native void nativeSetOverlaySurface(Surface surface, int width,
                                                 int height);
@@ -456,6 +457,9 @@ public class Wc3GameActivity extends GameActivity {
         final int menuMaxFps = LaunchContract.normalizeMenuMaxFps(
                 settings.getInt(LaunchContract.KEY_MENU_MAX_FPS,
                         LaunchContract.DEFAULT_MENU_MAX_FPS));
+        final int backgroundMaxFps = LaunchContract.normalizeBackgroundMaxFps(
+                settings.getInt(LaunchContract.KEY_BACKGROUND_MAX_FPS,
+                        LaunchContract.DEFAULT_BACKGROUND_MAX_FPS));
         /* A negative preference is the "auto" OLED default; resolve it once
          * here so the native grid layer only sees a concrete interval. */
         final int gridCycleSeconds = DisplayCapabilities.gridCycleSeconds(
@@ -547,6 +551,7 @@ public class Wc3GameActivity extends GameActivity {
                         LaunchContract.DEFAULT_PAN_SPEED_PERCENT),
                 maxFps,
                 menuMaxFps,
+                backgroundMaxFps,
                 aaMode);
     }
 

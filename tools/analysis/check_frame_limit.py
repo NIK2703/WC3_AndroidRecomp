@@ -4,15 +4,14 @@
 The product default is 60 FPS, enforced by the HLE D3D9 Present pacer rather
 than by DXVK.  The contract spans files no compiler checks against each other:
 
-    LaunchContract.kt        gameplay + menu FPS keys, defaults/ranges
-    LaunchSettings*.kt       persist, migrate, bundle and save both caps
-    LaunchSettingsActivity   gameplay and menu frame-rate sliders; no background
-                             cap control (background is fixed at 1 FPS)
-    Wc3GameActivity.java     read both caps, pass before aaMode, publish visibility
+    LaunchContract.kt        gameplay + menu + background FPS keys, defaults/ranges
+    LaunchSettings*.kt       persist, migrate, bundle and save all caps
+    LaunchSettingsActivity   gameplay, menu and background frame-rate sliders
+    Wc3GameActivity.java     read all caps, pass before aaMode, publish visibility
     host_shell_overlay.h     caps -> WC3_*_MAX_FPS, visibility bridge, DXVK off
     overlay_mode.h           gameplay state policy shared with the overlay
     runtime/ipc/game_state   guest state bits + separate lock-free background flag
-    runtime/hle/d3d9/...     Present pacer (ordinary cap, 1 FPS in background)
+    runtime/hle/d3d9/...     Present pacer (ordinary cap, 1..30 in background)
     cmake/Wc3LegacyBoot.cmake compiles frame_pacer.cpp into wc3_hle_d3d9
 
 Reads source text only; needs no compiler or device.
@@ -105,7 +104,8 @@ def main() -> int:
     # 1. Contract constants and DXVK key filter.
     for key, default, low, high in (
             ("MAX_FPS", 60, 20, 240),
-            ("MENU_MAX_FPS", 60, 20, 240)):
+            ("MENU_MAX_FPS", 60, 20, 240),
+            ("BACKGROUND_MAX_FPS", 1, 1, 30)):
         if not re.search(rf'const val KEY_{key}\s*=\s*"[a-z_]+"', contract):
             fails.append(f"LaunchContract.KEY_{key} is missing")
         if not re.search(rf'const val DEFAULT_{key}\s*=\s*{default}\b',
@@ -115,20 +115,14 @@ def main() -> int:
             fails.append(f"MIN_{key} is not {low}")
         if not re.search(rf'const val MAX_{key}\s*=\s*{high}\b', contract):
             fails.append(f"MAX_{key} is not {high}")
-    if not re.search(r'const val KEY_MAX_FPS\s*=\s*"max_fps"', contract):
-        fails.append("LaunchContract.KEY_MAX_FPS is not \"max_fps\"")
-    if not re.search(r'const val KEY_MENU_MAX_FPS\s*=\s*"menu_max_fps"',
-                     contract):
-        fails.append("LaunchContract.KEY_MENU_MAX_FPS is not \"menu_max_fps\"")
-    for stale in ("KEY_BACKGROUND_MAX_FPS", "DEFAULT_BACKGROUND_MAX_FPS",
-                  "MIN_BACKGROUND_MAX_FPS", "MAX_BACKGROUND_MAX_FPS",
-                  "normalizeBackgroundMaxFps"):
-        if stale in contract:
-            fails.append(f"LaunchContract still has removed background "
-                         f"setting {stale}")
-    if "background_max_fps" in contract:
-        fails.append("LaunchContract still mentions background_max_fps")
+    for key, raw in (
+            ("MAX_FPS", "max_fps"),
+            ("MENU_MAX_FPS", "menu_max_fps"),
+            ("BACKGROUND_MAX_FPS", "background_max_fps")):
+        if not re.search(rf'const val KEY_{key}\s*=\s*"{raw}"', contract):
+            fails.append(f"LaunchContract.KEY_{key} is not \"{raw}\"")
     for needle in ("normalizeMaxFps", "normalizeMenuMaxFps",
+                   "normalizeBackgroundMaxFps",
                    "isDxvkFrameRateKey", "stripDxvkFrameRateOptions",
                    "legacyDxvkMaxFps", '"d3d9.maxFrameRate"',
                    '"dxvk.maxFrameRate"'):
@@ -151,8 +145,11 @@ def main() -> int:
             r'LaunchContract\.DEFAULT_MENU_MAX_FPS', settings):
         fails.append("LaunchSettings.menuMaxFps default is not "
                      "DEFAULT_MENU_MAX_FPS")
-    if "backgroundMaxFps" in settings or "background_max_fps" in settings:
-        fails.append("LaunchSettings still carries removed backgroundMaxFps")
+    if not re.search(
+            r'val backgroundMaxFps\s*:\s*Int\s*=\s*'
+            r'LaunchContract\.DEFAULT_BACKGROUND_MAX_FPS', settings):
+        fails.append("LaunchSettings.backgroundMaxFps default is not "
+                     "DEFAULT_BACKGROUND_MAX_FPS")
     if not re.search(r'putInt\(\s*LaunchContract\.KEY_MAX_FPS,\s*'
                      r'LaunchContract\.normalizeMaxFps\(\s*maxFps\s*\)\s*\)',
                      settings):
@@ -162,15 +159,19 @@ def main() -> int:
                      r'\s*\)', settings):
         fails.append("LaunchSettings.toBundle does not persist normalized "
                      "menuMaxFps")
+    if not re.search(r'putInt\(\s*LaunchContract\.KEY_BACKGROUND_MAX_FPS,\s*'
+                     r'LaunchContract\.normalizeBackgroundMaxFps\(\s*'
+                     r'backgroundMaxFps\s*\)\s*\)', settings):
+        fails.append("LaunchSettings.toBundle does not persist normalized "
+                     "backgroundMaxFps")
     if "KEY_MAX_FPS" not in store or "KEY_MENU_MAX_FPS" not in store:
         fails.append("LaunchSettingsStore does not use both FPS keys")
     if "KEY_MENU_MAX_FPS" not in store or "DEFAULT_MENU_MAX_FPS" not in store:
         fails.append("LaunchSettingsStore.load does not default menuMaxFps")
-    if "KEY_BACKGROUND_MAX_FPS" in store or \
-            "DEFAULT_BACKGROUND_MAX_FPS" in store or \
-            "backgroundMaxFps" in store or "background_max_fps" in store:
-        fails.append("LaunchSettingsStore still persists the removed "
-                     "backgroundMaxFps setting")
+    if "KEY_BACKGROUND_MAX_FPS" not in store or \
+            "DEFAULT_BACKGROUND_MAX_FPS" not in store:
+        fails.append("LaunchSettingsStore.load does not default "
+                     "backgroundMaxFps")
     if "legacyDxvkMaxFps" not in store:
         fails.append("LaunchSettingsStore does not migrate the legacy DXVK cap")
     if "stripDxvkFrameRateOptions" not in store:
@@ -184,8 +185,13 @@ def main() -> int:
                      r'settings\.menuMaxFps\s*\)', store):
         fails.append("LaunchSettingsStore.save does not persist normalized "
                      "menuMaxFps")
+    if not re.search(r'\.putInt\(\s*KEY_BACKGROUND_MAX_FPS,\s*'
+                     r'LaunchContract\.normalizeBackgroundMaxFps\(\s*'
+                     r'settings\.backgroundMaxFps', store):
+        fails.append("LaunchSettingsStore.save does not persist normalized "
+                     "backgroundMaxFps")
 
-    # 3. Settings UI: two 20..240 sliders (gameplay/menu); no background cap.
+    # 3. Settings UI: gameplay, menu and background frame-rate sliders.
     if "@+id/max_fps_slider" not in layout:
         fails.append("page_launch_video.xml has no max_fps_slider")
     if "@+id/max_fps_value" not in layout:
@@ -194,11 +200,17 @@ def main() -> int:
         fails.append("page_launch_video.xml has no menu_max_fps_slider")
     if "@+id/menu_max_fps_value" not in layout:
         fails.append("page_launch_video.xml has no menu_max_fps_value")
-    if "background_max_fps_slider" in layout or \
-            "background_max_fps_value" in layout or \
-            "launch_background_max_fps_label" in layout:
-        fails.append("page_launch_video.xml still has the removed background "
+    if "@+id/background_max_fps_slider" not in layout:
+        fails.append("page_launch_video.xml has no background_max_fps_slider")
+    if "@+id/background_max_fps_value" not in layout:
+        fails.append("page_launch_video.xml has no background_max_fps_value")
+    if "launch_background_max_fps_label" not in layout:
+        fails.append("page_launch_video.xml does not label the background "
                      "frame-rate slider")
+    if not re.search(
+            r'android:id="@\+id/background_max_fps_slider".*?'
+            r'android:max="29"', layout, re.S):
+        fails.append("background_max_fps_slider range is not 1..30 (max 29)")
     if "max_fps_spinner" in layout:
         fails.append("page_launch_video.xml still has a max FPS spinner")
     if "max_fps_spinner" in activity or "maxFpsSpinner" in activity:
@@ -210,18 +222,20 @@ def main() -> int:
         fails.append("LaunchSettingsActivity does not bind menu_max_fps_slider")
     if "wireMenuMaxFpsSlider" not in activity:
         fails.append("LaunchSettingsActivity does not wire menu_max_fps_slider")
-    if "background_max_fps_slider" in activity or \
-            "backgroundMaxFpsSlider" in activity or \
-            "BackgroundMaxFpsSlider" in activity:
-        fails.append("LaunchSettingsActivity still binds the removed "
-                     "background frame-rate slider")
+    if "background_max_fps_slider" not in activity or \
+            "bindBackgroundMaxFpsSlider" not in activity:
+        fails.append("LaunchSettingsActivity does not bind "
+                     "background_max_fps_slider")
+    if "wireBackgroundMaxFpsSlider" not in activity:
+        fails.append("LaunchSettingsActivity does not wire "
+                     "background_max_fps_slider")
     if "settings.maxFps" not in activity or "maxFps =" not in activity:
         fails.append("LaunchSettingsActivity does not load/save maxFps")
     if "settings.menuMaxFps" not in activity or "menuMaxFps =" not in activity:
         fails.append("LaunchSettingsActivity does not load/save menuMaxFps")
-    if "settings.backgroundMaxFps" in activity or \
-            "backgroundMaxFps" in activity:
-        fails.append("LaunchSettingsActivity still loads/saves "
+    if "settings.backgroundMaxFps" not in activity or \
+            "backgroundMaxFps =" not in activity:
+        fails.append("LaunchSettingsActivity does not load/save "
                      "backgroundMaxFps")
     if "launch_max_fps_label" not in strings:
         fails.append("strings.xml has no launch_max_fps_label")
@@ -236,11 +250,20 @@ def main() -> int:
         fails.append("strings.xml menu label is not «Частота кадров меню»")
     if "launch_menu_max_fps_value" not in strings:
         fails.append("strings.xml has no launch_menu_max_fps_value")
-    for name, text in (("strings.xml", strings), ("strings-ru/strings.xml", strings_ru)):
-        if "launch_background_max_fps" in text or \
-                "Фоновая частота кадров" in text:
-            fails.append(f"{name} still has the removed background "
-                         f"frame-rate label")
+    for name, text in (("strings.xml", strings),
+                       ("strings-ru/strings.xml", strings_ru)):
+        if "launch_background_max_fps_label" not in text:
+            fails.append(f"{name} has no launch_background_max_fps_label")
+        if "Ограничение частоты кадров в фоне" not in text:
+            fails.append(f"{name} background label is not "
+                         "«Ограничение частоты кадров в фоне»")
+        if "launch_background_max_fps_value" not in text:
+            fails.append(f"{name} has no launch_background_max_fps_value")
+    if 'name="launch_background_max_fps_value">%1$d FPS<' not in strings:
+        fails.append("strings.xml background value is not %1$d FPS")
+    if 'name="launch_background_max_fps_value">%1$d к/с<' not in strings_ru:
+        fails.append("strings-ru/strings.xml background value is not "
+                     "%1$d к/с")
     if "d3d9.maxFrameRate" in strings:
         fails.append("strings.xml still suggests the forced-off DXVK key")
 
@@ -257,11 +280,12 @@ def main() -> int:
                      "not found")
     else:
         params = [p.strip() for p in jni.group(1).split(",") if p.strip()]
-        if len(params) < 3 or "maxFps" not in params[-3] or \
-                "menuMaxFps" not in params[-2] or \
+        if len(params) < 4 or "maxFps" not in params[-4] or \
+                "menuMaxFps" not in params[-3] or \
+                "backgroundMaxFps" not in params[-2] or \
                 "aaMode" not in params[-1]:
             fails.append("Java nativeApplyLaunchSettings must end with "
-                         "maxFps, menuMaxFps, aaMode")
+                         "maxFps, menuMaxFps, backgroundMaxFps, aaMode")
     if not re.search(r'KEY_MAX_FPS,\s*LaunchContract\.DEFAULT_MAX_FPS', game):
         fails.append("Wc3GameActivity does not read KEY_MAX_FPS with the "
                      "60 FPS default")
@@ -269,18 +293,22 @@ def main() -> int:
                      r'LaunchContract\.DEFAULT_MENU_MAX_FPS', game):
         fails.append("Wc3GameActivity does not read KEY_MENU_MAX_FPS with the "
                      "60 FPS default")
-    if "KEY_BACKGROUND_MAX_FPS" in game or \
-            "backgroundMaxFps" in game or "background_max_fps" in game:
-        fails.append("Wc3GameActivity still reads/passes removed "
-                     "backgroundMaxFps")
+    if not re.search(r'KEY_BACKGROUND_MAX_FPS,\s*'
+                     r'LaunchContract\.DEFAULT_BACKGROUND_MAX_FPS', game):
+        fails.append("Wc3GameActivity does not read KEY_BACKGROUND_MAX_FPS "
+                     "with the 1 FPS default")
     if "normalizeMaxFps" not in game:
         fails.append("Wc3GameActivity does not normalize maxFps")
     if "normalizeMenuMaxFps" not in game:
         fails.append("Wc3GameActivity does not normalize menuMaxFps")
+    if "normalizeBackgroundMaxFps" not in game:
+        fails.append("Wc3GameActivity does not normalize backgroundMaxFps")
     if not re.search(
-            r'maxFps\s*,\s*menuMaxFps\s*,\s*aaMode', game):
+            r'maxFps\s*,\s*menuMaxFps\s*,\s*backgroundMaxFps\s*,\s*aaMode',
+            game):
         fails.append("Wc3GameActivity does not pass maxFps, menuMaxFps, "
-                     "aaMode to nativeApplyLaunchSettings")
+                     "backgroundMaxFps, aaMode to "
+                     "nativeApplyLaunchSettings")
     if "nativeSetAppVisible(true)" not in game or \
             "nativeSetAppVisible(false)" not in game:
         fails.append("Wc3GameActivity onStart/onStop do not publish visibility")
@@ -324,18 +352,18 @@ def main() -> int:
         params = [p.strip() for p in cjni.group(1).split(",") if p.strip()]
         # Drop JNIEnv and jclass from the C parameter list.
         cparams = params[2:]
-        if len(cparams) < 3 or "max_fps" not in cparams[-3] or \
-                "menu_max_fps" not in cparams[-2] or \
+        if len(cparams) < 4 or "max_fps" not in cparams[-4] or \
+                "menu_max_fps" not in cparams[-3] or \
+                "background_max_fps" not in cparams[-2] or \
                 "aa_mode" not in cparams[-1]:
             fails.append("host JNI signature must end with max_fps, "
-                         "menu_max_fps, aa_mode")
+                         "menu_max_fps, background_max_fps, aa_mode")
     if not re.search(r'setenv\(\s*"WC3_MAX_FPS"', shell):
         fails.append('host does not setenv("WC3_MAX_FPS")')
     if not re.search(r'setenv\(\s*"WC3_MENU_MAX_FPS"', shell):
         fails.append('host does not setenv("WC3_MENU_MAX_FPS")')
-    if "WC3_BACKGROUND_MAX_FPS" in shell or \
-            "background_max_fps" in shell or "background_fps" in shell:
-        fails.append("host still sets the removed background frame-rate cap")
+    if not re.search(r'setenv\(\s*"WC3_BACKGROUND_MAX_FPS"', shell):
+        fails.append('host does not setenv("WC3_BACKGROUND_MAX_FPS")')
     if not re.search(r'unsetenv\(\s*"DXVK_FRAME_RATE"\s*\)', shell):
         fails.append('host does not unsetenv("DXVK_FRAME_RATE")')
     if "max_fps" not in shell or "fps < 20 || fps > 240" not in shell:
@@ -343,6 +371,9 @@ def main() -> int:
     if "menu_max_fps" not in shell or "menu_fps < 20 || menu_fps > 240" \
             not in shell:
         fails.append("host does not normalize menu_max_fps to 20..240")
+    if "background_max_fps" not in shell or \
+            "background_fps < 1 || background_fps > 30" not in shell:
+        fails.append("host does not normalize background_max_fps to 1..30")
     if not re.search(
             r'Java_wc3_recomp_Wc3GameActivity_nativeSetAppVisible\s*\(', shell):
         fails.append("host has no nativeSetAppVisible JNI bridge")
@@ -381,8 +412,8 @@ def main() -> int:
         fails.append("game_state.c background flag is not atomic")
 
     # 7. Present integration: both Present cases call the pacer before the
-    # native Present.  In the background the same pacer applies a 1 FPS cap;
-    # the native Present is never skipped.
+    # native Present.  In the background the same pacer applies the configured
+    # 1..30 FPS cap; the native Present is never skipped.
     for case, call in (("0x0111", "g_dev->Present"),
                        ("0x0303", "((IDirect3DSwapChain9 *)o->host)->Present")):
         start = thin.find(f"case {case}:")
@@ -421,27 +452,33 @@ def main() -> int:
             fails.append(f"frame pacer uses host lock API {api}")
     if "atomic" in pacer_cpp:
         fails.append("frame pacer unexpectedly uses atomics")
-    for needle in ("WC3_MAX_FPS", "WC3_MENU_MAX_FPS", "monotonic_ns",
+    for needle in ("WC3_MAX_FPS", "WC3_MENU_MAX_FPS",
+                   "WC3_BACKGROUND_MAX_FPS", "background_fps",
+                   "wc3_frame_pace_parse_background_fps",
+                   "monotonic_ns",
                    "sleep_ns", '"game_state.h"', '"overlay_mode.h"',
                    "wc3_game_state_get", "wc3_game_state_is_background",
                    "wc3_overlay_mode_is_gameplay",
                    "wc3_frame_pace_fps_for_state",
                    "wc3_frame_pace_set_fps",
                    "wc3_frame_pace_reset",
-                   "WC3_FRAME_PACE_BACKGROUND_FPS"):
+                   "WC3_FRAME_PACE_BACKGROUND_DEFAULT_FPS",
+                   "WC3_FRAME_PACE_BACKGROUND_MIN_FPS",
+                   "WC3_FRAME_PACE_BACKGROUND_MAX_FPS"):
         if needle not in pacer_cpp:
             fails.append(f"runtime pacer is not wired to {needle}")
     if not re.search(
             r'uint32_t fps = wc3_game_state_is_background\(\)\s*\?\s*'
-            r'WC3_FRAME_PACE_BACKGROUND_FPS\s*:\s*'
+            r'background_fps\s*:\s*'
             r'wc3_frame_pace_fps_for_state\(',
             pacer_cpp):
-        fails.append("runtime pacer does not select the 1 FPS background cap "
-                     "through the ordinary Present pacing path")
-    if not re.search(
-            r'#define WC3_FRAME_PACE_BACKGROUND_FPS 1u',
-            pacer_h):
-        fails.append("background cap is not 1 FPS")
+        fails.append("runtime pacer does not select the configured background "
+                     "cap through the ordinary Present pacing path")
+    for name in ("WC3_FRAME_PACE_BACKGROUND_DEFAULT_FPS 1u",
+                 "WC3_FRAME_PACE_BACKGROUND_MIN_FPS 1u",
+                 "WC3_FRAME_PACE_BACKGROUND_MAX_FPS 30u"):
+        if not re.search(rf'#define {name}', pacer_h):
+            fails.append(f"frame_pacer.h background constant is not {name}")
     if re.search(r'while \(\s*wc3_game_state_is_background\(\)\s*\)',
                  pacer_cpp):
         fails.append("runtime pacer blocks in a visibility wait loop; it must "
@@ -450,8 +487,7 @@ def main() -> int:
                   "WC3_FRAME_PACE_BACKGROUND_PRESENT_INTERVAL_NS",
                   "background_next_ns",
                   "last_background",
-                  "WC3_BACKGROUND_MAX_FPS", "background_fps",
-                  "wc3_frame_pace_parse_background_fps",
+                  "WC3_FRAME_PACE_BACKGROUND_FPS",
                   "wc3_frame_pace_fps_for_policy",
                   "WC3_FRAME_PACE_BACKGROUND_WAIT_NS",
                   "WC3_FRAME_PACE_BACKGROUND_INTERVAL_NS",
@@ -468,23 +504,32 @@ def main() -> int:
     if "static _Thread_local Wc3FramePacer" not in pacer_cpp:
         fails.append("runtime pacer does not hold per-thread state in .cpp")
     for needle in ("frame_pacer.h", "wc3_frame_pace_parse_fps",
+                   "wc3_frame_pace_parse_background_fps",
                    "wc3_frame_pace_set_fps", "wc3_frame_pace_fps_for_state",
-                   "test_background_1fps",
-                   "WC3_FRAME_PACE_BACKGROUND_FPS == 1u",
+                   "test_background_cap",
+                   "test_background_parser",
+                   "WC3_FRAME_PACE_BACKGROUND_DEFAULT_FPS == 1u",
+                   "WC3_FRAME_PACE_BACKGROUND_MIN_FPS == 1u",
+                   "WC3_FRAME_PACE_BACKGROUND_MAX_FPS == 30u",
                    "first background Present does not sleep",
                    "second background Present sleeps",
-                   "background Present sleeps to the 1 FPS slot",
-                   "background cadence stays exactly 1 FPS",
+                   "background Present sleeps to the configured slot",
+                   "background cadence matches the configured cap",
                    "foreground 30 FPS cadence restarts from the transition",
-                   "re-entered background paces at 1 FPS",
-                   "re-entered background waits one 1 FPS slot",
+                   "re-entered background paces at the configured cap",
+                   "re-entered background waits one configured slot",
                    "wc3_frame_pace_present();"):
         if needle not in test:
             fails.append("tests/frame_pacer_test.c does not cover "
                          f"{needle}")
-    for stale in ("wc3_frame_pace_parse_background_fps",
-                  "wc3_frame_pace_fps_for_policy",
+    for stale in ("wc3_frame_pace_fps_for_policy",
                   "foreground_after_sleeps",
+                  "test_background_1fps",
+                  "WC3_FRAME_PACE_BACKGROUND_FPS == 1u",
+                  "background Present sleeps to the 1 FPS slot",
+                  "background cadence stays exactly 1 FPS",
+                  "re-entered background paces at 1 FPS",
+                  "re-entered background waits one 1 FPS slot",
                   "test_background_zero_fps",
                   "test_background_low_fps",
                   "release_background_after",

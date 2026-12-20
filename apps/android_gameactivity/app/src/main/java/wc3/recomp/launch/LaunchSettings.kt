@@ -97,6 +97,11 @@ data class LaunchSettings(
      * same published game state as the simplified controls overlay.  Applied
      * on the next game launch. */
     val menuMaxFps: Int = LaunchContract.DEFAULT_MENU_MAX_FPS,
+    /* Frame-rate cap while the Activity is not visible (backgrounded).  The
+     * setting slider exposes 1..30 FPS with 1 as the default; the same HLE
+     * Present pacer applies it in the background without skipping Present.
+     * Applied on the next game launch. */
+    val backgroundMaxFps: Int = LaunchContract.DEFAULT_BACKGROUND_MAX_FPS,
     /* Presentation scaling is not a setting.  The grid needs the exact-2x
      * half-surface path; every other case stays on the compositor. */
 ) {
@@ -226,6 +231,10 @@ data class LaunchSettings(
         putInt(
             LaunchContract.KEY_MENU_MAX_FPS,
             LaunchContract.normalizeMenuMaxFps(menuMaxFps)
+        )
+        putInt(
+            LaunchContract.KEY_BACKGROUND_MAX_FPS,
+            LaunchContract.normalizeBackgroundMaxFps(backgroundMaxFps)
         )
         putString(
             LaunchContract.KEY_PRESENT_SCALE,

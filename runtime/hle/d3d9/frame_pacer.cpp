@@ -74,6 +74,15 @@ uint32_t wc3_frame_pace_parse_fps(const char *value)
     return (uint32_t)parsed;
 }
 
+uint32_t wc3_frame_pace_parse_background_fps(const char *value)
+{
+    uint32_t fps = wc3_frame_pace_parse_fps(value);
+    if (fps < WC3_FRAME_PACE_BACKGROUND_MIN_FPS ||
+        fps > WC3_FRAME_PACE_BACKGROUND_MAX_FPS)
+        return WC3_FRAME_PACE_BACKGROUND_DEFAULT_FPS;
+    return fps;
+}
+
 uint32_t wc3_frame_pace_fps_for_state(uint32_t gameplay_fps,
                                       uint32_t menu_fps,
                                       uint32_t state_bits)
@@ -139,6 +148,7 @@ void wc3_frame_pace_present(void)
     static _Thread_local Wc3FramePacer pacer;
     static _Thread_local uint32_t gameplay_fps;
     static _Thread_local uint32_t menu_fps;
+    static _Thread_local uint32_t background_fps;
     static _Thread_local int ready;
 
     const Wc3Platform *p = wc3_platform();
@@ -152,10 +162,12 @@ void wc3_frame_pace_present(void)
         menu_fps = menu_value
                        ? wc3_frame_pace_parse_fps(menu_value)
                        : gameplay_fps;
+        background_fps = wc3_frame_pace_parse_background_fps(
+            getenv("WC3_BACKGROUND_MAX_FPS"));
         ready = 1;
     }
     uint32_t fps = wc3_game_state_is_background()
-                       ? WC3_FRAME_PACE_BACKGROUND_FPS
+                       ? background_fps
                        : wc3_frame_pace_fps_for_state(gameplay_fps, menu_fps,
                                                       wc3_game_state_get());
     wc3_frame_pace_set_fps(&pacer, fps);

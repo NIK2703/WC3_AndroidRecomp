@@ -109,6 +109,8 @@ class LaunchSettingsActivity : AppCompatActivity() {
     private lateinit var maxFpsValue: TextView
     private lateinit var menuMaxFpsSlider: SeekBar
     private lateinit var menuMaxFpsValue: TextView
+    private lateinit var backgroundMaxFpsSlider: SeekBar
+    private lateinit var backgroundMaxFpsValue: TextView
     private lateinit var aaModeSpinner: Spinner
     private lateinit var presentBuffersSpinner: Spinner
     private lateinit var directUploadSwitch: SwitchCompat
@@ -347,6 +349,10 @@ class LaunchSettingsActivity : AppCompatActivity() {
         maxFpsValue = videoPage.findViewById(R.id.max_fps_value)
         menuMaxFpsSlider = videoPage.findViewById(R.id.menu_max_fps_slider)
         menuMaxFpsValue = videoPage.findViewById(R.id.menu_max_fps_value)
+        backgroundMaxFpsSlider =
+            videoPage.findViewById(R.id.background_max_fps_slider)
+        backgroundMaxFpsValue =
+            videoPage.findViewById(R.id.background_max_fps_value)
         aaModeSpinner = videoPage.findViewById(R.id.aa_mode_spinner)
         presentBuffersSpinner = videoPage.findViewById(R.id.present_buffers_spinner)
         directUploadSwitch = videoPage.findViewById(R.id.direct_upload_switch)
@@ -546,6 +552,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
         )
         bindMaxFpsSlider(settings.maxFps)
         bindMenuMaxFpsSlider(settings.menuMaxFps)
+        bindBackgroundMaxFpsSlider(settings.backgroundMaxFps)
         val aaModeIndex = aaModeOptions.indexOfFirst {
             it.value == settings.aaMode
         }
@@ -777,7 +784,8 @@ class LaunchSettingsActivity : AppCompatActivity() {
             overlayOpacitySlider,
             panSpeedSlider,
             maxFpsSlider,
-            menuMaxFpsSlider
+            menuMaxFpsSlider,
+            backgroundMaxFpsSlider
         ).forEach(::guardFromPager)
         wireDelaySlider(doubleTapDelaySlider, doubleTapDelayValue)
         wireDelaySlider(longPressDelaySlider, longPressDelayValue)
@@ -785,6 +793,7 @@ class LaunchSettingsActivity : AppCompatActivity() {
         wirePanSpeedSlider()
         wireMaxFpsSlider()
         wireMenuMaxFpsSlider()
+        wireBackgroundMaxFpsSlider()
         wireGridDarkenSlider()
         wireGridCycleSlider()
         wireSettingsSpinner(presentModeSpinner)
@@ -1709,6 +1718,14 @@ class LaunchSettingsActivity : AppCompatActivity() {
                         LaunchContract.MAX_MENU_MAX_FPS -
                             LaunchContract.MIN_MENU_MAX_FPS
                     )
+            ),
+            backgroundMaxFps = LaunchContract.normalizeBackgroundMaxFps(
+                LaunchContract.MIN_BACKGROUND_MAX_FPS +
+                    backgroundMaxFpsSlider.progress.coerceIn(
+                        0,
+                        LaunchContract.MAX_BACKGROUND_MAX_FPS -
+                            LaunchContract.MIN_BACKGROUND_MAX_FPS
+                    )
             )
         )
     }
@@ -1964,6 +1981,48 @@ class LaunchSettingsActivity : AppCompatActivity() {
                         )
                     menuMaxFpsValue.text = getString(
                         R.string.launch_menu_max_fps_value,
+                        value
+                    )
+                    if (fromUser && !binding) {
+                        refreshValidation()
+                        saveIfValid()
+                    }
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            }
+        )
+    }
+
+    private fun bindBackgroundMaxFpsSlider(fps: Int) {
+        backgroundMaxFpsSlider.max =
+            LaunchContract.MAX_BACKGROUND_MAX_FPS -
+            LaunchContract.MIN_BACKGROUND_MAX_FPS
+        val value = LaunchContract.normalizeBackgroundMaxFps(fps)
+        val progress = value - LaunchContract.MIN_BACKGROUND_MAX_FPS
+        backgroundMaxFpsSlider.progress = progress
+        backgroundMaxFpsValue.text =
+            getString(R.string.launch_background_max_fps_value, value)
+    }
+
+    private fun wireBackgroundMaxFpsSlider() {
+        backgroundMaxFpsSlider.setOnSeekBarChangeListener(
+            object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(
+                    seekBar: SeekBar?,
+                    progress: Int,
+                    fromUser: Boolean
+                ) {
+                    val value = LaunchContract.MIN_BACKGROUND_MAX_FPS +
+                        progress.coerceIn(
+                            0,
+                            LaunchContract.MAX_BACKGROUND_MAX_FPS -
+                                LaunchContract.MIN_BACKGROUND_MAX_FPS
+                        )
+                    backgroundMaxFpsValue.text = getString(
+                        R.string.launch_background_max_fps_value,
                         value
                     )
                     if (fromUser && !binding) {

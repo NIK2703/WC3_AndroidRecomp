@@ -125,6 +125,23 @@ object LaunchContract {
             DEFAULT_MENU_MAX_FPS
         }
 
+    /* Background frame-rate cap while the Activity is stopped/minimized,
+     * enforced by the same HLE Present pacer as the foreground caps.  The
+     * settings slider exposes 1..30 FPS with 1 FPS as the product default. */
+    const val KEY_BACKGROUND_MAX_FPS = "background_max_fps"
+    const val DEFAULT_BACKGROUND_MAX_FPS = 1
+    const val MIN_BACKGROUND_MAX_FPS = 1
+    const val MAX_BACKGROUND_MAX_FPS = 30
+
+    /** Clamp a persisted or intent-supplied background cap to 1..30 FPS. */
+    @JvmStatic
+    fun normalizeBackgroundMaxFps(value: Int): Int =
+        if (value in MIN_BACKGROUND_MAX_FPS..MAX_BACKGROUND_MAX_FPS) {
+            value
+        } else {
+            DEFAULT_BACKGROUND_MAX_FPS
+        }
+
     /* DXVK's frame-rate limiter is forced off: the HLE Present pacer owns the
      * cadence.  These are the two keys that can still enable a DXVK limiter
      * across the vendored versions (`dxvk.maxFrameRate` takes priority over
