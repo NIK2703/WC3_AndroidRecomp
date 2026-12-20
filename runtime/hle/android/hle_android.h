@@ -208,15 +208,11 @@ void hle_android_key_event_synthetic(int vk, int down);
 
 /* Monotonic user-input epoch.  It advances once per new command-starting
  * input (touch contact, non-modifier key-down transition, mouse button-down
- * transition).  Win32 input advances it in the same g_uq_lock critical
- * section that queues the message; direct-touch input advances it atomically
- * (release) before publishing its event into the SPSC queue, and the
- * service's applied-input barrier keeps a click accepted before that bump
- * ahead of the queued event.  A deferred synthetic click records the epoch
- * when it is armed and may post only while the epoch is unchanged; a newer
- * input therefore cancels it deterministically, without a timeout.  Reads
- * are lock-free; the counter is never reset and unsigned wrap is safe
- * because callers compare !=. */
+ * transition) in the same g_uq_lock critical section that queues the input.
+ * A deferred synthetic click records the epoch when it is armed and may post
+ * only while the epoch is unchanged; a newer input therefore cancels it
+ * deterministically, without a timeout.  Reads are lock-free; the counter is
+ * never reset and unsigned wrap is safe because callers compare !=. */
 uint32_t hle_android_input_epoch(void);
 void hle_android_input_epoch_bump(void);
 

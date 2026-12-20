@@ -66,27 +66,13 @@ static DtRectSnapshot g_peon_snapshot;
 static void dt_rect_publish(DtRectSnapshot *snap, float left, float top,
                             float right, float bottom)
 {
-    const uint32_t bl = dt_bits(left);
-    const uint32_t bt = dt_bits(top);
-    const uint32_t br = dt_bits(right);
-    const uint32_t bb = dt_bits(bottom);
     const uint32_t seq = __atomic_load_n(&snap->seq, __ATOMIC_RELAXED);
-    /* The guest thread is the only writer.  Readers never change a slot, so
-     * an unchanged rectangle already has a complete published snapshot and
-     * does not need a new odd/even sequence or cache-line invalidation on the
-     * input thread. */
-    if ((seq & 1u) == 0u &&
-        __atomic_load_n(&snap->rect[0], __ATOMIC_RELAXED) == bl &&
-        __atomic_load_n(&snap->rect[1], __ATOMIC_RELAXED) == bt &&
-        __atomic_load_n(&snap->rect[2], __ATOMIC_RELAXED) == br &&
-        __atomic_load_n(&snap->rect[3], __ATOMIC_RELAXED) == bb)
-        return;
     __atomic_store_n(&snap->seq, seq + 1u, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    __atomic_store_n(&snap->rect[0], bl, __ATOMIC_RELAXED);
-    __atomic_store_n(&snap->rect[1], bt, __ATOMIC_RELAXED);
-    __atomic_store_n(&snap->rect[2], br, __ATOMIC_RELAXED);
-    __atomic_store_n(&snap->rect[3], bb, __ATOMIC_RELAXED);
+    __atomic_store_n(&snap->rect[0], dt_bits(left), __ATOMIC_RELAXED);
+    __atomic_store_n(&snap->rect[1], dt_bits(top), __ATOMIC_RELAXED);
+    __atomic_store_n(&snap->rect[2], dt_bits(right), __ATOMIC_RELAXED);
+    __atomic_store_n(&snap->rect[3], dt_bits(bottom), __ATOMIC_RELAXED);
     __atomic_store_n(&snap->seq, seq + 2u, __ATOMIC_RELEASE);
 }
 
@@ -291,11 +277,12 @@ int wc3_hle_direct_touch_peon_rect(float *left, float *top,
  * Pick argument.  Reading the fields in Win32 order transposes every HUD
  * rectangle and makes the minimap, portrait, grid and command gates miss.
  */
-static int dt_frame_rect_read_in_range(uint32_t frame, uint32_t width,
-                                        uint32_t height, float *out_left,
-                                        float *out_top, float *out_right,
-                                        float *out_bottom)
+int dt_frame_rect_read(uint32_t frame, uint32_t width, uint32_t height,
+                       float *out_left, float *out_top, float *out_right,
+                       float *out_bottom)
 {
+    if (!dt_guest_readable(frame, DT_FRAME_RECT + 20u)) return 0;
+
     float t = dt_float(wc3_rd32g(frame + DT_FRAME_RECT + 0u));
     float l = dt_float(wc3_rd32g(frame + DT_FRAME_RECT + 4u));
     float b = dt_float(wc3_rd32g(frame + DT_FRAME_RECT + 8u));
@@ -328,38 +315,21 @@ static int dt_frame_rect_read_in_range(uint32_t frame, uint32_t width,
     return 1;
 }
 
-int dt_frame_rect_read(uint32_t frame, uint32_t width, uint32_t height,
-                       float *out_left, float *out_top, float *out_right,
-                       float *out_bottom)
-{
-    if (!dt_guest_readable(frame, DT_FRAME_RECT + 20u)) return 0;
-    return dt_frame_rect_read_in_range(frame, width, height, out_left,
-                                       out_top, out_right, out_bottom);
-}
-
 /* Same rect, but only when the frame is visible.  The portrait, minimap and
  * selected-unit grid use this; inventory slot buttons are laid out and
  * clickable even when an individual slot has no item, so their lookup reads
  * the rect without the visibility gate. */
-static int dt_frame_rect_snapshot_in_range(uint32_t frame, uint32_t width,
-                                           uint32_t height, float *out_left,
-                                           float *out_top,
-                                           float *out_right,
-                                           float *out_bottom)
-{
-    if (wc3_rd32g(frame + DT_FRAME_VISIBLE) == 0) return 0;
-    return dt_frame_rect_read_in_range(frame, width, height, out_left,
-                                       out_top, out_right, out_bottom);
-}
-
 static int dt_frame_rect_snapshot(uint32_t frame, uint32_t width,
                                   uint32_t height, float *out_left,
                                   float *out_top, float *out_right,
                                   float *out_bottom)
 {
-    if (!dt_guest_readable(frame, DT_FRAME_RECT + 20u)) return 0;
-    return dt_frame_rect_snapshot_in_range(frame, width, height, out_left,
-                                           out_top, out_right, out_bottom);
+    if (!dt_guest_readable(frame, DT_FRAME_RECT + 20u) ||
+        wc3_rd32g(frame + DT_FRAME_VISIBLE) == 0) {
+        return 0;
+    }
+    return dt_frame_rect_read(frame, width, height, out_left, out_top,
+                              out_right, out_bottom);
 }
 
 /* The command card, inventory and selected-unit grid are console-space
@@ -372,43 +342,6 @@ int dt_console_rect_read(uint32_t frame, uint32_t width, uint32_t height,
 {
     if (!dt_frame_rect_read(frame, width, height, out_left, out_top,
                             out_right, out_bottom)) {
-        return 0;
-    }
-    wc3_dt_console_rect_scale(out_left, out_top, out_right, out_bottom);
-    return 1;
-}
-
-static int dt_console_rect_read_in_range(uint32_t frame, uint32_t width,
-                                         uint32_t height, float *out_left,
-                                         float *out_top, float *out_right,
-                                         float *out_bottom)
-{
-    if (!dt_frame_rect_read_in_range(frame, width, height, out_left,
-                                     out_top, out_right, out_bottom)) {
-        return 0;
-    }
-    wc3_dt_console_rect_scale(out_left, out_top, out_right, out_bottom);
-    return 1;
-}
-
-int dt_console_rect_read_known(uint32_t frame, uint32_t width,
-                               uint32_t height, float *out_left,
-                               float *out_top, float *out_right,
-                               float *out_bottom)
-{
-    return dt_console_rect_read_in_range(frame, width, height, out_left,
-                                         out_top, out_right, out_bottom);
-}
-
-static int dt_console_rect_snapshot_in_range(uint32_t frame, uint32_t width,
-                                             uint32_t height,
-                                             float *out_left,
-                                             float *out_top,
-                                             float *out_right,
-                                             float *out_bottom)
-{
-    if (!dt_frame_rect_snapshot_in_range(frame, width, height, out_left,
-                                         out_top, out_right, out_bottom)) {
         return 0;
     }
     wc3_dt_console_rect_scale(out_left, out_top, out_right, out_bottom);
@@ -433,11 +366,9 @@ static int dt_console_rect_snapshot(uint32_t frame, uint32_t width,
  * frame while [portrait+0x260] is non-zero, so an empty rect keeps direct
  * touch from claiming a portrait the game itself would not follow.
  */
-static void dt_portrait_snapshot(uint32_t ui, uint32_t width, uint32_t height,
-                                 int ui_ready)
+static void dt_portrait_snapshot(uint32_t ui, uint32_t width, uint32_t height)
 {
-    if (!ui || (!ui_ready &&
-                !dt_guest_readable(ui + DT_UI_PORTRAIT, 4u))) {
+    if (!ui || !dt_guest_readable(ui + DT_UI_PORTRAIT, 4u)) {
         dt_portrait_publish(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
@@ -459,10 +390,8 @@ static void dt_portrait_snapshot(uint32_t ui, uint32_t width, uint32_t height,
      * (0x6F193532), not a surface fraction.  Apply the same scale as the
      * command card and the signal button; publishing the raw rect would put
      * the portrait on top of the Minimap* button column. */
-    /* The +0x260+4 check above already covers the +0xB4 frame window and its
-     * visibility flag. */
-    if (!dt_console_rect_snapshot_in_range(portrait + DT_PORTRAIT_FRAME,
-                                           width, height, &l, &t, &r, &b)) {
+    if (!dt_console_rect_snapshot(portrait + DT_PORTRAIT_FRAME, width, height,
+                                  &l, &t, &r, &b)) {
         dt_portrait_publish(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
@@ -475,11 +404,9 @@ static void dt_portrait_snapshot(uint32_t ui, uint32_t width, uint32_t height,
  * container at CGameUI+0x41C.  The primary object's +0x44 rect is not the
  * sized minimap frame, so read the subobject, matching the portrait layout.
  */
-static void dt_minimap_snapshot(uint32_t ui, uint32_t width, uint32_t height,
-                                int ui_ready)
+static void dt_minimap_snapshot(uint32_t ui, uint32_t width, uint32_t height)
 {
-    if (!ui || (!ui_ready &&
-                !dt_guest_readable(ui + DT_UI_MINIMAP, 4u))) {
+    if (!ui || !dt_guest_readable(ui + DT_UI_MINIMAP, 4u)) {
         dt_minimap_publish(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
@@ -513,10 +440,9 @@ static void dt_minimap_snapshot(uint32_t ui, uint32_t width, uint32_t height,
  * the frame itself instead of deriving it from the command bar top.
  */
 static void dt_minimap_panel_snapshot(uint32_t ui, uint32_t width,
-                                      uint32_t height, int ui_ready)
+                                      uint32_t height)
 {
-    if (!ui || (!ui_ready &&
-                !dt_guest_readable(ui + DT_UI_MINIMAP_CONTAINER, 4u))) {
+    if (!ui || !dt_guest_readable(ui + DT_UI_MINIMAP_CONTAINER, 4u)) {
         dt_minimap_panel_publish(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
@@ -562,21 +488,22 @@ uint32_t dt_minimap_object(void)
     return minimap;
 }
 
-/* Snapshot path: the caller already proved ui and [ui, ui + DT_UI_MINIMAP_CONTAINER
- * + 4) committed, which covers CGameUI+0x3C0 and +0x408.  The minimap object
- * is a separate allocation and keeps its full matrix readability check; the
- * signal button keeps its frame guard inside dt_console_rect_snapshot(). */
-static int dt_beacon_signal_rect_in_ui(uint32_t ui, uint32_t width,
-                                       uint32_t height, float *left,
-                                       float *top, float *right,
-                                       float *bottom)
+int dt_beacon_signal_rect(uint32_t width, uint32_t height, float *left,
+                          float *top, float *right, float *bottom)
 {
-    const uint32_t minimap = wc3_rd32g(ui + DT_UI_MINIMAP);
-    if (!minimap ||
-        !dt_guest_readable(minimap,
-                           DT_MINIMAP_MATRIX + DT_MINIMAP_MATRIX_SIZE)) {
-        return 0;
-    }
+    if (!dt_minimap_object()) return 0;
+
+    if (!dt_guest_readable(DT_UI_GLOBAL, 4u)) return 0;
+    const uint32_t ui = wc3_rd32g(DT_UI_GLOBAL);
+    if (!ui || !dt_guest_readable(ui + DT_UI_SIGNAL_BUTTON, 4u)) return 0;
+
+    /* The native constructor 0x6F36D890 stores the MinimapSignal button as a
+     * CFrame directly in CGameUI+0x408; the signal textures are applied to
+     * that frame at 0x6F36D9A1..D9EA.  It hangs off the +0x3D4 button
+     * container under the +0x428 console frame, not off the minimap image
+     * (+0xB4) or the +0x41C panel.  Walking those trees with a control-ID
+     * scan only matched a false 0x47 deep in the world tree, and doing it on
+     * every pointer event stalled the guest thread. */
     const uint32_t button = wc3_rd32g(ui + DT_UI_SIGNAL_BUTTON);
     if (!button) return 0;
 
@@ -608,42 +535,18 @@ static int dt_beacon_signal_rect_in_ui(uint32_t ui, uint32_t width,
     return ok;
 }
 
-int dt_beacon_signal_rect(uint32_t width, uint32_t height, float *left,
-                          float *top, float *right, float *bottom)
-{
-    if (!dt_minimap_object()) return 0;
-
-    if (!dt_guest_readable(DT_UI_GLOBAL, 4u)) return 0;
-    const uint32_t ui = wc3_rd32g(DT_UI_GLOBAL);
-    if (!ui || !dt_guest_readable(ui + DT_UI_SIGNAL_BUTTON, 4u)) return 0;
-
-    /* The native constructor 0x6F36D890 stores the MinimapSignal button as a
-     * CFrame directly in CGameUI+0x408; the signal textures are applied to
-     * that frame at 0x6F36D9A1..D9EA.  It hangs off the +0x3D4 button
-     * container under the +0x428 console frame, not off the minimap image
-     * (+0xB4) or the +0x41C panel.  Walking those trees with a control-ID
-     * scan only matched a false 0x47 deep in the world tree, and doing it on
-     * every pointer event stalled the guest thread. */
-    return dt_beacon_signal_rect_in_ui(ui, width, height, left, top, right,
-                                       bottom);
-}
-
 /*
  * Publish the visible signal button.  The controls layer forces a touch that
  * starts on it to the raw NATIVE route so a beacon gesture never enters the
  * field recognizer, even when the button overlaps the field rectangle.
  */
-static void dt_beacon_snapshot(uint32_t ui, uint32_t width, uint32_t height,
-                               int ui_ready)
+static void dt_beacon_snapshot(uint32_t width, uint32_t height)
 {
     float l = 0.0f;
     float t = 0.0f;
     float r = 0.0f;
     float b = 0.0f;
-    const int ok = ui_ready
-        ? dt_beacon_signal_rect_in_ui(ui, width, height, &l, &t, &r, &b)
-        : dt_beacon_signal_rect(width, height, &l, &t, &r, &b);
-    if (!ok) {
+    if (!dt_beacon_signal_rect(width, height, &l, &t, &r, &b)) {
         dt_beacon_publish(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
@@ -658,11 +561,9 @@ static void dt_beacon_snapshot(uint32_t ui, uint32_t width, uint32_t height,
  * world tap.  CFrame+0x44 is console-local; dt_console_rect_read() applies
  * the 0.8x0.6 transform and returns surface fractions.
  */
-static void dt_command_snapshot(uint32_t ui, uint32_t width, uint32_t height,
-                                int ui_ready)
+static void dt_command_snapshot(uint32_t ui, uint32_t width, uint32_t height)
 {
-    if (!ui || (!ui_ready &&
-                !dt_guest_readable(ui + DT_UI_COMMAND_BAR, 4u))) {
+    if (!ui || !dt_guest_readable(ui + DT_UI_COMMAND_BAR, 4u)) {
         dt_command_publish(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
@@ -683,12 +584,10 @@ static void dt_command_snapshot(uint32_t ui, uint32_t width, uint32_t height,
  * snapshot and the pointer hit test share this check so they cannot disagree
  * about whether the panel is live and visible.
  */
-static int dt_grid_layout_impl(uint32_t ui, uint32_t *rows_out,
-                               uint32_t *cols_out, uint32_t *row_array_out,
-                               int ui_ready)
+int dt_grid_layout(uint32_t ui, uint32_t *rows_out, uint32_t *cols_out,
+                   uint32_t *row_array_out)
 {
-    if (!ui || (!ui_ready &&
-                !dt_guest_readable(ui + DT_UI_INFO_BAR, 4u))) return 0;
+    if (!ui || !dt_guest_readable(ui + DT_UI_INFO_BAR, 4u)) return 0;
     const uint32_t infobar = wc3_rd32g(ui + DT_UI_INFO_BAR);
     if (!infobar || !dt_guest_readable(infobar + DT_INFO_GROUP, 4u)) return 0;
     const uint32_t group = wc3_rd32g(infobar + DT_INFO_GROUP);
@@ -718,33 +617,18 @@ static int dt_grid_layout_impl(uint32_t ui, uint32_t *rows_out,
     return 1;
 }
 
-int dt_grid_layout_window(uint32_t ui, uint32_t *rows_out,
-                          uint32_t *cols_out, uint32_t *row_array_out,
-                          int ui_window_ok)
-{
-    return dt_grid_layout_impl(ui, rows_out, cols_out, row_array_out,
-                               ui_window_ok);
-}
-
-int dt_grid_layout(uint32_t ui, uint32_t *rows_out, uint32_t *cols_out,
-                   uint32_t *row_array_out)
-{
-    return dt_grid_layout_impl(ui, rows_out, cols_out, row_array_out, 0);
-}
-
 /*
  * Publish the union of the visible selected-unit cell rectangles.  The grid
  * frame's own +0x44 rect is not used here: the cells are the clickable
  * geometry, and their union is exactly the area the controls layer must keep
  * out of the field recognizer.  A hidden group/grid publishes an empty rect.
  */
-static void dt_grid_snapshot(uint32_t ui, uint32_t width, uint32_t height,
-                             int ui_ready)
+static void dt_grid_snapshot(uint32_t ui, uint32_t width, uint32_t height)
 {
     uint32_t rows = 0;
     uint32_t cols = 0;
     uint32_t row_array = 0;
-    if (!dt_grid_layout_impl(ui, &rows, &cols, &row_array, ui_ready)) {
+    if (!dt_grid_layout(ui, &rows, &cols, &row_array)) {
         dt_grid_publish(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
@@ -765,9 +649,8 @@ static void dt_grid_snapshot(uint32_t ui, uint32_t width, uint32_t height,
                 continue;
             }
             Wc3DtRect cell = {0.0f, 0.0f, 0.0f, 0.0f};
-            if (!dt_console_rect_read_in_range(button, width, height,
-                                               &cell.left, &cell.top,
-                                               &cell.right, &cell.bottom)) {
+            if (!dt_console_rect_read(button, width, height, &cell.left,
+                                      &cell.top, &cell.right, &cell.bottom)) {
                 continue;
             }
             wc3_dt_rect_union(&union_rect, &cell);
@@ -790,10 +673,9 @@ static void dt_grid_snapshot(uint32_t ui, uint32_t width, uint32_t height,
  * geometry and their union is what dt_inventory_slot_at() hit-tests.
  */
 static void dt_inventory_snapshot(uint32_t ui, uint32_t width,
-                                  uint32_t height, int ui_ready)
+                                  uint32_t height)
 {
-    if (!ui || (!ui_ready &&
-                !dt_guest_readable(ui + DT_UI_INFO_BAR, 4u))) {
+    if (!ui || !dt_guest_readable(ui + DT_UI_INFO_BAR, 4u)) {
         dt_inventory_publish(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
@@ -824,9 +706,8 @@ static void dt_inventory_snapshot(uint32_t ui, uint32_t width,
             continue;
         }
         Wc3DtRect cell = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (!dt_console_rect_read_in_range(button, width, height,
-                                           &cell.left, &cell.top,
-                                           &cell.right, &cell.bottom)) {
+        if (!dt_console_rect_read(button, width, height, &cell.left,
+                                  &cell.top, &cell.right, &cell.bottom)) {
             continue;
         }
         wc3_dt_rect_union(&union_rect, &cell);
@@ -847,11 +728,9 @@ static void dt_inventory_snapshot(uint32_t ui, uint32_t width,
  * +0x90 clear is empty or hidden and contributes no area; the guest handler
  * separately resolves the unit when a target mode is live.
  */
-static void dt_hero_snapshot(uint32_t ui, uint32_t width, uint32_t height,
-                             int ui_ready)
+static void dt_hero_snapshot(uint32_t ui, uint32_t width, uint32_t height)
 {
-    if (!ui || (!ui_ready &&
-                !dt_guest_readable(ui + DT_UI_HERO_BAR, 4u))) {
+    if (!ui || !dt_guest_readable(ui + DT_UI_HERO_BAR, 4u)) {
         dt_hero_publish(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
@@ -882,9 +761,8 @@ static void dt_hero_snapshot(uint32_t ui, uint32_t width, uint32_t height,
             continue;
         }
         Wc3DtRect cell = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (!dt_console_rect_read_in_range(slot, width, height, &cell.left,
-                                           &cell.top, &cell.right,
-                                           &cell.bottom)) {
+        if (!dt_console_rect_read(slot, width, height, &cell.left, &cell.top,
+                                  &cell.right, &cell.bottom)) {
             continue;
         }
         wc3_dt_rect_union(&union_rect, &cell);
@@ -908,12 +786,10 @@ static void dt_hero_snapshot(uint32_t ui, uint32_t width, uint32_t height,
  * 0.038 square and the child's text rect covers the icon without trusting the
  * child's class-specific visibility field.
  */
-static void dt_peon_snapshot(uint32_t ui, uint32_t width, uint32_t height,
-                             int ui_ready)
+static void dt_peon_snapshot(uint32_t ui, uint32_t width, uint32_t height)
 {
     dt_peon_publish(0.0f, 0.0f, 0.0f, 0.0f);
-    if (!ui || (!ui_ready &&
-                !dt_guest_readable(ui + DT_UI_PEON_BAR, 4u))) {
+    if (!ui || !dt_guest_readable(ui + DT_UI_PEON_BAR, 4u)) {
         return;
     }
     const uint32_t peon = wc3_rd32g(ui + DT_UI_PEON_BAR);
@@ -961,8 +837,7 @@ static void dt_peon_snapshot(uint32_t ui, uint32_t width, uint32_t height,
     float t = 0.0f;
     float r = 0.0f;
     float b = 0.0f;
-    if (dt_console_rect_read_in_range(peon, width, height, &l, &t, &r,
-                                      &b)) {
+    if (dt_console_rect_read(peon, width, height, &l, &t, &r, &b)) {
         Wc3DtRect cell = {l, t, r, b};
         wc3_dt_rect_union(&union_rect, &cell);
     }
@@ -998,21 +873,15 @@ void dt_snapshot_clear_all(void)
  * boundaries so the three sequences cannot drift apart. */
 void dt_snapshot_all(uint32_t ui, uint32_t width, uint32_t height)
 {
-    /* Every snapshot field is a dword inside CGameUI up to +0x41C.  When the
-     * whole window is committed, each per-field readability guard would pass;
-     * one query replaces the eight g_va_lock round trips.  A partial object
-     * keeps the original per-field guards. */
-    const int ui_ready =
-        ui && dt_guest_readable(ui, DT_UI_MINIMAP_CONTAINER + 4u);
-    dt_portrait_snapshot(ui, width, height, ui_ready);
-    dt_minimap_snapshot(ui, width, height, ui_ready);
-    dt_minimap_panel_snapshot(ui, width, height, ui_ready);
-    dt_beacon_snapshot(ui, width, height, ui_ready);
-    dt_command_snapshot(ui, width, height, ui_ready);
-    dt_grid_snapshot(ui, width, height, ui_ready);
-    dt_inventory_snapshot(ui, width, height, ui_ready);
-    dt_hero_snapshot(ui, width, height, ui_ready);
-    dt_peon_snapshot(ui, width, height, ui_ready);
+    dt_portrait_snapshot(ui, width, height);
+    dt_minimap_snapshot(ui, width, height);
+    dt_minimap_panel_snapshot(ui, width, height);
+    dt_beacon_snapshot(width, height);
+    dt_command_snapshot(ui, width, height);
+    dt_grid_snapshot(ui, width, height);
+    dt_inventory_snapshot(ui, width, height);
+    dt_hero_snapshot(ui, width, height);
+    dt_peon_snapshot(ui, width, height);
 }
 
 #if WC3_DEBUG && WC3_DEBUG_INPUT

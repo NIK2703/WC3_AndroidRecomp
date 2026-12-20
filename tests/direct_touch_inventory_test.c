@@ -156,15 +156,6 @@ int dt_console_rect_read(uint32_t frame, uint32_t width, uint32_t height,
     return 1;
 }
 
-int dt_console_rect_read_known(uint32_t frame, uint32_t width,
-                               uint32_t height, float *out_left,
-                               float *out_top, float *out_right,
-                               float *out_bottom)
-{
-    return dt_console_rect_read(frame, width, height, out_left, out_top,
-                                out_right, out_bottom);
-}
-
 /* The battlefield rectangle from direct_touch_event.h. */
 int dt_field_contains(float nx, float ny)
 {
@@ -192,13 +183,6 @@ int dt_grid_targeting(uint32_t ui)
 {
     (void)ui;
     return g_grid_targeting;
-}
-
-uint32_t dt_grid_target_mode_window(uint32_t ui, int ui_window_ok)
-{
-    (void)ui;
-    (void)ui_window_ok;
-    return g_grid_targeting ? 1u : 0u;
 }
 
 int dt_grid_gesture_active(void)

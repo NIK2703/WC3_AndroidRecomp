@@ -95,17 +95,13 @@ static int dt_grid_context(CPU *c, uint32_t ui, uint32_t *selection_out)
  * target mode uses the CUnit. */
 static uint32_t dt_grid_button_at(CPU *c, uint32_t ui, float nx, float ny,
                                   uint32_t width, uint32_t height,
-                                  int ui_window_ok, uint32_t *holder_out)
+                                  uint32_t *holder_out)
 {
     if (holder_out) *holder_out = 0;
     uint32_t rows = 0;
     uint32_t cols = 0;
     uint32_t row_array = 0;
-    if (!c ||
-        !dt_grid_layout_window(ui, &rows, &cols, &row_array,
-                               ui_window_ok)) {
-        return 0;
-    }
+    if (!c || !dt_grid_layout(ui, &rows, &cols, &row_array)) return 0;
 
     for (uint32_t row_index = 0; row_index < rows; row_index++) {
         const uint32_t row =
@@ -128,10 +124,9 @@ static uint32_t dt_grid_button_at(CPU *c, uint32_t ui, float nx, float ny,
             /* CInfoPanelGroupButton uses +0x90 for visibility, not the
              * CFrame +0x54 flag checked by dt_console_rect_snapshot().  The
              * +0x90 check above is authoritative; read the rect without the
-             * unrelated +0x54 gate.  The button guard above covers the frame
-             * rect window, so the read skips the duplicate host range query. */
-            if (!dt_console_rect_read_known(button, width, height, &left,
-                                            &top, &right, &bottom)) {
+             * unrelated +0x54 gate. */
+            if (!dt_console_rect_read(button, width, height, &left, &top,
+                                      &right, &bottom)) {
                 continue;
             }
             if (!wc3_dt_button_rect_hit(nx, ny, left, top, right, bottom)) {
@@ -169,7 +164,7 @@ int dt_grid_hit(CPU *c, float nx, float ny, uint32_t width,
     if (!dt_live_ui_ready(&ui)) return 0;
 
     out->ui = ui;
-    out->unit = dt_grid_button_at(c, ui, nx, ny, width, height, 1,
+    out->unit = dt_grid_button_at(c, ui, nx, ny, width, height,
                                   &out->holder);
     return 1;
 }
@@ -381,7 +376,7 @@ int dt_grid_pointer(CPU *c, const Wc3DirectTouchEvent *ev,
 
         uint32_t holder = 0;
         const uint32_t unit =
-            dt_grid_button_at(c, g_grid.ui, ev->x, ev->y, width, height, 0,
+            dt_grid_button_at(c, g_grid.ui, ev->x, ev->y, width, height,
                               &holder);
         if (!unit) {
             /* Leaving the cells makes this a drag, not a tap, even if the
@@ -418,7 +413,7 @@ int dt_grid_pointer(CPU *c, const Wc3DirectTouchEvent *ev,
             uint32_t up_holder = 0;
             const uint32_t up_unit = tap_possible
                 ? dt_grid_button_at(c, g_grid.ui, ev->x, ev->y,
-                                    width, height, 0, &up_holder)
+                                    width, height, &up_holder)
                 : 0;
             if (wc3_dt_grid_release_select(g_grid.target, g_grid.moved,
                                            up_unit == g_grid.down_unit,

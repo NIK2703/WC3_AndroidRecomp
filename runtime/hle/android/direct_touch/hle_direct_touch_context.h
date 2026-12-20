@@ -62,16 +62,9 @@ static void dt_sync_idle_context(uint32_t width, uint32_t height)
 {
     uint32_t ui = 0;
     uint32_t world = 0;
-    int ui_global_ok = 0;
-    int ui_window_ok = 0;
     if (dt_guest_readable(DT_UI_GLOBAL, 4)) {
-        ui_global_ok = 1;
         ui = wc3_rd32g(DT_UI_GLOBAL);
-        if (ui && dt_guest_readable(ui, DT_UI_WORLD_FRAME + 4u)) {
-            ui_window_ok = 1;
-            world = wc3_rd32g(ui + DT_UI_WORLD_FRAME);
-        }
-        if (!world) world = dt_world_global_fallback();
+        world = dt_world_from_ui(ui);
     }
     /* Keep the input thread's portrait, minimap, beacon and command-card
      * rectangles fresh even while no direct event is queued: the next touch
@@ -84,11 +77,8 @@ static void dt_sync_idle_context(uint32_t width, uint32_t height)
 #endif
     /* The snapshot decides between FIELD, MENU and NATIVE, including menus
      * and loading screens.  Only a missing UI is LEGACY.  The service entry
-     * has already synchronized the pause-menu edge before this idle path.
-     * Reuse the UI read and committed-window result above instead of probing
-     * the same global and CGameUI range again. */
-    dt_publish_route(
-        dt_route_snapshot(ui, ui_global_ok, ui_window_ok));
+     * has already synchronized the pause-menu edge before this idle path. */
+    dt_publish_route(dt_route_snapshot());
     /* A partial context is a transition in progress.  Keep the previous
      * marker: an event produced now (for example a tap on the loading
      * screen) must still compare against the old map and be dropped. */
@@ -155,7 +145,7 @@ static Wc3DirectTouchRoute dt_ready_route_from_probe(
         DtContext target_ctx;
         memset(&target_ctx, 0, sizeof target_ctx);
         if (dt_context_from_probe(&target_ctx, 0, probe) &&
-            dt_target_mode_live(target_ctx.ui, probe->ui_ok) &&
+            dt_target_mode_live(target_ctx.ui) &&
             !pause_menu &&
             dt_call_ui_bool(c, target_ctx.ui, DT_FN_IN_GAME)) {
             *ctx = target_ctx;
@@ -238,22 +228,6 @@ static Wc3DirectTouchRoute dt_ready_route(CPU *c, DtContext *ctx)
     return dt_ready_route_from_probe(c, ctx, &probe, pause_menu);
 }
 
-/* Evaluate both routes from one already built UI probe.  A pause menu
- * short-circuits before the probe is consulted, matching the old path. */
-static void dt_pump_routes_from_probe(CPU *c, DtContext *ctx,
-                                      const DtUiProbe *probe, int pause_menu,
-                                      Wc3DirectTouchRoute *route_out,
-                                      Wc3DirectTouchRoute *physical_out)
-{
-    if (pause_menu) {
-        *route_out = WC3_DIRECT_TOUCH_ROUTE_NATIVE;
-        *physical_out = WC3_DIRECT_TOUCH_ROUTE_MENU;
-        return;
-    }
-    *route_out = dt_ready_route_from_probe(c, ctx, probe, pause_menu);
-    *physical_out = dt_route_snapshot_from_probe(probe, pause_menu);
-}
-
 /* One UI probe per pump boundary feeds both the semantic readiness check and
  * the physical route snapshot.  A pause menu short-circuits before the probe,
  * matching the old no-probe path. */
@@ -268,8 +242,8 @@ static void dt_pump_routes(CPU *c, DtContext *ctx, int pause_menu,
     }
     DtUiProbe probe;
     dt_ui_probe(&probe);
-    dt_pump_routes_from_probe(c, ctx, &probe, pause_menu, route_out,
-                              physical_out);
+    *route_out = dt_ready_route_from_probe(c, ctx, &probe, pause_menu);
+    *physical_out = dt_route_snapshot_from_probe(&probe, pause_menu);
 }
 
 static void dt_publish_service_route(Wc3DirectTouchRoute route,
