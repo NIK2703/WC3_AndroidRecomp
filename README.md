@@ -80,16 +80,20 @@ Saves, replays, and registry files are written to the active state directory.
 
 ## Controls
 
-| Action | Touch gesture |
-| --- | --- |
-| Move the camera | Quick swipe |
-| Select a group of units | Double tap with a swipe, or long tap with a swipe |
-| Add units to a group | Swipe on button 1-8 |
-| Rebind a group | Long press on button 1-8 |
-| Left mouse click | Single tap |
-| Right mouse click | Double tap |
-| Attack command (A + left click) | Long tap |
-| Open the game menu | Long press on Esc |
+The default control scheme is Adaptive (semantic direct touch).
+
+- No unit or a non-controlled unit selected: tap or long-press selects the unit.
+- Controlled units selected:
+  - tap the ground: order; long-press the ground: attack-move.
+  - If the smart order resolves to Move, Patrol, or Rally Point: tap selects, long-press orders.
+  - If the smart order targets the receiving unit (for example, a transport or Moon Well): tap orders and long-press selects, depending on conditions.
+  - Otherwise: tap orders, long-press selects.
+  - Exception: with a race main building selected and a gold mine targeted, tap orders (sets the rally point) and long-press selects.
+- Long-press and drag: select units.
+- Drag a command-card order onto a target or ground: execute it.
+- Drag an inventory item onto ground or a target: drop or give it.
+- Two-finger swipe up/down: camera tilt.
+- Two-finger swipe left/right: camera rotation.
 
 ## Building
 
