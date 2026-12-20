@@ -20,6 +20,11 @@
 # keeps the product package id, is never shipped, and the PowerShell pipeline
 # does not implement it.
 #
+# --github-release packages the final BOLT release with alternate launcher
+# icons from /storage/emulated/0/Documents/Icons (override --icons-dir) and
+# the short labels RoC/TFT; output wc3-github-release.apk.  The normal release
+# product build is unchanged without this flag.
+#
 # Release defaults to --pgo use.  The internal training pass is
 # --variant release --pgo generate and produces wc3-release-pgo.apk.  Debug
 # rejects any non-off PGO mode.
@@ -52,6 +57,8 @@ ndk_arg=""
 bolt_profile=""
 no_bolt=0
 selection=on
+github_release=0
+icons_dir=""
 cmake_args=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -70,6 +77,9 @@ while [ $# -gt 0 ]; do
         --bolt-profile) bolt_profile=${2:-}; shift 2 ;;
         --bolt-profile=*) bolt_profile=${1#*=}; shift ;;
         --no-bolt) no_bolt=1; shift ;;
+        --github-release) github_release=1; shift ;;
+        --icons-dir) icons_dir=${2:-}; shift 2 ;;
+        --icons-dir=*) icons_dir=${1#*=}; shift ;;
         --install) install=1; shift ;;
         --launch) launch=1; shift ;;
         --offline) offline=1; shift ;;
@@ -83,7 +93,7 @@ while [ $# -gt 0 ]; do
         --selection=*) selection=${1#*=}; shift ;;
         --cmake-args) read -r -a _extra <<<"${2:-}"; cmake_args+=(${_extra[@]+"${_extra[@]}"}); shift 2 ;;
         --cmake-args=*) read -r -a _extra <<<"${1#*=}"; cmake_args+=(${_extra[@]+"${_extra[@]}"}); shift ;;
-        -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
         *) echo "build_apk.sh: unknown argument: $1" >&2; exit 1 ;;
     esac
 done
@@ -142,6 +152,20 @@ if [ "$no_bolt" = 1 ]; then
 elif [ "$variant" = release ] && [ "$is_profile" = 0 ] &&
      [ -z "$bolt_profile" ]; then
     bolt_profile=tools/android/bolt/wc3-1.27b-taskclock.profile
+fi
+# The GitHub release target is the final BOLT release product with a packaging
+# resource overlay.  It must not be a training pass, debug/perf or --no-bolt
+# image, and it writes its own APK so the product artifact name stays exact.
+if [ "$github_release" = 1 ]; then
+    if [ "$variant" != release ] || [ "$is_profile" = 1 ] || [ "$no_bolt" = 1 ]; then
+        echo 'build_apk.sh: --github-release needs the final BOLT release build' >&2
+        exit 1
+    fi
+    artifact_variant=github-release
+    : "${icons_dir:=/storage/emulated/0/Documents/Icons}"
+elif [ -n "$icons_dir" ]; then
+    echo 'build_apk.sh: --icons-dir requires --github-release' >&2
+    exit 1
 fi
 # Probe the configured distcc workers (ideapad and ideacentre) by default.
 # WC3_DIST_AUTO=0 is the documented local-build escape hatch; keep it and
@@ -404,6 +428,18 @@ fi
 gradle_app=$out/gradle-app
 gradle_cache=$out/gradle-cache
 mkdir -p "$gradle_app" "$gradle_cache"
+github_res_dir=""
+if [ "$github_release" = 1 ]; then
+    github_res_dir=$out/github-release-res
+    rm -rf "$github_res_dir"
+    mkdir -p "$github_res_dir"
+    python_bin=$(command -v python3 || true)
+    [ -n "$python_bin" ] || {
+        echo '[apk] unavailable: python3 not found (Pillow required for --github-release)' >&2
+        exit 2; }
+    "$python_bin" "$root/tools/android/github_release_branding.py" \
+        --icons-dir "$icons_dir" --out-dir "$github_res_dir" || exit 1
+fi
 gradle_args=(
     --no-daemon --console=plain
     --project-cache-dir "$gradle_cache"
@@ -414,6 +450,8 @@ gradle_args=(
     "-Pandroid.aapt2FromMavenOverride=$aapt2"
     ':app:clean' "$gradle_task"
 )
+[ "$github_release" = 1 ] &&
+    gradle_args+=("-Pwc3ReleaseResOverlay=$github_res_dir")
 [ "$offline" = 1 ] && gradle_args=(--offline "${gradle_args[@]}")
 
 export JAVA_HOME=$java_home
@@ -448,6 +486,17 @@ so_hash=$(wc3_sha256 "$jni_so")
 "$zip_tool" verify-apk "$final" "$so_hash" || exit 1
 
 echo "[apk] apk     $final ($(wc3_file_size "$final") bytes)"
+
+if [ "$github_release" = 1 ]; then
+    badging=$("$aapt2" dump badging "$final") || {
+        echo '[apk] failed to inspect GitHub release APK labels' >&2; exit 1; }
+    if ! grep -Eq "launchable-activity: name='wc3\.recomp\.Wc3RocLauncherActivity'.*label='RoC'" <<<"$badging" ||
+       ! grep -Eq "launchable-activity: name='wc3\.recomp\.Wc3TftLauncherActivity'.*label='TFT'" <<<"$badging"; then
+        echo '[apk] GitHub release labels RoC/TFT missing from APK' >&2
+        exit 1
+    fi
+    echo '[apk] GitHub release labels verified: RoC, TFT'
+fi
 
 if [ "$install" = 1 ] || [ "$launch" = 1 ]; then
     [ -f "$adb" ] || { echo '[apk] unavailable: adb not found' >&2; exit 2; }

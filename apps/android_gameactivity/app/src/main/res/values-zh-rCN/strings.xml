@@ -1,0 +1,128 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Simplified Chinese settings UI.  The project brand and the two game
+         titles are product names and stay in values/strings.xml. -->
+    <string name="launch_title">启动设置</string>
+    <string name="launch_tab_game">游戏</string>
+    <string name="launch_tab_video">视频</string>
+    <string name="launch_tab_controls">操作</string>
+
+    <string name="launch_folder_label">游戏文件夹</string>
+    <string name="launch_folder_choose">选择</string>
+    <string name="launch_folder_find">查找</string>
+
+    <string name="launch_resolution_label">分辨率</string>
+    <string name="launch_resolution_grid_option">%1$d × %2$d（网格）</string>
+
+    <string name="launch_sound_label">声音</string>
+    <string name="launch_hide_cursor_label">隐藏游戏光标</string>
+    <string name="launch_selection_label">单位选择上限</string>
+    <string name="launch_selection_12">12 个单位（默认）</string>
+    <string name="launch_selection_24">24 个单位</string>
+    <string name="launch_selection_40">40 个单位</string>
+    <string name="launch_cpu_cores_label">游戏主线程使用的 CPU 核心</string>
+    <string name="launch_cpu_core_description">CPU 核心 %1$d</string>
+    <string name="launch_gesture_mode_label">操作方案</string>
+    <string name="launch_gesture_mode_double">双击，单击带延迟</string>
+    <string name="launch_gesture_mode_single">无双击，单击无延迟</string>
+    <string name="launch_gesture_mode_direct">自适应</string>
+    <string name="launch_gesture_mode_keyboard_mouse">键盘和鼠标</string>
+    <string name="launch_gesture_hint_double">• 单击 — 左键（带延迟）\n• 双击 — 右键\n• 长按 — A + 左键\n• 单指拖动 — 中键\n• 长按并拖动 — 左键\n• 双击并拖动 — 左键\n• 双指上/下滑动 — 镜头俯仰\n• 双指左/右滑动 — 镜头旋转</string>
+    <string name="launch_gesture_hint_single">• 单击 — 左键（立即）\n• 长按 — 右键\n• 单指拖动 — 中键\n• 长按并拖动 — 左键\n• 双指上/下滑动 — 镜头俯仰\n• 双指左/右滑动 — 镜头旋转</string>
+    <string name="launch_gesture_hint_direct">• 未选中单位或选中不受控制的单位时：点击/长按 — 选择单位\n• 已选中控制单位时：\n– 点击地面 — 下达命令，长按地面 — 攻击移动\n– 如果针对目标的智能命令解析为移动、巡逻或集结点，则点击选择、长按下达命令；\n– 如果针对目标的智能命令解析为对接收命令的单位（例如运输单位或月亮井）下达命令，则视情况而定：点击下达命令，长按选择；\n– 否则点击下达命令，长按选择；\n– 例外：如果选中了种族主基地且目标为金矿，则点击下达命令（设置集结点），长按选择\n• 长按并拖动 — 选择单位\n• 将命令卡上的命令拖到目标/地面上松开 — 对该目标/位置执行命令\n• 将物品栏中的物品拖到地面/目标上松开 — 丢弃/给予物品\n• 双指上/下滑动 — 镜头俯仰\n• 双指左/右滑动 — 镜头旋转</string>
+    <string name="launch_double_tap_delay_label">双击延迟</string>
+    <string name="launch_long_press_delay_label">长按延迟</string>
+    <string name="launch_gesture_delay_value">%1$d 毫秒</string>
+    <string name="launch_overlay_opacity_label">控制覆盖层不透明度</string>
+    <string name="launch_overlay_opacity_value">%1$d %%</string>
+    <string name="launch_pan_speed_label">镜头平移速度</string>
+    <string name="launch_pan_speed_value">%1$.1f×</string>
+    <string name="launch_show_dpad_label">显示虚拟方向键</string>
+    <string name="launch_grid_darken_label">网格变暗</string>
+    <string name="launch_grid_darken_value">%1$d %%</string>
+    <string name="launch_grid_cycle_label">网格轮换间隔（OLED）</string>
+    <string name="launch_grid_cycle_value">%1$d 秒</string>
+    <string name="launch_grid_cycle_off">关闭</string>
+    <string name="launch_max_fps_label">帧率限制</string>
+    <string name="launch_max_fps_value">%1$d FPS</string>
+    <string name="launch_menu_max_fps_enabled_label">菜单独立帧率</string>
+    <string name="launch_menu_max_fps_label">菜单帧率</string>
+    <string name="launch_menu_max_fps_value">%1$d FPS</string>
+    <string name="launch_background_max_fps_label">后台帧率限制</string>
+    <string name="launch_background_max_fps_value">%1$d FPS</string>
+    <string name="launch_aa_mode_label">抗锯齿</string>
+    <string name="launch_aa_mode_off">关闭</string>
+    <string name="launch_aa_mode_fxaa">FXAA</string>
+    <string name="launch_aa_mode_smaa">SMAA</string>
+    <string name="launch_aa_mode_msaa2">MSAA 2x</string>
+    <string name="launch_aa_mode_msaa4">MSAA 4x</string>
+    <string name="launch_present_mode_label">呈现模式</string>
+    <string name="launch_present_mode_fifo">FIFO</string>
+    <string name="launch_present_mode_fifo_relaxed">FIFO 宽松</string>
+    <string name="launch_present_mode_mailbox">邮箱</string>
+    <string name="launch_present_mode_immediate">立即</string>
+    <string name="launch_present_buffers_label">缓冲</string>
+    <string name="launch_present_buffers_min">0</string>
+    <string name="launch_present_buffers_plus_one">1</string>
+    <string name="launch_present_buffers_plus_two">2</string>
+    <string name="launch_direct_upload_label">直接上传纹理</string>
+    <string name="launch_driver_label">Vulkan 驱动</string>
+    <string name="launch_driver_system">系统 Vulkan 驱动</string>
+    <string name="launch_driver_import">安装 ZIP</string>
+    <string name="launch_driver_remove">删除</string>
+    <string name="launch_driver_installing">正在安装驱动包…</string>
+    <string name="launch_driver_picker_missing">系统文件选择器不可用。</string>
+    <string name="launch_driver_installed">%1$s — %2$s</string>
+    <string name="launch_driver_removed">已删除驱动包。将使用系统驱动。</string>
+    <string name="launch_driver_remove_confirm">删除驱动包“%1$s”？APK 本身不受影响。</string>
+    <string name="launch_driver_installed_toast">已安装：%1$s</string>
+    <string name="launch_driver_error_open">无法打开 ZIP 文件。</string>
+    <string name="launch_driver_error_zip">该文件不是有效的驱动包。</string>
+    <string name="launch_driver_error_meta">驱动包中没有有效的 meta.json。</string>
+    <string name="launch_driver_error_library">指定的驱动库缺失或名称不安全。</string>
+    <string name="launch_driver_error_elf">该驱动不是 AArch64 共享库。</string>
+    <string name="launch_driver_error_io">无法将驱动写入应用存储。</string>
+    <string name="launch_driver_error_api">此驱动需要更高版本的 Android。</string>
+    <string name="launch_driver_error_duplicate">此驱动包已安装。</string>
+
+    <string name="launch_dxvk_label">DXVK 版本</string>
+    <string name="launch_dxvk_auto">自动</string>
+    <string name="launch_dxvk_config_label">DXVK 配置</string>
+    <string name="launch_dxvk_config_key">键</string>
+    <string name="launch_dxvk_config_value">值</string>
+    <string name="launch_dxvk_config_add">添加变量</string>
+    <string name="launch_dxvk_config_remove">删除变量</string>
+    <string name="launch_dxvk_config_import">从文件</string>
+    <string name="launch_dxvk_config_import_description">从文件加载 DXVK 配置</string>
+    <string name="launch_dxvk_config_import_missing">系统文件选择器不可用。</string>
+    <string name="launch_dxvk_config_import_error">无法读取 DXVK 配置文件。</string>
+    <string name="launch_dxvk_config_import_empty">文件中没有启用的变量。请移除要导入行开头的“#”。</string>
+    <string name="launch_dxvk_config_import_done">已加载变量：%1$d</string>
+
+    <string name="launch_play">开始游戏</string>
+    <string name="launch_grant">授予访问权限</string>
+
+    <string name="launch_status_ok">就绪：%1$s</string>
+    <string name="launch_status_missing">未找到</string>
+    <string name="launch_status_permission">无存储访问权限</string>
+    <string name="launch_status_unavailable">不可用</string>
+    <string name="launch_folder_found">找到文件夹：%1$s</string>
+    <string name="launch_folder_not_found">未找到包含 war3.exe、game.dll 和 war3.mpq 的文件夹。</string>
+    <string name="launch_folder_picker_missing">系统文件夹选择器不可用。</string>
+    <string name="launch_folder_unsupported">此来源没有文件系统路径。请在设备存储或 SD 卡中选择文件夹。</string>
+
+    <string name="launch_error_permission">需要存储访问权限。否则游戏无法读取正版文件。</string>
+    <string name="launch_error_folder">未找到游戏文件夹：%1$s</string>
+    <string name="launch_error_not_directory">路径不是文件夹：%1$s</string>
+    <string name="launch_error_not_writable">游戏文件夹不可写：%1$s</string>
+    <string name="launch_error_missing_files">缺少必需文件：%1$s</string>
+    <string name="launch_error_resolution">分辨率必须为 0 × 0，或两个值分别在 320–7680 × 240–4320 范围内。</string>
+    <string name="launch_error_save">无法保存设置。</string>
+
+    <string name="launch_toast_permission">无存储访问权限。长按游戏图标 → 启动设置。</string>
+    <string name="launch_toast_missing">未找到游戏文件夹。长按游戏图标 → 启动设置。</string>
+    <string name="launch_toast_invalid">请检查启动设置。长按游戏图标 → 启动设置。</string>
+
+    <string name="shortcut_settings_short">设置</string>
+    <string name="shortcut_settings_long">启动设置</string>
+</resources>

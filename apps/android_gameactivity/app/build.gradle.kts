@@ -13,6 +13,10 @@ if (hostBuildDir != null) {
 val legacyJniLibsDir = providers.gradleProperty("wc3JniLibs").orNull
 val hostJniLibsRelease = providers.gradleProperty("wc3JniLibsRelease").orNull ?: legacyJniLibsDir
 val hostJniLibsDebug = providers.gradleProperty("wc3JniLibsDebug").orNull ?: legacyJniLibsDir
+// GitHub release packaging overlay: a generated resource directory with the
+// alternate launcher icons and RoC/TFT labels.  It is attached to the release
+// source set only, so normal product builds are unaffected.
+val releaseResOverlay = providers.gradleProperty("wc3ReleaseResOverlay").orNull
 // BV-15 / ADR-040 / PM-14: the `perf` build type is a never-shipped
 // measurement profile of the release variant.  It keeps the product package
 // id (BV-1) and only makes the artifact debuggable so run-as and an external
@@ -24,6 +28,11 @@ if (hostJniLibsRelease == null && hostJniLibsDebug == null && hostJniLibsPerf ==
         "Run tools/android/build_apk.ps1 (canonical) or pass " +
         "-Pwc3JniLibsRelease=<dir> / -Pwc3JniLibsDebug=<dir>. " +
         "A direct Gradle build must not package src/main/jniLibs."
+    )
+}
+if (releaseResOverlay != null && !file(releaseResOverlay).isDirectory) {
+    throw GradleException(
+        "wc3ReleaseResOverlay is not a directory: $releaseResOverlay"
     )
 }
 // BV-11: release signing is supplied from outside the tree.  When no keystore
@@ -65,6 +74,7 @@ android {
     hostJniLibsRelease?.let { sourceSets.maybeCreate("release").jniLibs.srcDir(it) }
     hostJniLibsDebug?.let { sourceSets.maybeCreate("debug").jniLibs.srcDir(it) }
     hostJniLibsPerf?.let { sourceSets.maybeCreate("perf").jniLibs.srcDir(it) }
+    releaseResOverlay?.let { sourceSets.getByName("release").res.srcDir(file(it)) }
 
     packaging {
         jniLibs {

@@ -9,8 +9,9 @@
     <string name="app_name_tft" translatable="false">Frozen Throne</string>
 
     <!-- Launch settings.  English is the default locale; values-ru carries the
-         Russian translation.  Protocol and package values are non-translatable
-         in LaunchContract and the manifest. -->
+         Russian translation and values-zh-rCN the Simplified Chinese
+         translation.  Protocol and package values are non-translatable in
+         LaunchContract and the manifest. -->
     <string name="launch_title">Launch settings</string>
     <string name="launch_tab_game">Game</string>
     <string name="launch_tab_video">Video</string>
@@ -58,12 +59,12 @@
     <string name="launch_grid_cycle_label">Grid cycle interval (OLED)</string>
     <string name="launch_grid_cycle_value">%1$d s</string>
     <string name="launch_grid_cycle_off">Off</string>
-    <string name="launch_max_fps_label">Ограничение частоты кадров</string>
+    <string name="launch_max_fps_label">Frame rate limit</string>
     <string name="launch_max_fps_value">%1$d FPS</string>
-    <string name="launch_menu_max_fps_enabled_label">Отдельная частота кадров меню</string>
-    <string name="launch_menu_max_fps_label">Частота кадров меню</string>
+    <string name="launch_menu_max_fps_enabled_label">Separate menu frame rate</string>
+    <string name="launch_menu_max_fps_label">Menu frame rate</string>
     <string name="launch_menu_max_fps_value">%1$d FPS</string>
-    <string name="launch_background_max_fps_label">Ограничение частоты кадров в фоне</string>
+    <string name="launch_background_max_fps_label">Background frame rate limit</string>
     <string name="launch_background_max_fps_value">%1$d FPS</string>
     <string name="launch_aa_mode_label">Antialiasing</string>
     <string name="launch_aa_mode_off">Off</string>
